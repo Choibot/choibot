@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import type { EventHub } from "../events.js";
 import type { ChiefFacts } from "./chiefaccount.js";
 import { isChiefId } from "./chiefids.js";
+import { chiefGroupProblem, homesRootMode, homesRootWant } from "./homeslayout.js";
 import { chiefActive } from "./paths.js";
 import { names } from "../names.mjs";
 
@@ -265,15 +266,18 @@ function envFileReasons(file: string, fs: HardenedFs): string[] {
 }
 
 // Check (1) for AGENT_HOME_ROOT (ruling 2c-7-e, checklist C3): not owned by
-// the agent uid (an owner may rename entries in a sticky dir) and mode 3770
-// (setgid + sticky, group-writable). Followed.
-function homeRootReasons(root: string, agentUid: number | null, fs: HardenedFs): string[] {
+// the agent uid (an owner may rename entries in a sticky dir) and the mode of
+// homeslayout.ts homesRootMode: 3770 with one account; 2750 or 3770 with the
+// second account (twoAccount). Followed.
+function homeRootReasons(root: string, agentUid: number | null, twoAccount: boolean, fs: HardenedFs): string[] {
   const reasons: string[] = [];
   try {
     const owner = fs.ownerUid(root);
     const mode = fs.mode(root) & 0o7777;
     if (agentUid !== null && owner === agentUid) reasons.push(`homes ${root} owner uid ${owner} is CHIEF_AGENT_UID`);
-    if (mode !== 0o3770) reasons.push(`homes ${root} mode ${mode.toString(8).padStart(4, "0")}, want 3770`);
+    if (homesRootMode(mode, twoAccount) === "wrong") {
+      reasons.push(`homes ${root} mode ${mode.toString(8).padStart(4, "0")}, want ${twoAccount ? "2750 or 3770" : homesRootWant(false)}`);
+    }
   } catch (e) {
     reasons.push(`homes ${root} unreadable (${errCode(e)})`);
   }
@@ -283,7 +287,8 @@ function homeRootReasons(root: string, agentUid: number | null, fs: HardenedFs):
 // The second account's folders (chiefaccount.ts): its homes folder and its dtach folder are not
 // owned by either agent account (an owner may rename entries in a sticky dir), have mode 3770
 // (no access for others), and their group is not the workers' group (the group of the folder
-// that the workers share: AGENT_HOME_ROOT, AGENT_DTACH_DIR). Followed.
+// that the workers share: AGENT_HOME_ROOT, AGENT_DTACH_DIR), is the second account's own group and
+// does not hold the workers' account (homeslayout.ts chiefGroupProblem). Followed.
 function chiefDirReasons(label: string, dir: string, sharedDir: string | null, uids: { agent: number | null; chief: number | null }, fs: HardenedFs): string[] {
   const reasons: string[] = [];
   try {
@@ -291,10 +296,16 @@ function chiefDirReasons(label: string, dir: string, sharedDir: string | null, u
     const mode = fs.mode(dir) & 0o7777;
     if (owner === uids.agent || owner === uids.chief) reasons.push(`${label} ${dir} owner uid ${owner} is an agents' account`);
     if (mode !== 0o3770) reasons.push(`${label} ${dir} mode ${mode.toString(8).padStart(4, "0")}, want 3770`);
-    if (fs.gid && sharedDir !== null) {
+    if (fs.gid) {
+      const gid = fs.gid(dir);
       let shared: number | null = null;
-      try { shared = fs.gid(sharedDir); } catch { /* the shared folder's own check says why */ }
-      if (shared !== null && fs.gid(dir) === shared) reasons.push(`${label} ${dir} has the workers' group (gid ${shared})`);
+      if (sharedDir !== null) {
+        try { shared = fs.gid(sharedDir); } catch { /* the shared folder's own check says why */ }
+      }
+      const text = (p: string): string => { try { return fs.readFile(p); } catch { return ""; } };
+      const why = chiefGroupProblem({ passwd: text("/etc/passwd"), group: text("/etc/group") }, gid, uids.chief, uids.agent);
+      if (shared !== null && gid === shared) reasons.push(`${label} ${dir} has the workers' group (gid ${shared})`);
+      else if (why !== null) reasons.push(`${label} ${dir}: ${why}`);
     }
   } catch (e) {
     reasons.push(`${label} ${dir} unreadable (${errCode(e)})`);
@@ -311,11 +322,11 @@ export function checkHardened(f: HardenedFacts): HardenedReport {
 
   // (1) the data dir and the cron dir are the console's own, 0700; the
   // console's .env is 0600; AGENT_HOME_ROOT, when set, is not the agent's
-  // and is 3770 (ruling F6: the same facts as `choibot doctor`).
+  // and has the mode of homesRootMode (ruling F6: the same facts as `choibot doctor`).
   reasons.push(...privateDirReasons("data dir", f.dataDir, f.selfUid, fs));
   reasons.push(...privateDirReasons("cron dir", f.cronDir, f.selfUid, fs));
   reasons.push(...envFileReasons(f.envFile, fs));
-  if (f.homeRoot !== null) reasons.push(...homeRootReasons(f.homeRoot, f.agentUid, fs));
+  if (f.homeRoot !== null) reasons.push(...homeRootReasons(f.homeRoot, f.agentUid, f.chief !== undefined, fs));
   // The second account, when it is asked for: set right, its helper ready, its folders closed.
   const chief = f.chief;
   if (chief) {

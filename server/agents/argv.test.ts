@@ -1,8 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { NO_MERGE_RULE, brainPrompt } from "../chief/brain/prompt.js";
-import { queueAgentPrompt } from "../chief/queue/prompt.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../chief/brain/prompt.js";
+import { roleById } from "../chief/leads/roles.js";
+import { DOC_ITEM_RULE, queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, widgetsPrompt } from "./argv.js";
+import { buildMethodWorker } from "./method.js";
 
 describe("SHARED_DOCS_PROMPT", () => {
   it("names the manifest and the self-contained artifact rule", () => {
@@ -32,6 +36,15 @@ describe("buildClaudeArgs", () => {
     expect(a).not.toContain("--model");
     expect(a).not.toContain("--effort");
     expect(a).not.toContain("--append-system-prompt");
+  });
+
+  it("projectSourcesOff pushes --setting-sources user before --settings; without it the argv is as before", () => {
+    const opts = { promptSnapshotOff: true, settingsPath: "/tmp/h.json", resume: "s1" };
+    const before = buildClaudeArgs({ model: "m" }, opts);
+    expect(before).toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--settings", "/tmp/h.json", "--resume", "s1"]);
+    expect(buildClaudeArgs({ model: "m" }, { ...opts, projectSourcesOff: false })).toEqual(before);
+    expect(buildClaudeArgs({ model: "m" }, { ...opts, projectSourcesOff: true }))
+      .toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--setting-sources", "user", "--settings", "/tmp/h.json", "--resume", "s1"]);
   });
 
   it("promptSnapshotOff pushes --system-prompt-snapshot off right after the autonomy flag", () => {
@@ -141,5 +154,106 @@ describe("agentPrompt of an agent with its own copy (strong protection, part 3)"
     const a = agentPrompt({ id: "a1", repo: "/srv/w/r", baseBranch: "develop" }, "/w", chief);
     expect(a).not.toContain("agents pr");
     expect(agentPrompt({ id: "a1", repo: "/srv/w/r", clone: false }, "/w", chief)).toBe(a);
+  });
+});
+
+// The prompt of every agent that is not a role worker, byte-equal to main before leads with a
+// role (testdata/golden/worker-prompt-*.txt, made from main at cfccbce).
+describe("agentPrompt: byte-equal to the goldens of main", () => {
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8");
+  const chief = { brain: "## Workers\n- w [r_1]", cli: "C" };
+  const research = roleById("research")!;
+  const cases: Record<string, [Parameters<typeof agentPrompt>[0], Parameters<typeof agentPrompt>[2]]> = {
+    "worker-prompt-repo.txt": [{ id: "agent-1", repo: "/ws/app" }, chief],
+    "worker-prompt-repo-nochief.txt": [{ id: "agent-1", repo: "/ws/app" }, undefined],
+    "worker-prompt-workspace.txt": [{ id: "agent-1", repo: "" }, chief],
+    "worker-prompt-workspace-nochief.txt": [{ id: "agent-1", repo: "" }, undefined],
+    "worker-prompt-issue.txt": [{ id: "agent-1", kind: "issue", repo: "/ws/app" }, chief],
+    "worker-prompt-clone.txt": [{ id: "agent-1", repo: "/ws/app", clone: true, baseBranch: "dev" }, chief],
+    "worker-prompt-nobrain.txt": [{ id: "agent-1", repo: "/ws/app" }, { brain: "", cli: "C" }],
+  };
+  for (const [name, [rec, c]] of Object.entries(cases)) {
+    it(name, () => {
+      expect(agentPrompt(rec, "/widgets", c)).toBe(golden(name));
+      // The build method off (method.ts specFirst false): the same bytes.
+      expect(agentPrompt(rec, "/widgets", c, undefined, false)).toBe(golden(name));
+    });
+  }
+  it("a role with no chief, or on an agent with a repo, changes nothing", () => {
+    expect(agentPrompt({ id: "agent-1", repo: "" }, "/widgets", undefined, research)).toBe(golden("worker-prompt-workspace-nochief.txt"));
+    expect(agentPrompt({ id: "agent-1", repo: "/ws/app" }, "/widgets", chief, research)).toBe(golden("worker-prompt-repo.txt"));
+  });
+});
+
+// The build method (method.ts): a code worker's section, after the reminders and before the
+// brain with the chief, at the end without it. Made from the code and read by eye.
+describe("agentPrompt with the build method", () => {
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8");
+  const chief = { brain: "## Workers\n- w [r_1]", cli: "C" };
+  const brain = brainPrompt(chief.brain);
+  const research = roleById("research")!;
+  const REC = { id: "11111111-2222-3333-4444-555555555555", repo: "/ws/app-shop" };
+
+  it("worker-prompt-repo-method.txt: the worker text between the reminders and the brain", () => {
+    const p = agentPrompt({ id: "agent-1", repo: "/ws/app" }, "/widgets", chief, undefined, true);
+    expect(p).toBe(golden("worker-prompt-repo-method.txt"));
+    expect(p).toBe(golden("worker-prompt-repo.txt").replace(brain, `${buildMethodWorker({ chief: true })}\n\n${brain}`));
+  });
+  it("worker-prompt-clone-method.txt: the same for an agent with its own copy", () => {
+    const p = agentPrompt({ id: "agent-1", repo: "/ws/app", clone: true, baseBranch: "dev" }, "/widgets", chief, undefined, true);
+    expect(p).toBe(golden("worker-prompt-clone-method.txt"));
+    expect(p).toBe(golden("worker-prompt-clone.txt").replace(brain, `${buildMethodWorker({ chief: true })}\n\n${brain}`));
+  });
+  it("agent-prompt-worker-method.txt: chief off, the user's variant at the end", () => {
+    const p = agentPrompt(REC, "/widgets", undefined, undefined, true);
+    expect(p).toBe(golden("agent-prompt-worker-method.txt"));
+    expect(p).toBe(`${golden("agent-prompt-worker.txt")}\n\n${buildMethodWorker({ chief: false })}`);
+  });
+  it("with no brain: the worker text is last", () => {
+    const p = agentPrompt({ id: "agent-1", repo: "/ws/app" }, "/widgets", { brain: "", cli: "C" }, undefined, true);
+    expect(p).toBe(`${golden("worker-prompt-nobrain.txt")}\n\n${buildMethodWorker({ chief: true })}`);
+  });
+  it("an issue agent gets the text, with and without the chief", () => {
+    const rec = { id: "agent-1", kind: "issue", repo: "/ws/app" };
+    expect(agentPrompt(rec, "/widgets", chief, undefined, true))
+      .toBe(golden("worker-prompt-issue.txt").replace(brain, `${buildMethodWorker({ chief: true })}\n\n${brain}`));
+    expect(agentPrompt({ ...REC, kind: "issue" }, "/widgets", undefined, undefined, true))
+      .toBe(`${golden("agent-prompt-issue.txt")}\n\n${buildMethodWorker({ chief: false })}`);
+  });
+  it("a workspace worker (no repo) and a role lead's worker: the same with the method on and off", () => {
+    for (const c of [chief, undefined]) {
+      const rec = { id: "agent-1", repo: "" };
+      expect(agentPrompt(rec, "/widgets", c, undefined, true)).toBe(agentPrompt(rec, "/widgets", c, undefined, false));
+      expect(agentPrompt(rec, "/widgets", c, research, true)).toBe(agentPrompt(rec, "/widgets", c, research, false));
+      expect(agentPrompt(rec, "/widgets", c, research, true)).not.toContain("## Build method");
+    }
+  });
+});
+
+// Leads with a role (task 3a.3): the worker of a role lead gets the role's rules and the doc
+// item form, and no word of code work.
+describe("agentPrompt of a role lead's worker", () => {
+  const DEV_WORDS = /\b(repos?|branch(es)?|pull requests?|PRs?|merge[sd]?|merge-pr)\b/i;
+  const research = roleById("research")!;
+  const chief = { brain: "## Workers\n- Cite each source [r_1]", cli: "pnpm choibot" };
+  const p = agentPrompt({ id: "a1", repo: "" }, "/w", chief, research);
+
+  it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, the brain", () => {
+    expect(p).toBe([
+      widgetsPrompt("/w/a1"), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
+      queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), brainPrompt(chief.brain),
+    ].join("\n\n"));
+  });
+  it("holds the doc item form and the role's rules; no merge rule, no code queue text, no dev word", () => {
+    expect(p).toContain(DOC_ITEM_RULE);
+    expect(p).toContain(research.workerRules);
+    expect(p).not.toContain(NO_MERGE_RULE);
+    expect(p).not.toContain(queueAgentPrompt("pnpm choibot"));
+    expect(p).not.toMatch(DEV_WORDS);
+  });
+  it("with an empty brain: no brain text", () => {
+    const q = agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, research);
+    expect(q.endsWith(remindAgentPrompt("C"))).toBe(true);
+    expect(q).not.toMatch(DEV_WORDS);
   });
 });

@@ -308,6 +308,14 @@ describe("queue echo", () => {
     await q.addQueue("q0000000v", "preview", "app-shop", A);
     expect(q.digest()).toBeNull();
   });
+  it("a doc item is a review, as a preview: never the master's, with a matching rule too; the lead's copy has its line", async () => {
+    const items = [item({ id: "q0000000o", kind: "doc" }), item({ id: "q0000000w", kind: "doc", agentId: W })];
+    const { q, lead } = setup({ rules: [rule({ scope: { area: "app-shop", kind: "doc" } })], items });
+    await q.addQueue("q0000000o", "doc", "app-shop", A);
+    await q.addQueue("q0000000w", "doc", "app-shop", W);
+    expect(q.digest()).toBeNull();
+    expect(lead.digest()).toBe("[events] queue q0000000w doc app-shop");
+  });
   it("a choice or question item reaches the master when an active rule can match it", async () => {
     const items = [item({ id: "q0000000c" }), item({ id: "q0000000q", kind: "question" })];
     const { q } = setup({ rules: [rule({ scope: { area: "app-shop" } })], items });

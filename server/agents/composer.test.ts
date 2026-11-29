@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
-import { ComposerGate, registerComposerApi, DEDUP_KEEP, MAX_TEXT, type ComposerCapture, type ComposerDeps } from "./composer.js";
+import { ComposerGate, registerComposerApi, DEDUP_KEEP, KEPT_HINT, MAX_TEXT, type ComposerCapture, type ComposerDeps } from "./composer.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../chief/auth.js";
 import { makeGate } from "../chief/gate.js";
@@ -128,6 +128,19 @@ describe("ComposerGate.input", () => {
     expect(await gate.input("a1", msg("msg-00001", "go on"))).toEqual({ code: 200, body: { delivered: true } });
     expect(await gate.input("a1", msg("msg-00001", "go on"))).toEqual({ code: 200, body: { delivered: true, duplicate: true } });
     expect(calls).toEqual([["a1", "go on"]]);
+    expect(terms.writes).toEqual([]);
+  });
+
+  // Lead review N1: a closed worker that waits for a login keeps the line for its start. The
+  // answer says the truth: kept (not delivered), with the one line the page shows.
+  it("a closed worker that waits for a login: the answer says kept, not delivered", async () => {
+    const lines: string[] = [];
+    const { gate, terms } = setup({ terms: fakeTerms(), resumeClosed: async () => "kept", onUserLine: (id) => lines.push(id) });
+    const r = await gate.input("a1", msg("msg-00001", "also the footer"));
+    expect(r).toEqual({ code: 200, body: { kept: true, hint: KEPT_HINT } });
+    expect(JSON.stringify(r)).not.toMatch(/delivered/);
+    expect(KEPT_HINT).toBe("Kept: it goes in when the worker starts (it waits for a Claude login).");
+    expect(lines).toEqual(["a1"]);
     expect(terms.writes).toEqual([]);
   });
 
@@ -327,6 +340,17 @@ describe("POST /api/agents/:id/input with capture (chief)", () => {
     expect(r.statusCode).toBe(200);
     expect(r.json()).toEqual({ delivered: true });
     expect(await rules.all()).toHaveLength(1);
+  });
+
+  it("a line kept for a waiting worker is captured, and its kept line stays (a rule hint does not replace it)", async () => {
+    await post("a1", msg("msg-00001", "rule: always run tests"));
+    await app.close();
+    app = Fastify();
+    const gone = fakeTerms({ live: false, ids: [] });
+    registerComposerApi(app, new ComposerGate({ terminals: gone, agentExists: async () => true, sleep: async () => {}, resumeClosed: async () => "kept" }), capture);
+    const r = await post("a1", msg("msg-00002", "RULE: Always run tests."));
+    expect(r.json()).toEqual({ kept: true, hint: KEPT_HINT });
+    expect((await lines()).map((l) => l.text)).toEqual(["rule: always run tests", "RULE: Always run tests."]);
   });
 
   it("a duplicate rule: → hint in the 200 body, line still typed", async () => {

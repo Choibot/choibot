@@ -265,6 +265,8 @@ describe("an agent with a limit in its way: the words", () => {
     expect(limitWord({ status: "idle", stop: { why: "login", text: "OAuth token revoked · Please run /login" } })).toBe("its Claude login is signed out");
     expect(limitTag({ status: "idle", stop: { why: "login", text: "x" } })).toBe("signed out");
     expect(limitWord({ status: "idle", waitsLogin: { until: null } })).toBe("waits for a login");
+    expect(limitWord({ status: "idle", waitsLogin: { until: null, signin: true } })).toBe("waits for your Claude sign-in");
+    expect(limitTag({ status: "idle", waitsLogin: { until: null, signin: true } })).toBe("waits");
     expect(limitWord({ status: "running", stop: { why: "limit", text: FABLE } })).toBeNull();   // it works again
     // The row of the list: the same in two words at most.
     expect(limitTag({ status: "idle", stop: { why: "limit", text: FABLE } })).toBe("at a limit");
@@ -276,6 +278,9 @@ describe("an agent with a limit in its way: the words", () => {
   });
 
   it("an agent that waits for a login: it starts by itself, or on the login the user picks", () => {
+    const signin = limitLine({ agent: { status: "idle", waitsLogin: { until: null, signin: true } }, login: login(room), others: 0, now: NOW })!;
+    expect(signin).toEqual({ head: "This agent starts when you sign in to Claude again in Settings.", quiet: "", act: null, models: [] });
+    expect(signin.head + signin.quiet).not.toMatch(/room/);
     const l = limitLine({ agent: { status: "idle", waitsLogin: { until: at(2) } }, login: login({ ...room, atLimit: true, until: at(2) }), others: 1, now: NOW })!;
     expect(l.head).toBe("No Claude login has room now, so this agent did not start.");
     expect(l.quiet).toBe("It starts by itself when a login has room again (about 14:00). You can also start it now on the login you pick.");

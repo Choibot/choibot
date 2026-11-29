@@ -78,7 +78,7 @@ export function threadRows(items: Shown[], tickets: QueueItem[], now: number, un
   return out;
 }
 
-const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit" };
+const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit", doc: "Document" };
 // The release variant of the console's own ticket (server/update) is an Update.
 export const kindWord = (i: QueueItem): string => (i.kind === "deploy" && i.deploy?.release ? "Update" : KIND_WORD[i.kind] ?? i.kind);
 
@@ -108,7 +108,7 @@ export function closedText(i: QueueItem): string {
   const n = a.images?.length ?? 0;
   const text = a.text?.trim() || (n > 0 ? `${n} ${n === 1 ? "image" : "images"}` : "");
   let said: string;
-  if (i.kind === "pr" || i.kind === "preview") {
+  if (i.kind === "pr" || i.kind === "preview" || i.kind === "doc") {
     said = a.value === "approve" ? (i.kind === "pr" ? "Approved" : "Looks good") : `Changes requested${text ? `: ${text}` : ""}`;
   } else if (i.kind === "choice" && a.value !== "reply") {
     const label = i.choice?.options.find((o) => o.key === a.value)?.label;

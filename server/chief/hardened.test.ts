@@ -172,6 +172,18 @@ describe("checkHardened", () => {
     expect(checkHardened(facts({}, { homeRoot: "/fx/none" })).reasons).toEqual(["homes /fx/none unreadable (ENOENT)"]);
   });
 
+  // The mode rule of homeslayout.ts: with the second account the homes folder is 2750 (3770, the
+  // layout of before, stays strong: the Server page warns); with one account it stays 3770.
+  it("check (1): AGENT_HOME_ROOT 2750 or 3770 with the second account, 3770 with one account", () => {
+    const chief = { uid: 4343, problem: null, dtachDir: null, homeRoot: null, exec: true };
+    expect(checkHardened(facts({ homesMode: 0o42750 }, { chief })).reasons).toEqual([]);
+    expect(checkHardened(facts({ homesMode: 0o43770 }, { chief })).reasons).toEqual([]);
+    expect(checkHardened(facts({ homesMode: 0o42770 }, { chief })).reasons).toEqual([`homes ${HOMES} mode 2770, want 2750 or 3770`]);
+    expect(checkHardened(facts({ homesMode: 0o40755 }, { chief })).reasons).toEqual([`homes ${HOMES} mode 0755, want 2750 or 3770`]);
+    expect(checkHardened(facts({ homesMode: 0o42750 })).reasons).toEqual([`homes ${HOMES} mode 2750, want 3770`]);
+    expect(checkHardened(facts({ homesMode: 0o43770 })).reasons).toEqual([]);
+  });
+
   it("check (1): no .env and no AGENT_HOME_ROOT are fine; the console uid may own the homes root", () => {
     expect(checkHardened(facts({ envMode: null }, { homeRoot: null })).strong).toBe(true);
     expect(checkHardened(facts({ homesOwner: SELF })).strong).toBe(true);

@@ -503,14 +503,17 @@ export function stepsSummary(b: Extract<Block, { type: "steps" }>): string {
 }
 
 // Which view the middle column shows. The user's choice is kept per browser;
-// with no readable session the terminal shows whatever the choice is.
+// with no readable session the terminal shows whatever the choice is. A headless worker
+// (terminal false) has no terminal: its thread, whatever the choice is (before its session file
+// is there too: the thread says it is loading). terminal null: the kind of the worker is not known
+// yet (its record is not in): never the terminal, "loading" in its place.
 export type PaneMode = "thread" | "terminal";
 export const PANE_MODE_KEY = "choibot.agentPaneMode";
 export function readPaneMode(storage: Pick<Storage, "getItem"> | undefined): PaneMode {
   try { return storage?.getItem(PANE_MODE_KEY) === "terminal" ? "terminal" : "thread"; } catch { return "thread"; }
 }
-export function shownMode(pref: PaneMode, available: boolean | null): PaneMode | "loading" {
-  if (pref === "terminal") return "terminal";
-  if (available === null) return "loading";
-  return available ? "thread" : "terminal";
+export function shownMode(pref: PaneMode, available: boolean | null, terminal: boolean | null = true): PaneMode | "loading" {
+  if (terminal === false) return available === null ? "loading" : "thread";
+  const m = pref === "terminal" ? "terminal" : available === null ? "loading" : available ? "thread" : "terminal";
+  return m === "terminal" && terminal === null ? "loading" : m;
 }

@@ -9,7 +9,9 @@
 "use client";
 import { useEffect, useState, type ReactNode } from "react";
 import { DEFAULT_ACCOUNT, fetchAccountsState, PERSISTENT_LOGIN, type AccountInfo } from "../../lib/accounts";
-import { PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY } from "../../../server/setup/steps";
+import {
+  CLAUDE_UNCHECKED, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+} from "../../../server/setup/steps";
 import { fetchTelegram, type TelegramView } from "../../lib/settings";
 import { ACCESS_TODAY, firstTurn, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
@@ -39,6 +41,8 @@ export type SetupNav = {
   onOpenTerminal?: (id: string) => void;
   // Leave the Set-up page for the console (the button of the "done" screen).
   onLeave?: () => void;
+  // The tour has closed rooms: "Open all rooms" in the line under the rail (design C3).
+  onOpenAll?: () => void;
 };
 
 // Text with `commands` in backticks.
@@ -47,6 +51,51 @@ const words = (text: string): ReactNode => text.split("`").map((t, n) => (n % 2 
 function Today({ children }: { children: string }) {
   return <p className={c.today}>{words(children)}</p>;
 }
+
+// A read of a sign-in that failed is not a sign-out (design B5): no sign-in form, only Check
+// again. The card of the stage does not show the text of the row, so it says it here.
+function Unchecked({ text, stage, onDone }: { text: string; stage: boolean; onDone: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const again = async () => { setBusy(true); try { await onDone(); } finally { setBusy(false); } };
+  return (
+    <>
+      {stage && <Today>{text}</Today>}
+      <div className={c.acts}>
+        <button type="button" className={k.btn} disabled={busy} onClick={() => void again()}><RefreshIcon size={14} />{busy ? "Checking…" : "Check again"}</button>
+      </div>
+    </>
+  );
+}
+
+// The lead's room, named on the set-up cards after the lead (design C2, lead review of T1): the
+// user goes into the room. No set-up card links to an agent's thread.
+export const LEAD_IN_LEADS = "Your lead is in Leads.";
+
+// The tour's card "Your lead starts a helper": the lead starts it, so the card has no start button
+// and no thread link. The lead gets no order to start one (chief/leads/lead.ts starts the lead with
+// no first message): the user tells it, in Leads (lead review F3 of #186). A helper that waits for
+// the Claude login gets that sign-in here. No timer: a helper's start, wait or stop reads the steps
+// on the server, and its "tour" event reads them again here (setup/tour.ts watchTour).
+// The list row says the state in its sub; the stage card says it in its one line.
+export const TELL_LEAD = "Tell your lead what to build. It is in Leads.";
+export const TELL_LEAD_AGAIN = "Your helper stopped. Tell your lead in Leads.";
+// A lead's helper shows under its lead (in Leads), not in Agents (lead review N1 of #186). Done with
+// a pull request and no helper at work (also a lead that did the task alone): the step's own line.
+export const HELPER_AT_WORK = "Your helper works. Watch it under your lead.";
+function TourHelperStep({ row, stage, onDone }: { row: SetupRow; stage: boolean; onDone: () => Promise<void> }) {
+  if (row.state === "done") return <Today>{row.text === HELPER_PR ? HELPER_PR : HELPER_AT_WORK}</Today>;
+  if (row.text === HELPER_WAITS) {
+    return (
+      <>
+        {stage && <Today>{row.text}</Today>}
+        <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
+      </>
+    );
+  }
+  return <Today>{stage && row.text === HELPER_STOPPED ? TELL_LEAD_AGAIN : TELL_LEAD}</Today>;
+}
+
+const PERSISTENT_FIX = `Run \`${PERSISTENT_FIX_COMMAND}\` on your server. It ends with "Strong protection is set up". Then press Check again.`;
 
 function Open({ onClick, children }: { onClick?: () => void; children: string }) {
   return onClick ? <button type="button" className={k.btn} onClick={onClick}>{children}</button> : null;
@@ -117,6 +166,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
     case "install":
       return <Today>{`Run \`${USER_CLI} setup\` on your server. It repairs what is missing and goes on where it stopped.`}</Today>;
     case "claude":
+      if (row.text === CLAUDE_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       // The whole login on the page: the sign-in link of Claude and its code. No terminal.
       if (stage) {
         return (
@@ -142,7 +192,8 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       // The second sign-in (only where the console has one): the fleet master, the leads and the
       // helper for tickets. The same Claude account and plan. A server that is not ready for it
       // gets the command, and no sign-in that would only fail.
-      if (row.text === PERSISTENT_NOT_READY) return <Today>{`Run \`${PERSISTENT_FIX_COMMAND}\` on your server. It ends with "Strong protection is set up". Then press Check again.`}</Today>;
+      if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
+      if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       return (
         <>
           <Today>It is a second sign-in, not a second plan.</Today>
@@ -164,6 +215,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
     case "repo":
       return <RepoStep onDone={onDone} />;
     case "agent":
+      if (row.tour) return <TourHelperStep row={row} stage={stage} onDone={onDone} />;
       return <FirstAgentStep onDone={onDone} stage={stage} onOpenTerminal={nav.onOpenTerminal} />;
     case "merge":
       return <FirstPrStep onDone={onDone} stage={stage} />;
@@ -173,6 +225,19 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
     case "telegram":
       return <TelegramStep nav={nav} onDone={onDone} />;
     case "lead":
+      // The lead is made: the card names its room (the Leads room opens with this step).
+      if (row.state === "done") return <Today>{LEAD_IN_LEADS}</Today>;
+      // The tour's lead card (design C1, two sign-ins): after the lead, its own sign-in, here.
+      if (row.text === LEAD_NEEDS_CLAUDE) {
+        return (
+          <>
+            <Today>{row.text}</Today>
+            <ClaudeLogin account={PERSISTENT_LOGIN} onDone={onDone} />
+          </>
+        );
+      }
+      if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
+      if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       return (
         <>
           <Today>Make a lead in Leads: give it a name and pick its repos. It starts at once.</Today>

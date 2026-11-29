@@ -26,7 +26,8 @@ export type SweepDeps = {
   skip?: (id: string) => boolean;
   // Agents that WAIT for a login (the second sign-in's wait, chief/chiefwait.ts, or the hold of
   // a signed-out login, loginhold.ts): they have no session on purpose. Not dead: no "error", no
-  // ping (before, the sweep marked such a fleet master "error" while it only waited).
+  // ping (before, the sweep marked such a fleet master "error" while it only waited). A worker
+  // that waits for a login with room or for the sign-in says so in its record (waitsLogin).
   waits?: (id: string) => boolean;
 };
 
@@ -52,6 +53,7 @@ export async function sweepDeadAgents(deps: SweepDeps): Promise<string[]> {
     if (now() - rec.createdAt <= graceMs) continue;
     if (deps.skip?.(rec.id)) continue;                 // being relaunched
     if (deps.waits?.(rec.id)) continue;                // waits for a login
+    if (rec.waitsLogin) continue;                      // a worker with no session yet (spawn.ts)
     const t = hostOf(rec.id) ?? deps.terminals;
     if (t.has(rec.id)) continue;                       // attached here
     try {

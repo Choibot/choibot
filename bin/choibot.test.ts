@@ -55,9 +55,19 @@ describe("the command names", () => {
 
   it("package.json has the scripts choibot and choi, and keeps choibot", () => {
     const scripts = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> }).scripts;
-    expect(scripts.choibot).toBe("tsx bin/choibot.ts");
-    expect(scripts.choi).toBe("tsx bin/choibot.ts");
-    expect(scripts.choibot).toBe("tsx bin/choibot.ts");
+    expect(scripts.choibot).toBe("TSX_DISABLE_CACHE=1 tsx bin/choibot.ts");
+    expect(scripts.choi).toBe("TSX_DISABLE_CACHE=1 tsx bin/choibot.ts");
+    expect(scripts.choibot).toBe("TSX_DISABLE_CACHE=1 tsx bin/choibot.ts");
+  });
+
+  it("the production lines of package.json run tsx with no cache; the dev watcher keeps its cache", () => {
+    const scripts = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> }).scripts;
+    // The unit runs `pnpm start` (deploy/choibot.service).
+    expect(scripts.start).toBe("NODE_ENV=production TSX_DISABLE_CACHE=1 tsx server/index.ts");
+    expect(scripts.server).toBe("tsx watch server/index.ts");
+    const tsxLines = Object.entries(scripts).filter(([, v]) => /(^|\s)tsx\s/.test(v));
+    expect(tsxLines.map(([k]) => k).sort()).toEqual(["choi", "choibot", "choibot", "server", "start"]);
+    for (const [k, v] of tsxLines) expect(v.includes("TSX_DISABLE_CACHE=1 tsx "), k).toBe(k !== "server");
   });
 });
 

@@ -11,7 +11,7 @@ import { linkParts } from "../lib/linkify";
 import { openLink, previewSrc } from "../lib/queue";
 import { undeliveredText } from "../lib/queueActions";
 import { measureCard, type CardPlace } from "../lib/queueGuard";
-import { detailActions, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isReview, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { useOnScreen, usePrCi } from "../lib/prCi";
 import { usePrChecking } from "../lib/useQueueRun";
@@ -173,6 +173,7 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
       {i.body && <Body text={i.body} onToggle={onToggle} />}
       <Thumbs item={i} onZoom={onZoom} />
       {i.html && <div className={s.ro}>This ticket has a page: see it in the Queue.</div>}
+      {i.doc && <div className={s.ro}>This ticket has a document: see it in the Queue.</div>}
       {pr && (
         <div className={s.facts}>
           <span>Checks: <ChecksFact view={ci} pr={pr} onToggle={onToggle}>{pr.checks ?? "unknown"}</ChecksFact></span>
@@ -230,7 +231,7 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
             {!readOnly && <AttachImages itemId={i.id} onAdd={onToggle} />}
             <textarea
               ref={replyRef} className={s.reply} rows={2} value={draft} maxLength={REPLY_MAX} aria-label="Reply"
-              placeholder={i.kind === "pr" || i.kind === "preview" ? "What should change?" : "Your answer"}
+              placeholder={isReview(i) ? "What should change?" : "Your answer"}
               onChange={(e) => setDraft(i.id, e.target.value)} onKeyDown={onReplyKey}
               // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
               onPaste={(e) => { const files = filesOf(e.clipboardData); if (files.length > 0 && !readOnly) { e.preventDefault(); addImages(files); } }}

@@ -42,6 +42,10 @@ const UPLOAD_DIR = `${names().repoFolder}/uploads`;
 const EXCLUDES = [`${names().repoFolder}/`, names().hooksFile];
 let counter = 0;
 
+// The time limit of the one git call of ensureChoiBotExcluded: a start runs it under the agent's lock (recovery.ts), so a
+// git that hangs must not hold that agent's next start.
+export const EXCLUDE_GIT_MS = 10_000;
+
 // Make the worktree ignore our upload dir so screenshots never show up in the
 // Changes rail / review diff. A linked worktree has no literal .git/info/exclude
 // (its real exclude lives under .git/worktrees/<name>/info/), so resolve the
@@ -50,10 +54,10 @@ let counter = 0;
 // Changes rail to keep clean, so there is nothing to exclude — skip it.
 // main: the agent's main repo, pinned as the common dir in a hardened
 // deployment (ruling 2c-6-d), so info/exclude is the main repo's own.
-export async function ensureChoiBotExcluded(worktree: string, main?: string): Promise<void> {
+export async function ensureChoiBotExcluded(worktree: string, main?: string, timeoutMs = EXCLUDE_GIT_MS): Promise<void> {
   let stdout: string;
   try {
-    ({ stdout } = await runGit(worktree, ["-C", worktree, "rev-parse", "--git-path", "info/exclude"], undefined, main));
+    ({ stdout } = await runGit(worktree, ["-C", worktree, "rev-parse", "--git-path", "info/exclude"], { timeout: timeoutMs }, main));
   } catch { return; }
   const out = stdout.trim();
   const excludePath = isAbsolute(out) ? out : join(worktree, out);

@@ -615,6 +615,22 @@ describe("answerUser: the merge gate of a pr item", () => {
     expect(asked).toBe(0);
   });
 
+  it("a doc never asks the gate: approve, and changes with text, commit; changes without text is a 400; no answer is a correction", async () => {
+    let asked = 0;
+    const f = setup({ mergeState: async () => { asked++; return { state: "merged" }; } });
+    const doc: NewItem = { ...base, kind: "doc", title: "Notes", blocking: false, doc: { name: "notes.md", bytes: 7 } };
+    const a = (await f.store.add(doc)).id;
+    expect(ok(await f.actions.answerUser(a, { value: "approve" }, "tab"))).toMatchObject({ status: "answered", answer: { value: "approve" }, delivery: { state: "pending" } });
+    const c = (await f.store.add(doc)).id;
+    const before = raw(f, c);
+    expect((await f.actions.answerUser(c, { value: "changes" }, "tab")).code).toBe(400);
+    expect(raw(f, c)).toBe(before);
+    expect(ok(await f.actions.answerUser(c, { value: "changes", text: "add the sources" }, "telegram"))).toMatchObject({ status: "answered", answer: { value: "changes", text: "add the sources" } });
+    expect((await f.actions.answerUser(c, { value: "reply", text: "x" }, "tab")).code).toBe(409);
+    expect(asked).toBe(0);
+    expect((await f.decisions.read()).map((d) => d.correction)).toEqual([false, false]);
+  });
+
   it("approve once the PR is merged closes the item as PrWatch would: withdrawn, merged, the merged notice pending, one kick, one decision line", async () => {
     const f = setup({ mergeState: async () => ({ state: "merged" }) });
     const { id } = await f.store.add(pr);

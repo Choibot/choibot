@@ -257,6 +257,20 @@ describe("the ticket: one for all the agents that a limit blocks", () => {
     expect(rowCanContinue(t.limit!.rows[0])).toBe(false);
   });
 
+  it("a worker that waits for the sign-in is no limit: no row, no ticket; its room wait that turns into a sign-in wait leaves the ticket", async () => {
+    logins = [login("default", "Main login", roomy(10))];
+    put(rec("w1", { createdAt: now, waitsLogin: { until: null, prompt: "do the task", signin: true } }));
+    await svc.sync();
+    expect(await limits()).toEqual([]);
+    // A room wait is a row; when it waits for the sign-in, the row goes and the ticket closes.
+    put(rec("w2", { createdAt: now, waitsLogin: { until: T0 + 2 * H, prompt: "x" } }));
+    await svc.sync();
+    expect((await rowsOf()).map((r) => r.agentId)).toEqual(["w2"]);
+    put(rec("w2", { createdAt: now, waitsLogin: { until: null, prompt: "x", signin: true } }));
+    await svc.sync();
+    expect(await open()).toHaveLength(0);
+  });
+
   it("its own login has room again: the row says so and has Continue", async () => {
     block("w1", { account: "ops" });
     await svc.sync();

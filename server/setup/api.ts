@@ -8,10 +8,10 @@ import type { FastifyInstance } from "fastify";
 import { boxFactsOf, runChecks } from "../../bin/lib/doctor.js";
 import { deployUnit, ownUnit } from "../chief/deploy/config.js";
 import type { Env } from "../defaults.js";
-import type { ClaudeAccount } from "../../bin/lib/login.js";
+import type { LoginRead } from "../agents/agentlogin.js";
 import type { AppTokenState } from "../gh/applogin.js";
 import { boxProbes, consoleProbes, type ConsoleDeps } from "./probes.js";
-import { runSteps, stepOf, type Probes, type StepId, type StepStatus } from "./steps.js";
+import { CLAUDE_UNCHECKED, SIGNIN_UNCHECKED, runSteps, stepOf, stepsFor, type Probes, type StepId, type StepStatus } from "./steps.js";
 
 export const STEPS_TTL_MS = 5_000;
 
@@ -21,14 +21,39 @@ export const STEPS_TTL_MS = 5_000;
 // protection: "strong" when the agents run under their own account (chief/hardened.ts).
 // githubApp: the ChoiBot GitHub app switch is on (gh/appconfig.ts): the page draws "Connect
 // GitHub" and "Pick a repo" as one step (src/lib/setup.ts). The two checks stay two.
-export type StepsAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; githubApp?: true };
+// tour: this console has a tour (design C1): the steps are in the tour order (steps.ts
+// TOUR_STEPS), and the page draws them in that order. Absent: the list of every other console.
+export type StepsAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; githubApp?: true; tour?: true };
 
 const mergeOpen = (steps: StepStatus[]): boolean => steps.some((s) => s.id === "merge" && s.state !== "done");
+
+// The home comes from the merge check alone (lead review N3): in the tour order a merged pull
+// request still shows as waiting while an earlier step is open, and /home runs the merge check
+// alone. Both answers read the same check, so they agree.
+const mergeOpenOf = async (p: Partial<Probes>): Promise<boolean> => mergeOpen(await runSteps(p, { steps: [stepOf("merge")] }));
+
+// The probes of one read, each run at most once: the list and its home share them.
+function shared(p: Partial<Probes>): Partial<Probes> {
+  const memo = new Map<string, Promise<unknown>>();
+  return new Proxy(p, {
+    get: (t, name: string) => {
+      const probe = (t as Record<string, (() => Promise<unknown>) | undefined>)[name];
+      if (typeof probe !== "function") return probe;
+      return () => {
+        if (!memo.has(name)) memo.set(name, Promise.resolve().then(probe));
+        return memo.get(name)!;
+      };
+    },
+  });
+}
 
 // An event of the console that makes the kept answer old before its few seconds are over: a
 // change of a pull request ticket (it came, its state changed, it was merged). The checks of
 // "Start the first agent" and "Merge the first PR" read those tickets, and the page reads the
 // list right after its own Merge: it must not get the answer from before the merge.
+// A row whose login read got no answer (design B5): such an answer is not kept.
+const unchecked = (s: StepStatus): boolean => s.text === CLAUDE_UNCHECKED || s.text === SIGNIN_UNCHECKED;
+
 export const makesStale = (e: { type: string; item?: { kind?: string } }): boolean => e.type === "queue" && e.item?.kind === "pr";
 
 export function registerSetupApi(app: FastifyInstance, d: {
@@ -40,38 +65,67 @@ export function registerSetupApi(app: FastifyInstance, d: {
   strong?: () => boolean;
   // The ChoiBot GitHub app switch is on.
   githubApp?: boolean;
+  // This console has a tour (the tour store). Absent, false or a throw: the list as it was.
+  tour?: () => boolean | Promise<boolean>;
+  // Each new run of the list (the tour store opens the rooms of its done steps). A throw is
+  // logged: it never fails the list.
+  onSteps?: (steps: StepStatus[]) => unknown;
   now?: () => number;
   log?: (s: string) => void;
 }): { forget(): void; read(): Promise<StepsAnswer>; last(): StepsAnswer | null } {
   const now = d.now ?? Date.now;
   const log = d.log ?? ((s: string) => console.warn(s));
   let cache: StepsAnswer | null = null;
+  // Until when the kept answer is given again with no new check.
+  let cacheUntil = 0;
   let inflight: Promise<StepsAnswer> | null = null;
   let runs = 0;
 
+  // A tour store that fails to answer: the list as it was (never a new required step by error).
+  const onTour = async (): Promise<boolean> => {
+    try { return (await d.tour?.()) === true; } catch (e) {
+      log(`[setup] the tour store did not answer: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  };
+
   // One read of the list. The route and the guide (guide/guide.ts) share it: one cache, one run.
   const read = (): Promise<StepsAnswer> => {
-    if (cache && now() - cache.checkedAt < STEPS_TTL_MS) return Promise.resolve(cache);
+    if (cache && now() < cacheUntil) return Promise.resolve(cache);
     if (inflight) return inflight;
     const run = runs;
-    const p: Promise<StepsAnswer> = runSteps(d.probes(), {
-      // The cause goes to the console's log. The answer says only that the check did not run.
-      onError: (id: StepId, e: unknown) => log(`[setup] the check of step ${id} did not run: ${e instanceof Error ? e.message : String(e)}`),
+    const p: Promise<StepsAnswer> = onTour().then(async (tour) => {
+      const probes = shared(d.probes());
+      const steps = await runSteps(probes, {
+        steps: stepsFor(tour),
+        // The cause goes to the console's log. The answer says only that the check did not run.
+        onError: (id: StepId, e: unknown) => log(`[setup] the check of step ${id} did not run: ${e instanceof Error ? e.message : String(e)}`),
+      });
+      if (d.onSteps) {
+        try { await d.onSteps(steps); } catch (e) { log(`[setup] the tour did not take the steps: ${e instanceof Error ? e.message : String(e)}`); }
+      }
+      const home = d.newInstall === true && (await mergeOpenOf(probes));
+      return { steps, tour, home };
     })
-      .then((steps) => {
+      .then(({ steps, tour, home }) => {
         const answer: StepsAnswer = {
-          steps, checkedAt: now(), home: d.newInstall === true && mergeOpen(steps), protection: d.strong?.() === true ? "strong" : "basic",
+          steps, checkedAt: now(), home, protection: d.strong?.() === true ? "strong" : "basic",
           ...(d.githubApp ? { githubApp: true as const } : {}),
+          ...(tour ? { tour: true as const } : {}),
         };
-        // An action came in while this run read the box: its answer is not kept.
-        if (run === runs) cache = answer;
+        // An action came in while this run read the box: its answer is not kept. An answer with a
+        // login that could not be read is given once: Check again on the page checks again.
+        if (run === runs) {
+          cache = answer;
+          cacheUntil = answer.checkedAt + (steps.some(unchecked) ? 0 : STEPS_TTL_MS);
+        }
         return answer;
       })
       .finally(() => { if (inflight === p) inflight = null; });
     inflight = p;
     return p;
   };
-  const forget = () => { cache = null; inflight = null; runs++; };
+  const forget = () => { cache = null; cacheUntil = 0; inflight = null; runs++; };
 
   app.get("/api/setup/steps", async () => read());
 
@@ -79,8 +133,8 @@ export function registerSetupApi(app: FastifyInstance, d: {
   // check at all. A new install runs the one check that decides (the last required step).
   app.get("/api/setup/home", async () => {
     if (d.newInstall !== true) return { home: false };
-    if (cache && now() - cache.checkedAt < STEPS_TTL_MS) return { home: cache.home };
-    return { home: mergeOpen(await runSteps(d.probes(), { steps: [stepOf("merge")] })) };
+    if (cache && now() < cacheUntil) return { home: cache.home };
+    return { home: await mergeOpenOf(d.probes()) };
   });
 
   // forget: an action of the page changed what a check reads (actions.ts): the next read checks again.
@@ -92,13 +146,13 @@ export function registerSetupApi(app: FastifyInstance, d: {
 // The probes of the running console: the box under it, checked with the console's own
 // settings (the env it runs with), and its own state.
 export function consoleStepProbes(d: {
-  env: Env; repoDir: string; agentStatus?: (() => Promise<ClaudeAccount>) | null;
+  env: Env; repoDir: string; agentStatus?: (() => Promise<LoginRead>) | null;
   // The GitHub app switch is on: the state of the app's key (probes.ts BoxDeps).
   githubApp?: () => Promise<AppTokenState>;
   // The second sign-in (chief/chiefaccount.ts): its status and the agents that wait for it.
   // Absent: no second account here, and the step has no row.
   // problem: why the server cannot make that sign-in (null: it can).
-  persistent?: { status: (() => Promise<ClaudeAccount>) | null; waits: () => string[]; problem: () => string | null };
+  persistent?: { status: (() => Promise<LoginRead>) | null; waits: () => string[]; problem: () => string | null };
 } & Omit<ConsoleDeps, "env">): Partial<Probes> {
   const settings = new Map(Object.entries(d.env).filter((e): e is [string, string] => typeof e[1] === "string"));
   return {
@@ -115,7 +169,8 @@ export function consoleStepProbes(d: {
       const s = d.persistent;
       if (!s) return { wanted: false, ready: false, loggedIn: false, waits: [] };
       const ready = s.problem() === null && s.status !== null;
-      return { wanted: true, ready, loggedIn: ready && s.status ? (await s.status()).loggedIn : false, waits: s.waits() };
+      const read = ready && s.status ? await s.status() : null;
+      return { wanted: true, ready, loggedIn: read?.loggedIn === true, waits: s.waits(), ...(read?.unknown ? { unknown: true } : {}) };
     },
   };
 }

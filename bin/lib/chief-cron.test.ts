@@ -63,6 +63,14 @@ describe("chief-cron", () => {
     expect([...activeRuleIds(RULES_FIXTURE)].sort()).toEqual(ts.sort());
     expect(ts.sort()).toEqual(["r_aaaaa", "r_ddddd", "r_eeeee"]);
   });
+  it("parity: a rule scoped to each queue kind, doc too, is kept by both folds", () => {
+    const lines = ["pr", "choice", "preview", "question", "doc"].map((kind, n) => JSON.stringify({
+      ev: "add", id: `r_k${n}`, at: 1, text: `rule ${kind}`, scope: { area: "*", kind }, kind: "preference", source: { origin: "panel" }, confidence: 0.6, state: "active",
+    })).join("\n");
+    const ts = [...foldRules(parseJsonl<RuleEvent>(lines)).values()].filter((r) => r.state === "active").map((r) => r.id);
+    expect(ts).toEqual(["r_k0", "r_k1", "r_k2", "r_k3", "r_k4"]);
+    expect([...activeRuleIds(lines)].sort()).toEqual(ts);
+  });
   it("parity: activeRules and alwaysSection equal TS foldRules and renderRules always", () => {
     const ts = [...foldRules(parseJsonl<RuleEvent>(RULES_FIXTURE)).values()].filter((r) => r.state === "active");
     expect(activeRules(RULES_FIXTURE)).toEqual(ts.map(({ id, text, scope }) => ({ id, text, scope })));

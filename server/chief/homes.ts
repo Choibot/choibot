@@ -5,20 +5,25 @@
 // AGENT_HOME_ROOT, outside the console-only 0700 data dirs; otherwise every
 // path is today's.
 //
-// AGENT_HOME_ROOT is root-owned (or console-owned), group choibot, 3770
-// (checklist C3): the agent uid can write in it, so an entry it made may be
-// swapped at any time. The console never follows a symlink there
+// AGENT_HOME_ROOT is root-owned (or console-owned), group choibot. With one
+// account it is 3770 (checklist C3): the agent uid can write in it, so an
+// entry it made may be swapped at any time. With the second account set it is
+// root's 2750 (strong-root.ts --homes): no agent account makes an entry in it,
+// the set-up makes the known folders (homeslayout.ts HOMES_ENTRIES) and the
+// layout check names any other entry. The console never follows a symlink there
 // (server/agents/nofollow.ts): a symlink in a home path makes the call fail,
 // a symlink inside a home is left alone. A home dir (<root>/<kind>,
 // <root>/leads/<area>) is console-owned 2750, so the agent uid enters it but
 // cannot rename its agent/ (3770, sticky: no rename of the console's .git or
 // .choibot-hooks.json in it), memory/ and inbox/ (2770, the agent's to write).
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { open, readdir, readFile, stat, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { O_DIR, at, errCode, fdPath, openDirNoFollow, writeNew } from "../agents/nofollow.js";
 import type { AgentRecord } from "../agents/store.js";
 import { CHIEF_HOMES, chiefWanted } from "./chiefaccount.js";
-import { hardenedDeployment } from "./hardened.js";
+import { hardenedDeployment, parseAgentUid } from "./hardened.js";
+import { homesLayoutProblem, noTrailingSlash, type HomesProblem, type LayoutStat } from "./homeslayout.js";
 import { chiefFlag, type Env } from "./paths.js";
 
 // AGENT_HOME_ROOT (trimmed) when it is an absolute path, else null.
@@ -31,6 +36,39 @@ function configuredRoot(env: Env): string | null {
 // path, else null: no agent home outside a hardened deployment (rollback).
 export function agentHomeRoot(env: Env = process.env): string | null {
   return hardenedDeployment(env) ? configuredRoot(env) : null;
+}
+
+// homesLayoutProblem (homeslayout.ts) of this console: with the second account and a separate
+// agent uid only, else null. A missing AGENT_HOME_ROOT is null here: the strong check says why.
+// Sync and small (a few lstat calls, one readdir, two small reads): the Server page's sampler runs it.
+export type LayoutFs = {
+  realpath: (p: string) => string; lstat: (p: string) => LayoutStat; readdir: (p: string) => string[];
+  readFile: (p: string) => string; uid: number;
+};
+const nodeLayoutFs: LayoutFs = {
+  realpath: realpathSync, lstat: lstatOf, readdir: (p) => readdirSync(p), readFile: (p) => readFileSync(p, "utf8"), uid: process.getuid?.() ?? -1,
+};
+export function homesLayoutNow(env: Env = process.env, over: Partial<LayoutFs> = {}): HomesProblem | null {
+  const fs = { ...nodeLayoutFs, ...over };
+  if (!chiefWanted(env)) return null;
+  const at = agentHomeRoot(env);
+  if (at === null) return null;
+  const root = noTrailingSlash(at);
+  let real: string;
+  try { real = fs.realpath(root); } catch { return null; }
+  const text = (p: string): string => { try { return fs.readFile(p); } catch { return ""; } };
+  return homesLayoutProblem({
+    root, real, chiefDir: join(real, CHIEF_HOMES), lstat: fs.lstat,
+    entries: { readdir: fs.readdir, consoleUid: fs.uid },
+    accounts: {
+      files: { passwd: text("/etc/passwd"), group: text("/etc/group") },
+      chiefUid: parseAgentUid(env.CHIEF_PERSISTENT_UID), workerUid: parseAgentUid(env.CHIEF_AGENT_UID),
+    },
+  });
+}
+function lstatOf(p: string): LayoutStat {
+  const s = lstatSync(p);
+  return { uid: s.uid, gid: s.gid, mode: s.mode, link: s.isSymbolicLink(), dir: s.isDirectory() };
 }
 
 export type PersistentKind = "fleet-master" | "cron-master" | "lead" | "coordinator";

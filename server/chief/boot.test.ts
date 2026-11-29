@@ -360,6 +360,19 @@ describe("queueAddDeps", () => {
     expect(d.agentRoots).toEqual(["/ws", "/m/agent"]);
     expect(d.isAncestor).toBe(gitIsAncestor);
     expect(d.areaOf).toBeUndefined();
+    expect(d.workerArea).toBeUndefined();
+  });
+
+  it("with an AreaStore: workerArea gives the area of a live lead's worker with no repo, else null", async () => {
+    const root = await dataDir();
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root }, { agents });
+    const areas = new AreaStore(core.paths.areas, { exists: async (id) => id === "lead-research" });
+    await areas.setRole("research", "research");
+    await areas.set("research", { repos: [], leadId: "lead-research" });
+    const d = queueAddDeps(core, { agents, workspaceDir: "/ws", agentRoots: ["/ws"], areas });
+    const w = { id: "agent-w1", repo: "", spawnedBy: "lead-research" } as AgentRecord;
+    expect(await d.workerArea!(w)).toBe("research");
+    expect(await d.workerArea!({ ...w, spawnedBy: undefined })).toBeNull();
   });
 
   it("with an AreaStore: areaOf maps a repo to its area; an unreadable areas.json gives the repo", async () => {
@@ -432,18 +445,32 @@ describe("runChiefPreReconcile", () => {
   });
 });
 
+// index.ts's own wiring of the two boot steps of the second account (the steps are tested here and
+// in terminal.test.ts / relaunch.retry.test.ts; this pins what index.ts gives them).
+describe("index.ts: the boot wiring of the second account's steps", () => {
+  it("the boot runs the end of the console's sessions with the store; the boot relaunch passes force on", async () => {
+    const index = await readFile(join(import.meta.dirname, "..", "index.ts"), "utf8");
+    const boot = index.slice(index.indexOf("void runAgentBoot({"));
+    expect(boot.indexOf("consoleSessions: () => endConsoleChiefSessionsAtBoot(store),")).toBeGreaterThan(0);
+    expect(boot.indexOf("consoleSessions:")).toBeLessThan(boot.indexOf("fleetMaster:"));
+    expect(index).toContain("bootRelaunch: (ids) => bootRelaunch(ids, { store, relaunch: (id, o) => relaunchForChief(id, ctx, o), retry }),");
+    // The step that it replaces is gone.
+    expect(index).not.toContain("endConsoleFleetMaster");
+  });
+});
+
 describe("runAgentBoot", () => {
   const R = { resumed: ["r1"], cold: ["c1"], alive: ["a1"], failed: [] };
 
-  it("runs the cron master retire step, the fleet master, the lead boot, reconcile, then the chief steps, in that order", async () => {
+  it("runs the cron master retire step, the end of the console's sessions, the fleet master, the lead boot, reconcile, then the chief steps, in that order", async () => {
     const order: string[] = [];
     const step = (name: string, v?: unknown) => vi.fn(async () => { order.push(name); return v; });
     const chiefBoot = vi.fn(async (r: unknown, leads: string[]) => { order.push(`chief ${JSON.stringify(r)} ${leads.join(",")}`); });
     await runAgentBoot({
-      retireCronMaster: step("cron"), fleetMaster: step("fleet"), preReconcile: step("pre", ["lead-app-shop"]) as () => Promise<string[]>,
+      retireCronMaster: step("cron"), consoleSessions: step("sessions"), fleetMaster: step("fleet"), preReconcile: step("pre", ["lead-app-shop"]) as () => Promise<string[]>,
       reconcile: step("reconcile", R) as () => Promise<typeof R>, chiefBoot,
     });
-    expect(order).toEqual(["cron", "fleet", "pre", "reconcile", `chief ${JSON.stringify(R)} lead-app-shop`]);
+    expect(order).toEqual(["cron", "sessions", "fleet", "pre", "reconcile", `chief ${JSON.stringify(R)} lead-app-shop`]);
   });
 
   it("a failed step is logged and the next one still runs; a failed reconcile gives the chief step undefined", async () => {
@@ -452,11 +479,11 @@ describe("runAgentBoot", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const boom = (name: string) => vi.fn(async () => { order.push(name); throw new Error(name); });
     await runAgentBoot({
-      retireCronMaster: boom("cron"), fleetMaster: boom("fleet"), preReconcile: boom("pre"), reconcile: boom("reconcile"),
+      retireCronMaster: boom("cron"), consoleSessions: boom("sessions"), fleetMaster: boom("fleet"), preReconcile: boom("pre"), reconcile: boom("reconcile"),
       chiefBoot: async (r, leads) => { order.push(`chief ${String(r)} ${leads.length}`); throw new Error("chief"); },
     });
-    expect(order).toEqual(["cron", "fleet", "pre", "reconcile", "chief undefined 0"]);
-    expect(warn).toHaveBeenCalledTimes(4);
+    expect(order).toEqual(["cron", "sessions", "fleet", "pre", "reconcile", "chief undefined 0"]);
+    expect(warn).toHaveBeenCalledTimes(5);
     expect(error).toHaveBeenCalledTimes(1);
     warn.mockRestore();
     error.mockRestore();
@@ -466,7 +493,7 @@ describe("runAgentBoot", () => {
     const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: await dataDir() }, { agents });
     const bootScan = vi.fn(async (_ids: string[]) => {});
     await runAgentBoot({
-      retireCronMaster: async () => {}, fleetMaster: async () => {},
+      retireCronMaster: async () => {}, consoleSessions: async () => {}, fleetMaster: async () => {},
       preReconcile: () => runChiefPreReconcile(core, { leadBoot: async () => ["lead-app-shop"] }),
       reconcile: async () => R,
       chiefBoot: (r, leads) => runChiefBoot(core, {

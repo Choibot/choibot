@@ -139,6 +139,18 @@ describe("chiefPromptFor", () => {
     expect(await chiefPromptFor(undefined, { env: { ...ON, CHIEF_DATA_DIR: dir }, repoDir: "/r" }))
       .toEqual({ brain: "", cli: "/r/node_modules/.bin/tsx /r/bin/choibot.ts" });
   });
+  // The persistent agents of the second account get the pinned CLI line (paths.ts chiefCli); a
+  // worker, a one-account console and a console with no separate agent uid keep today's line.
+  it("pins the tsconfig of the CLI line for the fleet master, a lead and the Coordinator of a two-account console", async () => {
+    const two = { ...ON, CHIEF_DATA_DIR: dir, CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4343" };
+    const cli = async (k: string | undefined, env: Record<string, string | undefined>) => (await chiefPromptFor(k, { env, repoDir: "/r" }))!.cli;
+    for (const k of ["fleet-master", "lead", "coordinator"]) {
+      expect(await cli(k, two)).toBe("env -C /r TSX_DISABLE_CACHE=1 /r/node_modules/.bin/tsx --tsconfig /r/tsconfig.json /r/bin/choibot.ts");
+      expect(await cli(k, { ...two, CHIEF_PERSISTENT_UID: undefined })).toBe("/r/node_modules/.bin/tsx /r/bin/choibot.ts");
+      expect(await cli(k, { ...two, CHIEF_AGENT_UID: undefined })).toBe("/r/node_modules/.bin/tsx /r/bin/choibot.ts");
+    }
+    for (const k of [undefined, "issue", "workspace", "cron-master"]) expect(await cli(k, two)).toBe("/r/node_modules/.bin/tsx /r/bin/choibot.ts");
+  });
   it("picks the audience from the kind", async () => {
     await withBrain();
     const env = { ...ON, CHIEF_DATA_DIR: dir };

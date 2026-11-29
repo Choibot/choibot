@@ -275,6 +275,32 @@ describe("QueueStore shape guard (Review Focus 2)", () => {
     expect((await s.add(pr())).id).toBe(r.id);
   });
 
+  it("a doc item keeps the name and the size of its document; one with no document, or a document that is not name and size, is skipped (logged)", async () => {
+    const log = vi.fn();
+    const s = mkStore({ log });
+    const doc: NewItem = { ...choice(), kind: "doc", choice: undefined, blocking: false, doc: { name: "notes.md", bytes: 8 } };
+    const a = await s.add(doc);
+    expect((await s.get(a.id))?.doc).toEqual({ name: "notes.md", bytes: 8 });
+    await plant(s, "qbad00003", "choice", { kind: "doc", choice: undefined });
+    await plant(s, "qbad00004", "choice", { kind: "doc", choice: undefined, doc: { name: "a.md" } });
+    await plant(s, "qbad00005", "choice", { kind: "doc", choice: undefined, doc: "x" });
+    await plant(s, "qbad00006", "choice", { kind: "doc", choice: undefined, doc: { name: "a.md", bytes: -1 } });
+    expect((await s.list()).map((i) => i.id)).toEqual([a.id]);
+    for (const id of ["qbad00003", "qbad00004", "qbad00005", "qbad00006"]) expect(log).toHaveBeenCalledWith(expect.stringContaining(`${id}.json`));
+  });
+  it("the text of a doc item is a file beside its media (media/<id>/doc.md); remove deletes it", async () => {
+    const s = mkStore();
+    const { id } = await s.add({ ...choice(), kind: "doc", choice: undefined, blocking: false, doc: { name: "notes.md", bytes: 8 } });
+    expect(s.docPath(id)).toBe(join(qdir, "media", id, "doc.md"));
+    expect(() => s.docPath("../evil")).toThrow(/bad queue item id/);
+    mkdirSync(join(qdir, "media", id), { recursive: true });
+    writeFileSync(s.docPath(id), "# Notes\n");
+    expect(await s.docText(id)).toBe("# Notes\n");
+    await s.withItem(id, () => s.remove(id));
+    expect(existsSync(s.docPath(id))).toBe(false);
+    expect(await s.docText(id)).toBeNull();
+  });
+
   it("a bad telegram field is skipped (logged); the good item still lists with its card id", async () => {
     const log = vi.fn();
     const s = mkStore({ log });

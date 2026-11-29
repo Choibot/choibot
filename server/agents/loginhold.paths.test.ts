@@ -200,6 +200,25 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
     expect(index).toMatch(/agentExitHandler\(\{[^}]*quiet: quietExits/);
   });
 
+  it("the first agent and the issue agents get the sign-in hold of the agents' API: one hold, one spawn deps", async () => {
+    const index = await readFile(join(root, "index.ts"), "utf8");
+    // index.ts makes one set of spawn deps, with the shared hold (agentlogin.ts signinHold).
+    expect(index.match(/makeSpawnDeps\(/g)).toHaveLength(1);
+    const made = index.slice(index.indexOf("const spawnDeps = makeSpawnDeps({"), index.indexOf("});", index.indexOf("const spawnDeps = makeSpawnDeps({")));
+    expect(made).toMatch(/\.\.\.\(agentStatus \? \{ hold: signinHold\(\(\) => agentStatus\.read\(\)\) \} : \{\}\)/);
+    // Every agent that index.ts starts goes through those deps: the first agent and the dispatcher of issues.
+    const spawns = index.match(/spawnAgent\([^,)]*/g) ?? [];
+    expect(spawns).toEqual(["spawnAgent(spawnDeps", "spawnAgent(spawnDeps"]);
+    const first = index.slice(index.indexOf("new FirstAgent({"));
+    expect(first.indexOf("spawn: (req) => spawnAgent(spawnDeps, req)")).toBeLessThan(first.indexOf("});"));
+    const dispatch = index.slice(index.indexOf("dispatch: makeDispatcher({"));
+    expect(dispatch.indexOf("spawn: (req) => spawnAgent(spawnDeps, req)")).toBeLessThan(dispatch.indexOf("}),"));
+    // The agents' API uses the same hold.
+    const api = await readFile(join(root, "agents/api.ts"), "utf8");
+    expect(api).toMatch(/const signedOut = [^\n]*signinHold\(/);
+    expect(api).toMatch(/makeSpawnDeps\(\{[^\n]*hold: signedOut \}\)/);
+  });
+
   it("an agent cannot end silently: a hook or a stop with quiet in its body gives a plain status", async () => {
     const store = new SessionStore(join(dir, "agents-q"));
     await store.save(rec(W, { hookToken: "t" }));

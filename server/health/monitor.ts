@@ -3,6 +3,7 @@
 // the disk sizes of the known places (places.ts). The sampler always runs: its cost is small and
 // fixed (`costMs` in the view is the mean time of one sample).
 import { DISPLAY_NAME } from "../brand.js";
+import type { HomesProblem } from "../chief/homeslayout.js";
 import { History, COARSE_STEP_MS, type Point } from "./history.js";
 import type { Places, PlacesView } from "./places.js";
 import { ProcScan, type Group } from "./procs.js";
@@ -65,7 +66,7 @@ export class HealthMonitor {
   private readonly facts: SysFacts;
   private timer: NodeJS.Timeout | null = null;
   private prevCpu: CpuTicks | null = null;
-  private last: { at: number; sys: SysSample; cpu: number | null; disks: Disk[]; uses: Use[] } | null = null;
+  private last: { at: number; sys: SysSample; cpu: number | null; disks: Disk[]; uses: Use[]; homes: HomesProblem | null } | null = null;
   private since = 0;
   private cost = { ms: 0, n: 0 };
   // The agents and their session names, read between two samples (the store reads files).
@@ -82,6 +83,9 @@ export class HealthMonitor {
     procRoot?: string;
     scan?: ProcScan;
     facts?: SysFacts;
+    // The layout of the agents' homes folder (chief/homes.ts homesLayoutNow), read with each
+    // sample. Absent: not checked.
+    homes?: () => HomesProblem | null;
   }) {
     this.scan = d.scan ?? new ProcScan({ procRoot: d.procRoot });
     this.facts = d.facts ?? readFacts();
@@ -107,13 +111,15 @@ export class HealthMonitor {
       kind: g.kind, name: nameOf(g, this.agents), ...(g.agentId ? { agentId: g.agentId } : {}), cpu: round(g.cpu), mem: g.mem, procs: g.procs,
     }));
     const disks = readDisks(this.d.workDir, { procRoot: this.d.procRoot });
+    let homes: HomesProblem | null = null;
+    try { homes = this.d.homes?.() ?? null; } catch { /* a check that throws is no warning */ }
     if (!this.since) this.since = at;
     // The first sample has no interval to measure the processor over: it is not in the history.
     if (cpu !== null && sys.memory) {
       const m = sys.memory;
       this.history.add(at, cpu, (m.used / m.total) * 100, m.swapTotal > 0 ? (m.swapUsed / m.swapTotal) * 100 : 0);
     }
-    this.last = { at, sys, cpu, disks, uses };
+    this.last = { at, sys, cpu, disks, uses, homes };
     this.cost.ms += performance.now() - t0;
     this.cost.n += 1;
   }
@@ -135,7 +141,7 @@ export class HealthMonitor {
 
   private warnings(): Warning[] {
     if (!this.last) return [];
-    const { uses, disks, sys } = this.last;
+    const { uses, disks, sys, homes } = this.last;
     const first = (by: "cpu" | "mem"): Top => {
       const u = top(uses, by)[0];
       return u ? { name: u.name, amount: by === "cpu" ? percent(u.cpu) : size(u.mem) } : null;
@@ -149,7 +155,7 @@ export class HealthMonitor {
     const mostOutside = places.checkedAt !== null && used > 0 && known < used * OUTSIDE_SHARE;
     const place = onWork.find((r) => (r.bytes as number) >= used * CAUSE_SHARE);
     return warningsOf({
-      mostOutside,
+      mostOutside, homes,
       disks, memory: sys.memory,
       held: { cpuMs: this.history.heldMs(1, CPU_WARN), memoryMs: this.history.heldMs(2, MEMORY_WARN), swapMs: this.history.heldMs(3, SWAP_WARN) },
       topCpu: first("cpu"), topMemory: first("mem"),

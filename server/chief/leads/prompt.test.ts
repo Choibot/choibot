@@ -1,7 +1,11 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { NO_MERGE_RULE, brainPrompt } from "../brain/prompt.js";
+import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../brain/prompt.js";
+import { roleById } from "./roles.js";
 import { remindAgentPrompt } from "../remind/prompt.js";
 import { TOKEN_RULES } from "../../agents/argv.js";
+import { BUILD_METHOD_LEAD } from "../../agents/method.js";
 import { LEAD_MODEL_RULE, WORKER_TITLE_RULE, leadClosePrompt, leadSystemPrompt } from "./prompt.js";
 
 const base = { area: "app-shop", charter: "Own the app.", repos: ["app-shop", "ui-kit"], cli: "C", brain: "## Master only\n- m [r_1]", chiefDir: "/chief" };
@@ -90,5 +94,100 @@ describe("leadSystemPrompt", () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(p).toContain("## Master only");
     expect(leadSystemPrompt({ ...base, brain: "" })).not.toContain("User preferences");
+  });
+  it("with the build method: its section right after ## Queue, before ## Reminders", () => {
+    const m = leadSystemPrompt({ ...base, method: true });
+    const order = ["## Agents", NO_MERGE_RULE, "## Queue", "## Build method", "## Reminders", "## Events", "## Reports", "## Memory", brainPrompt(base.brain)].map((s) => m.indexOf(s));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(m).toContain(`\n\n${BUILD_METHOD_LEAD}\n\n## Reminders\n`);
+    expect(m.split("## Build method")).toHaveLength(2);
+  });
+});
+
+// The build method (agents/method.ts): a code lead's own section; off, today's bytes.
+describe("leadSystemPrompt with the build method", () => {
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "testdata", "golden", name), "utf8");
+  it("lead-prompt-code-method.txt: the code lead gets the lead text", () => {
+    const p = leadSystemPrompt({ ...base, env: {}, method: true });
+    expect(p).toBe(golden("lead-prompt-code-method.txt"));
+    expect(p).toBe(golden("lead-prompt-code.txt").replace("\n\n## Reminders\n", `\n\n${BUILD_METHOD_LEAD}\n\n## Reminders\n`));
+  });
+  it("method false: the goldens of main", () => {
+    expect(leadSystemPrompt({ ...base, env: {}, method: false })).toBe(golden("lead-prompt-code.txt"));
+  });
+  it("a lead with a role: the same with the method on and off", () => {
+    const role = roleById("research")!;
+    for (const workDir of ["/work/research", undefined]) {
+      const r = { ...base, repos: [], charter: "CH", role, workDir, env: {} };
+      expect(leadSystemPrompt({ ...r, method: true })).toBe(leadSystemPrompt({ ...r, method: false }));
+      expect(leadSystemPrompt({ ...r, method: true })).toBe(leadSystemPrompt(r));
+      expect(leadSystemPrompt({ ...r, method: true })).not.toContain("## Build method");
+    }
+  });
+});
+
+// Leads with a role: the code lead's prompt stays byte-equal to the copy taken on main
+// (testdata/golden/lead-prompt-code*.txt), and the role variant holds no word of code work.
+describe("leadSystemPrompt with a role", () => {
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "testdata", "golden", name), "utf8");
+  const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://x", CHIEF_AGENT_UID: "1500", AGENT_HOME_ROOT: "/home-root" };
+  const role = roleById("research")!;
+  const DEV_WORDS = /\b(repos?|branch(es)?|pull requests?|PRs?|merge[sd]?|merge-pr)\b/i;
+  const sections = (p: string) => Object.fromEntries(p.split("\n\n## ").map((s, i) => [i === 0 ? "intro" : s.slice(0, s.indexOf("\n")), s]));
+
+  it("the code prompt is byte-equal to the copy taken on main", () => {
+    expect(leadSystemPrompt({ ...base, env: {} })).toBe(golden("lead-prompt-code.txt"));
+    expect(leadSystemPrompt({ ...base, charter: "", repos: [], brain: "", env: {} })).toBe(golden("lead-prompt-code-empty.txt"));
+    expect(leadSystemPrompt({ ...base, env: HARD })).toBe(golden("lead-prompt-code-hardened.txt"));
+  });
+
+  const rbase = { ...base, repos: [], charter: "CH", role, workDir: "/work/research", env: {} };
+  const r = leadSystemPrompt(rbase);
+
+  it("with a work folder: workers start with no project, a title and a prompt, in the work folder", () => {
+    const agents = sections(r).Agents;
+    expect(agents).toContain('{"title":"<2-5 words>","prompt":"..."}');
+    expect(agents).toContain("/work/research");
+    expect(agents).toContain("`C agents spawn|list|stop|resume|close|rename`");
+    expect(agents).toContain("`delete` is refused for leads.");
+    expect(agents).toContain(LEAD_MODEL_RULE);
+    expect(agents).not.toContain("not available");
+  });
+  it("the queue section names the doc item form", () => {
+    expect(sections(r).Queue).toContain('A result is a document: add a `doc` item: {"kind":"doc","title":"…","body":"<summary, at most 500 characters>","doc":{"file":"<path>.md"}}');
+  });
+  it("no sentence of the role prompt holds a word of code work", () => {
+    for (const p of [r, leadSystemPrompt({ ...rbase, workDir: undefined }), leadSystemPrompt({ ...rbase, env: HARD }), leadSystemPrompt({ ...rbase, workDir: undefined, env: HARD })]) {
+      expect(p.match(DEV_WORDS)).toBeNull();
+    }
+  });
+  it("the merge rule's slot holds the rule against outward acts", () => {
+    expect(r).not.toContain(NO_MERGE_RULE);
+    expect(r).toContain(NO_OUTWARD_RULE);
+  });
+  it("Reminders, Events, Reports, Token use and Memory equal the code prompt's sections; so does the brain", () => {
+    const code = sections(leadSystemPrompt({ ...base, env: {} }));
+    const got = sections(r);
+    for (const k of ["Reminders", "Events", "Reports", "Token use", "Memory"]) {
+      expect(got[k], k).toBeDefined();
+      expect(got[k], k).toBe(code[k]);
+    }
+    expect(r.endsWith(brainPrompt(base.brain))).toBe(true);
+  });
+  it("the intro is the code prompt's intro with the charter it is given", () => {
+    const code = leadSystemPrompt({ ...base, charter: "CH", env: {} });
+    expect(sections(r).intro).toBe(sections(code).intro);
+  });
+  it("with no work folder: the lead does the work itself and spawns no worker", () => {
+    const p = leadSystemPrompt({ ...rbase, workDir: undefined });
+    const agents = sections(p).Agents;
+    expect(agents).toBe(`Agents\nWorkers for this role are not available on this console yet: do the work yourself and add a \`doc\` item.\n\n${NO_OUTWARD_RULE}`);
+    expect(p).not.toContain("agents spawn");
+    expect(sections(p).Queue).not.toContain("Items of your workers");
+  });
+  it("strong protection: no worker folders rule (that rule is for code workers)", () => {
+    const p = leadSystemPrompt({ ...rbase, env: HARD });
+    expect(sections(p).Agents).toBe(sections(r).Agents);
   });
 });

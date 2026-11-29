@@ -37,7 +37,7 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   switch (a.t) {
     case "approve":
       if (f.kind === "pr") return { t: "checkPr", item: f };
-      return f.kind === "preview" ? { t: "answer", item: f, value: "approve" } : null;
+      return f.kind === "preview" || f.kind === "doc" ? { t: "answer", item: f, value: "approve" } : null;
     case "pick":
       return f.kind === "choice" && f.choice?.options.some((o) => o.key === a.key) ? { t: "answer", item: f, value: a.key } : null;
     case "accept":

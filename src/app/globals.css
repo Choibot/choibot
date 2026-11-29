@@ -223,3 +223,21 @@ code.hljs { padding: 3px 5px; }
 .hljs-strong { color: var(--syn-fg); font-weight: var(--weight-semibold); }
 .hljs-addition { color: var(--add); background-color: var(--syn-add-bg); }
 .hljs-deletion { color: var(--del); background-color: var(--syn-del-bg); }
+
+/* The tour's stage moves into its sidebar row (design C7, T4; lib/stageMove.ts runMove). Only
+   while the mark is on the page: the old whole-page stage and the new Set-up row share one name,
+   the rest of the page fades. 300 ms, one move. */
+html[data-stage-move] [data-stage-full], html[data-stage-move] [data-setup-row] { view-transition-name: setup-stage; }
+html[data-stage-move]::view-transition-group(*),
+html[data-stage-move]::view-transition-old(*),
+html[data-stage-move]::view-transition-new(*) { animation-duration: 300ms; animation-timing-function: cubic-bezier(.2, 0, 0, 1); }
+html[data-stage-move]::view-transition-group(setup-stage) { overflow: hidden; border-radius: var(--radius); }
+/* The old stage shrinks from its top left; the new row keeps its own size (never scaled up). */
+html[data-stage-move]::view-transition-old(setup-stage) { height: 100%; object-fit: cover; object-position: left top; }
+html[data-stage-move]::view-transition-new(setup-stage) { height: 100%; object-fit: none; object-position: left top; }
+
+/* The first frames of the tour (lib/stageMove SHELL_BOOT, lead review G1 of #188): the shell is
+   hidden until the page knows it stays, so no sidebar shows and then goes away. The page takes the
+   mark away within its hold; if the page's code never runs, the shell shows after 3 s. */
+html[data-shell-wait] [data-shell] { visibility: hidden; animation: shell-late 0s linear 3s forwards; }
+@keyframes shell-late { to { visibility: visible; } }

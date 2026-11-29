@@ -132,7 +132,7 @@ describe("the health routes", () => {
   const HOOK = "hook-token";
   const ROUTES: ["GET" | "POST", string][] = [["GET", "/api/server/health"], ["GET", "/api/server/status"], ["POST", "/api/server/places/check"]];
 
-  function app(o: { gate?: boolean; misconfigured?: string | null } = {}) {
+  function app(o: { gate?: boolean; misconfigured?: string | null; homes?: () => { path: string; why: string } | null } = {}) {
     const a = Fastify();
     const agents = { load: async (id: string) => (["w1", "lead-app", "fleet-master"].includes(id)
       ? { id, hookToken: HOOK, kind: id === "lead-app" ? "lead" : id === "fleet-master" ? "fleet-master" : undefined } as never : null) };
@@ -142,7 +142,7 @@ describe("the health routes", () => {
     });
     let checks = 0;
     const places = new Places({ input: async () => { checks += 1; return { workDir: join(dir, "none"), worktreeDir: ".agent-worktrees", agents: [], fixed: [] }; } });
-    const monitor = new HealthMonitor({ workDir: dir, places, agents: async () => [], sessionName: (id) => id });
+    const monitor = new HealthMonitor({ workDir: dir, places, agents: async () => [], sessionName: (id) => id, ...(o.homes ? { homes: o.homes } : {}) });
     registerHealthApi(a, { gate: o.gate === false ? undefined : gate, monitor, places });
     return { a, checks: () => checks };
   }
@@ -158,6 +158,27 @@ describe("the health routes", () => {
     expect((await a.inject({ method: "POST", url: "/api/server/places/check", headers: { [USER_HEADER]: USER } })).statusCode).toBe(202);
     await new Promise((r) => setTimeout(r, 10));
     expect(checks()).toBe(1);
+    await a.close();
+  });
+
+  it("the layout check of the homes runs with each sample: its warning is in the view, and the status is warn", async () => {
+    let problem: { path: string; why: string } | null = { path: "/srv/choibot/agent-homes", why: "mode 3770, want 2750" };
+    let calls = 0;
+    const { a } = app({ homes: () => { calls += 1; return problem; } });
+    const view = (await a.inject({ method: "GET", url: "/api/server/health", headers: { [USER_HEADER]: USER } })).json();
+    expect(view.warnings.filter((w: { id: string }) => w.id === "homes")).toHaveLength(1);
+    expect((await a.inject({ method: "GET", url: "/api/server/status", headers: { [USER_HEADER]: USER } })).json().level).not.toBe("ok");
+    expect(calls).toBe(1);
+    problem = null;
+    const again = (await a.inject({ method: "GET", url: "/api/server/health", headers: { [USER_HEADER]: USER } })).json();
+    expect(again.warnings.filter((w: { id: string }) => w.id === "homes")).toHaveLength(1); // the last sample still holds it
+    await a.close();
+  });
+
+  it("a layout check that throws is no warning", async () => {
+    const { a } = app({ homes: () => { throw new Error("EIO"); } });
+    const view = (await a.inject({ method: "GET", url: "/api/server/health", headers: { [USER_HEADER]: USER } })).json();
+    expect(view.warnings.filter((w: { id: string }) => w.id === "homes")).toEqual([]);
     await a.close();
   });
 

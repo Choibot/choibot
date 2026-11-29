@@ -195,7 +195,7 @@ export function SharePanel({ item, readOnly }: { item: QueueItem; readOnly: bool
   const busy = st.phase === "sharing";
   const open = v.hits.filter((h) => !st.ticked.includes(h.text));
   const tick = (h: Hit, on: boolean) => put(id, { ticked: on ? [...st.ticked, h.text] : st.ticked.filter((t) => t !== h.text) });
-  const parts = ["the title", ...(v.what.body ? ["the text of the ticket (first)"] : []), ...(v.what.page ? ["the page from the agent"] : [])];
+  const parts = ["the title", ...(v.what.body ? ["the text of the ticket (first)"] : []), ...(v.what.doc ? ["the document"] : []), ...(v.what.page ? ["the page from the agent"] : [])];
   return (
     <div ref={boxRef} className={s.card} role="group" aria-label="Share outside" data-queue-share="" onKeyDown={onKey}>
       <h3 className={s.title}>{v.tool ? "Share this ticket outside?" : "Download this ticket"}</h3>

@@ -12,7 +12,11 @@ export type Preset = { model?: string; effort?: string; systemPrompt?: string };
 export type ArgOpts = { prompt?: string; settingsPath?: string; resume?: string; cwd?: string;
   // Claude only (Codex ignores it): launch with --system-prompt-snapshot off so a
   // relaunch picks up the new prompt. Set when chiefActive() (spec §6.4).
-  promptSnapshotOff?: boolean };
+  promptSnapshotOff?: boolean;
+  // Claude only (Codex ignores it): launch with --setting-sources user, so the session reads only
+  // user settings. Set for a persistent agent of the second account only (runtimes/claude.ts
+  // noProjectSources).
+  projectSourcesOff?: boolean };
 
 // What prepare() is given: enough to place per-agent config and point hooks at us.
 // `systemPrompt` is the same string the caller hands to buildArgs — Claude

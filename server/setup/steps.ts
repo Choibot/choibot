@@ -61,7 +61,8 @@ export type BoxFacts = {
 
 export type Probes = {
   box(): Promise<BoxFacts>;
-  claude(): Promise<{ installed: boolean; loggedIn: boolean }>;
+  // unknown: the read of the login failed (a helper that did not answer): not "logged out".
+  claude(): Promise<{ installed: boolean; loggedIn: boolean; unknown?: boolean }>;
   access(): Promise<{ state: "ready" | "no-address" | "signed-out" | "none" }>;
   // With the GitHub app switch on: app-none (the app is not connected), app-refused (GitHub
   // refused its refresh), app-ended (its key ran out); unsaved: a new key lives in memory only.
@@ -75,6 +76,10 @@ export type Probes = {
   devices(): Promise<{ pairing: boolean; count: number }>;
   // tickets: the console keeps tickets (the Queue is on), so a pull request can be on record.
   agents(): Promise<{ started: number; running: number; pullRequests: number; tickets: boolean }>;
+  // The workers that a lead started (the tour's step "Your lead starts a helper"), and the pull
+  // requests on record of those workers.
+  // waiting: helpers that wait for a Claude login (no session yet: agents/store.ts waitsLogin).
+  leadAgents(): Promise<{ started: number; running: number; waiting: number; pullRequests: number }>;
   merged(): Promise<{ count: number }>;
   // account: a Telegram account is connected. tested: a test message went out to it. name: how
   // Telegram names the account. tickets: the ticket cards have a chat (the fleet master chat, or
@@ -83,7 +88,8 @@ export type Probes = {
   leads(): Promise<{ on: boolean; live: number }>;
   // The second sign-in (server/chief/chiefaccount.ts): asked for here, ready (its settings and
   // its helper work), signed in, and the persistent agents that wait for it (their ids).
-  persistentLogin(): Promise<{ wanted: boolean; ready: boolean; loggedIn: boolean; waits: string[] }>;
+  // unknown: the read of that sign-in failed: not "signed out".
+  persistentLogin(): Promise<{ wanted: boolean; ready: boolean; loggedIn: boolean; waits: string[]; unknown?: boolean }>;
 };
 
 // ------------------------------------------------------------------- the steps
@@ -160,6 +166,8 @@ export const STEPS: Step[] = [
     async check(p) {
       const c = await p.claude();
       if (!c.installed) return no("The Claude program is not on your server.");
+      // A read that failed is not a login that is gone: no new sign-in is asked for.
+      if (c.unknown) return no(CLAUDE_UNCHECKED);
       if (!c.loggedIn) return no("Claude is not logged in on your server.");
       return ok("Logged in");
     },
@@ -336,12 +344,18 @@ export const STEPS: Step[] = [
       // Asked for, but the server cannot make it yet: no sign-in is offered (the page shows
       // this text and no login card), and the fix is a command of the server.
       if (!s.ready) return no(PERSISTENT_NOT_READY);
+      if (s.unknown) return no(SIGNIN_UNCHECKED);
       if (s.loggedIn) return ok("Signed in");
       if (s.waits.length > 0) return no(`${list(s.waits.map(waiterName))} ${s.waits.length === 1 ? "waits" : "wait"} for this sign-in.`);
       return no("Not signed in yet. Sign in when you want them.");
     },
   },
 ];
+
+// A read of a Claude login that failed (the helper did not answer, or not in time): the text of
+// the row. The page offers Check again with it, and no sign-in (src/components/setup/SetupList.tsx).
+export const CLAUDE_UNCHECKED = "Could not check your Claude login.";
+export const SIGNIN_UNCHECKED = "Could not check this sign-in.";
 
 // The second sign-in is asked for, but the server is not ready for it: the row's text. The page
 // offers no sign-in with it (src/components/setup/SetupList.tsx).
@@ -357,6 +371,77 @@ function waiterName(id: string, i: number): string {
 }
 
 export const stepOf = (id: StepId): Step => STEPS.find((s) => s.id === id)!;
+
+// ------------------------------------------------------------- the tour order
+
+// The first run of a console with a tour (design C1): the user makes a LEAD, and the lead starts
+// the first helper. Only a console with a tour record has this order (server/setup/api.ts `tour`);
+// every other console keeps STEPS as it is. The steps that do not change are the same objects.
+//
+// While two sign-ins exist, the lead's own sign-in (the second account) is part of the lead card:
+// the lead waits for it (chief/chiefwait.ts), so the step is done only when the lead can work.
+// The list has no row "persistent".
+export const LEAD_NONE = "No lead yet.";
+export const LEAD_NEEDS_CLAUDE = "Your lead needs Claude too: approve once.";
+export const HELPER_NONE = "Your lead has not started a helper yet.";
+export const HELPER_WAITS = "Your lead's helper waits for a Claude login.";
+export const HELPER_STOPPED = "Your lead's helper stopped with no pull request.";
+// Done with no helper at work: a pull request of a helper, or of the lead itself, is on record (the
+// lead's prompt does not say who does the work: a lead may do a small task alone). Lead review N2 of #186.
+export const HELPER_PR = "The work is in a pull request.";
+
+const TOUR_LEAD: Step = {
+  id: "lead",
+  title: "Make your lead",
+  why: "Your lead plans the work in your repo and starts helpers for it.",
+  needs: ["repo", "claude"],
+  on: "console",
+  completes: { kind: "form", name: "make-lead", built: false },
+  async check(p) {
+    const l = await p.leads();
+    if (!l.on) return no("Leads are off on this console.");
+    if (l.live < 1) return no(LEAD_NONE);
+    // The second sign-in: a console with no such reader (the CLI), or where it is not asked for.
+    const s = await p.persistentLogin().catch((e: unknown) => { if (e instanceof NotChecked) return null; throw e; });
+    if (s?.wanted) {
+      if (!s.ready) return no(PERSISTENT_NOT_READY);
+      if (s.unknown) return no(SIGNIN_UNCHECKED);
+      if (!s.loggedIn) return no(LEAD_NEEDS_CLAUDE);
+    }
+    return ok(`${count(l.live, "lead")} at work`);
+  },
+};
+
+const TOUR_AGENT: Step = {
+  id: "agent",
+  title: "Your lead starts a helper",
+  why: "Your lead gives one small task to a helper. The helper opens a pull request.",
+  needs: ["lead"],
+  on: "console",
+  completes: { kind: "action", name: "lead-helper", built: false },
+  // Done: a helper that a lead started runs, or a pull request of a helper or of a lead is on
+  // record (probes.ts leadAgents: a lead that does the task alone does not stop the tour). A
+  // helper that waits for a login, or that stopped with no pull request, leaves the step open.
+  async check(p) {
+    const a = await p.leadAgents();
+    if (a.running > 0) return ok(`${count(a.running, "helper")} at work`);
+    if (a.pullRequests >= 1) return ok(HELPER_PR);
+    if (a.started < 1) return no(HELPER_NONE);
+    if (a.waiting > 0) return no(HELPER_WAITS);
+    return no(HELPER_STOPPED);
+  },
+};
+
+const same = (ids: StepId[]): Step[] => ids.map(stepOf);
+export const TOUR_STEPS: Step[] = [
+  ...same(["install", "claude", "access", "pair", "github", "repo"]),
+  TOUR_LEAD,
+  TOUR_AGENT,
+  ...same(["merge", "phone", "telegram"]),
+];
+
+// The list of a console: the tour order, or the list of every other console.
+export const stepsFor = (tour: boolean): Step[] => (tour ? TOUR_STEPS : STEPS);
 
 // ------------------------------------------------------------------ the runner
 
@@ -407,7 +492,11 @@ export async function runSteps(
 
   const out: StepStatus[] = [];
   const doneIds = new Set<StepId>();
-  for (const step of opts.steps ?? STEPS) {
+  const steps = opts.steps ?? STEPS;
+  // The title of a step to do first: from the list that runs (the tour has its own titles).
+  const titleOf = (id: StepId): string => (steps.find((s) => s.id === id) ?? stepOf(id)).title;
+  const inOrder = steps === TOUR_STEPS;
+  for (const step of steps) {
     let outcome: Outcome;
     try {
       outcome = await step.check(once);
@@ -420,14 +509,16 @@ export async function runSteps(
       id: step.id, title: step.title, why: step.why, optional: step.optional === true,
       ...(step.completes.built ? { completes: { kind: step.completes.kind, name: step.completes.name } } : {}),
     };
+    const first = (step.needs ?? []).find((n) => !doneIds.has(n));
+    // The tour's list (TOUR_STEPS) goes in order: a step with an open need is never done, also
+    // when its own check passes. The list of every other console is as it was.
+    if (first && (inOrder || outcome.done !== true)) {
+      out.push({ ...base, state: "blocked", text: `First: ${titleOf(first)}.`, blockedBy: first });
+      continue;
+    }
     if (outcome.done === true) {
       doneIds.add(step.id);
       out.push({ ...base, state: "done", text: plain(outcome.note) });
-      continue;
-    }
-    const first = (step.needs ?? []).find((n) => !doneIds.has(n));
-    if (first) {
-      out.push({ ...base, state: "blocked", text: `First: ${stepOf(first).title}.`, blockedBy: first });
       continue;
     }
     out.push({ ...base, state: "todo", text: plain(outcome.reason), ...(outcome.error ? { error: plain(outcome.error) } : {}) });

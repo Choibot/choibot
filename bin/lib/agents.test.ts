@@ -122,6 +122,37 @@ describe("choibot agents spawn with a Claude login", () => {
   });
 });
 
+// Leads with a role: a lead spawns with no repo, and the console decides (a lead with a role starts
+// the worker in its work folder; a code lead is refused). Every other caller still needs a repo.
+describe("choibot agents spawn with no repo", () => {
+  const lead = { PORT: "4321", CHIEF_ENABLED: "1", CHOIBOT_AGENT_ID: "lead-research", CHOIBOT_AGENT_PASS: "p" };
+  it("a lead: posts the prompt, title and model with no repo, and reads no repo list", async () => {
+    const w = world({ "POST /api/agents": () => ({ status: 202, body: { id: "new-1" } }) },
+      JSON.stringify({ title: " Read the sources ", prompt: "read them", model: "sonnet" }));
+    w.deps.env = lead;
+    expect(await runAgents("spawn", [], w.deps)).toBe(0);
+    expect(w.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /api/agents"]);
+    expect(w.calls[0].body).toEqual({ prompt: "read them", title: "Read the sources", model: "sonnet" });
+    expect(JSON.parse(w.out.join(""))).toEqual({ id: "new-1" });
+  });
+  it("a lead: the console's refusal is printed (a code lead with no repo)", async () => {
+    const w = world({ "POST /api/agents": () => ({ status: 403, body: { error: "a lead spawns only in its area's repos" } }) },
+      JSON.stringify({ prompt: "x" }));
+    w.deps.env = lead;
+    expect(await runAgents("spawn", [], w.deps)).toBe(1);
+    expect(w.err.join("\n")).toContain("a lead spawns only in its area's repos");
+  });
+  it("any other caller: \"repo\" is required, as before, and nothing is sent", async () => {
+    for (const env of [{ PORT: "4321" }, { ...lead, CHOIBOT_AGENT_ID: "fleet-master" }, { ...lead, CHOIBOT_AGENT_ID: "w1" }]) {
+      const w = world({ "POST /api/agents": () => ({ status: 202, body: { id: "new-1" } }) }, JSON.stringify({ prompt: "x" }));
+      w.deps.env = env;
+      expect(await runAgents("spawn", [], w.deps)).toBe(1);
+      expect(w.err.join("\n")).toBe("spawn: \"repo\" (repo name) is required");
+      expect(w.calls).toEqual([]);
+    }
+  });
+});
+
 describe("choibot agents spawn", () => {
   it("refuses a TTY stdin instead of hanging", async () => {
     const w = world({});

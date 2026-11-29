@@ -21,6 +21,13 @@
 @media (prefers-reduced-motion: reduce) { .rail i, .rail b { transition: none; } }
 .line { display: flex; align-items: center; gap: 10px; min-height: 22px; padding-top: 5px; }
 .lineText { flex: 1; min-width: 0; color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* "Open all rooms" (the tour's skip, design C3): quiet text, no frame. */
+.openAll {
+  flex: none; padding: 0; border: 0; background: none; color: var(--ink-2); font: var(--text-xs)/18px var(--font-sans);
+  cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+@media (hover: hover) { .openAll:hover { color: var(--ink-0); } }
+.openAll:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: 2px; border-radius: 3px; }
 
 /* The middle: the card of one step, in the centre of the page on a desktop, at the top on the
    phone. The frame gives the leaving card room to move while the fold clips it. */
@@ -77,7 +84,7 @@ button.option:focus-visible, button.row:focus-visible { outline: 1.5px solid var
 
 /* Phone: touch sizes. */
 .stage[data-phone] .line { padding-top: 6px; }
-.stage[data-phone] .lineText, .stage[data-phone] .allBtn { font-size: var(--text-phone-sm); }
+.stage[data-phone] .lineText, .stage[data-phone] .allBtn, .stage[data-phone] .openAll { font-size: var(--text-phone-sm); }
 .stage[data-phone] .option, .stage[data-phone] .row { min-height: 44px; font-size: var(--text-phone-body); }
 .stage[data-phone] .note { font-size: var(--text-phone-sm); }
 .stage[data-phone] .allBtn { height: 40px; }
@@ -92,6 +99,9 @@ button.option:focus-visible, button.row:focus-visible { outline: 1.5px solid var
 @media (hover: hover) { .pill:hover { color: var(--ink-0); border-color: var(--line-2); } }
 .pill[aria-pressed="true"] { background: var(--bg-2); color: var(--ink-0); border-color: var(--line-2); }
 .pill:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: 1px; }
+/* The head of the desktop's whole-page stage (design C7): the brand, the title, then the tools. */
+.headMark { flex: none; align-self: center; display: flex; }
+.headTools { margin-left: auto; align-self: center; display: flex; align-items: center; gap: 9px; min-width: 0; line-height: normal; }
 .body { position: relative; flex: 1; min-height: 0; display: flex; }
 .main { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 .side { flex: none; width: 400px; min-height: 0; display: flex; border-left: 1px solid var(--line); background: var(--bg-0); }

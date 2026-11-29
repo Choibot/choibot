@@ -5,8 +5,9 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { chiefAccount, chiefFacts, chiefMisconfigured, chiefTestSwitch, chiefWanted, isChiefId, runsAsChief } from "./chiefaccount.js";
-import { checkHardened, type HardenedFacts, type HardenedFs } from "./hardened.js";
+import { accountUnmanagedLine, chiefAccount, chiefCurrent, chiefFacts, chiefMisconfigured, chiefTestSwitch, chiefWanted, isChiefId, runsAsChief, sessionAccount } from "./chiefaccount.js";
+import { CHIEF_PROMPT_REV } from "./paths.js";
+import { checkHardened, setAgentHelper, type HardenedFacts, type HardenedFs } from "./hardened.js";
 import { names } from "../names.mjs";
 
 // The socket names of this install (the tests run with the old names: choibot-<id>.sock).
@@ -34,6 +35,46 @@ describe("which agents run as the second account", () => {
     expect(runsAsChief("0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e", ON)).toBe(false);
     // Asked for but broken: still the second account's (refused there), never the workers'.
     expect(runsAsChief("fleet-master", { ...ON, AGENT_CHIEF_DTACH_DIR: "" })).toBe(true);
+  });
+
+  it("the boot line: the second account set and strong protection off (the core not active, or CHIEF_AGENT_UID not a uid)", () => {
+    const line = "[chief] the second account is set and strong protection is off (the chief core is not active, or CHIEF_AGENT_UID is not a uid): " +
+      "every agent runs as the console's account, and sessions of the second account are not managed until strong protection is on";
+    expect(accountUnmanagedLine({ ...ON, CHIEF_ENABLED: "" })).toBe(line);
+    expect(accountUnmanagedLine({ ...ON, CHIEF_CONSOLE_URL: "" })).toBe(line);
+    expect(runsAsChief("fleet-master", { ...ON, CHIEF_ENABLED: "" })).toBe(false);
+    // The core on, CHIEF_AGENT_UID unset or not a uid: strong protection is off too.
+    expect(accountUnmanagedLine({ ...ON, CHIEF_AGENT_UID: "" })).toBe(line);
+    expect(accountUnmanagedLine({ ...ON, CHIEF_AGENT_UID: "x" })).toBe(line);
+    expect(accountUnmanagedLine({ ...ON, CHIEF_ENABLED: "", CHIEF_AGENT_UID: "" })).toBe(line);
+    expect(accountUnmanagedLine(ON)).toBeNull();
+    expect(accountUnmanagedLine({ ...ON, CHIEF_PERSISTENT_UID: "" })).toBeNull();
+    expect(accountUnmanagedLine({ ...ON, CHIEF_PERSISTENT_UID: " " })).toBeNull();
+    expect(accountUnmanagedLine({ ...BASE, CHIEF_ENABLED: "" })).toBeNull();
+  });
+
+  it("the account of a new session, and a record of another rev or another account is not current", () => {
+    expect(sessionAccount("fleet-master", ON)).toBe("chief");
+    expect(sessionAccount("lead-a", ON)).toBe("chief");
+    // No helper probe has passed in this process: a worker, or a persistent id without the
+    // second account, runs as the console's account.
+    expect(sessionAccount("0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e", ON)).toBe("console");
+    expect(sessionAccount("fleet-master", { ...ON, CHIEF_PERSISTENT_UID: "" })).toBe("console");
+    setAgentHelper(true);
+    try {
+      expect(sessionAccount("0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e", ON)).toBe("agent");
+      expect(sessionAccount("fleet-master", { ...ON, CHIEF_PERSISTENT_UID: "" })).toBe("agent");
+      expect(sessionAccount("fleet-master", { ...ON, CHIEF_ENABLED: "" })).toBe("console");
+    } finally { setAgentHelper(false); }
+    const rec = { id: "fleet-master", chiefRev: CHIEF_PROMPT_REV, chiefAs: "chief" as const };
+    expect(chiefCurrent(rec, ON)).toBe(true);
+    // The rev 17 of a boot without the second account: the account says it is stale.
+    expect(chiefCurrent({ ...rec, chiefAs: "agent" }, ON)).toBe(false);
+    expect(chiefCurrent({ ...rec, chiefAs: "console" }, ON)).toBe(false);
+    expect(chiefCurrent({ ...rec, chiefAs: undefined }, ON)).toBe(false);
+    expect(chiefCurrent({ ...rec, chiefRev: CHIEF_PROMPT_REV - 1 }, ON)).toBe(false);
+    expect(chiefCurrent({ ...rec, chiefRev: undefined }, ON)).toBe(false);
+    expect(chiefCurrent(rec, { ...ON, CHIEF_PERSISTENT_UID: "" })).toBe(false);
   });
 });
 
@@ -82,7 +123,7 @@ const SHARED_GID = 2000;
 const CHIEF_GID = 2001;
 
 type Sock = { dir: string; name: string; owner: number };
-type World = { sockets?: Sock[]; procs?: { pid: number; sock: string; uid: number; fd0?: string }[]; chiefHomes?: { owner?: number; mode?: number; gid?: number }; chiefDtach?: { owner?: number; mode?: number; gid?: number } };
+type World = { sockets?: Sock[]; procs?: { pid: number; sock: string; uid: number; fd0?: string }[]; chiefHomes?: { owner?: number; mode?: number; gid?: number }; chiefDtach?: { owner?: number; mode?: number; gid?: number }; accounts?: { passwd: string; group: string } };
 
 const enoent = (p: string) => Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
 function worldFs(w: World): HardenedFs {
@@ -92,6 +133,7 @@ function worldFs(w: World): HardenedFs {
   const dirs = new Map<string, string[]>([[DTACH, []], [CDTACH, []], [PROC, []]]);
   const files = new Map<string, string>();
   const links = new Map<string, string>();
+  if (w.accounts) { files.set("/etc/passwd", w.accounts.passwd); files.set("/etc/group", w.accounts.group); }
   for (const s of w.sockets ?? []) {
     dirs.get(s.dir)!.push(s.name);
     owners.set(join(s.dir, s.name), s.owner);
@@ -147,6 +189,19 @@ describe("the strong check per kind", () => {
     expect(check({ chiefHomes: { owner: CHIEF } }).reasons).toEqual([`persistent homes ${CHOMES} owner uid ${CHIEF} is an agents' account`]);
     expect(check({ chiefDtach: { owner: AGENT } }).reasons).toEqual([`persistent dtach dir ${CDTACH} owner uid ${AGENT} is an agents' account`]);
     expect(check({ chiefDtach: { gid: SHARED_GID } }).reasons).toEqual([`persistent dtach dir ${CDTACH} has the workers' group (gid ${SHARED_GID})`]);
+  });
+
+  it("its folders: the second account's own group, which does not hold the workers' account (the local account files)", () => {
+    const passwd = `agent:x:${AGENT}:${AGENT}::/h:/bin/sh\nchief:x:${CHIEF}:${CHIEF_GID}::/h:/bin/sh\n`;
+    const accounts = { passwd, group: `shared:x:${SHARED_GID}:agent,chief\nchief:x:${CHIEF_GID}:console\nother:x:2005:agent\n` };
+    expect(check({ ...good, accounts })).toEqual({ strong: true, reasons: [], consoleUidAgents: [] });
+    const joined = { passwd, group: accounts.group.replace(`chief:x:${CHIEF_GID}:console`, `chief:x:${CHIEF_GID}:console,agent`) };
+    expect(check({ accounts: joined }).reasons).toEqual([
+      `persistent homes ${CHOMES}: the workers' account (uid ${AGENT}) is in its group (gid ${CHIEF_GID})`,
+      `persistent dtach dir ${CDTACH}: the workers' account (uid ${AGENT}) is in its group (gid ${CHIEF_GID})`,
+    ]);
+    expect(check({ accounts, chiefHomes: { gid: 2005 } }).reasons).toEqual([`persistent homes ${CHOMES}: the workers' account (uid ${AGENT}) is in its group (gid 2005)`]);
+    expect(check({ accounts, chiefDtach: { gid: 2009 } }).reasons).toEqual([`persistent dtach dir ${CDTACH}: group gid 2009, want the group of the second account (gid ${CHIEF_GID})`]);
   });
 
   it("set but broken, or its helper probe failed: weak, with the reason", () => {

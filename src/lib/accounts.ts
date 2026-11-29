@@ -388,18 +388,19 @@ export function signedOutText(r: SignOutResult, name: string, to?: string, secon
 }
 
 // What the console knows about one agent and the limits (the record of the agent: stopwhy.ts,
-// spawn.ts). stop: its last turn was cut. waitsLogin: it has no session yet, no login had room.
-// startedOn: it started on another login than the default one.
+// spawn.ts). stop: its last turn was cut. waitsLogin: it has no session yet, no login had room
+// (signin: the sign-in of the agents is signed out). startedOn: it started on another login than
+// the default one.
 export type AgentLimitFacts = {
   status?: string;
   stop?: { why: "limit" | "model" | "login"; text: string };
-  waitsLogin?: { until: number | null };
+  waitsLogin?: { until: number | null; signin?: true };
   startedOn?: { from: string; until: number | null };
 };
 
 // The words of an agent in the list when a limit is in its way, else null (the usual word).
 export function limitWord(a: AgentLimitFacts): string | null {
-  if (a.waitsLogin) return "waits for a login";
+  if (a.waitsLogin) return a.waitsLogin.signin ? "waits for your Claude sign-in" : "waits for a login";
   if (a.stop && a.status !== "running") return a.stop.why === "limit" ? "stopped at a limit" : a.stop.why === "login" ? "its Claude login is signed out" : "stopped: model error";
   return null;
 }
@@ -421,6 +422,11 @@ export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null
   const use = login?.use ?? null;
   const until = (t: number | null) => (t ? ` until ${clockText(t, now)}` : "");
   const none = o.others === 0 ? " No other login is logged in. Add a login in Settings, Claude accounts." : "";
+  // One line and no button: on a strong console the agents have one sign-in, so no other login
+  // can start it.
+  if (agent.waitsLogin?.signin) {
+    return { head: "This agent starts when you sign in to Claude again in Settings.", quiet: "", act: null, models: [] };
+  }
   if (agent.waitsLogin) {
     return {
       head: `No Claude login has room now, so this agent did not start.`,

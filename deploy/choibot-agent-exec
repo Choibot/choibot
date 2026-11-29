@@ -70,7 +70,10 @@
 # session-ensure and read-tasks (its own session files), and git-safe (one of its homes named in its own git
 # config). The helper of any other uid never takes a cwd in AGENT_HOME_ROOT/chief. Without the
 # two keys everything is as before. AGENT_UID (the workers' uid; strong-setup writes it): git-safe
-# refuses a folder of that account.
+# refuses a folder of that account. CHIEF_TMP_DIR and CHIEF_TSCONFIG: that account's own temp
+# folder and the console's tsconfig.json, which its processes get as TMPDIR and TSX_TSCONFIG_PATH;
+# without them (or not as chief_env says) it starts nothing (probe, spawn, attach, claude-auth and
+# git-safe stop with one line); kill, kill-clients, pids and the reads still work.
 #
 # It refuses (exit 2, one line on stderr) a socket not directly inside DTACH_DIR
 # or not named choibot-*.sock or choibot-*.sock (the socket prefix of a new install and
@@ -178,6 +181,7 @@ CONF=${CHOIBOT_AGENT_EXEC_CONF:-/etc/choibot-agent-exec.conf}
 # Set only from the conf file (never from the env: these names are not env keys).
 cf_dtach_dir='' cf_dtach_bin='' cf_worktree_root='' cf_workspace_dir='' cf_agent_home_root=''
 cf_run_timeout='' cf_agent_path='' cf_chief_uid='' cf_chief_dtach_dir='' cf_agent_uid='' cf_read_tasks_limit=''
+cf_chief_tmp_dir='' cf_chief_tsconfig=''
 
 # Plain KEY=VALUE lines, never sourced or evaluated. Blank lines, comments,
 # unknown keys and other lines are ignored; the last value of a key wins.
@@ -203,6 +207,8 @@ load_conf() {
       CHIEF_DTACH_DIR) cf_chief_dtach_dir=$val ;;
       AGENT_UID) cf_agent_uid=$val ;;
       READ_TASKS_LIMIT) cf_read_tasks_limit=$val ;;
+      CHIEF_TMP_DIR) cf_chief_tmp_dir=$val ;;
+      CHIEF_TSCONFIG) cf_chief_tsconfig=$val ;;
       *) ;;
     esac
   done < "$CONF"
@@ -320,12 +326,76 @@ agent_identity() {
   [[ $AGENT_HOME == /* ]] || die "no home dir for uid $SELF_UID"
 }
 
-# The agent env: HOME and PATH set here, plus each env_keep key that is set.
+# The agent env: HOME and PATH set here, plus each env_keep key that is set. As the second
+# account, also its temp folder and the console's tsconfig (chief_env).
 agent_env() {
   local k
   AGENT_ENV=("HOME=$AGENT_HOME" "PATH=$AGENT_PATH")
   for k in "${ENV_KEEP[@]}"; do
     if [[ -v $k ]]; then AGENT_ENV+=("$k=${!k}"); fi
+  done
+  if (( IS_CHIEF )); then chief_env; AGENT_ENV+=("${CHIEF_ENV[@]}"); fi
+}
+
+# The second account's own temp folder and the console's tsconfig.json, from the config only
+# (never from the caller): each process of that account that the helper starts gets them as
+# TMPDIR and TSX_TSCONFIG_PATH (CHIEF_ENV). Checked at each start (probe, spawn, attach,
+# claude-auth, git-safe): a value that is missing or not as below stops the start with one line.
+#   CHIEF_TMP_DIR   an absolute path of at most 64 bytes (a socket path in it must fit), its own
+#                   real path (no link, no ., .., //), a folder of this account, mode 0700, no
+#                   access list;
+#   CHIEF_TSCONFIG  an absolute path, its own real path, a regular file that this account reads.
+# And each entry from the value up to / is as safe_chain says.
+CHIEF_ENV=()
+chief_env() {
+  local d=$cf_chief_tmp_dir t=$cf_chief_tsconfig again='(run strong-setup again, or its --homes step on a hosted server)' u m l
+  [[ -n $d ]] || die "config: CHIEF_TMP_DIR missing in $CONF $again"
+  [[ -n $t ]] || die "config: CHIEF_TSCONFIG missing in $CONF $again"
+  [[ $cf_agent_uid =~ ^[1-9][0-9]{0,9}$ ]] || die "config: AGENT_UID missing in $CONF $again"
+  no_cntrl CHIEF_TMP_DIR "$d"
+  no_cntrl CHIEF_TSCONFIG "$t"
+  [[ $d == /* && $t == /* ]] || die "config: CHIEF_TMP_DIR and CHIEF_TSCONFIG must be absolute paths"
+  (( ${#d} <= 64 )) || die "config: CHIEF_TMP_DIR is longer than 64 bytes"
+  [[ $(realpath -e -- "$d" 2>/dev/null) == "$d" ]] || die "CHIEF_TMP_DIR is not there, or not its own real path (a link in the path): $d $again"
+  [[ -d $d && ! -L $d ]] || die "CHIEF_TMP_DIR is not a folder: $d"
+  read -r u m < <(stat -c '%u %a' -- "$d") || die "CHIEF_TMP_DIR cannot be read: $d"
+  [[ $u == "$(id -u)" && $m == 700 ]] || die "CHIEF_TMP_DIR is not a folder of this account with mode 0700: $d"
+  l=$(ls -ld -- "$d") || die "CHIEF_TMP_DIR cannot be read: $d"
+  [[ ${l:10:1} != + ]] || die "CHIEF_TMP_DIR has an access list: $d $again"
+  [[ $(realpath -e -- "$t" 2>/dev/null) == "$t" ]] || die "CHIEF_TSCONFIG is not there, or not its own real path (a link in the path): $t $again"
+  [[ -f $t && ! -L $t && -r $t ]] || die "CHIEF_TSCONFIG is not a file that this account reads: $t $again"
+  WORKER_GIDS=" $(id -G -- "$cf_agent_uid" 2>/dev/null || :) "
+  SELF_GIDS=" $(id -G) "
+  [[ $WORKER_GIDS != '  ' ]] || die "the workers' account (AGENT_UID $cf_agent_uid) is not on this server"
+  safe_chain CHIEF_TMP_DIR "${d%/*}" 1
+  safe_chain CHIEF_TSCONFIG "$t" 0
+  CHIEF_ENV=("TMPDIR=$d" "TSX_TSCONFIG_PATH=$t")
+}
+
+# Each entry from $2 up to /: not of the workers' account (and, when $3 is 0, not of this
+# account), no access list, and writable by neither of them through the write bit of others or of
+# a group that one of them is in. A sticky folder is the one exception to the write bits: there no
+# account renames or removes an entry that is not its own.
+WORKER_GIDS='' SELF_GIDS=''
+safe_chain() {
+  local what=$1 p=${2:-/} self_ok=$3 u g a l m
+  while :; do
+    read -r u g a < <(stat -c '%u %g %a' -- "$p") || die "$what: $p cannot be read"
+    l=$(ls -ld -- "$p") || die "$what: $p cannot be read"
+    [[ $u != "$cf_agent_uid" ]] || die "$what: $p is of the workers' account"
+    (( self_ok )) || [[ $u != "$(id -u)" ]] || die "$what: $p is of this account"
+    [[ ${l:10:1} != + ]] || die "$what: $p has an access list"
+    m=$((8#$a))
+    if ! [[ -d $p ]] || (( (m & 8#1000) == 0 )); then
+      (( (m & 8#002) == 0 )) || die "$what: every account can write $p"
+      if (( m & 8#020 )); then
+        [[ $WORKER_GIDS != *" $g "* ]] || die "$what: the workers' account can write $p (its group)"
+        (( self_ok )) || [[ $SELF_GIDS != *" $g "* ]] || die "$what: this account can write $p (its group)"
+      fi
+    fi
+    [[ $p != / ]] || break
+    p=${p%/*}
+    p=${p:-/}
   done
 }
 
@@ -573,6 +643,7 @@ cmd_probe() {
   if (( IS_CHIEF )); then
     [[ -d $DTACH_DIR_REAL ]] || die "CHIEF_DTACH_DIR is not a directory: $cf_chief_dtach_dir"
     [[ -d $CHIEF_HOMES_REAL ]] || die "the persistent agents' homes are not a directory: $CHIEF_HOMES_REAL"
+    chief_env
   else
     [[ -d $DTACH_DIR_REAL ]] || die "DTACH_DIR is not a directory: $cf_dtach_dir"
   fi
@@ -657,6 +728,7 @@ cmd_claude_auth() {
     *) die "claude-auth: unknown subcommand: $1" ;;
   esac
   agent_claude claude-auth
+  if (( IS_CHIEF )); then chief_env; CLAUDE_ENV+=("${CHIEF_ENV[@]}"); fi
   cd -P -- "$AGENT_HOME_REAL" 2>/dev/null || die "cannot enter the agent's home"
   if [[ $1 == logout ]]; then
     exec /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$limit" claude auth logout < /dev/null
@@ -1160,7 +1232,8 @@ cmd_git_safe() {
     [[ $owner != "$cf_agent_uid" ]] || die "git-safe: a folder of the workers' account"
   done
   agent_identity
-  env=("HOME=$AGENT_HOME" "PATH=$AGENT_PATH")
+  chief_env
+  env=("HOME=$AGENT_HOME" "PATH=$AGENT_PATH" "${CHIEF_ENV[@]}")
   cd / || die "git-safe: cannot enter /"
   while IFS= read -r v; do
     if [[ $v == "$p" ]]; then exit 0; fi

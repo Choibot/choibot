@@ -143,6 +143,7 @@ export class HeadlessWiring {
       reattach: (id) => h.reattach(id),
       inputReady: (id) => h.inputReady(id),
       kill: (id) => h.kill(id),
+      interrupt: (id) => h.interrupt(id),
       send: (id, text) => this.send(id, text),
     };
   }
@@ -464,10 +465,15 @@ export function headlessRemover(): Pick<HeadlessWiring, "remove"> {
   return current ?? { remove: (id) => hostOff().remove(id) };
 }
 
+// The flag-off stop of a headless worker found its program still there after the stop of its scope.
+export const HEADLESS_NOT_STOPPED = "The worker did not stop. See the console's log.";
+
 // The stop of a headless worker with the flag off: its scope stops, and its end is taken here (its
-// pid file goes), so that a later run with the flag on does not report it again.
+// pid file goes), so that a later run with the flag on does not report it again. A throw when it
+// did not stop (HEADLESS_HELD: another console runs it, the caller answers 409; HEADLESS_NOT_STOPPED:
+// 500).
 export async function stopHeadlessOff(id: string): Promise<void> {
-  const h = hostOff();
-  await h.stop(id);
-  if (await h.reattach(id)) throw new Error(`the headless worker ${id} did not stop (see the console's log)`);
+  const r = await hostOff().stopAsWriter(id);
+  if (r === "held") throw new Error(HEADLESS_HELD);
+  if (r === "failed") throw new Error(HEADLESS_NOT_STOPPED);
 }

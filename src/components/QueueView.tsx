@@ -20,7 +20,7 @@ import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { isTypingTarget, useQueueKeys, type QueueAction } from "../lib/useQueueKeys";
-import { detailActions, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { deliverySlot, optimisticDelivery, planAction, runAnswer, undeliveredText } from "../lib/queueActions";
 import {
   HOLD_QUIET_MS, enterGuardBlocks, holdBlocks, holdOnKey, holdOnLeave, holdOnReturn, isHeld, mayTakeFocus, pageAway, replyBlurEnds,
@@ -33,6 +33,7 @@ import { PhoneHeader } from "./PhoneHeader";
 import { BackIcon, CheckIcon, ChevronIcon, DiamondIcon, ExternalIcon, Mark } from "./SideIcons";
 import { PrDiffPanel } from "./PrDiffPanel";
 import { DeployPanel } from "./DeployPanel";
+import { QueueDoc } from "./QueueDoc";
 import { LimitPanel } from "./LimitPanel";
 import { askMerge, MergeButton, MergeHooksContext, MergeLine, MoreMenu, useMergeOff, type MoreItem } from "./QueueMerge";
 import { recentDeployed } from "../lib/deploy";
@@ -854,7 +855,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   useEffect(() => {
     if (diffPath !== null && !onBack) diffRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [diffPath, onBack]);
-  const review = i.kind === "pr" || i.kind === "preview";
+  const review = isReview(i);
   const typed = draft.trim() !== "";
   // The reply's images (lib/answerImages): with them the reply is ready to send without text too.
   const imgs = useAnswerImages(i.id);
@@ -948,6 +949,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
         <h2 className={s.title}><Linked text={i.title} /></h2>
         {i.body && <Md text={i.body} />}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
+        {i.doc && <QueueDoc item={i} />}
         {/* The console's own deploy ticket: its state and its one button. Shown read-only too
             (the button then says "Pair this device to deploy"). It has no reply and no answer. */}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
@@ -1145,6 +1147,7 @@ function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo
         <h2 className={s.title}><Linked text={i.title} /></h2>
         {i.body && <Md text={i.body} />}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
+        {i.doc && <QueueDoc item={i} />}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         {i.kind === "limit" && <LimitPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         <Thumbs item={i} onZoom={onZoom} />

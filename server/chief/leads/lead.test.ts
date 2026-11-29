@@ -11,6 +11,7 @@ import { agentSessionName } from "../../agents/terminal.js";
 import { EventHub } from "../../events.js";
 import { EventQueue } from "../../master/events.js";
 import { AREA_RE, AreaStore } from "./areas.js";
+import { ROLE_STRONG_ERR } from "./roles.js";
 import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, LeadRuntimes, masterAccept } from "./lead.js";
 
 const tmps: string[] = [];
@@ -47,6 +48,7 @@ async function setup() {
     terminals: {
       ...terminals,
       spawn: (o: { id: string }) => { log.push(`spawn:${o.id}`); live.add(o.id); sessions.add(o.id); },
+      kill: (id: string) => { log.push(`kill:${id}`); live.delete(id); sessions.delete(id); },
     },
   } as unknown as RecoveryCtx;
   const areas = new AreaStore(join(chiefDir, "areas.json"), { exists: async (id) => (await store.load(id)) !== null });
@@ -95,6 +97,15 @@ describe("ensureLead", () => {
     expect(charter).toContain("ui-kit");
     expect((await areas.read())["app-shop"]).toEqual({ repos: ["app-shop", "ui-kit"], leadId: LEAD });
     expect(log).toEqual([`starting:${LEAD}`, `spawn:${LEAD}`]);
+  });
+
+  it("a role area: no charter.md is written, the entry keeps its role and gets the lead id", async () => {
+    const { d, areas, chiefDir, log } = await setup();
+    await areas.set("research", { repos: [], role: "research" });
+    expect(await ensureLead(d, "research")).toBe("lead-research");
+    expect(existsSync(join(chiefDir, "leads", "research", "charter.md"))).toBe(false);
+    expect((await areas.read()).research).toEqual({ repos: [], leadId: "lead-research", role: "research" });
+    expect(log).toEqual(["starting:lead-research", "spawn:lead-research"]);
   });
 
   it("keeps an existing charter.md", async () => {
@@ -226,6 +237,36 @@ describe("ensureLeadsAtBoot", () => {
     expect(log).toEqual([]);
   });
 
+  // Leads with a role: a role area that exists when the console moves to strong protection.
+  it("strong protection: a lead with a role is not started, with one log line; the code lead starts", async () => {
+    const { d, store, areas, chiefDir, log, live, sessions } = await setup();
+    await areas.setRole("research", "research");
+    await ensureLead(d, "research");
+    await ensureLead(d, "app-shop");
+    live.clear();
+    sessions.clear();
+    log.length = 0;
+    const before = await store.load("lead-research");
+    const root = await tmp("homes-");
+    const hard = { ...d, env: { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001", AGENT_HOME_ROOT: root } };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "log").mockImplementation(() => {});
+    const old = process.umask(0o022);
+    try {
+      expect(await ensureLeadsAtBoot(hard)).toEqual([LEAD]);
+    } finally { process.umask(old); }
+    expect(log).toEqual([`starting:${LEAD}`, `spawn:${LEAD}`]);
+    const lines = [...warn.mock.calls, ...info.mock.calls].map((c) => String(c[0])).filter((l) => l.includes("lead-research"));
+    expect(lines).toEqual([`[chief] lead-research boot repair failed: ${ROLE_STRONG_ERR}`]);
+    // Nothing of the role lead changed: its record, and no home in the strong root.
+    expect(await store.load("lead-research")).toEqual(before);
+    expect(existsSync(join(root, "leads", "research"))).toBe(false);
+    expect(existsSync(join(chiefDir, "leads", "research", "charter.md"))).toBe(false);
+    // A start by name (a reminder, an order) is refused the same way.
+    await expect(ensureLead(hard, "research")).rejects.toThrow(ROLE_STRONG_ERR);
+    expect(log).toEqual([`starting:${LEAD}`, `spawn:${LEAD}`]);
+  });
+
   it("one lead's failure does not stop the others", async () => {
     const { d, chiefDir, log, live, sessions } = await setup();
     await ensureLead(d, "app-shop");
@@ -279,6 +320,64 @@ describe("LeadRuntimes", () => {
       expect(writes.join("").includes("errored")).toBe(withQuiet);
       r.stopAll();
     }
+  });
+
+  // R3-D2: a role lead that runs when the console moves to strong protection is stopped, with one
+  // line that says why; the code lead that runs stays.
+  it("strong protection: a live lead with a role is stopped with one log line; a live code lead stays", async () => {
+    const { d, areas, log, live } = await setup();
+    await areas.setRole("research", "research");
+    await ensureLead(d, "research");
+    await ensureLead(d, "app-shop");
+    expect(live.has("lead-research") && live.has(LEAD)).toBe(true);
+    log.length = 0;
+    const root = await tmp("homes-");
+    const hard = { ...d, env: { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001", AGENT_HOME_ROOT: root } };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "log").mockImplementation(() => {});
+    const old = process.umask(0o022);
+    try {
+      expect(await ensureLeadsAtBoot(hard)).toEqual([]);
+    } finally { process.umask(old); }
+    expect(log).toEqual(["kill:lead-research"]);
+    expect(live.has("lead-research")).toBe(false);
+    expect(live.has(LEAD)).toBe(true);
+    const lines = [...warn.mock.calls, ...info.mock.calls].map((c) => String(c[0])).filter((l) => l.includes("lead-research"));
+    expect(lines).toEqual([
+      `[chief] lead-research: its session is stopped: ${ROLE_STRONG_ERR}`,
+      `[chief] lead-research boot repair failed: ${ROLE_STRONG_ERR}`,
+    ]);
+  });
+
+  // Leads with a role (task 3a.3): the line of a worker with no repo names the lead's area.
+  it("a lead's queue: the line of its worker with no repo names the area, a worker with a repo its repo", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chief-lead-label-"));
+    try {
+      const areas = new AreaStore(join(root, "areas.json"), { exists: async () => true });
+      await areas.setRole("research", "research");
+      await areas.set("research", { repos: [], leadId: "lead-research" });
+      await areas.set("app-shop", { repos: ["app-shop"], leadId: LEAD });
+      const R = "5e5e5e5e-0000-0000-0000-000000000009";
+      const recs: Record<string, Partial<AgentRecord>> = {
+        [R]: { id: R, repo: "", spawnedBy: "lead-research" },
+        [W]: { id: W, repo: "/ws/app-shop", spawnedBy: LEAD },
+      };
+      const hub = new EventHub();
+      const terminals = { has: () => true, hasSession: async () => true, reattach: async () => ({}), write: () => {}, inputReady: () => true };
+      const r = new LeadRuntimes({
+        hub, agents: { load: async (id: string) => (recs[id] as AgentRecord) ?? null }, issues: { list: async () => [] },
+        acted: { recent: () => false }, terminals, areas,
+      });
+      const role = r.ensure("lead-research", { starting: false, recordExists: true });
+      const code = r.ensure(LEAD, { starting: false, recordExists: true });
+      await flush();
+      hub.emitEvent({ type: "agent-status", agentId: R, status: "idle" });
+      hub.emitEvent({ type: "agent-status", agentId: W, status: "idle" });
+      // The queues read areas.json (disk I/O) before they add.
+      await vi.waitFor(() => expect(role.events.digest()).toBe("[events] agent-5e5e5e5e research waiting"));
+      await vi.waitFor(() => expect(code.events.digest()).toBe("[events] agent-9c8d7e6f app-shop waiting"));
+      r.stopAll();
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it("ensure twice: one runtime and one set of hub subscriptions", async () => {

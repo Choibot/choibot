@@ -60,6 +60,9 @@ export type GuideDeps = {
   // The ChoiBot GitHub app is on: "Connect GitHub" and "Pick a repo" are one step on the page
   // (src/lib/setup.ts oneGithubStep), so the count of the welcome counts them as one.
   githubApp?: boolean;
+  // This console has a tour (setup/tour.ts): the prompt names the tour's steps. Absent, false or a
+  // throw: the prompt as it was.
+  tour?: () => boolean | Promise<boolean>;
   now?: () => number;
   log?: (s: string) => void;
 };
@@ -310,7 +313,8 @@ export class Guide {
     const all = await this.load();
     // The message that started the turn is the last line of the thread: the input gives it once.
     const history = "user" in cause ? all.slice(0, -1) : all;
-    const answer = await this.d.model({ system: guideSystemPrompt(), input: turnInput({ steps, errors, history, cause }) });
+    const tour = await Promise.resolve().then(() => this.d.tour?.()).then((t) => t === true, () => false);
+    const answer = await this.d.model({ system: guideSystemPrompt({ tour }), input: turnInput({ steps, errors, history, cause }) });
 
     await this.alone(async () => {
       this.note(steps);

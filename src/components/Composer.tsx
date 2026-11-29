@@ -36,8 +36,9 @@ export type ComposerHandle = { attach: (files: File[]) => void };
 // `attachButton`: show the file picker button (the thread view; the terminal view has its own attach button).
 // `queueList` false: the thread shows each message as a bubble with its state
 // (lib/outbox.ts), so the list of queued messages above the box is not drawn.
-export function AgentComposer({ agentId, attachButton = false, queueList = true, ref: handle }: {
-  agentId: string; attachButton?: boolean; queueList?: boolean; ref?: Ref<ComposerHandle>;
+// `hint`: the box's own line in place of the default (a lead's empty thread in the tour: lib/stageMove leadComposerHint).
+export function AgentComposer({ agentId, attachButton = false, queueList = true, hint, ref: handle }: {
+  agentId: string; attachButton?: boolean; queueList?: boolean; hint?: string; ref?: Ref<ComposerHandle>;
 }) {
   // Storage is browser-only: the draft and the queue load before the first
   // paint (a layout effect), so the box opens at its size and does not grow
@@ -175,7 +176,7 @@ export function AgentComposer({ agentId, attachButton = false, queueList = true,
           className={s.input}
           rows={1}
           value={text}
-          placeholder={mobile ? "Message the agent" : "Message the agent. It gets it when it is ready."}
+          placeholder={hint ?? (mobile ? "Message the agent" : "Message the agent. It gets it when it is ready.")}
           aria-label="Message the agent"
           spellCheck
           onChange={(e) => change(e.target.value)}

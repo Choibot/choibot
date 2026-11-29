@@ -15,7 +15,7 @@
 // 2c-8-a; the runner also skips the cwd's project settings and MCP servers).
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, realpath, stat, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
@@ -74,14 +74,23 @@ export function spoolRoutes(gate: ChiefGate | undefined, env: Env = process.env)
   return { gate, dir: root === null ? null : join(root, SPOOL_NAME) };
 }
 
+const there = (p: string): Promise<boolean> =>
+  lstat(p).then(() => true, (e: unknown) => { if (errCode(e) === "ENOENT") return false; throw e; });
+
 // Boot, hardened (ruling P11): <root>/cron-spool, made without following a
 // symlink, console-owned 2770 (put back when changed). Not ensureHomeModes:
 // that makes a home dir 2750, which the agent uid could not write into.
 // root must exist (checklist C3). A spool owned by another uid throws.
-export async function ensureSpoolDir(root: string): Promise<string> {
+// make false (the second account set: the homes folder is root's 2750, and the
+// root step of strong protection makes cron-spool): the folder is only checked;
+// a missing one throws with the step that makes it.
+export async function ensureSpoolDir(root: string, opts: { make?: boolean } = {}): Promise<string> {
   await (await openDirNoFollow(root)).close();
   const dir = join(root, SPOOL_NAME);
-  await mkdirHome(dir, SPOOL_MODE);
+  if (opts.make ?? true) await mkdirHome(dir, SPOOL_MODE);
+  else if (!(await there(dir))) {
+    throw new Error(`[cron] ${dir} is missing: the root step of strong protection makes it (deploy/RUNBOOK.md, "Close the agents' homes folder"); until then the agents' cron requests have no folder`);
+  }
   const fh = await openDirNoFollow(dir);
   try {
     const st = await fh.stat();

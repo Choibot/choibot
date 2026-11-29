@@ -18,6 +18,7 @@ import type { AgentRecord } from "../agents/store.js";
 import { HealthMonitor, type AgentName } from "./monitor.js";
 import { Places, type PlacesInput } from "./places.js";
 import { isClone } from "../agents/agentclone.js";
+import type { HomesProblem } from "../chief/homeslayout.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -53,6 +54,7 @@ export function makeHealth(d: {
   sessionName: (agentId: string) => string;
   fixed: PlacesInput["fixed"];
   worktreeDir: string;
+  homes?: () => HomesProblem | null;
 }): { monitor: HealthMonitor; places: Places } {
   const places = new Places({
     input: async () => ({
@@ -64,6 +66,7 @@ export function makeHealth(d: {
   const monitor = new HealthMonitor({
     workDir: d.workDir, places, sessionName: d.sessionName,
     agents: async () => (await d.agents()).map(agentName),
+    ...(d.homes ? { homes: d.homes } : {}),
   });
   return { monitor, places };
 }

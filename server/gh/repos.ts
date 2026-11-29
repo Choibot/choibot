@@ -1,6 +1,7 @@
 import { runGit } from "../agents/git.js";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 
 export type Repo = { name: string; slug: string; path: string };
 
@@ -16,7 +17,8 @@ export async function listRepos(workspaceDir: string): Promise<Repo[]> {
   catch { return []; }
   const repos: Repo[] = [];
   for (const e of entries) {
-    if (!e.isDirectory()) continue;
+    // The role areas' work folders (chief/leads/workdir.ts) are never a project.
+    if (!e.isDirectory() || e.name === WORK_FOLDER) continue;
     const path = join(workspaceDir, e.name);
     try {
       const { stdout } = await runGit(path, ["-C", path, "remote", "get-url", "origin"], undefined, path);

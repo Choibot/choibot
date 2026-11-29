@@ -21,6 +21,9 @@ export interface AgentHost {
   reattach(id: string): Promise<boolean>;    // take it back after a console restart; true when it did
   inputReady(id: string): boolean;           // the program can take a line now
   dialogOn?(id: string): Promise<boolean>;   // a host that shows no screen has none
+  // The end of the current turn, in the place of the terminal's Esc (the pane's Interrupt). True
+  // when it was written to a live program. Never rejects.
+  interrupt?(id: string): Promise<boolean>;
   kill(id: string): void;                    // end the program; no-op when it is not live
   // One line as a message of the user, in the place of the terminal's paste and Enter. The
   // caller holds withTypingLock(id, …), as for the terminal. Never rejects.

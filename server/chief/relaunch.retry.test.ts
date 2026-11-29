@@ -9,10 +9,11 @@ import { FLEET_MASTER_ID } from "../master/paths.js";
 import { CHIEF_PROMPT_REV } from "./paths.js";
 import { IDLE_RETRY_MS, OUTPUT_QUIET_MS, RETRY_MS, RelaunchRetry, bootRelaunch, type RelaunchOutcome, type RelaunchResult } from "./relaunch.js";
 
-const rec = (id: string, chiefRev?: number): AgentRecord => ({
+// With a rev, the account of this test process's starts (no helper: the console's own).
+const rec = (id: string, chiefRev?: number, chiefAs: AgentRecord["chiefAs"] = "console"): AgentRecord => ({
   id, label: id, repo: "r", worktree: `/ws/r/.agent-worktrees/${id}`, branch: "b", baseBranch: "main",
   sessionId: `s-${id}`, hookToken: `tok-${id}`, status: "idle", createdAt: 1,
-  ...(chiefRev === undefined ? {} : { chiefRev }),
+  ...(chiefRev === undefined ? {} : { chiefRev, chiefAs }),
 });
 
 function deferred<T = void>() {
@@ -41,7 +42,7 @@ async function storeWith(recs: AgentRecord[]): Promise<SessionStore> {
 }
 
 // A relaunch fake that answers from a per-id script (default "relaunched")
-// and, like the real resume, gives a relaunched record the current chiefRev.
+// and, like the real resume, gives a relaunched record the current chiefRev and account.
 function bootDeps(store: SessionStore, answers: Record<string, RelaunchOutcome> = {}) {
   const calls: string[] = [];
   const armed: string[] = [];
@@ -52,7 +53,7 @@ function bootDeps(store: SessionStore, answers: Record<string, RelaunchOutcome> 
       relaunch: async (id: string) => {
         calls.push(id);
         const outcome = answers[id] ?? "relaunched";
-        if (outcome === "relaunched") await store.patch(id, { chiefRev: CHIEF_PROMPT_REV });
+        if (outcome === "relaunched") await store.patch(id, { chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" });
         return { outcome };
       },
       retry: { arm: (id: string) => { armed.push(id); } },
@@ -63,6 +64,13 @@ function bootDeps(store: SessionStore, answers: Record<string, RelaunchOutcome> 
 describe("bootRelaunch", () => {
   it("relaunches only the alive records whose chiefRev is not current, the fleet master first", async () => {
     const store = await storeWith([rec("w1"), rec(FLEET_MASTER_ID, 0), rec("w2", CHIEF_PROMPT_REV)]);
+    const { d, calls } = bootDeps(store);
+    expect(await bootRelaunch(["w1", FLEET_MASTER_ID, "w2"], d)).toEqual([FLEET_MASTER_ID, "w1"]);
+    expect(calls).toEqual([FLEET_MASTER_ID, "w1"]);
+  });
+
+  it("relaunches a record with the current chiefRev of another account", async () => {
+    const store = await storeWith([rec(FLEET_MASTER_ID, CHIEF_PROMPT_REV, "agent"), rec("w1", CHIEF_PROMPT_REV, "chief"), rec("w2", CHIEF_PROMPT_REV)]);
     const { d, calls } = bootDeps(store);
     expect(await bootRelaunch(["w1", FLEET_MASTER_ID, "w2"], d)).toEqual([FLEET_MASTER_ID, "w1"]);
     expect(calls).toEqual([FLEET_MASTER_ID, "w1"]);
@@ -99,10 +107,22 @@ describe("bootRelaunch", () => {
   });
 
   it("arms the idle retry only for the ids that answered retry-on-idle", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     const store = await storeWith([rec(FLEET_MASTER_ID), rec("w1"), rec("w2"), rec("w3")]);
     const { d, armed } = bootDeps(store, { [FLEET_MASTER_ID]: "retry-on-idle", w2: "retry-on-idle", w3: "cannot-resume" });
     expect(await bootRelaunch(["w1", "w2", "w3", FLEET_MASTER_ID], d)).toEqual([FLEET_MASTER_ID, "w1", "w2", "w3"]);
     expect(armed).toEqual([FLEET_MASTER_ID, "w2"]);
+  });
+
+  it("cannot-resume is the end of an id at boot: one try, no arm, no line (relaunchForChief decides a cold start)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = await storeWith([rec("w1", 0, "console")]);
+    const calls: Array<boolean | undefined> = [];
+    const armed: string[] = [];
+    await bootRelaunch(["w1"], { store, relaunch: async (_id, o) => { calls.push(o?.force); return { outcome: "cannot-resume" }; }, retry: { arm: (id) => { armed.push(id); } } });
+    expect(calls).toEqual([undefined]);
+    expect(armed).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("runs the relaunches one by one", async () => {

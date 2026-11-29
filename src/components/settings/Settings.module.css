@@ -93,6 +93,7 @@
 .note { margin: 6px 2px 0; color: var(--ink-2); font-size: var(--text-xs); }
 .update { margin: 8px 2px 0; color: var(--ink-1); font-size: var(--text-sm); line-height: 1.45; }
 .note a { color: var(--ink-1); text-underline-offset: 2px; }
+.note.flush { margin-left: 0; margin-right: 0; }
 .note code, .help code { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-1); }
 .err { margin: 6px 2px 0; color: var(--err); font-size: var(--text-xs); }
 
@@ -121,6 +122,13 @@
 }
 .input:focus { border-color: var(--ink-2); }
 .input::placeholder { color: var(--ink-2); }
+/* A text of several lines (About your work). */
+.textarea {
+  min-height: 96px; padding: 6px 9px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); resize: vertical;
+  background: var(--bg-1); color: var(--ink-0); font: var(--weight-regular) var(--text-sm)/1.45 var(--font-sans); outline: none;
+}
+.textarea:focus { border-color: var(--ink-2); }
+.textarea::placeholder { color: var(--ink-2); }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* A closed fold inside a form (the ids by hand of the Telegram form). */
 .foldHead { color: var(--ink-1); font-size: var(--text-xs); cursor: pointer; user-select: none; }
@@ -135,6 +143,22 @@
 }
 .chip[aria-pressed="true"] { border-color: var(--inv); background: var(--inv); color: var(--inv-ink); }
 .chip:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+
+/* A switch (role="switch", Build method): one press saves. Off: a hairline track; on: inverted,
+   like a primary button. */
+.switch {
+  flex: none; position: relative; width: 32px; height: 18px; margin: 1px 0 0; padding: 0;
+  border: 1px solid var(--line-2); border-radius: 9px; background: var(--bg-2); cursor: pointer;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--ink-2); transition: transform 0.12s, background-color 0.12s;
+}
+.switch[aria-checked="true"] { border-color: var(--inv); background: var(--inv); }
+.switch[aria-checked="true"]::after { transform: translateX(14px); background: var(--inv-ink); }
+.switch:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+.switch:disabled { opacity: 0.45; cursor: default; }
 
 /* The footer gear (next to the theme switch): the theme toggle's look. */
 .gear {
@@ -166,9 +190,17 @@
 .phoneBody .title { display: none; }
 .phoneBody .row { min-height: 44px; font-size: var(--text-phone-body); }
 .phoneBody .btn, .phoneBody .input { height: 36px; font-size: 16px; }
+.phoneBody .textarea { font-size: 16px; }
 .phoneBody .chip { height: 32px; font-size: var(--text-sm); }
+.phoneBody .switch { width: 40px; height: 24px; border-radius: 12px; }
+.phoneBody .switch::after { width: 18px; height: 18px; }
+.phoneBody .switch[aria-checked="true"]::after { transform: translateX(16px); }
 .phoneBody .rowMeta, .phoneBody .note, .phoneBody .err, .phoneBody .help, .phoneBody .missing { font-size: var(--text-phone-sm); }
 .phoneBody .rowTall { flex-wrap: wrap; }
+/* A lead with a role (Leads): its role's name shows whole; the action goes to a second line. */
+.phoneBody .roleRow { flex-wrap: wrap; row-gap: 2px; }
+.phoneBody .roleRow .rowMeta { flex: 1 1 auto; }
+.phoneBody .roleRow > .btn { margin-left: auto; }
 /* Leads: the Coordinator's block comes after the notes of the list. On the phone its state has a line of its own. */
 .afterNotes { margin-top: 22px; }
 .phoneBody .coordRow { flex-wrap: wrap; row-gap: 0; padding-top: 6px; padding-bottom: 8px; }

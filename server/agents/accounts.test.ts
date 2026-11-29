@@ -328,6 +328,33 @@ describe("preferred account (CLAUDE_DEFAULT_ACCOUNT)", () => {
       if (saved === undefined) delete process.env.CLAUDE_DEFAULT_ACCOUNT; else process.env.CLAUDE_DEFAULT_ACCOUNT = saved;
     }
   });
+
+  it("the sign-in hold: only a Claude agent on the default login waits while the sign-in is known to be out", async () => {
+    const { resolveAccount } = await import("./spawn.js");
+    const saved = process.env.CLAUDE_DEFAULT_ACCOUNT;
+    try {
+      delete process.env.CLAUDE_DEFAULT_ACCOUNT;
+      const out = vi.fn(async () => true);
+      const held = { waits: { until: null, signin: true } };
+      expect(await resolveAccount(undefined, "claude", p, undefined, out)).toEqual(held);
+      expect(await resolveAccount("default", "claude", p, undefined, out)).toEqual(held);
+      expect(await resolveAccount(undefined, "claude", p, undefined, async () => false)).toEqual({});
+      // A hold that fails to answer holds nothing.
+      expect(await resolveAccount(undefined, "claude", p, undefined, async () => { throw new Error("boom"); })).toEqual({});
+      out.mockClear();
+      // A Codex agent and a named login are not held, and the hold is not read for them.
+      expect(await resolveAccount(undefined, "codex", p, undefined, out)).toEqual({});
+      await createAccount("office", p);
+      expect(await resolveAccount("office", "claude", p, undefined, out)).toEqual({ account: "office" });
+      process.env.CLAUDE_DEFAULT_ACCOUNT = "office";
+      expect(await resolveAccount(undefined, "claude", p, undefined, out)).toEqual({ account: "office" });
+      expect(out).not.toHaveBeenCalled();
+      // A refused name stays refused.
+      expect(await resolveAccount("Bad Id", "claude", p, undefined, out)).toEqual({ error: "invalid account: Bad Id" });
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_DEFAULT_ACCOUNT; else process.env.CLAUDE_DEFAULT_ACCOUNT = saved;
+    }
+  });
 });
 
 // Ruling F1: in a hardened deployment the console never makes files by path in

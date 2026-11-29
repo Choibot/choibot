@@ -4,7 +4,8 @@
 //   - the console's git never writes in a place where an agent can write;
 //   - the console never opens a path inside a folder that an agent can write (O_NOFOLLOW guards
 //     only the last part of a path): such a file is read AS the agent, through the helper.
-// The folders under AGENT_HOME_ROOT (made by strong-setup, as root, before any agent ran):
+// The folders under AGENT_HOME_ROOT (made by strong-setup, as root, before any agent ran; with the
+// second account set, AGENT_HOME_ROOT itself is root's 2750 and holds only the set-up's folders):
 //   clones/    root:<group> 3770: each agent's clone, clones/<id>, made by the helper as the agent;
 //   uploads/   <console user>:<group> 2750: the files that the user gives an agent;
 //   settings/  <console user>:<group> 2750: the hook settings file of each agent (it carries the

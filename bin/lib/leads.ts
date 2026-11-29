@@ -7,6 +7,8 @@ import { CLI_NAME } from "../../server/brand.js";
 const HELP = `${CLI_NAME} leads — area leads
 
   start <area> --repos a,b   user: start the area's lead (needs a user token)
+  start <area> --role research [--about <text>]
+                             user: start a lead with a role; it has no repos (needs a user token)
   report                     lead: write the area report; JSON {"text": "...", "needs": "none|decision|problem"} on stdin
                              (needs "none": a status report, the Coordinator gets no event)
   show <area>                show the area, its lead and its last report
@@ -35,6 +37,16 @@ export async function runLeads(sub: string | undefined, rest: string[], override
     switch (sub) {
       case "start": {
         const area = needArea();
+        const { role, about } = d.flags;
+        if (role !== undefined) {
+          if (d.flags.repos !== undefined) throw new CliError("--role and --repos do not go together: a lead with a role has no repos");
+          if (typeof role !== "string" || !role.trim()) throw new CliError("--role needs a role name: research");
+          if (about === true) throw new CliError("--about needs a text");
+          const body = { area, repos: [] as string[], role: role.trim(), ...(about === undefined ? {} : { about }) };
+          print(await createConsoleClient(d).callAsUser("POST", "/api/leads", body));
+          return 0;
+        }
+        if (about !== undefined) throw new CliError("--about needs --role");
         const r = d.flags.repos;
         if (typeof r !== "string" || !r.trim()) throw new CliError("--repos needs a comma list of repos");
         const repos = r.split(",").map((x) => x.trim()).filter(Boolean);

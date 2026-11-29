@@ -171,6 +171,7 @@ describe("kindChip / agentWord", () => {
     expect(kindChip(item({ id: "q1" }), NOW)).toEqual({ text: "choice · blocks the agent", block: true });
     expect(kindChip(item({ id: "q1", kind: "pr", blocking: false }), NOW)).toEqual({ text: "pr · for review", block: false });
     expect(kindChip(item({ id: "q1", kind: "preview", blocking: false }), NOW)).toEqual({ text: "preview · for review", block: false });
+    expect(kindChip(item({ id: "q1", kind: "doc", blocking: false }), NOW)).toEqual({ text: "doc · for review", block: false });
     expect(kindChip(item({ id: "q1", kind: "question", blocking: false }), NOW)).toEqual({ text: "question · not blocking", block: false });
   });
   it("a ticket that is not open says its state and is never amber", () => {

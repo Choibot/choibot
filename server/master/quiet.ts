@@ -10,7 +10,7 @@
 //   waiting      held until the agent waited BLOCKED_ALERT_MS and the user did
 //                not type to it within USER_PRESENT_MS
 //   finished, pr-opened                      not alerts: no line
-//   queue pr | preview                       no line (never the master's to answer)
+//   queue pr | preview | doc                 no line (never the master's to answer)
 //   queue choice | question                  a line only when an active brain
 //                                            rule can match the item
 //   lead-report                              a line unless the lead marked the

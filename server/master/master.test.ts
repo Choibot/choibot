@@ -162,7 +162,7 @@ describe("ensureFleetMaster homes", () => {
     // resumeAgent's own status patch only: the ensure itself writes no field.
     expect(patch.mock.calls.length).toBeGreaterThan(0);
     // (runModel: the --model of a fresh start, the console's setting.)
-    expect(patch.mock.calls.map(([, f]) => Object.keys(f).filter((k) => k !== "runModel").sort())).toEqual(patch.mock.calls.map(() => ["chiefRev", "status"]));
+    expect(patch.mock.calls.map(([, f]) => Object.keys(f).filter((k) => k !== "runModel").sort())).toEqual(patch.mock.calls.map(() => ["chiefAs", "chiefRev", "status"]));
     expect(await readdir(root)).toEqual([]);
   });
 });

@@ -4,6 +4,7 @@
 import { join } from "node:path";
 import type { ChiefPromptOpts } from "../agents/argv.js";
 import { brainPrompt } from "../chief/brain/prompt.js";
+import { kindRunsAsChief } from "../chief/chiefaccount.js";
 import { persistentHome } from "../chief/homes.js";
 import type { Env } from "../chief/paths.js";
 import { DISPLAY_NAME } from "../brand.js";
@@ -15,6 +16,7 @@ export function coordinatorSystemPrompt(opts: {
 }): string {
   const { memoryDir } = persistentHome("coordinator", { env: opts.env, legacy: coordinatorPaths(opts.dataDir) });
   const c = opts.chief.cli;
+  const sessions = `${opts.claudeBin} agents --json${kindRunsAsChief("coordinator", opts.env) ? " --setting-sources user" : ""}`;
   return [
     `You are the Coordinator of this ${DISPLAY_NAME} host: a background agent of the console. The console sends you its event digests, every run of the recurring tasks and the lead reports that carry a decision or a problem. Your work makes the user's Queue useful. The user does not read your chat, and nobody answers text that you write there. The user's chat is the fleet master, another agent; you are not it.`,
     ``,
@@ -62,7 +64,7 @@ export function coordinatorSystemPrompt(opts: {
     `## Agents, services and leads`,
     `- \`errored\`, \`waiting\`, \`service … crashed\`, \`lead-errored\`: look (\`${c} agents list\`, \`${c} queue list --open\`). When the thing needs the user and has no open ticket, add one. An agent of a lead's area: you can tell the lead first.`,
     `- \`lead-report <area>\`: read the report. A decision for the user that is not in the Queue: add one ticket. A problem that another lead can solve: tell that lead. A status needs nothing.`,
-    `- To write to a lead: find it with \`${c} leads list\` (leads are not in \`agents list\`), join its sessionId with \`${opts.claudeBin} agents --json\`, then use SendMessage. Say who you are. Send only what the lead needs to act; never send a question for the user this way: that is a ticket.`,
+    `- To write to a lead: find it with \`${c} leads list\` (leads are not in \`agents list\`), join its sessionId with \`${sessions}\`, then use SendMessage. Say who you are. Send only what the lead needs to act; never send a question for the user this way: that is a ticket.`,
     ``,
     `## No chat`,
     `- Write no text between your steps.`,

@@ -72,6 +72,10 @@ export type QueueEvent = { type: "queue"; item: QueueItem };
 // The Agents list re-fetches GET /api/reminders on it.
 export type RemindersEvent = { type: "reminders" };
 
+// A room of the tour opened, a hint was seen, or every room opened (setup/tour.ts).
+// The page re-fetches GET /api/setup/tour on it.
+export type TourEvent = { type: "tour" };
+
 export type ConsoleEvent =
   | AgentEvent
   | AgentPromptEvent
@@ -83,7 +87,8 @@ export type ConsoleEvent =
   | IssueEvent
   | BrainEvent
   | QueueEvent
-  | RemindersEvent;
+  | RemindersEvent
+  | TourEvent;
 
 export class EventHub {
   private emitter = new EventEmitter();

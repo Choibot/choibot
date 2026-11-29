@@ -14,6 +14,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { docRenderCheck, type DocRenderResult } from "./docRender.js";
 import { buildShareFile } from "./shareDoc.js";
 import {
   checkLink, parseAdd, parseRemove, parseScan, SHARE_TIMEOUT_MS, toolProblem, toolRunner, type Hit, type RunTool,
@@ -26,7 +27,7 @@ export type ShareResult = { code: number; body: Record<string, unknown> };
 // What the confirm step shows (GET).
 export type ShareView = {
   tool: boolean; shared: ShareState | null;
-  what: { title: string; body: boolean; page: boolean };
+  what: { title: string; body: boolean; page: boolean; doc?: boolean };
   hits: Hit[];
 };
 
@@ -40,10 +41,14 @@ export type QueueShareDeps = {
   toolProblem?: (path: string) => Promise<string | null>;
   log?: (s: string) => void;
   now?: () => number;
+  // Tests: the render check of a document (docRender.ts).
+  docCheck?: (text: string) => Promise<DocRenderResult>;
 };
 
 const acceptBody = z.object({ accept: z.array(z.string().max(400)).max(60).default([]) }).strict();
 const NO_TOOL = "No share tool is set. Set one in Settings, Share outside.";
+const DOC_SLOW = "The document of this ticket is too slow to render, so it cannot go out.";
+const DOC_NOT_RUN = "The check of the document did not run: try again.";
 
 export class QueueShare {
   private readonly running = new Set<string>();
@@ -58,7 +63,7 @@ export class QueueShare {
   async view(id: string): Promise<ShareResult> {
     const item = await this.d.store.get(id);
     if (!item) return { code: 404, body: { error: "not found" } };
-    const what = { title: item.title, body: item.body.trim() !== "", page: !!item.html };
+    const what = { title: item.title, body: item.body.trim() !== "", page: !!item.html, ...(item.doc ? { doc: true } : {}) };
     const tool = this.d.tool();
     if (item.share || !tool) return { code: 200, body: { tool: !!tool, shared: item.share ?? null, what, hits: [] } satisfies ShareView };
     const r = await this.withFile(item, async (file, run) => parseScan(await run(["scan", file], SHARE_TIMEOUT_MS.scan)));
@@ -145,7 +150,7 @@ export class QueueShare {
     const item = await this.d.store.get(id);
     if (!item) return { code: 404, body: { error: "not found" } };
     const built = await this.build(item);
-    if (!built.ok) return { code: 422, body: { error: built.error } };
+    if (!built.ok) return { code: built.code, body: { error: built.error } };
     return { code: 200, html: built.html, name: fileName(item) };
   }
 
@@ -156,12 +161,22 @@ export class QueueShare {
     try { return await fn(); } finally { this.running.delete(id); }
   }
 
-  private async build(item: QueueItem): Promise<{ ok: true; html: string } | { ok: false; error: string }> {
+  private async build(item: QueueItem): Promise<{ ok: true; html: string } | { ok: false; code: 422 | 503; error: string }> {
     let source: string | null = null;
     if (item.html) {
-      try { source = await readFile(this.d.store.pagePath(item.id), "utf8"); } catch { return { ok: false, error: "The page of this ticket cannot be read." }; }
+      try { source = await readFile(this.d.store.pagePath(item.id), "utf8"); } catch { return { ok: false, code: 422, error: "The page of this ticket cannot be read." }; }
     }
-    return buildShareFile(item, source);
+    let docText: string | null = null;
+    if (item.doc) {
+      docText = await this.d.store.docText(item.id).catch(() => null);
+      if (docText === null) return { ok: false, code: 422, error: "The document of this ticket cannot be read." };
+      // The stored text renders on this thread below: the same check as at add time first (the
+      // file can change after the add).
+      const c = await (this.d.docCheck ?? docRenderCheck)(docText);
+      if (!c.ok) return c.status === 400 ? { ok: false, code: 422, error: DOC_SLOW } : { ok: false, code: 503, error: DOC_NOT_RUN };
+    }
+    const built = await buildShareFile(item, source, docText);
+    return built.ok ? built : { ok: false, code: 422, error: built.error };
   }
 
   // The file in a private temp folder for one run of the tool, removed after it.
@@ -171,7 +186,7 @@ export class QueueShare {
     const problem = await (this.d.toolProblem ?? toolProblem)(tool);
     if (problem) return { code: 409, body: { error: `The share tool cannot run: ${problem}` } };
     const built = await this.build(item);
-    if (!built.ok) return { code: 422, body: { error: built.error } };
+    if (!built.ok) return { code: built.code, body: { error: built.error } };
     const dir = await mkdtemp(join(tmpdir(), "console-share-"));
     try {
       const file = join(dir, `${item.id}.html`);

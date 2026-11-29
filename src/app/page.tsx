@@ -1,6 +1,8 @@
 // src/app/page.tsx
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+// @ts-expect-error The repo has no types for react-dom. The one function used is typed below.
+import { flushSync as flushNow } from "react-dom";
 import { FileExplorer } from "../components/FileExplorer";
 import { NewAgentDialog } from "../components/AgentLauncher";
 import { AgentList, listedAgent } from "../components/AgentList";
@@ -25,6 +27,11 @@ import { SetupPage } from "../components/setup/SetupPage";
 import type { SetupNav } from "../components/setup/SetupList";
 import { progress, setupRows } from "../lib/setup";
 import { useSetup, useSetupHome } from "../lib/useSetup";
+import { useRooms } from "../lib/useRooms";
+import { roomAt } from "../lib/tour";
+import { SHELL_HOLD_MS, SHELL_WAIT_ATTR, leadComposerHint, leadToOpen, runMove, stageChange, stageFull, stageKnown } from "../lib/stageMove";
+const flushSync = flushNow as (f: () => void) => void;
+import { fetchLeadsState } from "../lib/leads";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
 import { parseHashRoute } from "../lib/hashRoute";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -43,7 +50,8 @@ import { remindersEnabled } from "../lib/reminders";
 import { useQueueKeys } from "../lib/useQueueKeys";
 import { agentsCenter, FLEET_MASTER_ID, onQueueRow, openCounts, phoneScreen, queueRowShown, sideRow } from "../lib/queueRow";
 import { COORDINATOR_ID } from "../lib/coordinator";
-import type { Lead } from "../lib/agentGroups";
+import { leadsOf, type Lead } from "../lib/agentGroups";
+import { useEvents } from "../lib/useEvents";
 import { useIsMobile } from "../lib/useIsMobile";
 import { RAIL_OPEN_KEY, readRailOpen } from "../lib/rail";
 import { useVisualViewportHeight } from "../lib/useVisualViewportHeight";
@@ -90,11 +98,6 @@ export default function Page() {
   // The reminder badges: only once GET /api/queue answered 200 (flag off: no request).
   const reminders = useReminders(remindersEnabled(queue.view));
   const [queueOpen, setQueueOpen] = useState(false);
-  useQueueKeys({
-    active: queueShown,
-    state: () => ({ onQueueTab: onQueueRow(tab, queueOpen), gPending: false, inReplyBox: false, voiceEnabled: false, voiceActive: false }),
-    onAction: (a) => { if (a.t === "goQueue") { setTab("agents"); openQueue(); } },
-  });
   // A lead row selected in the Agents list (chief on): its pane fills the center.
   const [leadSel, setLeadSel] = useState<Lead | null>(null);
   useEffect(() => {
@@ -183,7 +186,8 @@ export default function Page() {
       {leadSel.id === COORDINATOR_ID
         ? <AgentPane key={leadSel.id} agentId={leadSel.id} label="Coordinator" idleText="Waiting for events" queue={queue} onBack={onBack} />
         : leadSel.waits ? <WaitsForSignIn who="This lead" onSetup={goHome} login={leadSel.waitsLogin === true} />
-        : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />} />}
+        : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />}
+                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)} />}
     </div></div>
   );
   // "Open agent" on a ticket: the thread of its agent (a worker, a lead or the fleet master).
@@ -240,10 +244,35 @@ export default function Page() {
   // merged (lib/useSetup; always false on a console of today, which then asks for no step list).
   // Desktop: it fills the center while nothing is open. Phone: it is the first screen until the
   // user goes back to the home list, whose first row opens it again.
-  const { home: setupHome, leave: leaveSetup } = useSetupHome();
+  const { home: setupHome, known: setupHomeKnown, leave: leaveSetup } = useSetupHome();
   const setup = useSetup({ on: setupHome, pollMs: 30_000 });
   const setupCount = progress(setupRows(setup.answer));
   const [setupLeft, setSetupLeft] = useState(false);
+  // The rooms of the console (design C2–C5; lib/useRooms): a console with no tour has every room.
+  // Each new step list can open a room (the server takes its done steps).
+  const rooms = useRooms({ stepsAt: setup.answer?.checkedAt });
+  // The "tour" event (setup/tour.ts): a room opened, or the step of the helper changed. The rooms
+  // and the set-up cards read again at once (no poll of the steps for the helper; lead review F4).
+  const { refresh: roomsRefresh } = rooms;
+  const { refresh: setupRefresh } = setup;
+  const tourChanged = useCallback(() => { roomsRefresh(); if (setupHome) void setupRefresh(); }, [roomsRefresh, setupRefresh, setupHome]);
+  const roomsProp = { view: rooms.view, fresh: rooms.fresh, changed: tourChanged };
+  const tourClosed = rooms.view.tour && !rooms.view.allOpen;
+  const phoneSetupShown = isMobile && phoneScreen(tab, center) === "home" && setupHome && !setupLeft;
+  // The keys of the Queue ("g q"): only while its room is open (a closed room has no way in).
+  useQueueKeys({
+    active: queueShown && rooms.open("queue"),
+    state: () => ({ onQueueTab: onQueueRow(tab, queueOpen), gPending: false, inReplyBox: false, voiceEnabled: false, voiceActive: false }),
+    onAction: (a) => { if (a.t === "goQueue") { setTab("agents"); openQueue(); } },
+  });
+  // "+" (a new agent): the lead comes first, not an agent. While the tour keeps Agents closed,
+  // no "+"; on a console with no tour it shows as before (lead review F2 of #186).
+  const newAgentShown = rooms.ready && rooms.open("agents");
+  // "Open all rooms" (C3): while the tour has closed rooms. One per screen (lead review F5): the
+  // foot of the list, or the stage line of a Set-up screen with no list (the phone's, and the
+  // desktop's whole-page stage).
+  const openAll = tourClosed ? rooms.openAll : undefined;
+  const openAllBtn = openAll && <button type="button" className={s.openAll} onClick={openAll}>Open all rooms</button>;
   const setupNav: SetupNav = {
     go: (id) => openSettings(id),
     onNewAgent: () => setLauncherOpen(true),
@@ -251,6 +280,45 @@ export default function Page() {
     onOpenTerminal: (id) => { setTab("agents"); selectAgent(id); },
     onLeave: leaveSetup,
   };
+  const soloNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll } : setupNav;
+  // T4 (design C7): on a desktop, the stage of the tour is the whole page (no sidebar) until the
+  // lead is made. When the Leads room opens on the Set-up screen, the stage moves into its sidebar
+  // row (lib/stageMove: one view transition, 300 ms) and the main area shows the lead's thread.
+  // Settings or a room opened from the stage: the sidebar at once, no motion.
+  const onSetupScreen = tab === "agents" && center === "empty";
+  const fullWanted = stageFull({ desktop: !isMobile, setupHome, tourClosed, leadsOpen: rooms.open("leads"), onSetup: onSetupScreen });
+  const [full, setFull] = useState(fullWanted);
+  const moving = useRef(false);
+  const onSetupNow = useRef(onSetupScreen);
+  onSetupNow.current = onSetupScreen;
+  useLayoutEffect(() => {
+    const change = stageChange(full, fullWanted, onSetupScreen);
+    if (change === "still" || moving.current) return;
+    if (change === "now") { setFull(fullWanted); return; }
+    moving.current = true;
+    void leadToOpen(async () => leadsOf((await fetchLeadsState()).rows))
+      .then((lead) => runMove(() => flushSync(() => { setFull(false); if (lead && onSetupNow.current) openLead(lead); })))
+      .finally(() => { moving.current = false; });
+  });
+  // The first frames (lead review G1 of #188): the shell (data-shell) stays hidden while the stage
+  // can be the page (the mark of SHELL_BOOT), until it is known that the shell stays, or its own
+  // hold is over (G1b). A console with no tour shows it with the rooms' answer, as its rows today.
+  const [shellHold, setShellHold] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setShellHold(true), SHELL_HOLD_MS); return () => clearTimeout(t); }, []);
+  const shellShown = shellHold || stageKnown({
+    desktop: !isMobile, onSetup: onSetupScreen, homeKnown: setupHomeKnown, home: setupHome, roomsKnown: rooms.known, tourClosed, leadsOpen: rooms.open("leads"),
+  });
+  useLayoutEffect(() => { if (shellShown) document.documentElement.removeAttribute(SHELL_WAIT_ATTR); }, [shellShown]);
+  // The phone's Set-up screen and the desktop's whole-page stage have no sidebar, so no stream:
+  // the page hears "tour" there itself, while the tour has closed rooms.
+  useEvents((e) => { if (e.type === "tour") tourChanged(); }, (phoneSetupShown || full) && tourClosed);
+  // The room the user is in: its hint goes, and a closed room opens (a link of the Queue, of
+  // Telegram, a remembered view). The phone's screens are the same rooms (lib/queueRow).
+  const inRoom = roomAt(sideRow(tab, center), !!selectedAgent?.closedAt);
+  const { see, known: roomsKnown } = rooms;
+  useEffect(() => { if (roomsKnown) see(inRoom); }, [inRoom, roomsKnown, see]);
+  // The sidebar's rows show once the queue and the rooms are known (or after its hold).
+  const listSettled = queue.view !== "loading" && rooms.known;
   // A workspace (no-repo) agent runs at the workspace root: no branch/base, and
   // its review surface spans every repo rather than one worktree.
   const workspaceAgent = !!selectedAgent && !selectedAgent.repo;
@@ -264,7 +332,7 @@ export default function Page() {
       <>
         <div className={s.termStack} style={{ display: docsOpen && selectedAgent?.worktree ? "none" : "flex" }}>
           <div className={s.termFill}>
-            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
+            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} headless={selectedAgent ? selectedAgent.host === "headless" : null} hostOff={selectedAgent?.hostOff === true} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
           </div>
         </div>
         {docsOpen && selectedAgent?.worktree && <DocsPanel key={agentId} root={selectedAgent.worktree} />}
@@ -297,18 +365,33 @@ export default function Page() {
     // Desktop shell (A · Inset): one sidebar in place of the top bar and the agent column, and the
     // work area as one rounded panel. A sidebar row always lands on the Agents tab (GitHub on the
     // cockpit); while another tab is open no agent-side row is drawn selected.
+    if (full) {
+      // The whole-page stage of the tour (design C7): no sidebar, no "+". The one "Open all rooms"
+      // is in the stage line; the head keeps what is always shown (the account, the gear, the theme).
+      return (
+        <div className={`${s.app} ${s.solo}`}>
+          {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
+          <main className={`${s.panel} ${s.soloPanel}`} data-stage-full="">
+            <SetupPage setup={setup} nav={soloNav} brand={<BrandMark />}
+              headTools={<><div className={s.soloAcct}><AccountLine /></div><SettingsGear open={false} onClick={() => openSettings()} /><ThemeToggle /></>} />
+          </main>
+        </div>
+      );
+    }
     const side = sideRow(tab, center);
     const onAgents = (f: () => void) => () => { setTab("agents"); f(); };
     return (
-      <div className={`${s.app} ${s.shell}`}>
+      <div className={`${s.app} ${s.shell}`} data-shell="">
         {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
         <aside className={s.side} aria-label="Console">
           <div className={s.brand}>
             <BrandMark />
             <span className={s.brandName}>{DISPLAY_NAME}</span>
-            <button type="button" className={s.newBtn} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
-              <PlusIcon />
-            </button>
+            {newAgentShown && (
+              <button type="button" className={s.newBtn} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
+                <PlusIcon />
+              </button>
+            )}
           </div>
           <div className={s.sideScroll}>
             <AgentList
@@ -320,13 +403,14 @@ export default function Page() {
               server={{ selected: side === "server", onSelect: () => setTab("server"), level: serverLevel }}
               leads={leadRows && { selected: side === "lead" ? leadRows.selected : null, onSelect: (l) => { setTab("agents"); openLead(l); } }}
               reminders={reminders}
-              selected={side === "agent" ? agentId : null} reloadSignal={agentReload} settled={queue.view !== "loading"}
+              selected={side === "agent" ? agentId : null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp}
               onSelect={(id) => { setTab("agents"); selectAgent(id); }} onDeleted={onAgentDeleted}
             />
           </div>
           <div className={s.foot}>
             <div className={s.acct}><AccountLine /><SettingsGear open={tab === "settings"} onClick={() => (tab === "settings" ? setTab("agents") : openSettings())} /><ThemeToggle /></div>
-            <UsageMeter foot onOpen={() => openSettings("accounts")} />
+            {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
+            {openAllBtn}
           </div>
         </aside>
         <main className={s.panel}>
@@ -390,16 +474,18 @@ export default function Page() {
       {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
       <main className={s.phone}>
         {screen === "home" && setupHome && !setupLeft && (
-          <div className={s.screen}><SetupPage setup={setup} nav={setupNav} onBack={() => setSetupLeft(true)} /></div>
+          <div className={s.screen}><SetupPage setup={setup} nav={soloNav} onBack={() => setSetupLeft(true)} /></div>
         )}
         {screen === "home" && !(setupHome && !setupLeft) && (
           <div className={s.screen}>
             <div className={s.homeHead}>
               <BrandMark />
               <h1 className={s.homeTitle}>{DISPLAY_NAME}</h1>
-              <button type="button" className={s.round} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
-                <PlusIcon />
-              </button>
+              {newAgentShown && (
+                <button type="button" className={s.round} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
+                  <PlusIcon />
+                </button>
+              )}
             </div>
             <div className={s.homeScroll} ref={homeScroll.ref} onScroll={homeScroll.onScroll}>
               <AgentList
@@ -407,13 +493,14 @@ export default function Page() {
                 master={masterRow} queue={queueRow} github={{ selected: false, onSelect: () => setTab("cockpit") }}
                 recurring={{ ...recurringRow, selected: false }}
                 server={{ selected: false, onSelect: () => setTab("server"), level: serverLevel }}
-                leads={leadRows} reminders={reminders} selected={null} reloadSignal={agentReload} settled={queue.view !== "loading"}
+                leads={leadRows} reminders={reminders} selected={null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp}
                 onSelect={(id) => selectAgent(id)} onDeleted={onAgentDeleted}
               />
               <SettingsHomeRow onClick={() => openSettings()} />
               <div className={s.homeFoot}>
                 <div className={s.acct}><AccountLine /><ThemeToggle /></div>
-                <UsageMeter foot onOpen={() => openSettings("accounts")} />
+                {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
+                {openAllBtn}
               </div>
             </div>
           </div>

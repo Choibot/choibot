@@ -10,6 +10,8 @@ import { Transcript } from "./transcript.js";
 import { chiefAccount, chiefMisconfigured, runsAsChief } from "../chief/chiefaccount.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { resolveChiefDataDir } from "../chief/paths.js";
+import { FLEET_MASTER_ID } from "../master/paths.js";
+import { isPersistentKind, type AgentRecord } from "./store.js";
 import { envKey, envKeys, names } from "../names.mjs";
 import { resolveClaudeBin, resolveDtachBin } from "../defaults.js";
 import { agentEnv, NEVER_PASS } from "../../bin/lib/agent-env.mjs";
@@ -341,6 +343,57 @@ export function agentSessionName(id: string): string {
 function dtachSocket(id: string): string {
   const dir = runsAsChief(id) ? (chiefAccount()?.dtachDir ?? DTACH_DIR) : DTACH_DIR;
   return join(dir, agentSessionName(id) + ".sock");
+}
+
+// The socket of `id` in the workers' dtach folder (AGENT_DTACH_DIR), whatever account `id` runs as.
+export function workersDtachSocket(id: string, dir = DTACH_DIR): string {
+  return join(dir, agentSessionName(id) + ".sock");
+}
+
+// End a session of the console's own account on `sock`: the socket is the console's, and a live
+// dtach of the console's account names it (liveConsoleDtach). Its process tree ends, as on the
+// direct route of kill(). Anything else is left as it is. Returns whether a session was ended.
+export function endConsoleSession(sock: string, d: {
+  ownerOf?: (s: string) => number | null; live?: (s: string) => boolean; kill?: (s: string) => void;
+} = {}): boolean {
+  const owner = (d.ownerOf ?? socketOwner)(sock);
+  if (owner === null || owner !== process.getuid?.()) return false;
+  if (!(d.live ?? liveConsoleDtach)(sock)) return false;
+  (d.kill ?? ((s: string) => {
+    killSessionTree(s);
+    execFile("pkill", ["-f", pkillPattern(s)], () => { /* best effort */ });
+  }))(sock);
+  return true;
+}
+
+export type EndConsoleDeps = {
+  asChief?: (id: string) => boolean; dir?: string; end?: (sock: string) => boolean; log?: (line: string) => void;
+};
+
+// The first boot step of a console with the chief core on and the second account (chiefaccount.ts
+// runsAsChief): for each id of `ids` that runs as the second account, a session of the console's
+// own account in the workers' dtach folder (started by a boot with the chief core off) is ended.
+// The console then looks for that id only in the second account's folder and would not reach
+// that session again. One line per session ended. Returns the ids ended.
+export function endConsoleChiefSessions(ids: readonly string[], d: EndConsoleDeps = {}): string[] {
+  const ended: string[] = [];
+  for (const id of new Set(ids)) {
+    if (!(d.asChief ?? runsAsChief)(id)) continue;
+    const sock = workersDtachSocket(id, d.dir);
+    if (!(d.end ?? endConsoleSession)(sock)) continue;
+    (d.log ?? ((l: string) => console.warn(l)))(`[chief] ${id}: ended its session of the console's account (${sock}); it runs as the second account`);
+    ended.push(id);
+  }
+  return ended;
+}
+
+// The ids of that step: the fleet master (with or without a record) and each persistent agent
+// that has a record (the Coordinator, the leads).
+export async function endConsoleChiefSessionsAtBoot(
+  store: { list(): Promise<AgentRecord[]> }, d: EndConsoleDeps = {},
+): Promise<string[]> {
+  const recs = await store.list();
+  return endConsoleChiefSessions([FLEET_MASTER_ID, ...recs.filter((r) => isPersistentKind(r.kind)).map((r) => r.id)], d);
 }
 
 // A dead session whose socket file stays: its dtach master ended without removing the file (a

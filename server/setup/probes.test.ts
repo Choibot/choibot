@@ -47,6 +47,14 @@ describe("claude", () => {
     expect((await box(env()).claude()).installed).toBe(false);
   });
 
+  it("passes on a login read with no answer (the strong reader): not known, not a sign-out", async () => {
+    const strong = (r: Awaited<ReturnType<NonNullable<Parameters<typeof boxProbes>[0]["agentStatus"]>>>) =>
+      boxProbes({ env: env({ CLAUDE_CODE_EXECUTABLE: process.execPath }), box: async () => ({}) as BoxFacts, agentStatus: async () => r });
+    expect(await strong({ loggedIn: false, email: null, plan: null, unknown: true }).claude()).toEqual({ installed: true, loggedIn: false, unknown: true });
+    expect(await strong({ loggedIn: false, email: null, plan: null }).claude()).toEqual({ installed: true, loggedIn: false });
+    expect(await strong({ loggedIn: true, email: null, plan: null }).claude()).toEqual({ installed: true, loggedIn: true });
+  });
+
   it("sees a login", async () => {
     writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "made-up-for-this-test" } }));
     expect((await box(env()).claude()).loggedIn).toBe(true);
@@ -225,6 +233,37 @@ describe("the probes of the running console", () => {
       items: [item("q1"), item("q2", { kind: "choice" }), item("q3", { status: "withdrawn", lastError: "merged" })],
     });
     expect(await probes.agents()).toEqual({ started: 3, running: 1, pullRequests: 2, tickets: true });
+  });
+
+  it("counts the helpers that a lead started, and the pull requests of those helpers or of a lead", async () => {
+    const { probes, list } = deps({
+      records: [
+        rec("h1", { status: "running", spawnedBy: "lead-shop" }), rec("h2", { spawnedBy: "lead-shop", closedAt: 5, status: "running" }),
+        rec("mine", { status: "running" }), rec("by-agent", { status: "running", spawnedBy: "w9" }),
+        rec("by-master", { status: "running", spawnedBy: "fleet-master" }), rec("lead-shop", { kind: "lead", status: "running", spawnedBy: "lead-x" }),
+        rec("bad", { status: "running", spawnedBy: "lead-Shop" }),
+      ],
+      items: [
+        item("q1", { agentId: "h2" }), item("q2", { agentId: "lead-shop" }), item("q3", { agentId: "mine" }),
+        item("q4", { agentId: "h1", kind: "choice" }), item("q5", { agentId: "gone-helper" }),
+      ],
+    });
+    expect(await probes.leadAgents()).toEqual({ started: 2, running: 1, waiting: 0, pullRequests: 2 });
+    await probes.agents();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(await deps({ records: [rec("mine", { status: "running" })] }).probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 0 });
+    // A helper that waits for a login (no session yet) is waiting, never running; a closed one is neither.
+    const w = { until: null, prompt: "x", signin: true as const };
+    expect(await deps({ records: [rec("h3", { status: "running", spawnedBy: "lead-shop", waitsLogin: w }), rec("h4", { status: "idle", spawnedBy: "lead-shop", waitsLogin: w, closedAt: 5 })] }).probes.leadAgents())
+      .toEqual({ started: 2, running: 0, waiting: 1, pullRequests: 0 });
+  });
+
+  it("a lead that opens the pull request itself, with no helper: its ticket counts (the ticket's agentId is the lead's id, queue/add.ts createdByOf)", async () => {
+    const { probes } = deps({
+      records: [rec("lead-shop", { kind: "lead", status: "running" })],
+      items: [item("q1", { agentId: "lead-shop" })],
+    });
+    expect(await probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 1 });
   });
 
   it("counts only a pull request ticket that closed as merged", async () => {

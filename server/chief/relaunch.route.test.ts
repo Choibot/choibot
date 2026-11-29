@@ -142,7 +142,7 @@ describe("POST /api/agents/:id/relaunch", () => {
   });
 
   it("a record that already has the current chiefRev: 200 not-needed, no kill", async () => {
-    const { post, log } = await setup({ recs: [worker({ chiefRev: CHIEF_PROMPT_REV })] });
+    const { post, log } = await setup({ recs: [worker({ chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" })] });
     const res = await post("w1", { body: {} });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ outcome: "not-needed" });

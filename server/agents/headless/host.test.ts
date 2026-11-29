@@ -771,6 +771,10 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     await r.h.send("w1", "x");
     await until("its result", () => results(r).length === 1);
     await startFake(r.h, "w1");                          // a second start: out.1.jsonl
+    // The start removes "passed"; the new relay makes it again when it starts, with no order to the
+    // pid file that ends the start. A result of the new program comes after the relay made it.
+    await r.h.send("w1", "y");
+    await until("its result", () => results(r).length === 2);
     const run = join(tmp, "run", "w1");
     const state = join(tmp, "state", "w1");
     const mode = (p: string) => (lstatSync(p).mode & 0o777).toString(8);

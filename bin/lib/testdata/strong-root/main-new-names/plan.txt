@@ -59,12 +59,14 @@ install -d -o root -g root -m 0755 /srv/choibot
 chown root:root /srv/choibot
 chmod 0755 /srv/choibot
 test '!' -L /srv/choibot/agent-homes
-install -d -o root -g choibot-shared -m 3770 /srv/choibot/agent-homes
+install -d -o root -g choibot-shared -m 2750 /srv/choibot/agent-homes
 chown root:choibot-shared /srv/choibot/agent-homes
-chmod 3770 /srv/choibot/agent-homes
+chmod 2750 /srv/choibot/agent-homes
+move out of /srv/choibot/agent-homes: each entry that the set-up does not make, or that is not a real folder of its owner (root, or choibot), into a new folder of root (/srv/choibot/agent-homes-moved-<UTC time>, 0700); nothing is removed
 folder /srv/choibot/agent-homes/clones (root:choibot-shared 3770): mkdir, or a real folder of root that is there; owner and mode set on the open folder
 folder /srv/choibot/agent-homes/uploads (choibot:choibot-shared 2750): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
 folder /srv/choibot/agent-homes/settings (choibot:choibot-shared 2750): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
+folder /srv/choibot/agent-homes/cron-spool (choibot:choibot-shared 2770): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
 write /etc/tmpfiles.d/choibot-dtach.conf (root:root 0644):
     d /run/choibot-dtach 3770 choibot choibot-shared -
 systemd-tmpfiles --create /etc/tmpfiles.d/choibot-dtach.conf
@@ -81,10 +83,6 @@ runuser -u choibot -- chgrp choibot-shared /srv/choibot/workspace
 runuser -u choibot -- chmod 2750 /srv/choibot/workspace
 
 # helper: The exec helper (/usr/local/bin/choibot-agent-exec): the one way the console starts a process as choibot-agent.
-sh -c 'runuser -u "$1" -- cat -- "$2" > "$3"' sh choibot /opt/choibot/app/deploy/choibot-agent-exec /usr/local/bin/choibot-agent-exec.new
-chown root:root /usr/local/bin/choibot-agent-exec.new
-chmod 0755 /usr/local/bin/choibot-agent-exec.new
-mv -f /usr/local/bin/choibot-agent-exec.new /usr/local/bin/choibot-agent-exec
 write /etc/choibot-agent-exec.conf (root:root 0644):
     # /etc/choibot-agent-exec.conf — written by `strong-setup` of ChoiBot (see deploy/choibot-agent-exec.conf.example).
     DTACH_DIR=/run/choibot-dtach
@@ -96,6 +94,19 @@ write /etc/choibot-agent-exec.conf (root:root 0644):
     AGENT_UID=<uid of the agent account>
     CHIEF_UID=<uid of the second account>
     CHIEF_DTACH_DIR=/run/choibot-dtach-chief
+    CHIEF_TMP_DIR=/home/choibot-chief/.tmp
+    CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json
+runuser -u choibot-chief -- install -d -m 0700 /home/choibot-chief/.tmp
+runuser -u choibot-chief -- test '!' -L /home/choibot-chief/.tmp
+runuser -u choibot-chief -- chmod 0700 /home/choibot-chief/.tmp
+runuser -u choibot-chief -- sh -c 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U %a" -- "$1")" = "$2 700"' sh /home/choibot-chief/.tmp choibot-chief
+sh -c 'runuser -u "$1" -- cat -- "$2" > "$3"' sh choibot /opt/choibot/app/deploy/choibot-agent-exec /usr/local/bin/choibot-agent-exec.new
+chown root:root -- /usr/local/bin/choibot-agent-exec.new
+chmod 0755 -- /usr/local/bin/choibot-agent-exec.new
+sh -c 'test -f "$2" && test ! -L "$2" && cmp -s -- "$1" "$2"' sh /usr/local/bin/choibot-agent-exec.new /usr/local/bin/choibot-agent-exec >/dev/null 2>&1 || mv -f -T -- /usr/local/bin/choibot-agent-exec.new /usr/local/bin/choibot-agent-exec
+rm -f -- /usr/local/bin/choibot-agent-exec.new
+chown root:root -- /usr/local/bin/choibot-agent-exec
+chmod 0755 -- /usr/local/bin/choibot-agent-exec
 write /etc/sudoers.d/choibot-agent-exec (root:root 0440, checked by visudo -cf):
     # /etc/sudoers.d/choibot-agent-exec — written by `strong-setup` of ChoiBot. The console runs its agents through
     # the exec helper as the agent account; only these env keys reach the helper.
@@ -122,6 +133,193 @@ runuser -u choibot-chief -- sh -c 'git config --global --get-all safe.directory 
   git config --global --fixed-value --unset-all safe.directory "$v" || exit 1
   echo "removed the safe.directory entry $v"
 done' sh /srv/choibot/agent-homes/chief
+
+# jobs: choibot-agent and choibot-chief cannot add cron or at jobs: both accounts go in /etc/cron.deny and /etc/at.deny (crontab and at read them; with no at file only root may use at, and that stays). This changes system files outside the console's folders; their other lines stay. A last line with no new line gets one (crontab drops the last character of each line). The deny lines come first; then an allow file that lists one of the accounts, a crontab file or an at job of one of them, or lingering of one of them, stops the set-up, with the deny lines in place; the step removes no job.
+sh -c 'r=0
+for f in "$3/cron.deny" "$3/at.deny"; do
+  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again."; r=1; fi
+done
+[ $r = 0 ] || { echo "This step changed nothing."; exit 1; }
+atroot=0
+[ -e "$3/at.allow" ] || [ -L "$3/at.allow" ] || [ -e "$3/at.deny" ] || [ -L "$3/at.deny" ] || atroot=1
+for f in "$3/cron.deny" "$3/at.deny"; do
+  if [ $atroot = 1 ] && [ "$f" = "$3/at.deny" ]; then echo "No change for at: with no $3/at.allow and no $3/at.deny, only root may use at."; continue; fi
+  add=""
+  for a in "$1" "$2"; do
+    [ -f "$f" ] && grep -qxF -- "$a" "$f" && continue
+    add="$add$a
+"
+  done
+  nl=""
+  [ -s "$f" ] && [ -n "$(tail -c 1 -- "$f")" ] && nl="a new line at the end of its last line"
+  if [ -z "$add" ] && [ -z "$nl" ]; then echo "$f lists both accounts."; continue; fi
+  w="$nl"
+  [ -z "$add" ] || w="${w:+$w and }the lines $(printf %s "$add" | tr "\n" " ")"
+  echo "A change to a system file outside the console'\''s folders: $f gets $w"
+  t=$(mktemp -- "$f.strong-XXXXXX") || exit 1
+  if [ -f "$f" ]; then
+    { cat -- "$f" && { [ -z "$nl" ] || echo; } && printf %s "$add"; } > "$t" &&
+      chown --reference="$f" -- "$t" && chmod --reference="$f" -- "$t" || { rm -f -- "$t"; exit 1; }
+  else
+    printf %s "$add" > "$t" && chown root:root -- "$t" && chmod 0644 -- "$t" || { rm -f -- "$t"; exit 1; }
+  fi
+  mv -f -- "$t" "$f" || { rm -f -- "$t"; exit 1; }
+done
+for f in "$3/cron.deny" "$3/at.deny"; do
+  [ $atroot = 1 ] && [ "$f" = "$3/at.deny" ] && continue
+  [ ! -s "$f" ] || [ -z "$(tail -c 1 -- "$f")" ] || { echo "$f has a last line with no new line after the change."; exit 1; }
+  for a in "$1" "$2"; do grep -qxF -- "$a" "$f" || { echo "$f does not list $a after the change."; exit 1; }; done
+done
+for f in "$3/cron.allow" "$3/at.allow"; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  t=${f##*/}
+  for a in "$1" "$2"; do
+    if grep -qxF -- "$a" "$f"; then echo "$f lists $a: that account can add ${t%.allow} jobs. Remove that line, then run the set-up again."; r=1; fi
+  done
+done
+for a in "$1" "$2"; do
+  if [ -e "$4/$a" ] || [ -L "$4/$a" ]; then echo "$a has lingering on: its own user manager runs without a login. Turn its lingering off, then run the set-up again."; r=1; fi
+done
+for a in "$1" "$2"; do
+  has="" fix=""
+  for c in "$5/cron/crontabs/$a" "$5/cron/$a"; do
+    if [ -e "$c" ] || [ -L "$c" ]; then has="$has, the crontab file $c"; fix="crontab -r -u $a"; fi
+  done
+  n=0
+  for j in "$5"/cron/atjobs/* "$5"/at/*; do
+    { [ -e "$j" ] || [ -L "$j" ]; } && [ ! -d "$j" ] && [ "$(stat -c %U -- "$j")" = "$a" ] && n=$((n + 1))
+  done
+  if [ $n = 1 ]; then has="$has, 1 at job"; elif [ $n -gt 1 ]; then has="$has, $n at jobs"; fi
+  [ $n = 0 ] || fix="${fix:+$fix; }atq, then atrm <job number> for each job of $a"
+  if [ -n "$has" ]; then echo "$a has jobs that run outside the console (${has#, }). Remove them as root ($fix), then run the set-up again."; r=1; fi
+done
+[ $r = 0 ] || { echo "The deny lines are in place; this step changed nothing else."; exit 1; }
+if [ $atroot = 1 ]; then w="$3/cron.deny lists both, no allow file lists them, and with no at file only root may use at"; else w="$3/cron.deny and $3/at.deny list both, no allow file lists them"; fi
+echo "The result: $1 and $2 cannot add cron or at jobs ($w), and have no crontab file, no at job and no lingering."' sh choibot-agent choibot-chief /etc /var/lib/systemd/linger /var/spool
+
+# ssh: choibot-agent and choibot-chief cannot log in by SSH: /etc/ssh/sshd_config.d/choibot-agents.conf holds only "DenyUsers choibot-agent choibot-chief". This changes a system file outside the console's folders. An old file with another text gets a copy in /var/backups/choibot-agents-sshd.conf.old (or the next free number). sshd -t checks the config before and after the change, sshd -T proves the file for each account, no DenyUsers line may come after a Match line, then sshd reloads (in each run); a failure, or a signal before the reload, puts back the file from before the run. With no sshd nothing changes.
+sh -c 'f=$3 d=${3%/*} m=$5 b=${5%/*} p=$6 bk=$7 want="DenyUsers $1 $2" new=0 ok=0 kept="" k="" t="" bt="" s="" om="" c=$(printf "\r")
+for x in $4; do if [ -e "$x/sshd" ] || [ -L "$x/sshd" ]; then s=$x/sshd; break; fi; done
+[ -n "$s" ] || { echo "No sshd on this server: no change for SSH."; exit 0; }
+for x in "$d"/.strong-*; do if [ -e "$x" ] || [ -L "$x" ]; then echo "A file of an earlier run of this step that was stopped: $x. This step leaves it as it is."; fi; done
+if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again. This step changed nothing."; exit 1; fi
+first() { printf %s "$1" | head -n 1; }
+if ! out=$("$s" -t 2>&1); then
+  case $out in
+    *"Missing privilege separation directory: $p") ;;
+    *) echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1;;
+  esac
+  if [ -e "$p" ] || [ -L "$p" ]; then echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1; fi
+  mkdir -m 0755 -- "$p" || { echo "sshd -t asks for its folder $p, and it cannot be made. This step changed nothing."; exit 1; }
+  chown root:root -- "$p" || { rmdir -- "$p"; echo "sshd -t asks for its folder $p, and it cannot get the owner root. This step changed nothing."; exit 1; }
+  echo "sshd -t asks for its folder $p: made it (root:root 0755)."
+  out=$("$s" -t 2>&1) || { echo "sshd -t still fails, and this step changed nothing else: $(first "$out")"; exit 1; }
+fi
+scan() {
+  if [ "$2" -gt 16 ]; then why="$1: Include lines more than 16 levels deep. Look at the sshd config, then run this step again."; return 1; fi
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then why="$1 cannot be read as a file. Look at the sshd config, then run this step again."; return 1; fi
+  set -- "$1" "$2" 0 "$mat"
+  while IFS= read -r l || [ -n "$l" ]; do
+    set -- "$1" "$2" $(($3 + 1)) "$4"
+    l=${l#"${l%%[! 	$c]*}"} l=${l%"${l##*[! 	$c]}"} kw=${l%%[ 	=$c]*} kq=$kw
+    while :; do case $kq in *[\"$c]*) kq=${kq%%[\"$c]*}${kq#*[\"$c]};; *) break;; esac; done
+    case $kq in
+      [Mm][Aa][Tt][Cc][Hh]) [ -n "$mat" ] || mat="$1 line $3";;
+      [Dd][Ee][Nn][Yy][Uu][Ss][Ee][Rr][Ss]) if [ -n "$mat" ]; then why="$1 line $3: a DenyUsers line after a Match line ($mat). Inside a Match block such a line replaces the global list for the logins that match. Put each DenyUsers line before the first Match line, in the order sshd reads its files, then run this step again."; return 1; fi;;
+      [Ii][Nn][Cc][Ll][Uu][Dd][Ee]) r=${l#"$kw"}; r=${r#"${r%%[! 	$c]*}"}; r=${r#=}
+        set -f
+        for w in $r; do
+          w=${w#\"} w=${w%\"}
+          case $w in /*) ;; *) w=$b/$w;; esac
+          set +f
+          for x in $w; do [ -f "$x" ] || continue; scan "$x" $(($2 + 1)) || return 1; done
+          set -f
+        done
+        set +f;;
+    esac
+  done < "$1"
+  mat=$4
+}
+mat="" why=""
+scan "$m" 0 || { echo "$why This step changed nothing."; exit 1; }
+keep() {
+  n=0 x=$bk
+  while [ -e "$x" ] || [ -L "$x" ]; do
+    if [ ! -L "$x" ] && [ -f "$x" ] && cmp -s -- "$f" "$x"; then echo "The old text of $f is kept in $x."; return 0; fi
+    n=$((n + 1)) x=$bk.$n
+    [ $n -le 999 ] || { echo "No free name for a copy of $f next to $bk. This step changed nothing."; return 1; }
+  done
+  if bt=$(mktemp -- "${bk%/*}/.${bk##*/}.XXXXXX" 2>/dev/null) && cat -- "$f" > "$bt" && chown root:root -- "$bt" && chmod 0600 -- "$bt" && ln -T -- "$bt" "$x"; then
+    rm -f -- "$bt"; bt=""
+    echo "The old text of $f is kept in $x."
+  else
+    [ -z "$bt" ] || rm -f -- "$bt"; bt=""
+    echo "The old text of $f cannot be copied to $x. This step changed nothing."; return 1
+  fi
+}
+back() {
+  w=""
+  if [ $new = 1 ] && [ -n "$kept" ] && ! [ "$f" -ef "$kept" ]; then
+    if mv -f -T -- "$kept" "$f"; then ok=1 w=" $f has its old text again."; else w=" The move back failed: $f keeps the new line, its old text is in $kept, and the config can now fail sshd -t."; fi
+  elif [ $new = 1 ] && [ -z "$kept" ]; then
+    ok=1; if [ -e "$f" ] || [ -L "$f" ]; then rm -f -- "$f"; w=" $f is removed again."; fi
+  elif [ -n "$kept" ]; then rm -f -- "$kept"; ok=1
+  fi
+}
+undo() { trap "" HUP INT TERM PIPE; back; }
+cut() {
+  undo
+  [ -z "$t" ] || rm -f -- "$t"
+  [ -z "$bt" ] || rm -f -- "$bt"
+  [ -n "$kept" ] || [ -z "$k" ] || rm -f -- "$k"
+  echo "The step was stopped by a signal.$w Run this step again."
+  exit 1
+}
+trap cut HUP INT TERM PIPE
+if [ -L "$d" ] || [ ! -d "$d" ]; then
+  echo "No folder $d: no file is made."
+elif printf "%s\n" "$want" | cmp -s -- - "$f"; then
+  echo "$f holds only the line $want."
+  om=$(stat -c "%u:%g %a" -- "$f" 2>/dev/null) || om="?"
+  if [ "$om" != "0:0 644" ]; then
+    chown root:root -- "$f" && chmod 0644 -- "$f" || { echo "$f has the owner and mode $om (uid:gid mode) and cannot get root:root 0644. Look at it, then run this step again."; exit 1; }
+    echo "$f had the owner and mode $om (uid:gid mode): now root:root 0644."
+  fi
+else
+  if [ -f "$f" ]; then
+    keep || exit 1
+    k=$(mktemp -- "$d/.strong-old-XXXXXX") || { echo "No second name for $f can be made in $d (mktemp). $f is as it was."; exit 1; }
+    ln -f -T -- "$f" "$k" || { rm -f -- "$k"; echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }
+    kept=$k
+  fi
+  echo "A change to a system file outside the console'\''s folders: $f gets only the line $want"
+  t=$(mktemp -- "$d/.strong-XXXXXX") || { undo; echo "No temp file for the new text can be made in $d (mktemp).${w:- $f is as it was.}"; exit 1; }
+  { printf "%s\n" "$want" > "$t" && chown root:root -- "$t" && chmod 0644 -- "$t" && new=1 && mv -f -T -- "$t" "$f"; } || { undo; rm -f -- "$t"; echo "The new text cannot be put in $f (a write, chown, chmod or mv failed).${w:- $f is as it was.}"; exit 1; }
+fi
+if [ $new = 1 ] && ! out=$("$s" -t 2>&1); then undo; echo "sshd -t fails with the new file ($(first "$out")).$w"; exit 1; fi
+for a in "$1" "$2"; do
+  "$s" -T -C "user=$a,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -qxF -- "denyusers $a" && continue
+  undo
+  echo "sshd does not deny $a (sshd -T, a login from localhost): the folder $d is not included in $m, or only inside a Match block.$w Add the line \"$want\" to $m before its first Match line, then reload sshd and run this step again."
+  exit 1
+done
+if [ $new = 1 ]; then
+  mat="" why=""
+  scan "$m" 0 || { undo; echo "$why$w"; exit 1; }
+fi
+u=""
+for x in ssh.service sshd.service; do systemctl cat -- "$x" >/dev/null 2>&1 && { u=$x; break; }; done
+trap - HUP INT TERM PIPE
+if [ -z "$u" ]; then echo "No ssh unit in systemd: sshd reads the file at its next start."
+elif systemctl try-reload-or-restart -- "$u"; then echo "sshd reads the file now ($u: a reload when it runs, else at its next start)."
+else
+  undo
+  if [ $new = 0 ]; then w=" This run did not change the text of $f."; elif [ $ok = 1 ]; then w=" The file is back as it was before the run:$w"; fi
+  echo "systemctl try-reload-or-restart $u failed.$w The running sshd can have the old list, the new list, or be stopped (\"systemctl status $u\" shows if it runs, and why the reload failed). Repair the reload, then run this step again."
+  exit 1
+fi
+[ -z "$kept" ] || rm -f -- "$kept"
+echo "The result: sshd denies $1 and $2 (sshd -T for each, a login from localhost), and no DenyUsers line comes after a Match line in $m and the files it includes. Not covered: an sshd started with -f and another file or with -o options (SSHD_OPTS), or a second sshd."' sh choibot-agent choibot-chief /etc/ssh/sshd_config.d/choibot-agents.conf '/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin' /etc/ssh/sshd_config /run/sshd /var/backups/choibot-agents-sshd.conf.old
 
 # settings: The console's settings for strong protection (choibot writes them). They take effect at its start (the next step).
 settings, as choibot: CHIEF_AGENT_UID=<uid of the agent account> AGENT_HOME_ROOT=/srv/choibot/agent-homes AGENT_CLAUDE_CONFIG_DIR=/home/choibot-agent/.claude AGENT_DTACH_DIR=/run/choibot-dtach AGENT_DTACH_BIN=/usr/local/lib/choibot/bin/dtach CLAUDE_CODE_EXECUTABLE=/usr/local/lib/choibot/bin/claude AGENT_EXEC_HELPER=/usr/local/bin/choibot-agent-exec CHIEF_PERSISTENT_UID=<uid of the second account> AGENT_CHIEF_CLAUDE_CONFIG_DIR=/home/choibot-chief/.claude AGENT_CHIEF_DTACH_DIR=/run/choibot-dtach-chief
@@ -150,9 +348,10 @@ if [ -z "$why" ]; then echo "The console already runs with these settings and th
 echo "A restart: $why. Every agent that runs stops now, and the console starts it again."
 systemctl restart "user@$1.service" && echo "The console of $2 started again."' sh 1000 choibot '<changed in this run>' choibot-chief /proc /opt/choibot/console.env choibot.service /sys/fs/cgroup
 
-# check: Check, after the start: choibot can start the helper as both accounts; the folders of the second account; a file of choibot in its homes is for it and not for choibot-agent; the console's process has the group.
+# check: Check, after the start: choibot can start the helper as both accounts; the folders of the second account; a file of choibot in its homes is for it and not for choibot-agent; the layout of the homes folder; the console's process has the group.
 runuser -u choibot -- sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe
 runuser -u choibot -- sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe
+sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /srv/choibot/agent-homes 'root:choibot-shared 2750'
 sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /srv/choibot/agent-homes/chief 'root:choibot-chief 3770'
 sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /run/choibot-dtach-chief 'choibot:choibot-chief 3770'
 sh -c 'f=$(runuser -u "$2" -- mktemp -- "$1/.strong-check.XXXXXX") || { echo "$2 cannot make a file in $1: its group $3 is missing"; exit 1; }
@@ -163,6 +362,7 @@ if runuser -u "$4" -- cat -- "$f" > /dev/null 2>&1; then echo "$4 can read a fil
 runuser -u "$2" -- rm -f -- "$f"
 [ $r = 0 ] && echo "A file of $2 in its homes: $3 reads it, $4 does not."
 exit $r' sh /srv/choibot/agent-homes/chief choibot choibot-chief choibot-agent
+check the layout of /srv/choibot/agent-homes: owners, modes, groups, links and entries, as the console checks it
 sh -c 'systemctl is-active --quiet "user@$1.service" || { echo "The console does not run: its first start gets the group."; exit 0; }
 cg=$(systemctl show -p ControlGroup --value "user@$1.service")
 gid=$(getent group "$3" | cut -d: -f3)
@@ -177,3 +377,6 @@ done
 [ -n "$pid" ] || { echo "The console ($2) did not start within 60 seconds."; exit 1; }
 grep "^Groups:" "$5/$pid/status" | tr -s " \t" "\n" | grep -qx -- "$gid" || { echo "The console (pid $pid) does not have the group $3 (gid $gid)."; exit 1; }
 echo "The console (pid $pid) has the group $3."' sh 1000 choibot.service choibot-chief /sys/fs/cgroup /proc
+
+# sessions: A session of choibot-chief that runs keeps the TMPDIR and TSX_TSCONFIG_PATH of its start: when this run changed the helper or its config, one line says to start the fleet master, the leads and the Coordinator again. After a restart above, the console already started every agent again.
+sh -c 'if [ "$1" = 1 ]; then printf "%s\n" "$2"; else echo "This run did not change the helper or its config."; fi' sh '<helper changed in this run>' 'Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start.'

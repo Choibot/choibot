@@ -14,7 +14,8 @@ import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../a
 import { makeGate } from "../gate.js";
 import { registerQueueApi, type QueueApiDeps } from "./api.js";
 import { QueueShare, fileName } from "./share.js";
-import { bodyHtml, cssVars, loadLook, shareHtml } from "./shareDoc.js";
+import { checkRich } from "./rich.js";
+import { bodyHtml, cssVars, docHtml, loadLook, shareHtml } from "./shareDoc.js";
 import {
   parseAdd, parseScan, runFailure, runTool, SHARE_TOOL_RE, toolEnv, toolProblem, toolText, type RunTool, type ToolRun,
 } from "./shareTool.js";
@@ -126,6 +127,42 @@ describe("the file that goes out", () => {
     expect(bodyHtml("x <script>alert(1)</script>")).not.toContain("<script");
     expect(bodyHtml("| a | b |\n|:-|-:|\n| 1 | 2 |")).toContain('<th style="text-align:left">a</th>');
     expect(bodyHtml("")).toBe("");
+  });
+
+  it("a doc ticket's document goes out rendered with the rules of the Queue: tables, raw HTML as text, no image, no link", () => {
+    const text = [
+      "# Plan", "", "| Name | Count |", "|:--|--:|", "| a | 1 |", "",
+      "<script>alert(1)</script>", "", '<img src="https://evil.example/p.png" onerror="x()">', "",
+      "![chart](https://example.com/c.png) and [docs](https://example.com/docs) and [x](javascript:alert(1))", "", "- [x] done",
+    ].join("\n");
+    const doc = docHtml(text);
+    expect(doc.startsWith('<article class="share-doc">')).toBe(true);
+    expect(doc).toContain("<h1>Plan</h1>");
+    expect(doc).toContain('<th style="text-align:left">Name</th>');
+    expect(doc).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(doc).toContain('<span data-image="">[image: chart]</span> <span class="link-addr">https://example.com/c.png</span>');
+    expect(doc).toContain('<span data-link="">docs</span> <span class="link-addr">https://example.com/docs</span>');
+    expect(doc).toContain('<span data-link="">x</span> <span class="link-addr">javascript:alert(1)</span>');
+    expect(doc).toContain("☑ done");
+    expect(doc).not.toMatch(/<(a|img|script|input|iframe)\b/i);
+    // What is inside the frame passes the check of a ticket page.
+    const inner = doc.slice('<article class="share-doc">'.length, -"</article>".length);
+    expect(checkRich(inner)).toEqual({ ok: true, page: { css: "", html: inner } });
+    const html = shareHtml({ title: "Plan", body: "Read it", page: null, doc: text }, { fontCss: "", light: {}, dark: {} });
+    expect(html.indexOf("Read it")).toBeLessThan(html.indexOf("<h1>Plan</h1>"));
+    expect(html).not.toMatch(/<script/i);
+  });
+
+  it("a document too large for the check goes out as plain text; no document, no block; a ticket with no document gives the same file as before", () => {
+    const big = "| a |\n|---|\n" + "| <b>x</b> |\n".repeat(20_000);
+    const doc = docHtml(big);
+    expect(doc.startsWith('<article class="share-doc"><pre>')).toBe(true);
+    expect(doc).toContain("| &lt;b&gt;x&lt;/b&gt; |");
+    expect(doc).not.toMatch(/<(b|td|table)\b/);
+    expect(docHtml("  \n")).toBe("");
+    const look = { fontCss: "", light: {}, dark: {} };
+    expect(shareHtml({ title: "t", body: "b", page: null, doc: null }, look)).toBe(shareHtml({ title: "t", body: "b", page: null }, look));
+    expect(shareHtml({ title: "t", body: "b", page: null }, look)).not.toContain("share-doc\"");
   });
 
   it("the look: every colour of the frame in both themes, from the console's own style sheet, and its two fonts", async () => {
@@ -336,6 +373,58 @@ describe("the share routes", () => {
     expect(res.statusCode).toBe(502);
     expect(res.json().error).toBe("The share tool said: no such doc");
     expect((await store.get(id))?.share?.docId).toBe("doc-abc");
+  });
+
+  it("a doc ticket: the confirm step names the document, and the file holds it rendered (read from the item's file)", async () => {
+    tool = null;
+    const id = await add({ kind: "doc", title: "Plan", body: "Read it", blocking: false, doc: { name: "plan.md", bytes: 25 } });
+    mkdirSync(join(dir, "queue", "media", id), { recursive: true });
+    writeFileSync(store.docPath(id), "# Steps\n\n| a |\n|---|\n| 1 |\n");
+    expect((await call("GET", `/api/queue/${id}/share`)).json()).toEqual({ tool: false, shared: null, what: { title: "Plan", body: true, page: false, doc: true }, hits: [] });
+    const res = await call("GET", `/api/queue/${id}/share/file`);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('<article class="share-doc"><h1>Steps</h1>');
+    expect(res.body).toContain("<div data-table><table>");
+  });
+
+  it("a doc ticket whose stored file is now a slow input: the share renders nothing, the tool never runs, one sentence", async () => {
+    const id = await add({ kind: "doc", title: "Plan", body: "Read it", blocking: false, doc: { name: "plan.md", bytes: 40_000 } });
+    mkdirSync(join(dir, "queue", "media", id), { recursive: true });
+    writeFileSync(store.docPath(id), "**a ".repeat(10_000));
+    const why = "The document of this ticket is too slow to render, so it cannot go out.";
+    const file = await call("GET", `/api/queue/${id}/share/file`);
+    expect(file.statusCode).toBe(422);
+    expect(file.json().error).toBe(why);
+    const view = await call("GET", `/api/queue/${id}/share`);
+    expect(view.statusCode).toBe(422);
+    expect(view.json().error).toBe(why);
+    expect((await call("POST", `/api/queue/${id}/share`, user, {})).json().error).toBe(why);
+    expect(calls).toEqual([]);
+    expect((await store.get(id))?.share).toBeUndefined();
+  }, 30_000);
+
+  it("a doc ticket whose check did not run: 503, try again, the tool never runs", async () => {
+    await app.close();
+    const id = await add({ kind: "doc", title: "Plan", body: "Read it", blocking: false, doc: { name: "plan.md", bytes: 6 } });
+    mkdirSync(join(dir, "queue", "media", id), { recursive: true });
+    writeFileSync(store.docPath(id), "# Plan\n");
+    const share = new QueueShare({
+      store, tool: () => tool, run: fakeRun, toolProblem: async () => null, now: () => 5000, log: (s) => logs.push(s),
+      docCheck: async () => ({ ok: false, status: 503, error: "the check of the document did not run: try again" }),
+    });
+    expect(await share.file(id)).toEqual({ code: 503, body: { error: "The check of the document did not run: try again." } });
+    expect(await share.view(id)).toEqual({ code: 503, body: { error: "The check of the document did not run: try again." } });
+    expect(calls).toEqual([]);
+    await build();
+  });
+
+  it("a doc ticket whose file cannot be read: no file goes out, one sentence", async () => {
+    const id = await add({ kind: "doc", title: "Plan", body: "Read it", blocking: false, doc: { name: "plan.md", bytes: 6 } });
+    const res = await call("GET", `/api/queue/${id}/share/file`);
+    expect(res.statusCode).toBe(422);
+    expect(res.json().error).toBe("The document of this ticket cannot be read.");
+    expect((await call("POST", `/api/queue/${id}/share`, user, {})).statusCode).toBe(422);
+    expect(calls).toEqual([]);
   });
 
   it("the download: the same file as an attachment, with no share tool too", async () => {

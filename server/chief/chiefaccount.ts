@@ -11,7 +11,8 @@
 // With CHIEF_PERSISTENT_UID unset every path is as before: one account for all agents.
 import { isAbsolute, join } from "node:path";
 import { isChiefId } from "./chiefids.js";
-import { hardenedDeployment, parseAgentUid } from "./hardened.js";
+import { hardenedDeployment, helperSpawn, parseAgentUid } from "./hardened.js";
+import { CHIEF_PROMPT_REV } from "./paths.js";
 
 export { isChiefId };
 
@@ -63,6 +64,41 @@ export function chiefAccount(env: Env = process.env): ChiefAccount | null {
 // for. (Asked for but broken: still true, so the agent never runs as the workers' account.)
 export function runsAsChief(id: string, env: Env = process.env): boolean {
   return chiefWanted(env) && hardenedDeployment(env) && isChiefId(id);
+}
+
+// The account that a new session of `id` runs as: the second account, the workers' account
+// (through the helper, its probe passed) or the console's own account. The record keeps it with
+// the rev (store.ts chiefAs).
+export type ChiefAs = "chief" | "agent" | "console";
+export function sessionAccount(id: string, env: Env = process.env): ChiefAs {
+  if (runsAsChief(id, env)) return "chief";
+  return helperSpawn(env) ? "agent" : "console";
+}
+
+// Whether the record's last start was in today's state: the current rev and the same account. A
+// record of another state is stale: the boot relaunch starts it again (relaunch.ts), and its next
+// start gets a new hook token (recovery.ts). This holds on every console with the chief core on,
+// a console of one account too; a console with the core off never changes a token.
+export function chiefCurrent(rec: { id: string; chiefRev?: number; chiefAs?: ChiefAs }, env: Env = process.env): boolean {
+  return rec.chiefRev === CHIEF_PROMPT_REV && rec.chiefAs === sessionAccount(rec.id, env);
+}
+
+// The same decision by kind, for a text that is built from the kind (a prompt): the fleet master,
+// the Coordinator and a lead (the kinds of the fixed ids of chiefids.ts).
+export function kindRunsAsChief(kind: string | undefined, env: Env = process.env): boolean {
+  return chiefWanted(env) && hardenedDeployment(env) && (kind === "fleet-master" || kind === "lead" || kind === "coordinator");
+}
+
+// The boot line of a console with the second account set (CHIEF_PERSISTENT_UID) and strong
+// protection off (hardened.ts hardenedDeployment: the chief core not active, or CHIEF_AGENT_UID
+// not a uid). In that state the console runs no helper: every agent runs as the console's
+// account, and the console does not see, reach or end a session of the second account. The first
+// boot with strong protection on manages such a session again (the boot relaunch, relaunch.ts).
+// null: no line.
+export function accountUnmanagedLine(env: Env = process.env): string | null {
+  if (!chiefWanted(env) || hardenedDeployment(env)) return null;
+  return "[chief] the second account is set and strong protection is off (the chief core is not active, or CHIEF_AGENT_UID is not a uid): " +
+    "every agent runs as the console's account, and sessions of the second account are not managed until strong protection is on";
 }
 
 // The test switch of the real proof on a test server (the lead's way B): with it, the persistent

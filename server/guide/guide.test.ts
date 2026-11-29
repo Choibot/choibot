@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { StepStatus } from "../setup/steps.js";
 import type { ActionFacts } from "./actions.js";
+import { guideSystemPrompt } from "./prompt.js";
 import { Guide, LIMIT_RETRY_MS, MESSAGE_MAX, OFF_TEXT } from "./guide.js";
 import type { ModelAnswer } from "./model.js";
 import { BOX_DONE, FAKE, fakeModel, IDLE, list } from "./testkit.js";
@@ -16,7 +17,7 @@ let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "guide-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-function make(o: { steps?: StepStatus[]; facts?: ActionFacts; answers?: (ModelAnswer | string)[]; limitUntil?: number | null; githubApp?: boolean } = {}) {
+function make(o: { steps?: StepStatus[]; facts?: ActionFacts; answers?: (ModelAnswer | string)[]; limitUntil?: number | null; githubApp?: boolean; tour?: () => boolean | Promise<boolean> } = {}) {
   const w = {
     steps: o.steps ?? list(BOX_DONE),
     facts: o.facts ?? IDLE,
@@ -33,6 +34,7 @@ function make(o: { steps?: StepStatus[]; facts?: ActionFacts; answers?: (ModelAn
     model: w.model,
     limitUntil: async () => o.limitUntil ?? null,
     ...(o.githubApp ? { githubApp: true } : {}),
+    ...(o.tour ? { tour: o.tour } : {}),
     now: () => w.now++,
     log: (s) => w.logs.push(s),
   });
@@ -367,5 +369,19 @@ describe("messages", () => {
     expect(input.match(/what is a ticket\?/g)).toHaveLength(1);
     expect(input).toContain("guide: Next: Connect GitHub.");
     expect(w.model.calls[0].system).toMatch(/^You are the guide of a new/);
+  });
+
+  it("a console with a tour gets the tour's prompt; no tour, false or a throw gets the prompt as it was", async () => {
+    const system = async (tour?: () => boolean | Promise<boolean>) => {
+      const w = make({ answers: ["Ok."], ...(tour ? { tour } : {}) });
+      await w.guide.sync();
+      await w.guide.say("hi");
+      await settle(w.guide);
+      return w.model.calls[0].system;
+    };
+    expect(await system(async () => true)).toBe(guideSystemPrompt({ tour: true }));
+    expect(await system()).toBe(guideSystemPrompt());
+    expect(await system(() => false)).toBe(guideSystemPrompt());
+    expect(await system(() => { throw new Error("disk"); })).toBe(guideSystemPrompt());
   });
 });

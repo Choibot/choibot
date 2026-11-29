@@ -7,6 +7,8 @@
 //     text is less trusted than a repo doc and is rendered on every look at the
 //     agent: raw HTML shows as text, an image never loads (it becomes a link),
 //     and a link opens only http, https or mailto, in a new tab.
+//   - renderDocMarkdown: for the document of a doc ticket (a Markdown file of an agent), with the
+//     rules of a message, and each link and image shows its address too.
 import { Marked, type Tokens } from "marked";
 import hljs from "highlight.js/lib/common";
 
@@ -85,6 +87,51 @@ function wrapTables(html: string): string {
 export function renderMessageMarkdown(src: string, opts: { breaks?: boolean } = {}): string {
   try {
     return wrapTables(messageParser.parse(src, { async: false, ...(opts.breaks ? { breaks: true } : {}) }));
+  } catch {
+    return `<pre>${escapeHtml(src)}</pre>`;
+  }
+}
+
+// The document of a doc ticket: the rules of a message (raw HTML is text, a code block is
+// highlighted, a table scrolls in its own box), and a link or an image shows its address after its
+// text, so the reader sees where it goes. No <img>: an image is its alt text and its address. Only
+// an http, https or mailto address is a link, and only with `links` on (the Queue page); a shared
+// file (links: false) has no anchor at all. A task list's boxes are text (☑ ☐), not form controls.
+const ADDR_MAX = 200;
+const addrSpan = (href: string): string =>
+  `<span class="link-addr">${escapeHtml(href.length > ADDR_MAX ? `${href.slice(0, ADDR_MAX)}…` : href)}</span>`;
+const docParsers = new Map<boolean, Marked>();
+function docParser(links: boolean): Marked {
+  let p = docParsers.get(links);
+  if (p) return p;
+  p = new Marked({ gfm: true });
+  p.use({
+    renderer: {
+      code: codeBlock,
+      html({ text }) {
+        return escapeHtml(text);
+      },
+      checkbox({ checked }) {
+        return checked ? "☑ " : "☐ ";
+      },
+      link({ href, text, tokens }) {
+        const inner = this.parser.parseInline(tokens);
+        const bare = text === href || `mailto:${text}` === href;
+        const addr = bare ? "" : ` ${addrSpan(href)}`;
+        if (links && SAFE_HREF.test(href)) return `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer">${inner}</a>${addr}`;
+        return `<span data-link="">${inner}</span>${addr}`;
+      },
+      image({ href, text }) {
+        return `<span data-image="">${escapeHtml(text ? `[image: ${text}]` : "[image]")}</span> ${addrSpan(href)}`;
+      },
+    },
+  });
+  docParsers.set(links, p);
+  return p;
+}
+export function renderDocMarkdown(src: string, opts: { links?: boolean } = {}): string {
+  try {
+    return wrapTables(docParser(opts.links ?? true).parse(src, { async: false }));
   } catch {
     return `<pre>${escapeHtml(src)}</pre>`;
   }

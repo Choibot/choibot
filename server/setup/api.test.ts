@@ -2,8 +2,8 @@
 // few seconds, and nothing in the answer but plain words.
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
-import { makesStale, registerSetupApi, STEPS_TTL_MS } from "./api.js";
-import { CHECK_FAILED, STEPS, type BoxFacts, type Probes } from "./steps.js";
+import { consoleStepProbes, makesStale, registerSetupApi, STEPS_TTL_MS } from "./api.js";
+import { CHECK_FAILED, CLAUDE_UNCHECKED, STEPS, TOUR_STEPS, type BoxFacts, type Probes } from "./steps.js";
 
 const BOX: BoxFacts = {
   linux: true, node: "22.11.0", userServices: true, missingTools: [], checkout: true, settings: true,
@@ -18,6 +18,7 @@ function probes(over: Partial<Probes> = {}): Probes {
     repos: async () => ({ onBox: 1, canPush: "shop" }),
     devices: async () => ({ pairing: true, count: 1 }),
     agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }),
+    leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
     merged: async () => ({ count: 0 }),
     telegram: async () => ({ bot: "none", account: false, tested: false, name: null, tickets: false, master: false }),
     leads: async () => ({ on: true, live: 0 }),
@@ -26,12 +27,12 @@ function probes(over: Partial<Probes> = {}): Probes {
   };
 }
 
-function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean } = {}) {
+function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean; tour?: () => boolean | Promise<boolean> } = {}) {
   const a = Fastify();
   const make = vi.fn(o.make ?? (() => probes()));
   const steps = registerSetupApi(a, {
     probes: make, now: o.now, log: o.log ?? (() => {}), ...(o.newInstall !== undefined ? { newInstall: o.newInstall } : {}), ...(o.strong ? { strong: o.strong } : {}),
-    ...(o.githubApp ? { githubApp: true } : {}),
+    ...(o.githubApp ? { githubApp: true } : {}), ...(o.tour ? { tour: o.tour } : {}),
   });
   return { a, make, steps, get: async () => (await a.inject({ method: "GET", url: "/api/setup/steps" })) };
 }
@@ -48,6 +49,40 @@ describe("GET /api/setup/steps", () => {
     const on = (await app({ githubApp: true }).get()).json();
     expect(on.githubApp).toBe(true);
     expect(on.steps.map((x: { id: string }) => x.id)).toContain("repo");
+  });
+
+  it("a console with a tour gets the tour order and says so; every other console gets the list as it was", async () => {
+    const ids = (b: { steps: { id: string }[] }) => b.steps.map((x) => x.id);
+    const plain = (await app().get()).json();
+    expect(plain.tour).toBeUndefined();
+    expect(ids(plain)).toEqual(STEPS.map((x) => x.id).filter((id) => id !== "persistent"));
+    expect((await app({ tour: () => false }).get()).json().tour).toBeUndefined();
+    const on = (await app({ tour: async () => true }).get()).json();
+    expect(on.tour).toBe(true);
+    expect(ids(on)).toEqual(TOUR_STEPS.map((x) => x.id));
+    expect(on.steps.find((x: { id: string }) => x.id === "lead")).toMatchObject({ title: "Make your lead", optional: false, state: "todo", text: "No lead yet." });
+    expect(on.steps.find((x: { id: string }) => x.id === "agent")).toMatchObject({ state: "blocked", text: "First: Make your lead." });
+  });
+
+  it("a tour store that does not answer gives the list as it was, and a line in the log", async () => {
+    const log = vi.fn();
+    const body = (await app({ log, tour: () => { throw new Error("disk"); } }).get()).json();
+    expect(body.tour).toBeUndefined();
+    expect(body.steps.map((x: { id: string }) => x.id)).not.toContain("persistent");
+    expect(body.steps.find((x: { id: string }) => x.id === "lead")).toMatchObject({ optional: true });
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/tour store did not answer: disk/));
+  });
+
+  it("an answer with a login that could not be read is not kept: Check again checks again at once", async () => {
+    let unknown = true;
+    const { get, make } = app({ make: () => probes({ claude: async () => ({ installed: true, loggedIn: false, ...(unknown ? { unknown: true } : {}) }) }) });
+    expect((await get()).json().steps[1]).toMatchObject({ id: "claude", text: CLAUDE_UNCHECKED });
+    unknown = false;
+    expect((await get()).json().steps[1]).toMatchObject({ id: "claude", text: "Claude is not logged in on your server." });
+    expect(make).toHaveBeenCalledTimes(2);
+    // A known answer is kept again.
+    await get();
+    expect(make).toHaveBeenCalledTimes(2);
   });
 
   it("gives every step in order, with its state and plain text", async () => {
@@ -208,6 +243,27 @@ describe("the home of the console", () => {
     expect(await home(a)).toEqual({ home: true });
   });
 
+  it("a tour: the home comes from the merge check alone, so the list and /home agree (lead review N3)", async () => {
+    // Merged, but the helper step of the tour is open: the tour list shows the merge as waiting.
+    const calls: string[] = [];
+    const mergedOnly = (): Partial<Probes> => new Proxy(probes({ merged: async () => ({ count: 1 }) }), {
+      get: (t, name: string) => () => { calls.push(name); return (t as unknown as Record<string, () => Promise<unknown>>)[name](); },
+    });
+    let t = 1000;
+    const done = app({ newInstall: true, tour: () => true, now: () => t, make: mergedOnly });
+    const list = (await done.get()).json();
+    expect(list.steps.find((x: { id: string }) => x.id === "merge").state).toBe("blocked");
+    expect(list.home).toBe(false);
+    expect(await home(done.a)).toEqual({ home: false }); // the kept answer
+    expect(calls.filter((c) => c === "merged")).toHaveLength(1); // one check of the merge for the list
+    t += STEPS_TTL_MS;
+    expect(await home(done.a)).toEqual({ home: false }); // a new check
+    // Nothing merged: the Set-up page stays the home, in the list and in /home.
+    const open = app({ newInstall: true, tour: () => true });
+    expect((await open.get()).json().home).toBe(true);
+    expect(await home(open.a)).toEqual({ home: true });
+  });
+
   it("uses the list it has when that one is new enough", async () => {
     let t = 1000;
     const { a, make, get } = app({ newInstall: true, now: () => t });
@@ -217,5 +273,25 @@ describe("the home of the console", () => {
     t += STEPS_TTL_MS;
     await home(a);
     expect(make).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the probe of the second sign-in", () => {
+  const of = (status: (() => Promise<{ loggedIn: boolean; email: null; plan: null; unknown?: true }>) | null, problem: string | null = null) =>
+    consoleStepProbes({
+      env: {}, repoDir: "/nowhere", agents: { list: async () => [], exists: async () => false }, bot: async () => ({ ok: false, error: "x" }),
+      persistent: { status, waits: () => ["lead-app"], problem: () => problem },
+    }).persistentLogin!();
+
+  it("passes on a read with no answer: not known, not a sign-out", async () => {
+    expect(await of(async () => ({ loggedIn: false, email: null, plan: null, unknown: true }))).toEqual({ wanted: true, ready: true, loggedIn: false, waits: ["lead-app"], unknown: true });
+    expect(await of(async () => ({ loggedIn: false, email: null, plan: null }))).toEqual({ wanted: true, ready: true, loggedIn: false, waits: ["lead-app"] });
+    expect(await of(async () => ({ loggedIn: true, email: null, plan: null }))).toEqual({ wanted: true, ready: true, loggedIn: true, waits: ["lead-app"] });
+  });
+
+  it("a server that is not ready reads nothing", async () => {
+    const status = vi.fn(async () => ({ loggedIn: true, email: null, plan: null }));
+    expect(await of(status, "no helper")).toEqual({ wanted: true, ready: false, loggedIn: false, waits: ["lead-app"] });
+    expect(status).not.toHaveBeenCalled();
   });
 });

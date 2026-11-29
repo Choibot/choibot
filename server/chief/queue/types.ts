@@ -36,6 +36,9 @@ export type QueueItem = {
    *  (`QueueStore.pagePath`). `height` is the agent's wish for the frame, in px. The body stays
    *  the truth of the ticket: the page only adds to it. */
   html?: { bytes: number; height?: number; /** Only in the answer of GET /api/queue/:id: the path of the stored copy. */ copy?: string };
+  /** A doc item's document: its file name and its size. The text is a file beside the item's media
+   * (QueueStore.docPath), the copy read at add time (doc.ts): no list, event or card carries it. */
+  doc?: { name: string; bytes: number };
   /** Shared outside by the user (share.ts): the share tool's page id and its plain link (never the
    *  password or the one-tap link), when, the paired device that pressed, and whether the link
    *  opened (the tool's own check, or the console's look at it). */

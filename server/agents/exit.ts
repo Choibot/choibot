@@ -19,12 +19,22 @@ export function agentExitHandler(d: {
   // adds them before the kill): their record is "done", and the event says `quiet`. The handler
   // takes each id out of the set.
   quiet?: Set<string>;
+  // The ids that strong protection stops (a lead with a role or a role worker: recovery.ts
+  // refuseRoleAgent adds them before the kill, and the record holds the reason): their record is
+  // "error", and the event says `quiet` (no "finished" message). The handler takes each id out.
+  refused?: Set<string>;
 }): (id: string, code: number, killed: boolean) => void {
   return (id, code, killed) => {
     // A service PTY (svc:…) is managed by the ServiceManager — it owns
     // auto-restart/backoff/breaker, so don't fall through to the agent path.
     if (d.services().handleExit(id, code, killed)) return;
     if (d.relaunching.has(id)) return;
+    if (d.refused?.delete(id)) {
+      void d.store.patch(id, { status: "error" }).catch((e) =>
+        console.warn(`[exit] ${id} patch failed:`, e instanceof Error ? e.message : e));
+      d.hub.emitEvent({ type: "agent-status", agentId: id, status: "error", quiet: true });
+      return;
+    }
     if (d.quiet?.delete(id)) {
       void d.store.patch(id, { status: "done" }).catch((e) =>
         console.warn(`[exit] ${id} patch failed:`, e instanceof Error ? e.message : e));

@@ -2,11 +2,19 @@
 // (spec §13). A leaf lock: set uses updateJson and takes no other lock. A missing or
 // torn file reads as {}, so every item's area is its repo and all routes to the master.
 import { avatarVariant } from "../../../src/lib/leadAvatar.js";
+import { isPersistentKind, type AgentRecord } from "../../agents/store.js";
 import { readJson, updateJson } from "../files.js";
+import { chiefActive, chiefPaths, resolveChiefDataDir, type Env } from "../paths.js";
+import { roleById, type Role, type RoleId } from "./roles.js";
 
 // `avatar`: the user's "Change avatar" pick for the area's lead (lib/leadAvatar; absent = 0, the
-// name's own creature).
-export type Areas = Record<string, { repos: string[]; leadId?: string; avatar?: number }>;
+// name's own creature). `role`: the job of a lead that owns no code (roles.ts); such an area has
+// no repos (the mix is refused on write and dropped on read).
+export type Areas = Record<string, { repos: string[]; leadId?: string; avatar?: number; role?: RoleId }>;
+
+export const ROLE_REPOS_ERR = "a role area has no repos";
+// An area never changes kind: a role is refused for an area that exists with none.
+export const AREA_KIND_ERR = "the name is in use by another lead: pick another name";
 export const AREA_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 // The lead record id of an area (spec §13). AREA_RE keeps it inside the dtach
@@ -23,12 +31,20 @@ const avatarOf = (e: unknown): { avatar?: number } => {
   return v ? { avatar: v } : {};
 };
 
+// The entry's known role as a field to spread: nothing for no role, an unknown id or a value
+// that is not a string.
+const roleField = (e: unknown): { role?: RoleId } => {
+  const r = roleById((e as { role?: unknown } | null | undefined)?.role);
+  return r ? { role: r.id } : {};
+};
+
 export class AreaStore {
   constructor(private readonly file: string, private readonly deps: { exists: (agentId: string) => Promise<boolean> }) {}
 
   // Only well-formed entries: an area name, a string array of repos and, when
   // present, the area's own lead id. Anything else is dropped (its repos map to
-  // themselves, its lead is not a lead). A bad avatar pick reads as none.
+  // themselves, its lead is not a lead). A bad avatar pick reads as none. A bad role
+  // (unknown, not a string, or beside repos) reads as none: the entry stays a code area.
   async read(): Promise<Areas> {
     const v = await readJson<unknown>(this.file);
     if (!v || typeof v !== "object" || Array.isArray(v)) return {};
@@ -38,24 +54,49 @@ export class AreaStore {
       const { repos, leadId: lead } = e as { repos?: unknown; leadId?: unknown };
       if (!isStringArray(repos)) continue;
       if (lead !== undefined && lead !== leadId(area)) continue;
-      out[area] = { repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(e) };
+      out[area] = { repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(e), ...(repos.length ? {} : roleField(e)) };
     }
     return out;
   }
 
-  // Keeps the area's avatar pick.
-  async set(area: string, v: { repos: string[]; leadId?: string }): Promise<void> {
+  // Keeps the area's avatar pick, and its role when v gives none (a role is never dropped by a
+  // write that does not name it). A role with repos, or a role for an area that exists with no
+  // role, rejects and writes nothing.
+  async set(area: string, v: { repos: string[]; leadId?: string; role?: RoleId }): Promise<void> {
     if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
-    await updateJson<Areas>(this.file, {}, (cur) => ({ ...cur, [area]: { ...v, ...avatarOf(cur[area]) } }));
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const had = Object.hasOwn(cur, area) ? roleField(cur[area]) : null;
+      if (v.role !== undefined && had && !had.role) throw new Error(AREA_KIND_ERR);
+      const role = v.role !== undefined ? roleField(v) : (had ?? {});
+      if (role.role && v.repos.length) throw new Error(ROLE_REPOS_ERR);
+      const { role: _given, ...rest } = v;
+      return { ...cur, [area]: { ...rest, ...avatarOf(cur[area]), ...role } };
+    });
   }
 
   // Sets the repos in one updateJson call and keeps the area's lead id (a start
-  // of a running area must not drop it) and its avatar pick.
+  // of a running area must not drop it) and its avatar pick. A role area has no
+  // repos to set: it rejects and writes nothing.
   async setRepos(area: string, repos: string[]): Promise<void> {
     if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
     await updateJson<Areas>(this.file, {}, (cur) => {
+      if (roleField(cur[area]).role) throw new Error(ROLE_REPOS_ERR);
       const lead = cur[area]?.leadId;
       return { ...cur, [area]: { repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(cur[area]) } };
+    });
+  }
+
+  // The start of a lead with a role, in one updateJson call: the area gets the role and no
+  // repos, and keeps its lead id and avatar pick. An area that exists with no role, a bad name
+  // or an unknown role rejects and writes nothing.
+  async setRole(area: string, role: RoleId): Promise<void> {
+    if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
+    if (!roleById(role)) throw new Error(`unknown role: ${String(role)}`);
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
+      if (e && !roleField(e).role) throw new Error(AREA_KIND_ERR);
+      const lead = e?.leadId;
+      return { ...cur, [area]: { repos: [], ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(e), role } };
     });
   }
 
@@ -79,6 +120,12 @@ export class AreaStore {
     return repo;
   }
 
+  // The area's role, or null (no such area, no role, or a bad one).
+  async roleOf(area: string): Promise<Role | null> {
+    const areas = await this.read();
+    return Object.hasOwn(areas, area) ? roleById(areas[area].role) : null;
+  }
+
   async leadFor(area: string): Promise<string | undefined> {
     return (await this.read())[area]?.leadId;
   }
@@ -87,6 +134,36 @@ export class AreaStore {
     const areas = await this.read();
     return Object.values(areas).some((a) => a.leadId === agentId) && this.deps.exists(agentId);
   }
+
+  // The area of a worker with no repo that the lead of an area started (leads with a role), and
+  // the area's role: its tickets and its lines carry the area, its prompt is the role's. `live`
+  // asks that the lead still exists. null for every other record: a worker with a repo, one of the
+  // user or the fleet master, a lead, a persistent agent.
+  async workerArea(rec: Pick<AgentRecord, "repo" | "kind" | "spawnedBy">, o: { live: boolean }): Promise<{ area: string; role: Role | null } | null> {
+    const by = rec.spawnedBy;
+    if (rec.repo || isPersistentKind(rec.kind) || typeof by !== "string") return null;
+    for (const [area, a] of Object.entries(await this.read())) {
+      if (a.leadId !== by) continue;
+      if (o.live && !(await this.deps.exists(by))) return null;
+      return { area, role: roleById(a.role) };
+    }
+    return null;
+  }
+}
+
+// The queue add path's workerArea (live leads only): an areas.json that cannot be read gives
+// null (the item keeps "workspace"), with one log line, so it never blocks an add.
+export function workerAreaOrNone(
+  areas: Pick<AreaStore, "workerArea">, log: (s: string) => void = (s) => console.warn(s),
+): (rec: Pick<AgentRecord, "id" | "repo" | "kind" | "spawnedBy">) => Promise<string | null> {
+  return async (rec) => {
+    try {
+      return (await areas.workerArea(rec, { live: true }))?.area ?? null;
+    } catch (e) {
+      log(`[chief] areas.json not read (${e instanceof Error ? e.message : String(e)}); the item of ${rec.id} keeps the label workspace`);
+      return null;
+    }
+  };
 }
 
 // The queue add path's areaOf: an areas.json that cannot be read (EACCES, EIO)
@@ -102,4 +179,23 @@ export function areaOfOrRepo(
       return repo;
     }
   };
+}
+
+// The role of a worker's lead, for the worker's prompt at each launch (agents/spawn.ts,
+// recovery.ts): with the chief active, for a worker with no repo that a lead started. A lead
+// that is gone keeps its worker's role (no live check). An areas.json that cannot be read
+// throws, so the launch fails: a role worker never starts with the code prompt.
+export async function workerRoleFor(
+  rec: Pick<AgentRecord, "repo" | "kind" | "spawnedBy">, env: Env = process.env,
+): Promise<Role | null> {
+  return (await workerAreaFor(rec, env))?.role ?? null;
+}
+
+// The area and the role of such a worker's lead (workdir.ts workerLaunchRole), the same rules.
+export async function workerAreaFor(
+  rec: Pick<AgentRecord, "repo" | "kind" | "spawnedBy">, env: Env = process.env,
+): Promise<{ area: string; role: Role | null } | null> {
+  if (!chiefActive(env) || rec.repo || typeof rec.spawnedBy !== "string" || !rec.spawnedBy.startsWith("lead-")) return null;
+  const store = new AreaStore(chiefPaths(resolveChiefDataDir(env)).areas, { exists: async () => true });
+  return store.workerArea(rec, { live: false });
 }

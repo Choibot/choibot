@@ -31,3 +31,16 @@ AGENT_HOME_ROOT=/srv/choibot-agent-homes
 # Optional. PATH of every agent session and widget script
 # (default /usr/local/bin:/usr/bin:/bin).
 #AGENT_PATH=/usr/local/bin:/usr/bin:/bin
+
+# The second account of strong protection (strong-setup writes these; the
+# fleet master, the leads and the Coordinator run as it). CHIEF_UID and
+# CHIEF_DTACH_DIR: both or none. AGENT_UID: the workers' uid.
+#CHIEF_UID=1002
+#CHIEF_DTACH_DIR=/run/choibot-dtach-chief
+#AGENT_UID=1001
+# Required with CHIEF_UID: the second account's own temp folder (its TMPDIR:
+# at most 64 bytes, a real folder of that account, mode 0700) and the
+# console's tsconfig.json (its TSX_TSCONFIG_PATH: a file that account reads
+# and cannot change). Without them the helper starts nothing as that account.
+#CHIEF_TMP_DIR=<home of the second account>/.tmp
+#CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json

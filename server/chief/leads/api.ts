@@ -6,6 +6,8 @@
 //                           (no line for a report marked `needs: "none"`, master/quiet.ts)
 //   GET  /api/leads         any session: the areas with their lead (sessionId, cwd)
 //   GET  /api/leads/:area   any session: repos, lead id and the last report
+//   GET  /api/leads/:area/about  USER: the "About your work" text of a lead with a role
+//   PUT  /api/leads/:area/about  USER: write that text (it holds from the lead's next start)
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -16,12 +18,14 @@ import { LEAD_REPORT_NEEDS, leadReportIsAlert } from "../../master/quiet.js";
 import { atomicWrite, onChain, readText } from "../files.js";
 import { AVATAR_VARIANTS } from "../../../src/lib/leadAvatar.js";
 import { gateRoute, gateUser, type ChiefGate } from "../gate.js";
-import { AREA_RE, leadId, type AreaStore } from "./areas.js";
+import { AREA_KIND_ERR, AREA_RE, leadId, ROLE_REPOS_ERR, type AreaStore } from "./areas.js";
+import { aboutError, readAbout, writeAbout } from "./charter.js";
 import type { LeadRuntimes } from "./lead.js";
+import { ROLE_STRONG_ERR, roleById, ROLES, type RoleId } from "./roles.js";
 
 export type LeadsApiDeps = {
   gate: ChiefGate;
-  areas: Pick<AreaStore, "read" | "setRepos" | "setAvatar">;
+  areas: Pick<AreaStore, "read" | "setRole" | "setRepos" | "setAvatar">;
   agents: Pick<SessionStore, "load">;
   // <chiefDir>/leads: <area>/report.md lives here, console-side.
   leadsDir: string;
@@ -35,7 +39,14 @@ export type LeadsApiDeps = {
   waitsLogin?: (leadId: string) => boolean;
 };
 
-const startBody = z.object({ area: z.string().regex(AREA_RE), repos: z.array(z.string().min(1).max(100)).max(50) });
+// `role` and `about`: a lead with a role (roles.ts, charter.ts); `about` only with a role.
+const ROLE_IDS = ROLES.map((r) => r.id) as [RoleId, ...RoleId[]];
+const startBody = z.object({
+  area: z.string().regex(AREA_RE), repos: z.array(z.string().min(1).max(100)).max(50),
+  role: z.enum(ROLE_IDS).optional(), about: z.string().optional(),
+});
+const aboutBody = z.object({ about: z.string() });
+export { ROLE_STRONG_ERR };
 // `needs`: what the report asks of the master. "none" is a pure status report
 // (written, no digest line); absent counts as not known, so the line passes.
 const reportBody = z.object({ text: z.string().min(1).max(1500), needs: z.enum(LEAD_REPORT_NEEDS).optional() });
@@ -67,8 +78,29 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
     if (!(await gateUser(gate, req, reply))) return reply;
     const b = startBody.safeParse(req.body ?? {});
     if (!b.success) return reply.code(400).send({ error: "invalid body" });
-    const { area, repos } = b.data;
-    await d.areas.setRepos(area, repos);
+    const { area, repos, role, about } = b.data;
+    if (role) {
+      if (repos.length) return reply.code(400).send({ error: ROLE_REPOS_ERR });
+      const bad = about === undefined ? null : aboutError(about);
+      if (bad) return reply.code(400).send({ error: bad });
+      if (gate.strong) return reply.code(409).send({ error: ROLE_STRONG_ERR });
+      try {
+        await d.areas.setRole(area, role);
+      } catch (e) {
+        if (errText(e) === AREA_KIND_ERR) return reply.code(409).send({ error: AREA_KIND_ERR });
+        throw e;
+      }
+      // No about text: the one the lead has stays.
+      if (about !== undefined) await writeAbout(join(d.leadsDir, area), about);
+    } else {
+      if (about !== undefined) return reply.code(400).send({ error: "about is only for a lead with a role" });
+      try {
+        await d.areas.setRepos(area, repos);
+      } catch (e) {
+        if (errText(e) === ROLE_REPOS_ERR) return reply.code(400).send({ error: ROLE_REPOS_ERR });
+        throw e;
+      }
+    }
     // The runtime first, so the lead's inbox exists before its first event.
     d.runtimes.ensure(leadId(area), { starting: true, recordExists: true });
     return { id: await d.ensureLead(area) };
@@ -82,6 +114,34 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
     const area = (req.params as { area: string }).area;
     if (!(await d.areas.setAvatar(area, b.data.variant))) return reply.code(404).send({ error: "unknown area" });
     return { area, avatar: b.data.variant };
+  }));
+
+  // The about text of an area with a role; null for any other name (404).
+  const roleArea = async (req: FastifyRequest): Promise<string | null> => {
+    const area = (req.params as { area: string }).area;
+    if (!AREA_RE.test(area)) return null;
+    const areas = await d.areas.read();
+    return Object.hasOwn(areas, area) && roleById(areas[area].role) ? area : null;
+  };
+
+  app.get("/api/leads/:area/about", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    const area = await roleArea(req);
+    if (!area) return reply.code(404).send({ error: "no lead with a role has this name" });
+    return { about: await readAbout(join(d.leadsDir, area)) };
+  }));
+
+  // Only the text: the lead reads it at its next start (charter.ts), so nothing is started here.
+  app.put("/api/leads/:area/about", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    const area = await roleArea(req);
+    if (!area) return reply.code(404).send({ error: "no lead with a role has this name" });
+    const b = aboutBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: "about must be a text" });
+    const bad = aboutError(b.data.about);
+    if (bad) return reply.code(400).send({ error: bad });
+    await writeAbout(join(d.leadsDir, area), b.data.about);
+    return { about: b.data.about };
   }));
 
   app.post("/api/leads/report", guard(async (req, reply) => {
@@ -109,11 +169,13 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
       // (absent = the default one), for the hover text and the pane's header.
       const model = rec?.runModel ?? rec?.model;
       const account = rec?.account;
+      const role = roleById(e.role);
       rows.push({
         area, repos: e.repos, leadId: e.leadId ?? null, status: rec?.status ?? null, avatar: e.avatar ?? 0,
         reportAt: await reportAt(area), sessionId: rec?.sessionId ?? null, cwd: rec?.cwd ?? null,
         ...(model ? { model } : {}),
         ...(account ? { account } : {}),
+        ...(role ? { role: { id: role.id, name: role.name } } : {}),
         ...(e.leadId && d.waits?.(e.leadId) ? { waits: true, ...(d.waitsLogin?.(e.leadId) ? { waitsLogin: true } : {}) } : {}),
       });
     }

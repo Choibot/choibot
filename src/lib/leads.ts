@@ -14,6 +14,8 @@ export type LeadRow = {
   model?: string;
   // The Claude login the lead runs under; absent = the default one.
   account?: string;
+  // A lead with a role (server/chief/leads/roles.ts): it owns a job and has no repos.
+  role?: { id: string; name: string };
 };
 
 // The areas that have a lead, each with its avatar pick: what LeadAvatar and the Queue need to

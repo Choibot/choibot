@@ -2,9 +2,9 @@
 // §3.1): a tiny Fastify app with the real gate, store, actions and addItem in
 // a temp dir; the digest queue, the week metrics, hardened and PrWatch are
 // fakes.
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../../agents/store.js";
@@ -250,6 +250,90 @@ describe("the rich part: POST /api/queue with html and GET /api/queue/:id/page",
     expect((await get(`/api/queue/${id}/page`)).statusCode).toBe(404);
     await rebuild({ misconfigured: "why" });
     expect((await get(`/api/queue/${id}/page`)).statusCode).toBe(503);
+  });
+});
+
+describe("the document ticket: POST /api/queue with doc and GET /api/queue/:id/doc", () => {
+  let wt: string;
+  const DC = agentHdr("dc");
+  const TEXT = "# Plan\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+  beforeEach(() => {
+    wt = mkdtempSync(join(tmpdir(), "chief-queue-wt-"));
+    writeFileSync(join(wt, "plan.md"), TEXT);
+    writeFileSync(join(wt, "Plan v2.md"), TEXT);
+    RECORDS.dc = rec("dc", { cwd: wt });
+  });
+  afterEach(() => { delete RECORDS.dc; rmSync(wt, { recursive: true, force: true }); });
+  const addDoc = async (file = "plan.md"): Promise<string> => {
+    const res = await post("/api/queue", DC, { kind: "doc", title: "Plan", body: "Read the plan.", doc: { file } });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { id: string }).id;
+  };
+
+  it("the item keeps the name and the size; the list and the item carry no text; one digest line", async () => {
+    const id = await addDoc();
+    const size = Buffer.byteLength(TEXT);
+    expect((await item(id))).toMatchObject({ kind: "doc", blocking: false, doc: { name: "plan.md", bytes: size } });
+    const one = await get(`/api/queue/${id}`, userHdr);
+    expect(one.json().doc).toEqual({ name: "plan.md", bytes: size });
+    expect(one.payload).not.toContain("| 1 | 2 |");
+    const list = await get("/api/queue?status=all", userHdr);
+    expect(list.json().items.map((i: { id: string }) => i.id)).toContain(id);
+    expect(list.payload).not.toContain("| 1 | 2 |");
+    expect(addQueue).toHaveBeenCalledWith(id, "doc", "app-shop", "dc");
+  });
+  it("the user downloads the stored text: markdown, an attachment with the stored name, no sniffing, no store", async () => {
+    const id = await addDoc();
+    writeFileSync(join(wt, "plan.md"), "# Changed later");
+    const res = await get(`/api/queue/${id}/doc`, userHdr);
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toBe(TEXT);
+    expect(res.headers["content-type"]).toBe("text/markdown; charset=utf-8");
+    expect(res.headers["content-disposition"]).toBe('attachment; filename="plan.md"');
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    expect(res.headers["content-security-policy"]).toBe("sandbox");
+  });
+  it("the text is read from the item's file: no file, 404; a removed item takes its file with it", async () => {
+    const id = await addDoc();
+    rmSync(store.docPath(id));
+    expect((await get(`/api/queue/${id}/doc`, userHdr)).statusCode).toBe(404);
+    const other = await addDoc();
+    expect(existsSync(store.docPath(other))).toBe(true);
+    await store.withItem(other, () => store.remove(other));
+    expect(existsSync(store.docPath(other))).toBe(false);
+    expect((await get(`/api/queue/${other}/doc`, userHdr)).statusCode).toBe(404);
+  });
+  it("the name in the header keeps only A-Z a-z 0-9 . _ -", async () => {
+    const id = await addDoc("Plan v2.md");
+    expect((await get(`/api/queue/${id}/doc`, userHdr)).headers["content-disposition"]).toBe('attachment; filename="Plan_v2.md"');
+    const odd = await store.add({ ...base, kind: "doc", title: "t", blocking: false, doc: { name: 'a"b\r\nx;y.md', bytes: 3 } });
+    mkdirSync(dirname(store.docPath(odd.id)), { recursive: true });
+    writeFileSync(store.docPath(odd.id), "# x");
+    expect((await get(`/api/queue/${odd.id}/doc`, userHdr)).headers["content-disposition"]).toBe('attachment; filename="a_b__x_y.md"');
+  });
+  it("the user only: an agent (even the ticket's own, even with a user token), the master and no credential get pair-required", async () => {
+    const id = await addDoc();
+    for (const h of [DC, A1, MASTER, {}, { ...DC, ...userHdr }]) {
+      const res = await get(`/api/queue/${id}/doc`, h);
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toEqual(pairRequired);
+    }
+  });
+  it("404 for an item with no document and an unknown item; 503 while misconfigured", async () => {
+    const plain = (await post("/api/queue", A1, Q)).json() as { id: string };
+    expect((await get(`/api/queue/${plain.id}/doc`, userHdr)).statusCode).toBe(404);
+    expect((await get("/api/queue/qzzzzzzzz/doc", userHdr)).statusCode).toBe(404);
+    await rebuild({ misconfigured: "why" });
+    expect((await get(`/api/queue/${plain.id}/doc`, userHdr)).statusCode).toBe(503);
+  });
+  it("a refused file: 400 with the reason, nothing stored, no digest line", async () => {
+    writeFileSync(join(wt, "notes.txt"), "# x");
+    const res = await post("/api/queue", DC, { kind: "doc", title: "Plan", body: "b", doc: { file: "notes.txt" } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: 'doc: "notes.txt": is not a .md file' });
+    expect(await store.list()).toEqual([]);
+    expect(addQueue).not.toHaveBeenCalled();
   });
 });
 

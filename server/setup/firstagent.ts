@@ -9,6 +9,7 @@
 // Nothing here runs by itself: only start() starts an agent.
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { FIRST_TASK_DIRECT, specFirst } from "../agents/method.js";
 import type { PromptKind } from "../agents/prompt.js";
 import type { AgentRecord } from "../agents/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
@@ -18,10 +19,8 @@ export const FIRST_AGENT_LABEL = "First task";
 // A first turn starts in seconds: after this long with no turn, the row says so.
 export const NO_SESSION_MS = 90_000;
 
-// The task, as the agent gets it. The rules of the Queue (how to add the ticket of a pull
-// request) are in the instructions every agent of the console has.
-export const FIRST_TASK_PROMPT = [
-  "This is the first task in this repo. Keep it small and safe.",
+// The steps of the first task, after its first line.
+const FIRST_TASK_STEPS = [
   "",
   "1. Read the repo: the README (if there is one) and the files that say how the project is built and started (for example package.json, a Makefile, pyproject.toml, go.mod, Cargo.toml, a Dockerfile, a compose file).",
   "2. Add a short \"Run it locally\" section to the README: what to install and how to start the project, taken only from what the repo really contains. Do not invent a command. If the repo has no README, make a short one with this section.",
@@ -31,7 +30,21 @@ export const FIRST_TASK_PROMPT = [
   "6. Add the ticket of the pull request to the Queue, as your instructions say. Then stop.",
   "",
   "If you cannot push or cannot open the pull request, say why in one short message and stop.",
-].join("\n");
+];
+
+// The task, as the agent gets it. The rules of the Queue (how to add the ticket of a pull
+// request) are in the instructions every agent of the console has. `method`: the build method
+// is on (agents/method.ts): one more line says that this small task goes direct (the set-up card
+// reads only pull request tickets, so a spec ticket would stop it). Off: today's text.
+export function firstTaskPrompt(method: boolean): string {
+  return [
+    "This is the first task in this repo. Keep it small and safe.",
+    ...(method ? [FIRST_TASK_DIRECT] : []),
+    ...FIRST_TASK_STEPS,
+  ].join("\n");
+}
+
+export const FIRST_TASK_PROMPT = firstTaskPrompt(false);
 
 // working: a turn runs. waiting: the turn ended (the agent waits for the user). ended: its
 // program is not there any more. error: it stopped with an error. closed: the user closed it.
@@ -101,6 +114,8 @@ export type FirstAgentDeps = {
   changed?: () => void;
   now?: () => number;
   log?: (s: string) => void;
+  // The env the build method switch is read from (agents/method.ts specFirst). Default: process.env.
+  env?: Record<string, string | undefined>;
 };
 
 const agentState = (r: AgentRecord | null): FirstAgentState => {
@@ -241,7 +256,7 @@ export class FirstAgent {
         repo = (before.agent ? list.find((r) => r.name === before.repo) : undefined) ?? (await this.usual(list));
       }
       if (!repo) return { ok: false, why: "no-repo" };
-      const r = await this.d.spawn({ prompt: FIRST_TASK_PROMPT, repo: repo.path, label: FIRST_AGENT_LABEL });
+      const r = await this.d.spawn({ prompt: firstTaskPrompt(specFirst(this.d.env)), repo: repo.path, label: FIRST_AGENT_LABEL });
       if (!r.ok) {
         // The cause stays in the log of the console.
         this.log(`the first agent did not start: ${r.error.slice(0, 200)}`);

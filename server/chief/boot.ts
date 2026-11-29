@@ -27,7 +27,7 @@ import { deadline } from "./deadline.js";
 import { makeGate, type ChiefGate } from "./gate.js";
 import type { HardenedMonitor } from "./hardened.js";
 import { agentHomeRoot } from "./homes.js";
-import { areaOfOrRepo, type AreaStore } from "./leads/areas.js";
+import { areaOfOrRepo, workerAreaOrNone, type AreaStore } from "./leads/areas.js";
 import {
   chiefActive, chiefMisconfigured, chiefPaths, chiefTunables, chiefUserAuth, resolveChiefDataDir,
   type ChiefPaths, type ChiefTunables, type Env,
@@ -196,18 +196,21 @@ export async function runChiefPreReconcile(core: ChiefCore | undefined, d: { lea
 export type Reconciled = { resumed: string[]; cold: string[]; alive: string[]; failed: string[] };
 
 // index.ts's boot chain after listen, one step after the other: the retire
-// step of the old cron master, the fleet master's boot repair, the lead boot step,
+// step of the old cron master, the end of the console's own sessions of the ids that run as the
+// second account (terminal.ts endConsoleChiefSessionsAtBoot), the fleet master's boot repair, the lead boot step,
 // reconcileAgents, then the chief steps (runChiefBoot) with reconcile's result
 // (undefined when it failed) and the lead ids. A failed step is logged and the
 // next one still runs.
 export async function runAgentBoot(d: {
   retireCronMaster: () => Promise<unknown>;
+  consoleSessions: () => Promise<unknown>;
   fleetMaster: () => Promise<unknown>;
   preReconcile: () => Promise<string[]>;
   reconcile: () => Promise<Reconciled>;
   chiefBoot: (r: Reconciled | undefined, leads: string[]) => Promise<unknown> | undefined;
 }): Promise<void> {
   try { await d.retireCronMaster(); } catch (e) { console.warn("[cron] cron master retire step failed:", e); }
+  try { await d.consoleSessions(); } catch (e) { console.warn("[chief] the end of the console's sessions of the second account failed:", e); }
   try { await d.fleetMaster(); } catch (e) { console.warn("[master] fleet master boot-repair skipped:", e); }
   let leads: string[] = [];
   try { leads = await d.preReconcile(); } catch (e) { console.warn("[chief] lead boot failed:", e); }
@@ -262,14 +265,15 @@ export function agentRoots(workspaceDir: string, env: Record<string, string | un
 // addItem's deps on the core's store (spec §5.1–§5.3): the workspace repos
 // with a GitHub origin, `gh pr view` for checks, the git helper above. With
 // `areas` (an active core, Task 3-7) an item's area comes from areas.json, its
-// repo when the file cannot be read.
+// repo when the file cannot be read; the item of a live lead's worker with no repo carries the
+// lead's area (leads with a role), "workspace" when the file cannot be read.
 export function queueAddDeps(core: ChiefCore, d: {
-  agents: Pick<SessionStore, "load">; workspaceDir: string; agentRoots: string[]; areas?: Pick<AreaStore, "areaOf">;
+  agents: Pick<SessionStore, "load">; workspaceDir: string; agentRoots: string[]; areas?: Pick<AreaStore, "areaOf" | "workerArea">;
 }): AddDeps {
   return {
     store: core.queue, agents: d.agents, workspaceDir: d.workspaceDir, agentRoots: d.agentRoots,
     listRepos: ghListRepos, prStatus: (repoPath, pr) => fetchPrStatus(repoPath, pr, ghJson), isAncestor: gitIsAncestor,
-    ...(d.areas ? { areaOf: areaOfOrRepo(d.areas) } : {}),
+    ...(d.areas ? { areaOf: areaOfOrRepo(d.areas), workerArea: workerAreaOrNone(d.areas) } : {}),
   };
 }
 

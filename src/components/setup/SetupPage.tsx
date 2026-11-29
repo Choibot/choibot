@@ -57,7 +57,9 @@ function Sheet({ onClose, children }: { onClose: () => void; children: ReactNode
   );
 }
 
-export function SetupPage({ setup, nav, onBack }: { setup: SetupView; nav: SetupNav; onBack?: () => void }) {
+// `brand` and `headTools` (the desktop's whole-page stage of the tour, design C7): the brand at the
+// left of the head, and what is always shown (the account, the gear, the theme) at its right.
+export function SetupPage({ setup, nav, onBack, brand, headTools }: { setup: SetupView; nav: SetupNav; onBack?: () => void; brand?: ReactNode; headTools?: ReactNode }) {
   const rows = setupRows(setup.answer);
   const { done, total } = progress(rows);
   const over = setup.answer !== null && total > 0 && done === total;
@@ -91,7 +93,9 @@ export function SetupPage({ setup, nav, onBack }: { setup: SetupView; nav: Setup
   return (
     <div className={c.page} ref={pageRef}>
       <div className={c.pageHead}>
+        {brand && <span className={s.headMark}>{brand}</span>}
         <h1 className={c.pageTitle}>{over ? "Set-up" : `Set up ${DISPLAY_NAME}`}</h1>
+        {headTools && <div className={s.headTools}>{headTools}</div>}
       </div>
       <div className={s.body}>
         <div className={s.main}><SetupStage setup={setup} nav={nav} tools={pill} banner={banner} /></div>

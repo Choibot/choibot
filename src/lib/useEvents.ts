@@ -25,7 +25,9 @@ export type ConsoleEvent =
   // Mirrors QueueEvent in server/events.ts (type-only import of the item).
   | { type: "queue"; item: QueueItem }
   // Mirrors RemindersEvent in server/events.ts: reminders.json changed.
-  | { type: "reminders" };
+  | { type: "reminders" }
+  // Mirrors TourEvent in server/events.ts: the rooms of the tour changed (lib/useRooms reads them).
+  | { type: "tour" };
 
 // `enabled` false opens no EventSource (a view that is off must not hold a stream).
 // `onOpen` fires when the stream opens, including each automatic reconnect.

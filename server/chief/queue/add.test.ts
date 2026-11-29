@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -213,6 +214,124 @@ describe("addItem preview", () => {
     }
     expect(warn.mock.calls).toEqual([[`[chief] queue add: media cleanup failed for ${id}: EACCES`]]);
     warn.mockRestore();
+  });
+});
+
+describe("addItem doc (the document ticket)", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const wt = () => join(root, "wt");
+  const write = (rel: string, text: string | Buffer) => {
+    const p = join(wt(), rel);
+    mkdirSync(join(p, ".."), { recursive: true });
+    writeFileSync(p, text);
+  };
+  const doc = (file: string) => ({ kind: "doc" as const, title: "Notes", body: "What it is; answer Looks good or ask for changes.", doc: { file } });
+  const noFolders = () => !existsSync(join(root, "queue", "media")) || readdirSync(join(root, "queue", "media")).length === 0;
+
+  it("stores the name and the size in the item and a copy of the text in a file beside it (0600); not blocking by default", async () => {
+    const TEXT = "# Plan\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nÜber\n";
+    write("notes/plan.md", TEXT);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const { id, created } = await addItem(d, "a1", doc("notes/plan.md"), cb);
+    expect(created).toBe(true);
+    expect(await store.get(id)).toMatchObject({ kind: "doc", blocking: false, doc: { name: "plan.md", bytes: Buffer.byteLength(TEXT) } });
+    expect((await store.get(id))!.html).toBeUndefined();
+    expect(readdirSync(join(root, "queue", "media", id))).toEqual(["doc.md"]);
+    expect(readFileSync(store.docPath(id), "utf8")).toBe(TEXT);
+    expect(statSync(store.docPath(id)).mode & 0o777).toBe(0o600);
+    // The item's own file has no text of the document.
+    expect(readFileSync(join(root, "queue", `${id}.json`), "utf8")).not.toContain("Über");
+  });
+  it("the store's add fails: the document's file is removed", async () => {
+    write("plan.md", "# Plan");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const add = vi.spyOn(store, "add").mockRejectedValueOnce(new Error("disk full"));
+    await expect(addItem(d, "a1", doc("plan.md"), cb)).rejects.toThrow("disk full");
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(noFolders()).toBe(true);
+  });
+  it("a later change of the file does not change the item; a second add of the same file makes a second item", async () => {
+    write("plan.md", "# One");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const first = await addItem(d, "a1", doc("plan.md"), cb);
+    write("plan.md", "# Two");
+    expect(await store.docText(first.id)).toBe("# One");
+    const second = await addItem(d, "a1", doc("plan.md"), cb);
+    expect(second.created).toBe(true);
+    expect(second.id).not.toBe(first.id);
+    expect(await store.docText(second.id)).toBe("# Two");
+    expect(await store.docText(first.id)).toBe("# One");
+    rmSync(join(wt(), "plan.md"));
+    expect(await store.docText(first.id)).toBe("# One");
+  });
+  it("an agent with a repo (its worktree) and one with none (its own folder)", async () => {
+    write("a.md", "# From the worktree");
+    const withRepo = mk({ rec: rec({ worktree: wt(), cwd: undefined }) });
+    const a = await addItem(withRepo.d, "a1", doc("a.md"), cb);
+    expect(await withRepo.store.get(a.id)).toMatchObject({ repo: "app-shop", doc: { name: "a.md", bytes: 19 } });
+    expect(await withRepo.store.docText(a.id)).toBe("# From the worktree");
+    const home = join(root, "lead-home");
+    mkdirSync(home);
+    writeFileSync(join(home, "b.md"), "# From the lead's folder");
+    const noRepo = mk({ rec: rec({ id: "lead-1", repo: "", worktree: home, cwd: home, branch: "", baseBranch: "", area: "ops" }) });
+    const b = await addItem(noRepo.d, "lead-1", doc("b.md"), { agentId: "lead-1", kind: "worker" });
+    expect(await noRepo.store.get(b.id)).toMatchObject({ repo: "workspace", area: "ops", doc: { name: "b.md", bytes: 24 } });
+    expect(await noRepo.store.docText(b.id)).toBe("# From the lead's folder");
+  });
+  it("each refused file: 400 \"doc: <reason>\", and nothing is stored", async () => {
+    mkdirSync(wt(), { recursive: true });
+    writeFileSync(join(root, "secret.md"), "# Secret");
+    write("real.md", "# Real");
+    symlinkSync(join(wt(), "real.md"), join(wt(), "in-link.md"));
+    symlinkSync(join(root, "secret.md"), join(wt(), "out-link.md"));
+    mkdirSync(join(wt(), "dir.md"));
+    execFileSync("mkfifo", [join(wt(), "pipe.md")]);
+    write("empty.md", "");
+    write("big.md", "a".repeat(300 * 1024 + 1));
+    write("utf16.md", Buffer.from([0xff, 0xfe, 0x23, 0x00]));
+    write("x.txt", "# Text");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const cases: [string, string][] = [
+      ["in-link.md", 'doc: "in-link.md": is a symlink'],
+      ["out-link.md", 'doc: "out-link.md": outside the agent folder'],
+      ["../secret.md", 'doc: "../secret.md": outside the agent folder'],
+      ["dir.md", 'doc: "dir.md": not a regular file'],
+      ["pipe.md", 'doc: "pipe.md": not a regular file'],
+      ["empty.md", 'doc: "empty.md": is empty'],
+      ["big.md", 'doc: "big.md": larger than 300 KB (the limit of a document)'],
+      ["utf16.md", 'doc: "utf16.md": is not UTF-8 text'],
+      ["x.txt", 'doc: "x.txt": is not a .md file'],
+    ];
+    for (const [file, msg] of cases) {
+      const e = await addItem(d, "a1", doc(file), cb).catch((x) => x);
+      expect(e, file).toBeInstanceOf(QueueAddError);
+      expect(e.status, file).toBe(400);
+      expect(e.message, file).toBe(msg);
+    }
+    expect(await store.list()).toEqual([]);
+    expect(noFolders()).toBe(true);
+  });
+  it("a document too slow to render (the real check, 2 s): 400, and nothing is stored", async () => {
+    write("slow.md", "**a ".repeat(10_000));
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const e = await addItem(d, "a1", doc("slow.md"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect([e.status, e.message]).toEqual([400, "doc: too slow to render: make it shorter or simpler"]);
+    expect(await store.list()).toEqual([]);
+    expect(noFolders()).toBe(true);
+  }, 30_000);
+  it("the check gets the text of the file; a check that did not run refuses with 503", async () => {
+    write("plan.md", "# Plan");
+    const seen: string[] = [];
+    const { d, store } = mk({
+      rec: rec({ cwd: wt() }),
+      docCheck: async (text) => { seen.push(text); return { ok: false, status: 503, error: "the check of the document did not run: try again" }; },
+    });
+    const e = await addItem(d, "a1", doc("plan.md"), cb).catch((x) => x);
+    expect([e.status, e.message]).toEqual([503, "doc: the check of the document did not run: try again"]);
+    expect(seen).toEqual(["# Plan"]);
+    expect(await store.list()).toEqual([]);
+    expect(noFolders()).toBe(true);
   });
 });
 

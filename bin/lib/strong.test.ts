@@ -10,11 +10,13 @@ import { SUDO_ENV_KEEP } from "../../server/agents/terminal.js";
 import { checkHardened, type HardenedFs } from "../../server/chief/hardened.js";
 import { parseEnv } from "./env.js";
 import {
-  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HOMES_FILE_CHECK, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath,
+  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath,
   oldLayoutRefusal, persistentRecords, planText, runStrongSetup, strongPlan, strongRefusal, sudoersText,
   type Action, type DirAction, type Exec, type StrongFacts, type Who,
 } from "./strong.js";
 
+// The strays and layout actions of a fake run: they read no real folder.
+const NO_FS = { strays: () => ({ lines: [], stuck: [], why: null }), layout: () => null };
 // The layout of a hosted server (the image recipe): the code in /opt, the workspace in /srv.
 const FACTS: StrongFacts = {
   user: "choibot", uid: 1000, home: "/home/choibot", legacy: false,
@@ -160,21 +162,27 @@ describe("the plan of strong-setup", () => {
     const r = runsOf().map((x) => `${x.as ?? "root"}: ${x.run.join(" ")}`);
     const at = (s: string) => { const i = r.indexOf(s); expect(i, s).toBeGreaterThan(-1); return i; };
     expect(at("root: chown root:root /srv/choibot")).toBeLessThan(at("root: test ! -L /srv/choibot/agent-homes"));
-    expect(at("root: test ! -L /srv/choibot/agent-homes")).toBeLessThan(at("root: install -d -o root -g choibot-shared -m 3770 /srv/choibot/agent-homes"));
-    at("root: chmod 3770 /srv/choibot/agent-homes");
-    // Design B: the agents' clones (root's, sticky) and the console's uploads and hook settings,
-    // after the homes' folder is root's and sticky; made with ensureSharedDir, never by a path command.
+    expect(at("root: test ! -L /srv/choibot/agent-homes")).toBeLessThan(at("root: install -d -o root -g choibot-shared -m 2750 /srv/choibot/agent-homes"));
+    at("root: chmod 2750 /srv/choibot/agent-homes");
+    expect(r.some((l) => /3770 \/srv\/choibot\/agent-homes$/.test(l))).toBe(false);
+    // Design B: the agents' clones (root's, sticky), the console's uploads and hook settings and its
+    // cron spool, after the homes folder is root's 2750 and its strays are out; made with
+    // ensureSharedDir, never by a path command.
     const shared = strongPlan(FACTS).find((x) => x.id === "shared")!.actions;
-    const homesAt = shared.findIndex((a) => "run" in a && a.run.join(" ") === "chmod 3770 /srv/choibot/agent-homes");
+    const homesAt = shared.findIndex((a) => "run" in a && a.run.join(" ") === "chmod 2750 /srv/choibot/agent-homes");
+    const straysAt = shared.findIndex((a) => "strays" in a);
+    expect(shared[straysAt]).toEqual({ strays: "/srv/choibot/agent-homes", owner: "choibot" });
+    expect(straysAt).toBe(homesAt + 1);
     const dirs = shared.map((a, i) => ({ a, i })).filter((x) => "dir" in x.a);
     expect(dirs.map((x) => x.a)).toEqual([
       { dir: "/srv/choibot/agent-homes/clones", owner: "root", group: "choibot-shared", mode: 0o3770 },
       { dir: "/srv/choibot/agent-homes/uploads", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: "/srv/choibot/agent-homes/settings", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
+      { dir: "/srv/choibot/agent-homes/cron-spool", owner: "choibot", group: "choibot-shared", mode: 0o2770 },
       // The second account's homes: root's, its group, 3770 (the workers cannot enter it).
       { dir: "/srv/choibot/agent-homes/chief", owner: "root", group: "choibot-chief", mode: 0o3770 },
     ]);
-    for (const x of dirs) expect(x.i).toBeGreaterThan(homesAt);
+    for (const x of dirs) expect(x.i).toBeGreaterThan(straysAt);
     // Its socket folder: the tmpfiles line (each boot) AND made now.
     expect(shared.filter((a) => "write" in a)[1]).toEqual({ write: "/etc/tmpfiles.d/choibot-dtach-chief.conf", text: "d /run/choibot-dtach-chief 3770 choibot choibot-chief -\n", mode: 0o644, owner: "root", group: "root" });
     at("root: systemd-tmpfiles --create /etc/tmpfiles.d/choibot-dtach-chief.conf");
@@ -187,14 +195,29 @@ describe("the plan of strong-setup", () => {
 
   it("installs the helper (read by the user), its config with the values of the settings, and a sudoers file that visudo checks", () => {
     expect(has(["sh", "-c", 'runuser -u "$1" -- cat -- "$2" > "$3"', "sh", "choibot", "/opt/choibot/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec.new"])).toBe(true);
-    const conf = action("helper", (a) => "write" in a && a.write === "/etc/choibot-agent-exec.conf") as Extract<Action, { write: string }>;
+    // The new helper gets its owner and its mode before it takes the place of the old one.
+    const runs = strongPlan(FACTS).find((x) => x.id === "helper")!.actions.flatMap((a) => ("run" in a ? [a.run.join(" ")] : []));
+    const pos = (r: string) => { const i = runs.indexOf(r); expect(i, r).toBeGreaterThanOrEqual(0); return i; };
+    const mv = pos("mv -f -T -- /usr/local/bin/choibot-agent-exec.new /usr/local/bin/choibot-agent-exec");
+    expect(pos("chown root:root -- /usr/local/bin/choibot-agent-exec.new")).toBeLessThan(mv);
+    expect(pos("chmod 0755 -- /usr/local/bin/choibot-agent-exec.new")).toBeLessThan(mv);
+    expect(pos("chmod 0755 -- /usr/local/bin/choibot-agent-exec")).toBeGreaterThan(mv);
+    const conf =action("helper", (a) => "write" in a && a.write === "/etc/choibot-agent-exec.conf") as Extract<Action, { write: string }>;
     expect(conf).toMatchObject({ mode: 0o644, owner: "root", group: "root" });
     const env = (action("settings", (a) => "env" in a) as Extract<Action, { env: Record<string, string> }>).env;
     expect(Object.fromEntries([...parseEnv(conf.text)])).toEqual({
       DTACH_DIR: env.AGENT_DTACH_DIR, DTACH_BIN: env.AGENT_DTACH_BIN, WORKTREE_ROOT: "/srv/choibot/workspace", WORKSPACE_DIR: "/srv/choibot/workspace",
       AGENT_HOME_ROOT: env.AGENT_HOME_ROOT, AGENT_PATH: "/usr/local/lib/choibot/bin:/usr/local/lib/choibot/node/bin:/usr/local/bin:/usr/bin:/bin",
       AGENT_UID: AGENT_UID_MARK, CHIEF_UID: CHIEF_UID_MARK, CHIEF_DTACH_DIR: env.AGENT_CHIEF_DTACH_DIR,
+      CHIEF_TMP_DIR: "/home/choibot-chief/.tmp", CHIEF_TSCONFIG: "/opt/choibot/app/tsconfig.json",
     });
+    // The config and the second account's temp folder before the helper (a helper that runs now
+    // ignores the new keys; the new helper finds both), the sudoers file last.
+    const helper = strongPlan(FACTS).find((x) => x.id === "helper")!.actions.map((a) => ("write" in a ? `write ${a.write}` : "run" in a ? `${a.as ?? "root"}: ${a.run.slice(0, 3).join(" ")}` : "?"));
+    expect(helper[0]).toBe("write /etc/choibot-agent-exec.conf");
+    expect(helper.slice(1, 5)).toEqual(["choibot-chief: install -d -m", "choibot-chief: test ! -L", "choibot-chief: chmod 0700 /home/choibot-chief/.tmp", "choibot-chief: sh -c test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U %a\" -- \"$1\")\" = \"$2 700\""]);
+    expect(helper.findIndex((x) => x.includes("choibot-agent-exec.new") || x.startsWith("root: sh -c"))).toBeGreaterThan(4);
+    expect(helper.at(-1)).toBe("write /etc/sudoers.d/choibot-agent-exec");
     expect(Object.fromEntries([...parseEnv(helperConfText({ ...FACTS, worktreeRoot: "/srv/wt" }, O))]).WORKTREE_ROOT).toBe("/srv/wt");
     const sudo = action("helper", (a) => "write" in a && a.write === "/etc/sudoers.d/choibot-agent-exec") as Extract<Action, { write: string }>;
     expect(sudo).toMatchObject({ mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"] });
@@ -226,11 +249,11 @@ describe("the plan of strong-setup", () => {
     });
   });
 
-  it("sets the agent's git, as the agent, checks hard links first and the helper last", () => {
+  it("sets the agent's git, as the agent, checks hard links first and the helper last (then the line of the persistent sessions)", () => {
     const steps = strongPlan(FACTS);
     expect(steps.find((s) => s.id === "agent-git")!.actions.every((a) => "run" in a && a.as === "choibot-agent")).toBe(true);
-    expect(steps.at(-1)!.id).toBe("check");
-    expect(steps.at(-1)!.actions.slice(0, 2).map((a) => ("run" in a ? [a.as ?? "root", ...a.run] : []))).toEqual([
+    expect(steps.slice(-2).map((s) => s.id)).toEqual(["check", "sessions"]);
+    expect(steps.at(-2)!.actions.slice(0, 2).map((a) => ("run" in a ? [a.as ?? "root", ...a.run] : []))).toEqual([
       ["choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
     ]);
@@ -390,7 +413,7 @@ describe("the run, with a fake exec", () => {
     const { exec, calls } = fakeExec();
     const written: Record<string, string> = {};
     const log: string[] = [];
-    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, envFile: join(dir, ".env"), writeFile: (p, t) => { written[p] = t; }, log: (s) => log.push(s) })).toBe(0);
+    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: (p, t) => { written[p] = t; }, log: (s) => log.push(s) })).toBe(0);
     const env = Object.fromEntries(parseEnv(readFileSync(join(dir, ".env"), "utf8")));
     expect(env).toMatchObject({
       PORT: "3100", CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_AGENT_UID: "1001", AGENT_CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude",
@@ -408,11 +431,13 @@ describe("the run, with a fake exec", () => {
     expect(written["/etc/sudoers.d/choibot-agent-exec.tmp-strong"]).toContain("NOPASSWD: /usr/local/bin/choibot-agent-exec");
     // A link as a tool source: the read runs as the user (runuser inside the command).
     expect(calls).toContain(`sh -c runuser -u "$1" -- cat -- "$2" > "$3" sh choibot ${FACTS.claude} /usr/local/lib/choibot/bin/claude.new`);
-    expect(folders).toEqual(["clones", "uploads", "settings", "chief"].map((f) => `/srv/choibot/agent-homes/${f}`));
+    expect(folders).toEqual(["clones", "uploads", "settings", "cron-spool", "chief"].map((f) => `/srv/choibot/agent-homes/${f}`));
     expect(calls).toContain("[choibot] sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe");
     // The restart, then the check of the state after it; the console's group is the last check.
     expect(calls.findIndex((c) => c.includes('systemctl restart "user@$1.service"'))).toBeLessThan(calls.indexOf("[choibot] sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe"));
-    expect(calls.at(-1)).toMatch(/^sh -c systemctl is-active --quiet "user@\$1\.service" \|\|.* sh 1000 choibot\.service choibot-chief \/sys\/fs\/cgroup \/proc$/s);
+    expect(calls.at(-2)).toMatch(/^sh -c systemctl is-active --quiet "user@\$1\.service" \|\|.* sh 1000 choibot\.service choibot-chief \/sys\/fs\/cgroup \/proc$/s);
+    // Last, the line of the persistent sessions (the fake answers "the same bytes" to each cmp).
+    expect(calls.at(-1)).toMatch(/^sh -c if \[ "\$1" = 1 \];.* sh 0 Start the fleet master/s);
     expect(log.at(-1)).toMatch(/^✔ Strong protection is set up/);
   });
 
@@ -424,13 +449,13 @@ describe("the run, with a fake exec", () => {
     };
     // The first run: the settings change, so the restart step gets "1".
     const first = fakeExec();
-    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: first.exec, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
+    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: first.exec, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
     expect(restartArg(first.calls)).toBe("1");
     const after = readFileSync(join(dir, ".env"), "utf8");
     // The second run: the accounts are there, the console user is in both groups, the settings are the same.
     const second = fakeExec({ there: ["getent group choibot-shared", "id -u choibot-agent", "id -u choibot-chief", "sh -c command -v", "sh -c id -nG"] });
     const real: Exec = (argv, x) => (argv[0] === "id" && argv[1] === "-u" ? { code: 0, out: argv[2] === "choibot-chief" ? "1002\n" : "1001\n" } : second.exec(argv, x));
-    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: real, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
+    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: real, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
     expect(restartArg(second.calls)).toBe("0");
     expect(second.calls.some((c) => c.includes("umask 077"))).toBe(false);
     // The console user's groups are not added again (the other accounts' lines change nothing for its process).
@@ -442,7 +467,7 @@ describe("the run, with a fake exec", () => {
       if (argv[0] === "sh" && argv[2]?.startsWith("id -nG")) return { code: argv[5] === "choibot-chief" ? 1 : 0, out: "" };
       return argv[0] === "id" && argv[1] === "-u" ? { code: 0, out: argv[2] === "choibot-chief" ? "1002\n" : "1001\n" } : third.exec(argv, x);
     };
-    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: fake3, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
+    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: fake3, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
     expect(third.calls.filter((c) => c.startsWith("usermod -aG choibot-chief choibot"))).toHaveLength(1);
     expect(restartArg(third.calls)).toBe("1");
   });
@@ -451,7 +476,7 @@ describe("the run, with a fake exec", () => {
     writeFileSync(join(dir, ".env"), "PORT=3100\n");
     const { exec, calls } = fakeExec({ fail: "[choibot] sh -c for d in" });
     const log: string[] = [];
-    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
+    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
     expect(log.at(-1)).toMatch(/^✖ fresh: Agents already ran on this server as choibot\. .*--accept-used-server\.\n {4}it failed here$/s);
     expect(calls).toHaveLength(1);
   });
@@ -460,15 +485,36 @@ describe("the run, with a fake exec", () => {
     writeFileSync(join(dir, ".env"), "PORT=3100\n");
     const { exec, calls } = fakeExec({ there: ["getent group choibot-shared", "id -u choibot-agent", "id -u choibot-chief", "sh -c command -v"] });
     const real: Exec = (argv, x) => (argv[0] === "id" && argv[1] === "-u" ? { code: 0, out: argv[2] === "choibot-chief" ? "1002\n" : "1001\n" } : exec(argv, x));
-    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: real, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
+    expect(applyPlan(strongPlan(facts(), { ...O, acceptUsed: true }), { exec: real, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: () => {} })).toBe(0);
     expect(calls.some((c) => c.startsWith("groupadd") || c.startsWith("useradd") || c.startsWith("apt-get"))).toBe(false);
+  });
+
+  it("a stop after a change of the helper's config (the jobs step comes after it) asks for the new starts of the persistent sessions; no change, no ask", () => {
+    writeFileSync(join(dir, ".env"), "PORT=3100\n");
+    const stop = (confSame: boolean): string[] => {
+      const { exec } = fakeExec();
+      const log: string[] = [];
+      const x: Exec = (argv, o) => {
+        if (argv[0] === "cmp") return { code: confSame ? 0 : 1, out: "" };
+        if (argv[2] === JOBS_DENY) return { code: 1, out: "The deny lines are in place; this step changed nothing else.\n" };
+        return exec(argv, o);
+      };
+      expect(applyPlan(strongPlan(facts()), { exec: x, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
+      return log;
+    };
+    const changed = stop(false);
+    expect(changed.at(-2)?.split("\n")[0]).toMatch(/^✖ jobs: /);
+    expect(changed.at(-1)).toBe(HELPER_SESSIONS_LINE);
+    const same = stop(true);
+    expect(same.at(-1)?.split("\n")[0]).toMatch(/^✖ jobs: /);
+    expect(same.join("\n")).not.toContain(HELPER_SESSIONS_LINE);
   });
 
   it("stops at the first failure: names the step and the command, prints its output, and runs nothing after it", () => {
     writeFileSync(join(dir, ".env"), "PORT=3100\n");
     const { exec, calls } = fakeExec({ fail: "visudo -cf" });
     const log: string[] = [];
-    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
+    expect(applyPlan(strongPlan(facts()), { exec, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
     expect(log.at(-1)).toMatch(/^✖ helper: visudo -cf \/etc\/sudoers.d\/choibot-agent-exec.tmp-strong\n {4}it failed here$/);
     expect(calls).toContain("rm -f /etc/sudoers.d/choibot-agent-exec.tmp-strong");
     expect(calls.some((c) => c.startsWith("mv -f /etc/sudoers.d/"))).toBe(false);
@@ -527,7 +573,7 @@ describe("the second account", () => {
 
   it("the restart comes after the settings, before the check; its text says first that every agent that runs stops", () => {
     const ids = strongPlan(FACTS).map((s) => s.id);
-    expect(ids.slice(-3)).toEqual(["settings", "restart", "check"]);
+    expect(ids.slice(-4)).toEqual(["settings", "restart", "check", "sessions"]);
     const step = stepOf("restart");
     expect(step.why).toMatch(/ONLY when this run changed its settings or the groups of choibot, when the user manager of choibot lacks the group choibot-chief .*, when the console does not run, or when the settings file is newer than the console's process.*before it starts again every agent that runs stops/);
     expect(step.actions[0]).toMatchObject({ say: true, run: ["sh", "-c", RESTART_STEP, "sh", "1000", "choibot", CHANGED_MARK, "choibot-chief", "/proc", "/opt/choibot/app/.env", "choibot.service", "/sys/fs/cgroup"] });
@@ -649,9 +695,11 @@ describe("the second account", () => {
     expect(c).toEqual([
       "choibot: sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe",
       "choibot: sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe",
+      `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /srv/choibot/agent-homes root:choibot-shared 2750`,
       `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /srv/choibot/agent-homes/chief root:choibot-chief 3770`,
       `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /run/choibot-dtach-chief choibot:choibot-chief 3770`,
       `root: sh -c ${HOMES_FILE_CHECK} sh /srv/choibot/agent-homes/chief choibot choibot-chief choibot-agent`,
+      "",
       `root: sh -c ${CONSOLE_GROUP_CHECK} sh 1000 choibot.service choibot-chief /sys/fs/cgroup /proc`,
     ]);
   });

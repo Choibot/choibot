@@ -11,7 +11,7 @@ import { withTypingLock } from "../issues/reply.js";
 import { FLEET_MASTER_ID } from "../master/paths.js";
 import { CHIEF_PROMPT_REV } from "./paths.js";
 import {
-  INPUT_QUIET_MS, OUTPUT_QUIET_MS, relaunchForChief, restartSession, type ChiefRelaunchCtx,
+  INPUT_QUIET_MS, OUTPUT_QUIET_MS, RelaunchRetry, bootRelaunch, ranAs, relaunchForChief, restartSession, type ChiefRelaunchCtx,
 } from "./relaunch.js";
 import { AreaStore } from "./leads/areas.js";
 import { holdOnRelaunch, LeadRuntimes } from "./leads/lead.js";
@@ -171,12 +171,20 @@ describe("relaunchForChief", () => {
     expect(log.slice(0, 2)).toEqual(["holder-done", "kill:w1:true"]);
   });
 
-  it("gives up as not-needed when chiefRev is current; force relaunches", async () => {
-    const { ctx, log } = await setup([worker({ chiefRev: CHIEF_PROMPT_REV })]);
+  it("gives up as not-needed when chiefRev and chiefAs are current; force relaunches", async () => {
+    const { ctx, log } = await setup([worker({ chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" })]);
     expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "not-needed" });
     expect(log).toEqual([]);
     expect(await relaunchForChief("w1", ctx, { force: true })).toEqual({ outcome: "relaunched" });
     expect(log).toContain("kill:w1:true");
+  });
+
+  it("relaunches the current chiefRev of another account, or of no account", async () => {
+    const { ctx } = await setup([
+      worker({ chiefRev: CHIEF_PROMPT_REV, chiefAs: "agent" }), worker({ id: "w2", chiefRev: CHIEF_PROMPT_REV }),
+    ]);
+    expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "relaunched" });
+    expect(await relaunchForChief("w2", ctx)).toEqual({ outcome: "relaunched" });
   });
 
   it("relaunches an older or a newer chiefRev", async () => {
@@ -232,6 +240,109 @@ describe("relaunchForChief", () => {
     expect(canResumeCalls).toEqual([["w1", "/ws/r/.agent-worktrees/w1"]]);
     expect(await relaunchForChief("w1", ctx, { force: true })).toEqual({ outcome: "relaunched" });
     expect(canResumeCalls).toHaveLength(1);
+  });
+
+  it("cannot-resume of an earlier account: one line, then a cold start; the same account stays cannot-resume", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ctx, log } = await setup([
+      fleet({ chiefRev: 0, chiefAs: "console" }), worker({ chiefRev: 0, chiefAs: "agent" }), worker({ id: "w2", chiefRev: 0, chiefAs: "console" }),
+    ]);
+    ctx.canResume = async () => false;
+    ctx.account = (id) => (id === FLEET_MASTER_ID ? "chief" : "console");
+    expect(await relaunchForChief(FLEET_MASTER_ID, ctx)).toEqual({ outcome: "relaunched" });
+    expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "relaunched" });
+    expect(await relaunchForChief("w2", ctx)).toEqual({ outcome: "cannot-resume" });
+    expect(log.filter((l) => !l.startsWith("after:"))).toEqual([
+      `onRelaunch:${FLEET_MASTER_ID}`, `kill:${FLEET_MASTER_ID}:true`, `waitGone:${FLEET_MASTER_ID}`, "ensureFleet:true",
+      "kill:w1:true", "waitGone:w1", "resume:w1:true",
+    ]);
+    const tail = "cannot resume its conversation; it starts again with a new conversation";
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([
+      `[chief] relaunch ${FLEET_MASTER_ID}: its session ran as the console's account, and the second account ${tail}`,
+      `[chief] relaunch w1: its session ran as the workers' account, and the console's account ${tail}`,
+    ]);
+  });
+
+  it("ranAs: chiefAs; a record that does not name its account = the console's account", async () => {
+    expect(ranAs({ chiefRev: 0, chiefAs: "agent" })).toBe("agent");
+    expect(ranAs({})).toBe("console");
+    expect(ranAs({ chiefRev: 0 })).toBe("console");
+    expect(ranAs({ chiefRev: CHIEF_PROMPT_REV })).toBe("console");
+    // One account (the default rule, sessionAccount: the console's account here): a record from
+    // before chiefAs that cannot resume is no account change, so no cold start and no line.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ctx, log } = await setup([worker({ chiefRev: 0 }), worker({ id: "w2" })]);
+    ctx.canResume = async () => false;
+    expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "cannot-resume" });
+    expect(await relaunchForChief("w2", ctx)).toEqual({ outcome: "cannot-resume" });
+    expect(log).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("the first boot with strong protection on: a worker of main (a chiefRev, no chiefAs) that ran as the console's account and cannot resume starts cold, with the real busy check", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ctx, terms, log, store, hub } = await setup([worker({ chiefRev: CHIEF_PROMPT_REV - 1 })]);
+    let clock = NOW;
+    ctx.now = () => clock;
+    ctx.canResume = async () => false;
+    ctx.account = () => "agent";
+    terms.outAt.set("w1", NOW - 2_000);
+    const ticks: Array<() => void> = [];
+    const relaunch = (id: string, o?: { force?: boolean }) => relaunchForChief(id, ctx, o);
+    const retry = new RelaunchRetry({ hub, relaunch, setTimer: (fn) => { ticks.push(fn); return { clear: () => {} }; } });
+    const stop = retry.start();
+    expect(await bootRelaunch(["w1"], { store, relaunch, retry })).toEqual(["w1"]);
+    // Output 2 s ago: the real busy check holds it; nothing ends, nothing starts.
+    expect(log).toEqual([]);
+    expect(retry.armed()).toEqual(["w1"]);
+    clock = NOW - 2_000 + OUTPUT_QUIET_MS + 1;
+    ticks.shift()!();
+    await vi.waitFor(() => expect(retry.armed()).toEqual([]));
+    expect(log.filter((l) => !l.startsWith("after:"))).toEqual(["kill:w1:true", "waitGone:w1", "resume:w1:true"]);
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([
+      "[chief] relaunch w1: its session ran as the console's account, and the workers' account cannot resume its conversation; it starts again with a new conversation",
+    ]);
+    stop();
+  });
+
+  it("a real boot: a reattach 2 s before the boot relaunch; the first try waits, the tick starts the earlier account's session again once it is quiet", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ctx, terms, log, store, hub } = await setup([
+      fleet({ chiefRev: 0, chiefAs: "console" }), worker({ chiefRev: 0, chiefAs: "agent" }), worker({ id: "w2", chiefRev: 0, chiefAs: "console" }),
+    ]);
+    let clock = NOW;
+    ctx.now = () => clock;
+    ctx.canResume = async () => false;
+    ctx.account = (id) => (id === FLEET_MASTER_ID ? "chief" : "console");
+    // The boot's reattach prints the screen again: output 2 s before the boot relaunch.
+    for (const id of [FLEET_MASTER_ID, "w1", "w2"]) terms.outAt.set(id, NOW - 2_000);
+    const ticks: Array<() => void> = [];
+    const relaunch = (id: string, o?: { force?: boolean }) => relaunchForChief(id, ctx, o);
+    const retry = new RelaunchRetry({ hub, relaunch, setTimer: (fn) => { ticks.push(fn); return { clear: () => {} }; } });
+    const stop = retry.start();
+    expect(await bootRelaunch([FLEET_MASTER_ID, "w1", "w2"], { store, relaunch, retry })).toEqual([FLEET_MASTER_ID, "w1", "w2"]);
+    // Busy: nothing ends, nothing starts, no line; each id waits for the retry.
+    expect(log).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(retry.armed()).toEqual([FLEET_MASTER_ID, "w1", "w2"]);
+    // The first tick, still within the 10 s of the output: nothing yet.
+    clock = NOW + 5_000;
+    ticks.shift()!();
+    await pause();
+    expect(log).toEqual([]);
+    expect(retry.armed()).toEqual([FLEET_MASTER_ID, "w1", "w2"]);
+    // The next tick, with the sessions quiet: a cold start of each earlier account, one line each.
+    clock = NOW - 2_000 + OUTPUT_QUIET_MS + 1;
+    ticks.shift()!();
+    await vi.waitFor(() => expect(retry.armed()).toEqual([]));
+    expect(log.filter((l) => !l.startsWith("after:"))).toEqual([
+      `onRelaunch:${FLEET_MASTER_ID}`, `kill:${FLEET_MASTER_ID}:true`, `waitGone:${FLEET_MASTER_ID}`, "ensureFleet:true",
+      "kill:w1:true", "waitGone:w1", "resume:w1:true",
+    ]);
+    expect(warn.mock.calls.map((c) => String(c[0]).slice(0, String(c[0]).indexOf(": its session ran as")))).toEqual([
+      `[chief] relaunch ${FLEET_MASTER_ID}`, "[chief] relaunch w1",
+    ]);
+    stop();
   });
 
   it("checks canResume at the record's cwd, else the workspace root for a repo-less agent", async () => {
@@ -420,8 +531,12 @@ describe("relaunchForChief", () => {
       seams(ctx);
       expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "relaunched" });
       expect(terms.spawned).toHaveLength(1);
-      expect(terms.spawned[0].env).toMatchObject({ CHOIBOT_AGENT_ID: "w1", CHOIBOT_AGENT_PASS: "tok-w1" });
-      expect((await store.load("w1"))?.chiefRev).toBe(CHIEF_PROMPT_REV);
+      // A stale record starts with a new hook token: the env and the record carry the new one.
+      const after = await store.load("w1");
+      expect(after?.hookToken).not.toBe("tok-w1");
+      expect(terms.spawned[0].env).toMatchObject({ CHOIBOT_AGENT_ID: "w1", CHOIBOT_AGENT_PASS: after?.hookToken });
+      expect(after?.chiefRev).toBe(CHIEF_PROMPT_REV);
+      expect(after?.chiefAs).toBe("console");
     });
 
     it("flag off: launches with no CHOIBOT_* env and clears chiefRev", async () => {

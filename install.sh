@@ -495,7 +495,10 @@ release_layout() {
 }
 
 # The command of ChoiBot for this install: its own Node first, and from its own folder. The
-# file is written new at each run, so it is always the one of this script.
+# file is written new at each run, so it is always the one of this script. tsx reads and writes
+# no cache (TSX_DISABLE_CACHE=1). At its start, the console changes a file in the form of the
+# older installer (no TSX_DISABLE_CACHE) to this form: server/commandfile.ts holds the two forms,
+# so a change here is a change there too.
 write_command() {
   mkdir -p "$BASE/bin"
   cat >"$BASE/bin/$CLI" <<EOF
@@ -513,7 +516,7 @@ if [ -z "\${XDG_RUNTIME_DIR:-}" ] && [ -S "/run/user/\$(id -u)/bus" ]; then
   XDG_RUNTIME_DIR=/run/user/\$(id -u)
   export XDG_RUNTIME_DIR
 fi
-cd "$APP" && exec node_modules/.bin/tsx bin/$CLI.ts "\$@"
+cd "$APP" && exec env TSX_DISABLE_CACHE=1 node_modules/.bin/tsx bin/$CLI.ts "\$@"
 EOF
   chmod 755 "$BASE/bin/$CLI"
   # A short name on the PATH of the user: only where no other file has that name.

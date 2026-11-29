@@ -11,12 +11,19 @@ import { EventHub } from "../events.js";
 import { EventQueue } from "../master/events.js";
 import { InputTracker } from "../master/draft.js";
 import { DIGEST_GAP_MS, MasterInbox } from "../master/inbox.js";
-import { HANDOVER_MS, HELLO_WAIT_MS, NO_EVENTS, SEEN_MARGIN_MS, START_RETRY_MS, catchUp, makeCoordinatorFeed, readFeedFile } from "./feed.js";
+import { HANDOVER_MS, HELLO_WAIT_MS, NO_EVENTS, SEEN_MARGIN_MS, START_RETRY_MS, catchUp, makeCoordinatorFeed, readFeedFile, type CoordinatorFeed } from "./feed.js";
 import { COORDINATOR_ID } from "./paths.js";
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "coordinator-feed-")); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+let made: CoordinatorFeed[];
+// A delivered digest writes the feed file with no wait: the folder goes when those writes are done.
+const track = (f: CoordinatorFeed): CoordinatorFeed => { made.push(f); return f; };
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "coordinator-feed-")); made = []; });
+afterEach(async () => {
+  for (const f of made) f.stop();
+  await Promise.all(made.map((f) => f.written()));
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const NOW = 1_800_000_000_000;
 const flush = () => new Promise((r) => setTimeout(r, 20));
@@ -40,12 +47,12 @@ function world(o: { attached?: boolean; hello?: boolean } = {}) {
     write: (_id: string, data: string) => { typed.push(data); },
   };
   const file = join(dir, "coordinator", "feed.json");
-  const feed = makeCoordinatorFeed({
+  const feed = track(makeCoordinatorFeed({
     hub, events, file, now: () => t, log: () => {},
     terminals: terminals as unknown as Parameters<typeof makeCoordinatorFeed>[0]["terminals"],
     ensure: async () => { starts++; attached = true; },
     dialog: async () => dialog,
-  });
+  }));
   if (o.hello ?? true) feed.markHello();
   // The fleet master's inbox beside it, as index.ts builds it with the Coordinator on.
   const masterSent: string[] = [];
@@ -132,11 +139,11 @@ describe("it starts by itself", () => {
     let tries = 0;
     const hub = new EventHub();
     const events = queue(hub);
-    const feed = makeCoordinatorFeed({
+    const feed = track(makeCoordinatorFeed({
       hub, events, file: join(dir, "feed.json"), now: () => t, log: () => {},
       terminals: { has: () => false, hasSession: async () => false, reattach: async () => null, write: () => {} } as unknown as Parameters<typeof makeCoordinatorFeed>[0]["terminals"],
       ensure: async () => { tries++; throw new Error("no login"); },
-    });
+    }));
     feed.inbox.start("idle", { tickMs: 0 });
     events.add({ agentId: "nightly", repo: "", kind: "cron-failed" });
     for (let i = 0; i < 5; i++) await feed.inbox.tick();
@@ -177,6 +184,7 @@ describe("a line is typed only into a session that is ready", () => {
     await flush();
     expect(w.digests()).toHaveLength(1);
     expect(w.events.size()).toBe(0);
+    await w.feed.written();
     expect((await readFeedFile(w.file)).lastDigestAt).toBe(w.now());
     expect(w.feed.blocked()).toBeNull();
   });
@@ -281,7 +289,7 @@ describe("the feed file and the catch-up", () => {
     w.advance(DIGEST_GAP_MS);
     const at = w.now();
     await w.feed.inbox.tick();
-    await flush();
+    await w.feed.written();
     expect(JSON.parse(readFileSync(w.file, "utf8"))).toEqual({ seenAt: at - SEEN_MARGIN_MS, lastDigestAt: at });
     expect(w.feed.lastActivityAt()).toBe(at);
   });

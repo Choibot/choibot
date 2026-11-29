@@ -52,31 +52,87 @@ export function agentAuthOf(env: Env, exec?: AgentExec): AgentAuth | null {
   return { exec: x, configDir, env };
 }
 
-// Who is logged in for the agents, as Claude Code says it. A helper that fails (no sudo rule
-// yet, a timeout) reads as no login.
-export function agentLoginStatus(a: AgentAuth, run: typeof execFile = execFile): Promise<ClaudeAccount> {
+// A status read with its third state: `unknown` when the helper gave no answer of Claude (no sudo
+// rule yet, a timeout, a crash). It still reads as no login for every caller that reads only
+// `loggedIn`; the Set-up step and the worker hold tell it apart (design B5: a fault is not a
+// sign-out, so the page does not ask for a new sign-in).
+export type LoginRead = ClaudeAccount & { unknown?: true };
+
+// An answer of `claude auth status`: JSON with a true or false `loggedIn`.
+const knownAnswer = (stdout: string): boolean => {
+  try { return typeof (JSON.parse(stdout) as { loggedIn?: unknown } | null)?.loggedIn === "boolean"; } catch { return false; }
+};
+
+// Who is logged in for the agents, as Claude Code says it.
+export function agentLoginStatus(a: AgentAuth, run: typeof execFile = execFile): Promise<LoginRead> {
   const c = agentAuthCommand(a, "status");
   return new Promise((done) => {
-    run(c.bin, c.args, { env: c.env, timeout: STATUS_MS }, (_err, stdout) => done(parseStatus(String(stdout ?? ""))));
+    run(c.bin, c.args, { env: c.env, timeout: STATUS_MS }, (_err, stdout) => {
+      const out = String(stdout ?? "");
+      done(knownAnswer(out) ? parseStatus(out) : { ...parseStatus(""), unknown: true });
+    });
   });
+}
+
+// How long a read with no answer is kept: short, so Check again on the page reads again soon.
+export const UNKNOWN_KEEP_MS = 5_000;
+
+// The hold of a new worker and the start of a worker that waits for the sign-in read the login
+// with a cap: a read with no answer in that time is not known (no hold, no start). A spawn waits
+// at most this long, not the status read's own STATUS_MS.
+export const HOLD_READ_MS = 3_000;
+export function cappedRead(read: () => Promise<LoginRead>, ms = HOLD_READ_MS): () => Promise<LoginRead> {
+  return () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<LoginRead>((done) => { timer = setTimeout(() => done({ ...parseStatus(""), unknown: true }), ms); });
+    return Promise.race([read(), late]).finally(() => clearTimeout(timer));
+  };
+}
+
+// True only when the login is KNOWN to be there: a read with no answer is not a sign-in.
+// The sign-in hold of a new Claude agent on the default login (spawn.ts resolveAccount): it waits
+// only while the sign-in is KNOWN to be out, and the read takes HOLD_READ_MS at most. One hold for
+// every place that starts an agent: the agents' API, the first agent and the issue agents (index.ts).
+export function signinHold(read: () => Promise<LoginRead>, ms = HOLD_READ_MS): () => Promise<boolean> {
+  return () => knownSignedOut(cappedRead(read, ms));
+}
+
+export async function knownSignedIn(read: () => Promise<LoginRead>): Promise<boolean> {
+  try {
+    const s = await read();
+    return s.loggedIn && s.unknown !== true;
+  } catch {
+    return false;
+  }
+}
+
+// True only when the login is KNOWN to be gone: a read with no answer is not a sign-out.
+export async function knownSignedOut(read: () => Promise<LoginRead>): Promise<boolean> {
+  try {
+    const s = await read();
+    return !s.loggedIn && s.unknown !== true;
+  } catch {
+    return false;
+  }
 }
 
 // The status read, kept for a short time, with one run at a time shared by all callers. The
 // console drops the kept answer when a login ends or is cancelled (forget).
 export class AgentLoginStatus {
-  private kept: { at: number; value: ClaudeAccount } | null = null;
-  private running: Promise<ClaudeAccount> | null = null;
+  private kept: { at: number; value: LoginRead } | null = null;
+  private running: Promise<LoginRead> | null = null;
   private round = 0;
   private readonly now: () => number;
   private readonly keepMs: number;
 
-  constructor(private readonly run: () => Promise<ClaudeAccount>, o: { now?: () => number; keepMs?: number } = {}) {
+  constructor(private readonly run: () => Promise<LoginRead>, o: { now?: () => number; keepMs?: number } = {}) {
     this.now = o.now ?? Date.now;
     this.keepMs = o.keepMs ?? STATUS_KEEP_MS;
   }
 
-  read(): Promise<ClaudeAccount> {
-    if (this.kept && this.now() - this.kept.at < this.keepMs) return Promise.resolve(this.kept.value);
+  read(): Promise<LoginRead> {
+    const keep = this.kept?.value.unknown ? Math.min(this.keepMs, UNKNOWN_KEEP_MS) : this.keepMs;
+    if (this.kept && this.now() - this.kept.at < keep) return Promise.resolve(this.kept.value);
     if (this.running) return this.running;
     const round = this.round;
     const p = this.run().then((value) => {

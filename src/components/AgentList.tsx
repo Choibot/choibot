@@ -1,6 +1,6 @@
 // src/components/AgentList.tsx
 "use client";
-import { Fragment, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { fetchAgents, resumeAgent, stopAgent, deleteAgent, closeAgent, reopenAgent, reorderAgents, CLOSED_TTL_MS, agentModel, loginOf, modelTag, modelWord, type AgentSession } from "../lib/agents";
 import { getChiefState, pairSentence } from "../lib/chief";
 import { limitTag, limitWord } from "../lib/accounts";
@@ -11,6 +11,7 @@ import { badgeLabel, badgeTitle, cancelReminder } from "../lib/reminders";
 import type { RemindersProp } from "../lib/useReminders";
 import { runtimeLabel } from "../lib/runtimes";
 import { useEvents } from "../lib/useEvents";
+import type { RoomId, TourView } from "../lib/tour";
 import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, RepeatIcon, ServerIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { StatusDot } from "./StatusDot";
@@ -27,6 +28,10 @@ import { startWarmUp } from "./warmPlan";
 // The Set-up row of a new install (the first row, until its first pull request is merged).
 export type SetupRowProps = { selected: boolean; done: number; total: number; onSelect: () => void };
 export type QueueRowProps = { open: number | null; byAgent: Record<string, number>; selected: boolean; onSelect: () => void };
+// The rooms of the tour (lib/useRooms): the rows of the closed rooms do not show, a new room has
+// its one-line hint under its row until the user goes in, and its row grows in (`fresh`).
+// `changed`: the server says the rooms changed (the "tour" event of this list's stream).
+export type RoomsProp = { view: TourView; fresh: readonly RoomId[]; changed: () => void };
 
 // The list seen last (lib/viewCache): the phone's home list mounts again on each way back, and
 // then shows its rows on the first frame, not one by one as the reads land.
@@ -115,7 +120,7 @@ function RemindBadge({ r, id, armed, onCancel }: { r: RemindersProp | undefined;
 // `phone`: the phone's home list (A · Inset): rows at touch size, and the row actions (Stop,
 // Resume, Close, Reopen, Delete, the drag grip) behind the Agents heading's Edit button.
 // `settled` false: the page does not know yet whether the chief queue is on (its row may come).
-export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, github, recurring, server, leads, reminders, setup, phone = false, settled = true }: { setup?: SetupRowProps; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
+export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, github, recurring, server, leads, reminders, setup, rooms, phone = false, settled = true }: { setup?: SetupRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
   const [sessions, setSessions] = useRemembered(sessionsSeen, LIST, NO_SESSIONS);
   const [unread, setUnread] = useRemembered(unreadSeen, LIST, NO_UNREAD);
   // Inline double-confirm for delete: first click arms (id), second deletes.
@@ -128,7 +133,15 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     if (st.pairRequired) setRefused({ id, text: pairSentence(st.userAuth) });
   };
   const [leadRows, setLeadRows] = useRemembered(leadsSeen, LIST, NO_LEAD_ROWS);
-  const leadsOn = !!leads;
+  // No `rooms`: every room (each console with no tour).
+  const isOpen = (r: RoomId): boolean => !rooms || rooms.view.allOpen || rooms.view.rooms.includes(r);
+  const grow = (r: RoomId): string => (rooms?.fresh.includes(r) ? s.grow : "");
+  const hintOf = (r: RoomId, sub = false): ReactNode => {
+    const text = rooms?.view.hints[r];
+    return text ? <div className={`${s.roomHint} ${grow(r)}`} data-hint={r} data-sub={sub ? "" : undefined}>{text}</div> : null;
+  };
+  const leadsOn = !!leads && isOpen("leads");
+  const agentsOn = isOpen("agents");
   const loadLeads = () => { void fetchLeadsState().then(({ rows }) => setLeadRows(leadsOf(rows))).catch(() => {}); };
   const refresh = () => { void fetchAgents().then((r) => setSessions(r.sessions)); if (leadsOn) loadLeads(); };
   const onDelete = (id: string) => {
@@ -181,6 +194,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     if (e.type === "agent-renamed") setSessions((s) => s.map((x) => (x.id === e.agentId ? { ...x, label: e.label } : x)));
     // Closed from elsewhere (its lead's `agents close`, another tab): the row moves to Closed.
     if (ev.type === "agent-closed" && ev.agentId) setSessions((s) => markClosed(s, ev.agentId!, Date.now()));
+    if (ev.type === "tour") rooms?.changed();
     if (ev.type === "agent-notify" && ev.agentId && ev.agentId !== selected) {
       setUnread((u) => ({ ...u, [ev.agentId!]: (u[ev.agentId!] ?? 0) + 1 }));
     }
@@ -292,16 +306,20 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     writeLeadOpen(browserStore(), l.area, v);
     setLeadOpen((m) => ({ ...m, [l.area]: v }));
   };
+  // The first worker row that shows: the hint of the Agents room goes under it (a lead's helper is
+  // under its lead). None: under the Agents heading.
+  const firstWorker = agentsOn ? [...groups.leads.flatMap((g) => (isLeadOpen(g.lead) ? g.workers : [])), ...open][0]?.id : undefined;
   const daysLeft = (closedAt: number) => Math.max(1, Math.ceil((closedAt + CLOSED_TTL_MS - Date.now()) / 86_400_000));
   // One open agent row: the status dot, the name, its reminder and open tickets; Stop or Resume and Close
   // show on hover (always on touch). The branch is in the row's title. `nested` indents a lead's worker.
   const openRow = (a: AgentSession, nested = false) => {
+    const first = a.id === firstWorker;
     const where = a.head ?? a.branch;
     const login = loginOf(a.account);
     const isNew = !!unread[a.id];
     return (
       <Fragment key={a.id}>
-      <div data-open-agent={a.id} className={`${s.row} ${nested ? s.sub : ""} ${a.id === selected ? s.rowSel : ""} ${a.id === dragId ? s.rowDrag : ""}`}>
+      <div data-open-agent={a.id} className={`${s.row} ${nested ? s.sub : ""} ${a.id === selected ? s.rowSel : ""} ${a.id === dragId ? s.rowDrag : ""} ${first ? grow("agents") : ""}`}>
         <span
           className={s.grip}
           title="Drag to reorder"
@@ -334,6 +352,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           ><CloseIcon size={12} /></button>
         </span>
       </div>
+      {first && hintOf("agents", nested)}
       {refused?.id === a.id && <div className={s.none} role="alert">{refused.text}</div>}
       </Fragment>
     );
@@ -343,14 +362,14 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
   // a click opens the lead's pane (as the Master pane's lead buttons do). On the right: its open
   // tickets (folded: the lead's and its agents'). A lead is persistent: no drag, Stop, Resume or
   // Close here.
-  const leadRow = (l: Lead, expanded: boolean, sum: { agents: number; open: number }) => {
+  const leadRow = (l: Lead, expanded: boolean, sum: { agents: number; open: number }, first: boolean) => {
     const pickLead = () => { setUnread((u) => ({ ...u, [l.id]: 0 })); leads?.onSelect(l); };
     const count = leadCount(l.id, expanded, sum, queue?.byAgent ?? {});
     const isNew = !!unread[l.id];
     const fold = `${expanded ? "Collapse" : "Expand"} ${l.area} · ${agentsWord(sum.agents)}`;
     return (
       <>
-      <div data-lead-row={l.id} className={`${s.row} ${s.leadRow} ${leads?.selected === l.id ? s.rowSel : ""}`}>
+      <div data-lead-row={l.id} className={`${s.row} ${s.leadRow} ${leads?.selected === l.id ? s.rowSel : ""} ${first ? grow("leads") : ""}`}>
         <button
           className={s.fold} onClick={() => toggleLead(l)} aria-expanded={expanded}
           aria-label={fold} title={fold}
@@ -362,6 +381,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
         {remindBadge(l.id)}
         {queue && <OpenCount n={count.n} title={count.title} />}
       </div>
+      {first && hintOf("leads")}
       {refused?.id === l.id && <div className={s.none} role="alert">{refused.text}</div>}
       </>
     );
@@ -377,8 +397,8 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           </button>
         </div>
       )}
-      {queue && (
-        <div className={`${s.row} ${queue.selected ? s.rowSel : ""}`} data-queue-row="">
+      {queue && isOpen("queue") && (
+        <div className={`${s.row} ${queue.selected ? s.rowSel : ""} ${grow("queue")}`} data-queue-row="">
           <button onClick={queue.onSelect} className={s.pick} aria-current={queue.selected || undefined} title="Decisions waiting on you">
             <span className={s.dotw}><InboxIcon /></span>
             <span className={s.nm}>Queue</span>
@@ -388,8 +408,9 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           </button>
         </div>
       )}
-      {master && (
-        <div className={`${s.row} ${master.selected ? s.rowSel : ""}`}>
+      {queue && isOpen("queue") && hintOf("queue")}
+      {master && isOpen("master") && (
+        <div className={`${s.row} ${master.selected ? s.rowSel : ""} ${grow("master")}`}>
           <button onClick={master.onSelect} {...intent(FLEET_MASTER_ID, false)} className={s.pick} aria-current={master.selected || undefined} title="Runs every agent and recurring task">
             <span className={s.dotw}><DiamondIcon /></span>
             <span className={s.nm}>Fleet master</span>
@@ -398,17 +419,18 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           {queue && <OpenCount n={queue.byAgent[FLEET_MASTER_ID]} />}
         </div>
       )}
-      {master && refused?.id === FLEET_MASTER_ID && <div className={s.none} role="alert">{refused.text}</div>}
-      {github && (
-        <div className={`${s.row} ${github.selected ? s.rowSel : ""}`} data-github-row="">
+      {master && isOpen("master") && refused?.id === FLEET_MASTER_ID && <div className={s.none} role="alert">{refused.text}</div>}
+      {github && isOpen("github") && (
+        <div className={`${s.row} ${github.selected ? s.rowSel : ""} ${grow("github")}`} data-github-row="">
           <button onClick={github.onSelect} onPointerDown={() => void prefetchCockpit()} className={s.pick} aria-current={github.selected || undefined}>
             <span className={s.dotw}><GitHubIcon /></span>
             <span className={s.nm}>GitHub</span>
           </button>
         </div>
       )}
-      {recurring && (
-        <div className={`${s.row} ${recurring.selected ? s.rowSel : ""}`} data-recurring-row="">
+      {github && isOpen("github") && hintOf("github")}
+      {recurring && isOpen("recurring") && (
+        <div className={`${s.row} ${recurring.selected ? s.rowSel : ""} ${grow("recurring")}`} data-recurring-row="">
           <button onClick={recurring.onSelect} className={s.pick} aria-current={recurring.selected || undefined} title="The tasks that run by themselves on a schedule">
             <span className={s.dotw}><RepeatIcon /></span>
             <span className={s.nm}>Recurring</span>
@@ -418,8 +440,8 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           </button>
         </div>
       )}
-      {server && (
-        <div className={`${s.row} ${server.selected ? s.rowSel : ""}`} data-server-row="">
+      {server && isOpen("server") && (
+        <div className={`${s.row} ${server.selected ? s.rowSel : ""} ${grow("server")}`} data-server-row="">
           <button onClick={server.onSelect} className={s.pick} aria-current={server.selected || undefined}>
             <span className={s.dotw}><ServerIcon /></span>
             <span className={s.nm}>Server</span>
@@ -432,31 +454,36 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
       {grouped && (
         <>
           <h3 className={s.sec}>Leads</h3>
-          {groups.leads.map(({ lead: l, workers }) => {
+          {groups.leads.map(({ lead: l, workers: all }, n) => {
+            // The Agents room is closed: the lead's workers do not show yet (they come with it).
+            const workers = agentsOn ? all : [];
             const expanded = isLeadOpen(l);
             const sum = leadSummary(l, workers, queue?.byAgent ?? {});
             return (
               <Fragment key={l.id}>
-                {leadRow(l, expanded, sum)}
+                {leadRow(l, expanded, sum, n === 0)}
                 {expanded && workers.map((w) => openRow(w, true))}
               </Fragment>
             );
           })}
         </>
       )}
-      <h3 className={s.sec}>
+      {agentsOn && <>
+      <h3 className={`${s.sec} ${firstWorker ? "" : grow("agents")}`}>
         Agents
         {phone && hasActs && (
           <button type="button" className={s.edit} aria-pressed={editing} onClick={() => setEditing((v) => !v)}
             title={editing ? "Hide the row actions" : "Show Stop, Close and the other row actions"}>{editing ? "Done" : "Edit"}</button>
         )}
       </h3>
+      {!firstWorker && hintOf("agents")}
       {open.length === 0 && <div className={s.none}>{grouped ? "No other agents." : "No agents yet."}</div>}
       {open.map((a) => openRow(a))}
-      {closed.length > 0 && (
+      </>}
+      {closed.length > 0 && isOpen("closed") && (
         <>
           {/* Its count is of closed agents, not tickets: in the label, not in the count column. */}
-          <button className={`${s.row} ${s.closedH}`} onClick={() => setClosedOpen((v) => !v)} aria-expanded={closedOpen}
+          <button className={`${s.row} ${s.closedH} ${grow("closed")}`} onClick={() => setClosedOpen((v) => !v)} aria-expanded={closedOpen}
             title={`${closed.length} closed ${closed.length === 1 ? "agent" : "agents"}`}>
             <span className={s.dotw}><ChevronIcon open={closedOpen} /></span>
             <span className={s.nm}>Closed · {closed.length}</span>

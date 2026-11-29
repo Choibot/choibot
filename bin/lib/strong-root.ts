@@ -6,6 +6,10 @@
 //   cd <copy> && env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin <copy>/node/bin/node \
 //     <copy>/app/bin/lib/strong-root.ts --user <console user> --app <its running code folder> [--dry-run]
 //
+// With --homes it runs only the set-up step of the agents' homes folder (homesPlan; deploy/RUNBOOK.md,
+// "Close the agents' homes folder"), on a server that already runs strong protection with the
+// second account.
+//
 // This is the update of the root parts (H4). Root's updater has verified the release, extracted it
 // a second time into a folder of its own (<copy>), and stopped the console. Then this file:
 //   - refuses to run unless it is root, the environment is exactly PATH=<that path> (so no
@@ -29,7 +33,7 @@
 // copies of the product's (server/brand.ts, server/names.mjs, server/agents/terminal.ts,
 // server/chief/chiefids.ts): strong-root.test.ts fails when one of them differs.
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, constants, fchmodSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, constants, fchmodSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -135,7 +139,8 @@ export function checkFacts(raw: unknown, who: Who): StrongFacts | { refused: str
 // What root sets up, beside the facts. Each one has a fixed default.
 export type StrongOpts = {
   agentUser: string; group: string;
-  // AGENT_HOME_ROOT: root's, the group's, 3770, under a root folder the agent cannot write.
+  // AGENT_HOME_ROOT: root's, the group's, 2750 (only root adds an entry), under a root folder the
+  // agent cannot write.
   homesRoot: string;
   // AGENT_DTACH_DIR, kept across a reboot by a tmpfiles.d line.
   dtachDir: string;
@@ -145,6 +150,10 @@ export type StrongOpts = {
   // The second account (its own user group of the same name), its socket folder
   // (AGENT_CHIEF_DTACH_DIR) and the tmpfiles.d file that makes that folder at each boot.
   chiefUser: string; chiefDtachDir: string; chiefTmpfiles: string;
+  // The drop-in file of sshd that denies an SSH login to both agent accounts; the folders where
+  // sshd may be (space-separated); sshd's main config and its privilege separation folder; the
+  // backup file for an old drop-in with another text.
+  sshDropin: string; sshdDirs: string; sshdConfig: string; sshdPrivsep: string; sshdBackup: string;
   // The person accepts a server where agents already ran (no "fresh" step).
   acceptUsed?: boolean;
 };
@@ -158,22 +167,40 @@ export const STRONG_DEFAULTS: StrongOpts = {
   sudoers: "/etc/sudoers.d/choibot-agent-exec", tmpfiles: `/etc/tmpfiles.d/${NAMES.dtachDir}.conf`,
   chiefUser: `${NAMES.dataDir}-chief`, chiefDtachDir: `/run/${NAMES.dtachDir}-chief`,
   chiefTmpfiles: `/etc/tmpfiles.d/${NAMES.dtachDir}-chief.conf`,
+  // The same path as SSHD_DROPIN of agentjobs.ts, and the same folders as its SSHD_DIRS (doctor's
+  // "ssh" line; a test pins both).
+  sshDropin: "/etc/ssh/sshd_config.d/choibot-agents.conf",
+  sshdDirs: "/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin",
+  sshdConfig: "/etc/ssh/sshd_config", sshdPrivsep: "/run/sshd",
+  sshdBackup: "/var/backups/choibot-agents-sshd.conf.old",
 };
 
 // The folder of the second account's homes in AGENT_HOME_ROOT (server/chief/chiefaccount.ts).
 export const chiefHomes = (o: StrongOpts): string => `${o.homesRoot}/chief`;
+// The second account's own temp folder (the helper's CHIEF_TMP_DIR): its TMPDIR.
+export const chiefTmpDir = (o: StrongOpts): string => `/home/${o.chiefUser}/.tmp`;
 
 // One thing root does. run: a command (argv, no shell), as root or as `as`; `unless`: a command
 // whose success means the state is there already; `fail`: the plain words when it fails. write:
 // a file of root with its owner and mode. dir: a folder in a folder that the agents can write
 // (ensureSharedDir). env: keys of the console's settings file (read and written as `as`).
 export type DirAction = { dir: string; owner: string; group: string; mode: number };
+// strays: each entry of that folder that the set-up does not make, or that is not a real folder of
+// its owner (HOMES_ENTRIES; `owner` is the console user), moves into a new folder of root
+// (moveStrays). layout: the layout check of the homes folder (homesLayoutProblem), as the console
+// runs it.
+export type StraysAction = { strays: string; owner: string };
+export type LayoutAction = { layout: string; consoleUser: string; chiefUser: string; agentUser: string };
 // changes: when it runs (not skipped by `unless`), the console's process must start again (a new
-// group of the console user). say: its output is printed.
+// group of the console user). say: its output is printed. sessions: when it runs (a write: when its
+// text differs from the file's, by cmp), the helper or its config changes, and SESSIONS_MARK is "1"
+// in each later action.
 export type Action =
-  | { run: string[]; as?: string; unless?: string[]; fail?: string; say?: true; changes?: true }
-  | { write: string; text: string; mode: number; owner: string; group: string; check?: string[] }
+  | { run: string[]; as?: string; unless?: string[]; fail?: string; say?: true; changes?: true; sessions?: true }
+  | { write: string; text: string; mode: number; owner: string; group: string; check?: string[]; sessions?: true }
   | DirAction
+  | StraysAction
+  | LayoutAction
   | { env: Record<string, string>; as: string }
   // A check that these keys can be written into the console's settings so that systemd reads them
   // (settingsText), before any change. Nothing is written.
@@ -188,6 +215,8 @@ export const CHIEF_UID_MARK = "<uid of the second account>";
 // In an argv: "1" when this run changed the console's settings or added a group to the console
 // user, else "0" (the restart step needs no restart then, unless the user manager lacks the group).
 export const CHANGED_MARK = "<changed in this run>";
+// "1" when an action with `sessions` ran before, else "0".
+export const SESSIONS_MARK = "<helper changed in this run>";
 
 const SHARED_TOOLS_PATH = (o: StrongOpts) => [`${o.toolsDir}/bin`, `${o.toolsDir}/node/bin`, "/usr/local/bin", "/usr/bin", "/bin"].join(":");
 
@@ -218,8 +247,32 @@ export function helperConfText(f: StrongFacts, o: StrongOpts): string {
     `AGENT_UID=${AGENT_UID_MARK}`,
     `CHIEF_UID=${CHIEF_UID_MARK}`,
     `CHIEF_DTACH_DIR=${o.chiefDtachDir}`,
+    `CHIEF_TMP_DIR=${chiefTmpDir(o)}`,
+    `CHIEF_TSCONFIG=${f.app}/tsconfig.json`,
     "",
   ].join("\n");
+}
+
+// The helper's config with these keys set (`--homes`: root's own file, read by root). Each key's
+// first line takes the new value and its other lines go; a missing key is added at the end. Every
+// other line stays as it is. A key's line is found as the helper's load_conf reads it: spaces
+// before the key and around "=" count, a final carriage return goes.
+const CONF_KEY = /^[ \t\v\f\r]*([A-Z_][A-Z0-9_]*)[ \t\v\f\r]*=/;
+export function confWithKeys(text: string, set: Record<string, string>): string {
+  const done = new Set<string>();
+  const out: string[] = [];
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  for (const l of lines) {
+    const key = CONF_KEY.exec(l.replace(/\r$/, ""))?.[1];
+    const k = key !== undefined && Object.hasOwn(set, key) ? key : undefined;
+    if (k === undefined) { out.push(l); continue; }
+    if (done.has(k)) continue;
+    done.add(k);
+    out.push(`${k}=${set[k]}`);
+  }
+  for (const [k, v] of Object.entries(set)) if (!done.has(k)) out.push(`${k}=${v}`);
+  return `${out.join("\n")}\n`;
 }
 
 // What only root sees of the old layout: the homes of the persistent agents directly in
@@ -236,7 +289,7 @@ export function findOldHomes(o: StrongOpts, consoleUid: number, lstat: (p: strin
 // The stop of the old layout (the lead's condition 7): persistent agents that ran as the
 // workers' account. Their move to the second account is not built yet; the set-up never leaves
 // them where they are while the second account is on. Null: none.
-export function oldLayoutRefusal(f: StrongFacts, o: StrongOpts, r: RootFacts): string | null {
+export function oldLayoutRefusal(f: Pick<StrongFacts, "persistent">, o: StrongOpts, r: RootFacts): string | null {
   const inDir = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
   const recs = f.persistent.filter((x) => inDir(x.cwd, o.homesRoot) && !inDir(x.cwd, chiefHomes(o))).map((x) => `${x.id} in ${x.cwd}`);
   const found = [...recs, ...r.oldHomes.map((h) => `the folder ${h}`)];
@@ -262,14 +315,24 @@ export function strongRefusal(f: StrongFacts, fromCopy = false): string | null {
 
 // Root copies one file that the console user names: the user reads it (so a link there gives
 // nothing more than the user's own rights), root writes it into a root folder.
-function copyAsUser(user: string, src: string, dest: string, mode = "0755"): Action[] {
+// sessions: the new file gets its owner and mode first, and counts as a change of the helper
+// (SESSIONS_MARK) when its bytes differ from the file in place; the same bytes: no rename, the new
+// file goes, the owner and the mode are set on the file in place.
+function copyAsUser(user: string, src: string, dest: string, mode = "0755", sessions = false): Action[] {
+  const read: Action = { run: ["sh", "-c", 'runuser -u "$1" -- cat -- "$2" > "$3"', "sh", user, src, `${dest}.new`], fail: `${user} cannot read ${src}.` };
+  if (!sessions) return [read, { run: ["chown", "root:root", `${dest}.new`] }, { run: ["chmod", mode, `${dest}.new`] }, { run: ["mv", "-f", `${dest}.new`, dest] }];
   return [
-    { run: ["sh", "-c", 'runuser -u "$1" -- cat -- "$2" > "$3"', "sh", user, src, `${dest}.new`], fail: `${user} cannot read ${src}.` },
-    { run: ["chown", "root:root", `${dest}.new`] },
-    { run: ["chmod", mode, `${dest}.new`] },
-    { run: ["mv", "-f", `${dest}.new`, dest] },
+    read,
+    { run: ["chown", "root:root", "--", `${dest}.new`] },
+    { run: ["chmod", mode, "--", `${dest}.new`] },
+    { run: ["mv", "-f", "-T", "--", `${dest}.new`, dest], unless: ["sh", "-c", SAME_FILE, "sh", `${dest}.new`, dest], sessions: true },
+    { run: ["rm", "-f", "--", `${dest}.new`] },
+    { run: ["chown", "root:root", "--", dest] },
+    { run: ["chmod", mode, "--", dest] },
   ];
 }
+// $1 and $2 have the same bytes, and $2 is a regular file (not a link).
+const SAME_FILE = 'test -f "$2" && test ! -L "$2" && cmp -s -- "$1" "$2"';
 
 // Whether the user `user` is in the group `group` (root's check, from the group database).
 const inGroup = (user: string, group: string): string[] => ["sh", "-c", 'id -nG -- "$1" | tr " " "\\n" | grep -qx -- "$2"', "sh", user, group];
@@ -360,12 +423,314 @@ export const CONSOLE_GROUP_CHECK = [
   'echo "The console (pid $pid) has the group $3."',
 ].join("\n");
 
+// The two agent accounts cannot add cron or at jobs (a job runs outside the console's helper).
+// Its arguments: the workers' account, the second account, the folder of the cron and at files
+// (/etc), the linger folder of systemd (/var/lib/systemd/linger), the spool folder (/var/spool).
+// First a deny file that is a link or not a regular file stops the step, with no change. Then each
+// deny file gets the account lines that it lacks (exact lines, as cron and at compare them), and a
+// non-empty deny file whose last line has no new line gets one (crontab drops the last character
+// of each line it reads, so that line names no account); its other lines, its owner and its mode
+// stay (a new file: root:root 0644). Each file is named before it changes. With no at.allow and no
+// at.deny only root may use at: at.deny is not made then (a new file would let every other account
+// use at). As root it reads the deny files again. These lines only take a right away, so they are
+// written before the other checks: an allow file that lists one of the accounts (it wins over a
+// deny file), lingering of one of them, and a job that one of them added before (a crontab file in
+// cron/crontabs or cron, an at job file of that account in cron/atjobs or at): crontab and at read
+// the allow and deny files, the daemons do not, so such a job would still run. Each of them stops
+// the step with its line, and the last line says that the deny lines are in place and nothing else
+// changed. The step removes no job: it names the commands. A second run changes nothing. Last, it
+// prints one result line: the proof for the doctor's "at: not checked" (the console's account
+// cannot read the at package's /etc/at.deny).
+export const JOBS_DENY = [
+  'r=0',
+  'for f in "$3/cron.deny" "$3/at.deny"; do',
+  '  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again."; r=1; fi',
+  'done',
+  '[ $r = 0 ] || { echo "This step changed nothing."; exit 1; }',
+  'atroot=0',
+  '[ -e "$3/at.allow" ] || [ -L "$3/at.allow" ] || [ -e "$3/at.deny" ] || [ -L "$3/at.deny" ] || atroot=1',
+  'for f in "$3/cron.deny" "$3/at.deny"; do',
+  '  if [ $atroot = 1 ] && [ "$f" = "$3/at.deny" ]; then echo "No change for at: with no $3/at.allow and no $3/at.deny, only root may use at."; continue; fi',
+  '  add=""',
+  '  for a in "$1" "$2"; do',
+  '    [ -f "$f" ] && grep -qxF -- "$a" "$f" && continue',
+  '    add="$add$a',
+  '"',
+  '  done',
+  '  nl=""',
+  '  [ -s "$f" ] && [ -n "$(tail -c 1 -- "$f")" ] && nl="a new line at the end of its last line"',
+  '  if [ -z "$add" ] && [ -z "$nl" ]; then echo "$f lists both accounts."; continue; fi',
+  '  w="$nl"',
+  '  [ -z "$add" ] || w="${w:+$w and }the lines $(printf %s "$add" | tr "\\n" " ")"',
+  '  echo "A change to a system file outside the console\'s folders: $f gets $w"',
+  '  t=$(mktemp -- "$f.strong-XXXXXX") || exit 1',
+  '  if [ -f "$f" ]; then',
+  '    { cat -- "$f" && { [ -z "$nl" ] || echo; } && printf %s "$add"; } > "$t" &&',
+  '      chown --reference="$f" -- "$t" && chmod --reference="$f" -- "$t" || { rm -f -- "$t"; exit 1; }',
+  '  else',
+  '    printf %s "$add" > "$t" && chown root:root -- "$t" && chmod 0644 -- "$t" || { rm -f -- "$t"; exit 1; }',
+  '  fi',
+  '  mv -f -- "$t" "$f" || { rm -f -- "$t"; exit 1; }',
+  'done',
+  'for f in "$3/cron.deny" "$3/at.deny"; do',
+  '  [ $atroot = 1 ] && [ "$f" = "$3/at.deny" ] && continue',
+  '  [ ! -s "$f" ] || [ -z "$(tail -c 1 -- "$f")" ] || { echo "$f has a last line with no new line after the change."; exit 1; }',
+  '  for a in "$1" "$2"; do grep -qxF -- "$a" "$f" || { echo "$f does not list $a after the change."; exit 1; }; done',
+  'done',
+  'for f in "$3/cron.allow" "$3/at.allow"; do',
+  '  [ -e "$f" ] || [ -L "$f" ] || continue',
+  '  t=${f##*/}',
+  '  for a in "$1" "$2"; do',
+  '    if grep -qxF -- "$a" "$f"; then echo "$f lists $a: that account can add ${t%.allow} jobs. Remove that line, then run the set-up again."; r=1; fi',
+  '  done',
+  'done',
+  'for a in "$1" "$2"; do',
+  '  if [ -e "$4/$a" ] || [ -L "$4/$a" ]; then echo "$a has lingering on: its own user manager runs without a login. Turn its lingering off, then run the set-up again."; r=1; fi',
+  'done',
+  'for a in "$1" "$2"; do',
+  '  has="" fix=""',
+  '  for c in "$5/cron/crontabs/$a" "$5/cron/$a"; do',
+  '    if [ -e "$c" ] || [ -L "$c" ]; then has="$has, the crontab file $c"; fix="crontab -r -u $a"; fi',
+  '  done',
+  '  n=0',
+  '  for j in "$5"/cron/atjobs/* "$5"/at/*; do',
+  '    { [ -e "$j" ] || [ -L "$j" ]; } && [ ! -d "$j" ] && [ "$(stat -c %U -- "$j")" = "$a" ] && n=$((n + 1))',
+  '  done',
+  '  if [ $n = 1 ]; then has="$has, 1 at job"; elif [ $n -gt 1 ]; then has="$has, $n at jobs"; fi',
+  '  [ $n = 0 ] || fix="${fix:+$fix; }atq, then atrm <job number> for each job of $a"',
+  '  if [ -n "$has" ]; then echo "$a has jobs that run outside the console (${has#, }). Remove them as root ($fix), then run the set-up again."; r=1; fi',
+  'done',
+  '[ $r = 0 ] || { echo "The deny lines are in place; this step changed nothing else."; exit 1; }',
+  'if [ $atroot = 1 ]; then w="$3/cron.deny lists both, no allow file lists them, and with no at file only root may use at"; else w="$3/cron.deny and $3/at.deny list both, no allow file lists them"; fi',
+  'echo "The result: $1 and $2 cannot add cron or at jobs ($w), and have no crontab file, no at job and no lingering."',
+].join("\n");
+
+const jobsStep = (o: StrongOpts): Step => ({
+  id: "jobs",
+  why: `${o.agentUser} and ${o.chiefUser} cannot add cron or at jobs: both accounts go in /etc/cron.deny and /etc/at.deny (crontab and at read them; with no at file only root may use at, and that stays). This changes system files outside the console's folders; their other lines stay. A last line with no new line gets one (crontab drops the last character of each line). The deny lines come first; then an allow file that lists one of the accounts, a crontab file or an at job of one of them, or lingering of one of them, stops the set-up, with the deny lines in place; the step removes no job.`,
+  actions: [{
+    run: ["sh", "-c", JOBS_DENY, "sh", o.agentUser, o.chiefUser, "/etc", "/var/lib/systemd/linger", "/var/spool"],
+    fail: `The cron and at files, a job, or the lingering of ${o.agentUser} or ${o.chiefUser} stop the set-up (the lines above say what changed).`, say: true,
+  }],
+});
+
+// The two agent accounts cannot log in by SSH (a login runs outside the console's helper). Its
+// arguments: the workers' account, the second account, the drop-in file of sshd, the folders where
+// sshd may be (SSHD_DIRS of agentjobs.ts: doctor's test), sshd's main config, sshd's privilege
+// separation folder, the backup file for an old drop-in. With no sshd in these folders it changes
+// nothing.
+// - First, one line for each `.strong-*` file in the drop-in's folder (a file of an earlier run
+//   that was stopped); the step removes none.
+// - `sshd -t` before any write: a failure changes nothing. The one exception: the failure ends
+//   with the line that sshd's own privilege separation folder is not there (as with ssh.socket
+//   before a first login); the step makes it, root:root 0755, and runs `sshd -t` once more.
+// - The main config and each file it includes (in place, in sshd's order): a DenyUsers line after
+//   a Match line stops the step with nothing changed (inside a Match block, sshd uses that line in
+//   place of the global list for the logins that match). As in sshd, a Match block ends at the end
+//   of the file that holds it (an included file starts in its includer's state, and the includer
+//   gets its own state back after it); a keyword may be in double quotes, and a CR at the end of a
+//   line is white space.
+// - The file holds only `DenyUsers <agent> <chief>` (sshd adds the names of each global DenyUsers
+//   line to one list), root:root 0644, set on the new file before its rename. A file that holds
+//   that text already with another owner or mode gets root:root 0644 before the proof (one line).
+//   An old file with
+//   another text gets a copy in the backup file (root, 0600; an existing copy is never overwritten:
+//   the next free number, `.1`, `.2`, ...; a copy with the same text is used again), and one line
+//   names it. It is also kept under a second name, `.strong-old-XXXXXX` in the same folder (the
+//   include of `*.conf` does not read it), until the end.
+// - After the write: `sshd -t`. Then, in each run (also when the file was there already): `sshd -T`
+//   for each account as a login from localhost (a list without that account means that the file
+//   has no effect: its folder is not included, or only inside a Match block), the same Match test
+//   when the file changed (the new line may come after a Match line of another file), then a
+//   reload of sshd. Each failure after the write puts back the state from before the run (the old
+//   file, or no file), so the next run does the whole change again; a file that was there before
+//   the run is never removed. A reload that fails puts back the file too; its line says that the
+//   running sshd can have the old list, the new list, or be stopped, and names `systemctl status`.
+// - From before the first write to the end of the proof, a signal (HUP, INT, TERM, PIPE: a lost
+//   SSH session, Ctrl-C, an output that is gone) puts back the same state and stops the step; the
+//   put-back itself ignores them. From the reload on, a signal ends the step and puts nothing back
+//   (an old text stays under its second name, and the next run names that file).
+// The proof reads the main config, as the sshd of the unit does: not an sshd started with -f and
+// another file or with -o options (SSHD_OPTS), or a second sshd.
+export const SSH_DENY = [
+  'f=$3 d=${3%/*} m=$5 b=${5%/*} p=$6 bk=$7 want="DenyUsers $1 $2" new=0 ok=0 kept="" k="" t="" bt="" s="" om="" c=$(printf "\\r")',
+  'for x in $4; do if [ -e "$x/sshd" ] || [ -L "$x/sshd" ]; then s=$x/sshd; break; fi; done',
+  '[ -n "$s" ] || { echo "No sshd on this server: no change for SSH."; exit 0; }',
+  'for x in "$d"/.strong-*; do if [ -e "$x" ] || [ -L "$x" ]; then echo "A file of an earlier run of this step that was stopped: $x. This step leaves it as it is."; fi; done',
+  'if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again. This step changed nothing."; exit 1; fi',
+  'first() { printf %s "$1" | head -n 1; }',
+  'if ! out=$("$s" -t 2>&1); then',
+  '  case $out in',
+  '    *"Missing privilege separation directory: $p") ;;',
+  '    *) echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1;;',
+  '  esac',
+  '  if [ -e "$p" ] || [ -L "$p" ]; then echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1; fi',
+  '  mkdir -m 0755 -- "$p" || { echo "sshd -t asks for its folder $p, and it cannot be made. This step changed nothing."; exit 1; }',
+  '  chown root:root -- "$p" || { rmdir -- "$p"; echo "sshd -t asks for its folder $p, and it cannot get the owner root. This step changed nothing."; exit 1; }',
+  '  echo "sshd -t asks for its folder $p: made it (root:root 0755)."',
+  '  out=$("$s" -t 2>&1) || { echo "sshd -t still fails, and this step changed nothing else: $(first "$out")"; exit 1; }',
+  'fi',
+  'scan() {',
+  '  if [ "$2" -gt 16 ]; then why="$1: Include lines more than 16 levels deep. Look at the sshd config, then run this step again."; return 1; fi',
+  '  if [ ! -f "$1" ] || [ ! -r "$1" ]; then why="$1 cannot be read as a file. Look at the sshd config, then run this step again."; return 1; fi',
+  '  set -- "$1" "$2" 0 "$mat"',
+  '  while IFS= read -r l || [ -n "$l" ]; do',
+  '    set -- "$1" "$2" $(($3 + 1)) "$4"',
+  '    l=${l#"${l%%[! \t$c]*}"} l=${l%"${l##*[! \t$c]}"} kw=${l%%[ \t=$c]*} kq=$kw',
+  '    while :; do case $kq in *[\\"$c]*) kq=${kq%%[\\"$c]*}${kq#*[\\"$c]};; *) break;; esac; done',
+  '    case $kq in',
+  '      [Mm][Aa][Tt][Cc][Hh]) [ -n "$mat" ] || mat="$1 line $3";;',
+  '      [Dd][Ee][Nn][Yy][Uu][Ss][Ee][Rr][Ss]) if [ -n "$mat" ]; then why="$1 line $3: a DenyUsers line after a Match line ($mat). Inside a Match block such a line replaces the global list for the logins that match. Put each DenyUsers line before the first Match line, in the order sshd reads its files, then run this step again."; return 1; fi;;',
+  '      [Ii][Nn][Cc][Ll][Uu][Dd][Ee]) r=${l#"$kw"}; r=${r#"${r%%[! \t$c]*}"}; r=${r#=}',
+  '        set -f',
+  '        for w in $r; do',
+  '          w=${w#\\"} w=${w%\\"}',
+  '          case $w in /*) ;; *) w=$b/$w;; esac',
+  '          set +f',
+  '          for x in $w; do [ -f "$x" ] || continue; scan "$x" $(($2 + 1)) || return 1; done',
+  '          set -f',
+  '        done',
+  '        set +f;;',
+  '    esac',
+  '  done < "$1"',
+  '  mat=$4',
+  '}',
+  'mat="" why=""',
+  'scan "$m" 0 || { echo "$why This step changed nothing."; exit 1; }',
+  // The copy of an old drop-in with another text: the first free name of the backup file, or an
+  // earlier copy with the same text; made under a temp name, linked to its name (never over a file).
+  'keep() {',
+  '  n=0 x=$bk',
+  '  while [ -e "$x" ] || [ -L "$x" ]; do',
+  '    if [ ! -L "$x" ] && [ -f "$x" ] && cmp -s -- "$f" "$x"; then echo "The old text of $f is kept in $x."; return 0; fi',
+  '    n=$((n + 1)) x=$bk.$n',
+  '    [ $n -le 999 ] || { echo "No free name for a copy of $f next to $bk. This step changed nothing."; return 1; }',
+  '  done',
+  '  if bt=$(mktemp -- "${bk%/*}/.${bk##*/}.XXXXXX" 2>/dev/null) && cat -- "$f" > "$bt" && chown root:root -- "$bt" && chmod 0600 -- "$bt" && ln -T -- "$bt" "$x"; then',
+  '    rm -f -- "$bt"; bt=""',
+  '    echo "The old text of $f is kept in $x."',
+  '  else',
+  '    [ -z "$bt" ] || rm -f -- "$bt"; bt=""',
+  '    echo "The old text of $f cannot be copied to $x. This step changed nothing."; return 1',
+  '  fi',
+  '}',
+  // The state from before the run: the old text (unless the file is still that same file), or no
+  // file. The words go in $w; ok=1 when that state is back.
+  'back() {',
+  '  w=""',
+  '  if [ $new = 1 ] && [ -n "$kept" ] && ! [ "$f" -ef "$kept" ]; then',
+  '    if mv -f -T -- "$kept" "$f"; then ok=1 w=" $f has its old text again."; else w=" The move back failed: $f keeps the new line, its old text is in $kept, and the config can now fail sshd -t."; fi',
+  '  elif [ $new = 1 ] && [ -z "$kept" ]; then',
+  '    ok=1; if [ -e "$f" ] || [ -L "$f" ]; then rm -f -- "$f"; w=" $f is removed again."; fi',
+  '  elif [ -n "$kept" ]; then rm -f -- "$kept"; ok=1',
+  '  fi',
+  '}',
+  'undo() { trap "" HUP INT TERM PIPE; back; }',
+  'cut() {',
+  '  undo',
+  '  [ -z "$t" ] || rm -f -- "$t"',
+  '  [ -z "$bt" ] || rm -f -- "$bt"',
+  '  [ -n "$kept" ] || [ -z "$k" ] || rm -f -- "$k"',
+  '  echo "The step was stopped by a signal.$w Run this step again."',
+  '  exit 1',
+  '}',
+  'trap cut HUP INT TERM PIPE',
+  'if [ -L "$d" ] || [ ! -d "$d" ]; then',
+  '  echo "No folder $d: no file is made."',
+  'elif printf "%s\\n" "$want" | cmp -s -- - "$f"; then',
+  '  echo "$f holds only the line $want."',
+  '  om=$(stat -c "%u:%g %a" -- "$f" 2>/dev/null) || om="?"',
+  '  if [ "$om" != "0:0 644" ]; then',
+  '    chown root:root -- "$f" && chmod 0644 -- "$f" || { echo "$f has the owner and mode $om (uid:gid mode) and cannot get root:root 0644. Look at it, then run this step again."; exit 1; }',
+  '    echo "$f had the owner and mode $om (uid:gid mode): now root:root 0644."',
+  '  fi',
+  'else',
+  '  if [ -f "$f" ]; then',
+  '    keep || exit 1',
+  '    k=$(mktemp -- "$d/.strong-old-XXXXXX") || { echo "No second name for $f can be made in $d (mktemp). $f is as it was."; exit 1; }',
+  '    ln -f -T -- "$f" "$k" || { rm -f -- "$k"; echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }',
+  '    kept=$k',
+  '  fi',
+  '  echo "A change to a system file outside the console\'s folders: $f gets only the line $want"',
+  '  t=$(mktemp -- "$d/.strong-XXXXXX") || { undo; echo "No temp file for the new text can be made in $d (mktemp).${w:- $f is as it was.}"; exit 1; }',
+  '  { printf "%s\\n" "$want" > "$t" && chown root:root -- "$t" && chmod 0644 -- "$t" && new=1 && mv -f -T -- "$t" "$f"; } || { undo; rm -f -- "$t"; echo "The new text cannot be put in $f (a write, chown, chmod or mv failed).${w:- $f is as it was.}"; exit 1; }',
+  'fi',
+  'if [ $new = 1 ] && ! out=$("$s" -t 2>&1); then undo; echo "sshd -t fails with the new file ($(first "$out")).$w"; exit 1; fi',
+  'for a in "$1" "$2"; do',
+  '  "$s" -T -C "user=$a,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -qxF -- "denyusers $a" && continue',
+  '  undo',
+  '  echo "sshd does not deny $a (sshd -T, a login from localhost): the folder $d is not included in $m, or only inside a Match block.$w Add the line \\"$want\\" to $m before its first Match line, then reload sshd and run this step again."',
+  '  exit 1',
+  'done',
+  'if [ $new = 1 ]; then',
+  '  mat="" why=""',
+  '  scan "$m" 0 || { undo; echo "$why$w"; exit 1; }',
+  'fi',
+  'u=""',
+  'for x in ssh.service sshd.service; do systemctl cat -- "$x" >/dev/null 2>&1 && { u=$x; break; }; done',
+  'trap - HUP INT TERM PIPE',
+  'if [ -z "$u" ]; then echo "No ssh unit in systemd: sshd reads the file at its next start."',
+  'elif systemctl try-reload-or-restart -- "$u"; then echo "sshd reads the file now ($u: a reload when it runs, else at its next start)."',
+  'else',
+  '  undo',
+  '  if [ $new = 0 ]; then w=" This run did not change the text of $f."; elif [ $ok = 1 ]; then w=" The file is back as it was before the run:$w"; fi',
+  '  echo "systemctl try-reload-or-restart $u failed.$w The running sshd can have the old list, the new list, or be stopped (\\"systemctl status $u\\" shows if it runs, and why the reload failed). Repair the reload, then run this step again."',
+  '  exit 1',
+  'fi',
+  '[ -z "$kept" ] || rm -f -- "$kept"',
+  'echo "The result: sshd denies $1 and $2 (sshd -T for each, a login from localhost), and no DenyUsers line comes after a Match line in $m and the files it includes. Not covered: an sshd started with -f and another file or with -o options (SSHD_OPTS), or a second sshd."',
+].join("\n");
+
+const sshStep = (o: StrongOpts): Step => ({
+  id: "ssh",
+  why: `${o.agentUser} and ${o.chiefUser} cannot log in by SSH: ${o.sshDropin} holds only "DenyUsers ${o.agentUser} ${o.chiefUser}". This changes a system file outside the console's folders. An old file with another text gets a copy in ${o.sshdBackup} (or the next free number). sshd -t checks the config before and after the change, sshd -T proves the file for each account, no DenyUsers line may come after a Match line, then sshd reloads (in each run); a failure, or a signal before the reload, puts back the file from before the run. With no sshd nothing changes.`,
+  actions: [{
+    run: ["sh", "-c", SSH_DENY, "sh", o.agentUser, o.chiefUser, o.sshDropin, o.sshdDirs, o.sshdConfig, o.sshdPrivsep, o.sshdBackup],
+    fail: `sshd does not deny ${o.agentUser} and ${o.chiefUser} (the lines above say what changed).`, say: true,
+  }],
+});
+
+// The second account's temp folder: made by that account, 0700, never a link.
+const chiefTmpActions = (o: StrongOpts): Action[] => {
+  const d = chiefTmpDir(o);
+  return [
+    { run: ["install", "-d", "-m", "0700", d], as: o.chiefUser },
+    { run: ["test", "!", "-L", d], as: o.chiefUser, fail: `${d} is a symbolic link.` },
+    { run: ["chmod", "0700", d], as: o.chiefUser },
+    {
+      run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U %a" -- "$1")" = "$2 700"', "sh", d, o.chiefUser],
+      as: o.chiefUser, fail: `${d} is not a real folder of ${o.chiefUser} with mode 700.`,
+    },
+  ];
+};
+
+// The folders of the homes folder (root makes each one: the homes folder is root's, 2750), in the
+// order of the full plan. The second account's homes come after its socket folder there.
+const homesDirs = (o: StrongOpts, u: string): DirAction[] => [
+  { dir: `${o.homesRoot}/clones`, owner: "root", group: o.group, mode: 0o3770 },
+  { dir: `${o.homesRoot}/uploads`, owner: u, group: o.group, mode: 0o2750 },
+  { dir: `${o.homesRoot}/settings`, owner: u, group: o.group, mode: 0o2750 },
+  { dir: `${o.homesRoot}/cron-spool`, owner: u, group: o.group, mode: 0o2770 },
+];
+
+// The layout check of the homes folder, as the console runs it.
+const layoutAction = (o: StrongOpts, u: string): LayoutAction => ({ layout: o.homesRoot, consoleUser: u, chiefUser: o.chiefUser, agentUser: o.agentUser });
+
 // The plan. With `from` (a root copy of a release, H4): the plan of an update of the root parts,
 // while the console is stopped. It installs no package and changes no account and no group (a new
 // group reaches the console only at a restart of its user manager, which stops every agent); Node,
 // gh and the helper come from the copy; Claude Code and dtach stay; no restart and no check of the
 // console's process (the updater starts the console after this run, and checks it).
+// The two accounts' names go into the DenyUsers line of sshd, the deny files of cron and at, and the
+// account calls: each must be one plain user name (USER_RE). Both plans check it before any step.
+export function accountsRefusal(o: StrongOpts): string | null {
+  const bad = [o.agentUser, o.chiefUser].find((n) => !USER_RE.test(n));
+  return bad === undefined ? null : `The account name ${JSON.stringify(bad)} is not a plain user name. Nothing was changed.`;
+}
+
 export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: RootFacts = { oldHomes: [] }, from?: RootCopy): Step[] {
+  const names = accountsRefusal(o);
+  if (names) throw new Error(names);
   const copy = from?.copy;
   const factsWhy = copy === undefined ? null : factRefusal(f, copy, o);
   if (factsWhy) throw new Error(`The facts are refused: ${factsWhy}.`);
@@ -517,15 +882,17 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         { run: ["chown", "root:root", dirname(o.homesRoot)] },
         { run: ["chmod", "0755", dirname(o.homesRoot)] },
         { run: ["test", "!", "-L", o.homesRoot], fail: `${o.homesRoot} is a symbolic link.` },
-        { run: ["install", "-d", "-o", "root", "-g", o.group, "-m", "3770", o.homesRoot] },
+        // The homes folder: root's, the shared group, 2750. Only root adds an entry; then each entry
+        // that the set-up does not make moves out (moveStrays).
+        { run: ["install", "-d", "-o", "root", "-g", o.group, "-m", "2750", o.homesRoot] },
         { run: ["chown", `root:${o.group}`, o.homesRoot] },
-        { run: ["chmod", "3770", o.homesRoot] },
-        // Design B (server/agents/agentclone.ts), in the homes' folder (the agents can write it):
-        // clones/, each agent makes its own clone there; uploads/ and settings/, the console's, the
-        // agents may read. Never through a path: ensureSharedDir.
-        { dir: `${o.homesRoot}/clones`, owner: "root", group: o.group, mode: 0o3770 },
-        { dir: `${o.homesRoot}/uploads`, owner: u, group: o.group, mode: 0o2750 },
-        { dir: `${o.homesRoot}/settings`, owner: u, group: o.group, mode: 0o2750 },
+        { run: ["chmod", "2750", o.homesRoot] },
+        { strays: o.homesRoot, owner: u },
+        // Design B (server/agents/agentclone.ts): clones/, root's 3770, each agent makes its own clone
+        // there; uploads/ and settings/, the console's, the agents may read; cron-spool/, the
+        // console's, the agents write their cron requests there (server/cron/spool.ts). Never
+        // through a path: ensureSharedDir.
+        ...homesDirs(o, u),
         { write: o.tmpfiles, text: `d ${o.dtachDir} 3770 ${u} ${o.group} -\n`, mode: 0o644, owner: "root", group: "root" },
         { run: ["systemd-tmpfiles", "--create", o.tmpfiles] },
         // The second account's homes (root's, its group, 3770: the workers cannot enter it; the
@@ -546,9 +913,12 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     {
       id: "helper",
       why: `The exec helper (${o.helper}): the one way the console starts a process as ${o.agentUser}.${copy ? " It comes from the release: a call after this run starts the new one; an agent that runs keeps its process." : ""}`,
+      // Its config and the second account's temp folder first: a helper that runs now ignores a key
+      // it does not know, and the new helper finds both.
       actions: [
-        ...(copy ? fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755") : copyAsUser(u, join(f.app, "deploy", "choibot-agent-exec"), o.helper)),
-        { write: o.helperConf, text: helperConfText(f, o), mode: 0o644, owner: "root", group: "root" },
+        { write: o.helperConf, text: helperConfText(f, o), mode: 0o644, owner: "root", group: "root", sessions: true },
+        ...chiefTmpActions(o),
+        ...(copy ? fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) : copyAsUser(u, join(f.app, "deploy", "choibot-agent-exec"), o.helper, "0755", true)),
         { write: o.sudoers, text: sudoersText(u, o), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"] },
       ],
     },
@@ -570,6 +940,8 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         { run: ["sh", "-c", CHIEF_SAFE_PRUNE, "sh", homes], as: o.chiefUser, say: true },
       ],
     },
+    jobsStep(o),
+    sshStep(o),
     {
       id: "settings",
       why: `The console's settings for strong protection (${u} writes them). ${copy ? "They take effect when the update starts the console." : "They take effect at its start (the next step)."}`,
@@ -585,26 +957,28 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     },
     {
       id: "check",
-      why: `Check, after the start: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the console's process has the group.`,
+      why: `Check, after the start: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder; the console's process has the group.`,
       actions: [
         asU(["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], `${u} cannot start the helper as ${o.agentUser}.`),
         asU(["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], `${u} cannot start the helper as ${o.chiefUser}.`),
-        ...([[homes, `root:${o.chiefUser} 3770`], [o.chiefDtachDir, `${u}:${o.chiefUser} 3770`]] as const).map(([d, want]): Action => ({
+        ...([[o.homesRoot, `root:${o.group} 2750`], [homes, `root:${o.chiefUser} 3770`], [o.chiefDtachDir, `${u}:${o.chiefUser} 3770`]] as const).map(([d, want]): Action => ({
           run: ["sh", "-c", 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"', "sh", d, want], fail: `${d} is not ${want} (or it is a link).`,
         })),
         { run: ["sh", "-c", HOMES_FILE_CHECK, "sh", homes, u, o.chiefUser, o.agentUser], fail: `A file of ${u} in the homes of ${o.chiefUser} is not as it must be.`, say: true },
+        layoutAction(o, u),
         {
           run: ["sh", "-c", CONSOLE_GROUP_CHECK, "sh", String(f.uid), f.unit, o.chiefUser, "/sys/fs/cgroup", "/proc"],
           fail: `The console's process does not have the group ${o.chiefUser}.`, say: true,
         },
       ],
     },
+    sessionsStep(o, copy ? "" : " After a restart above, the console already started every agent again."),
   );
   if (!copy) return steps;
   // From a root copy: no restart, and so no check of the console's process (the update does both).
   return steps.filter((s) => s.id !== "restart").map((s) => (s.id !== "check" ? s : {
     ...s,
-    why: `Check: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}.`,
+    why: `Check: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder.`,
     actions: s.actions.filter((a) => !("run" in a && a.run[2] === CONSOLE_GROUP_CHECK)),
   }));
 }
@@ -623,6 +997,8 @@ export function planText(steps: Step[]): string {
     for (const a of s.actions) {
       if ("run" in a) out.push(`${a.unless ? `${line(a.unless)} >/dev/null 2>&1 || ` : ""}${a.as ? `runuser -u ${q(a.as)} -- ` : ""}${line(a.run)}`);
       else if ("write" in a) out.push(`write ${a.write} (${a.owner}:${a.group} ${a.mode.toString(8).padStart(4, "0")}${a.check ? `, checked by ${a.check.join(" ")}` : ""}):\n${a.text.replace(/^/gm, "    ").trimEnd()}`);
+      else if ("strays" in a) out.push(`move out of ${a.strays}: each entry that the set-up does not make, or that is not a real folder of its owner (root, or ${a.owner}), into a new folder of root (${a.strays}-moved-<UTC time>, 0700); nothing is removed`);
+      else if ("layout" in a) out.push(`check the layout of ${a.layout}: owners, modes, groups, links and entries, as the console checks it`);
       else if ("dir" in a) out.push(`folder ${a.dir} (${a.owner}:${a.group} ${a.mode.toString(8).padStart(4, "0")}): mkdir, or a real folder of root${a.owner === "root" ? "" : ` or ${a.owner}`} that is there; owner and mode set on the open folder`);
       else if ("settingsCheck" in a) out.push(`check the settings, as ${a.as}: systemd can read ${Object.keys(a.settingsCheck).join(" ")}`);
       else out.push(`settings, as ${a.as}: ${Object.entries(a.env).map(([k, v]) => `${k}=${v}`).join(" ")}`);
@@ -645,8 +1021,8 @@ export const realExec: Exec = (argv, o = {}) => {
   return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error.message) : ""}` };
 };
 
-// A folder in a folder that the agents can write and that is sticky (the homes' folder). Made by
-// one mkdir (no -p, so nothing that an agent put there is used); when an entry is there, it is
+// A folder in a folder that an agent may write, or that is sticky (the homes folder of an older
+// set-up, 3770; the second account's homes). Made by one mkdir (no -p, so nothing that an agent put there is used); when an entry is there, it is
 // taken only when it is a real folder whose owner is root or the owner to be: in a sticky folder no
 // agent can then rename or replace it. The owner, the group and the mode are set on the folder
 // opened with O_NOFOLLOW (fchown, fchmod): no step follows a link. Null when done, else the reason.
@@ -685,6 +1061,248 @@ export function ensureSharedDir(a: DirAction, ids: { uid: number; gid: number },
   }
 }
 
+// ------------------------------------------------------------------ the homes folder
+
+// The names that Claude Code or tsx loads from a folder above a session's working folder. A stray
+// of such a name was in the homes folder: a session may have read it.
+export const LOADED_NAMES: readonly string[] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude", ".mcp.json", "tsconfig.json", "jsconfig.json", "package.json"];
+export const RESTART_SESSIONS_LINE = "Start the fleet master, the leads and the Coordinator again as new sessions: a file that their sessions may have read was in the homes folder.";
+export const HELPER_SESSIONS_LINE = "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start.";
+// The last step of the full plan and of `--homes`.
+function sessionsStep(o: StrongOpts, note: string): Step {
+  return {
+    id: "sessions",
+    why: `A session of ${o.chiefUser} that runs keeps the TMPDIR and TSX_TSCONFIG_PATH of its start: when this run changed the helper or its config, one line says to start the fleet master, the leads and the Coordinator again.${note}`,
+    actions: [{ run: ["sh", "-c", HELPER_SESSIONS_SH, "sh", SESSIONS_MARK, HELPER_SESSIONS_LINE], say: true }],
+  };
+}
+export const HELPER_SESSIONS_SH = 'if [ "$1" = 1 ]; then printf "%s\\n" "$2"; else echo "This run did not change the helper or its config."; fi';
+// The new folder of the moved entries: next to the homes folder, so it is above no working folder.
+export const movedDir = (homes: string, at: Date): string => `${homes}-moved-${at.toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "")}`;
+
+export type StraysFs = {
+  readdir: (p: string) => Buffer[]; lstat: (p: string | Buffer) => Stats; mkdir: (p: string, mode: number) => void; rename: (from: Buffer, to: Buffer) => void;
+};
+const REAL_STRAYS_FS: StraysFs = {
+  readdir: (p) => readdirSync(p, { encoding: "buffer" }), lstat: (p) => lstatSync(p), mkdir: (p, mode) => { mkdirSync(p, { mode }); },
+  rename: (from, to) => { renameSync(from, to); },
+};
+const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException)?.code ?? "error";
+const entryPath = (dir: string, name: Buffer): Buffer => Buffer.concat([Buffer.from(`${dir}/`), name]);
+// A name as the log shows it: JSON quoted (a new line or a control character is escaped).
+const shown = (name: Buffer): string => JSON.stringify(name.toString("utf8"));
+
+// The entries of the homes folder that move: a name that is not EXACTLY one of HOMES_ENTRIES (the
+// bytes: a name that is not UTF-8 moves too), or one of them that is not a real folder (lstat, no
+// follow) of its owner (root, or the console user's uid). Sorted by their bytes.
+export function findStrays(homes: string, consoleUid: number, fsx: Pick<StraysFs, "readdir" | "lstat"> = REAL_STRAYS_FS): Buffer[] {
+  return fsx.readdir(homes).filter((n) => {
+    const key = n.toString("latin1");
+    const owner = Object.hasOwn(HOMES_ENTRIES, key) ? HOMES_ENTRIES[key] : undefined;
+    if (owner === undefined) return true;
+    try {
+      const st = fsx.lstat(entryPath(homes, n));
+      return st.isSymbolicLink() || !st.isDirectory() || st.uid !== (owner === "root" ? 0 : consoleUid);
+    } catch {
+      return true;
+    }
+  }).sort(Buffer.compare);
+}
+
+// The move of the strays. The new folder is made by one mkdir (no -p: an old folder is never
+// used), root's 0700, so no account walks into the moved entries. Each entry moves by a rename (a
+// link moves as a link). An entry that cannot move (another file system: EXDEV) stays, and the run
+// ends with an error after its other steps. Nothing is removed and nothing is copied.
+// lines: what the log says; stuck: the entries that stay; why: nothing moved, and why.
+export type StraysResult = { lines: string[]; stuck: string[]; why: string | null };
+export function moveStrays(a: StraysAction, consoleUid: number, now: Date, fsx: StraysFs = REAL_STRAYS_FS): StraysResult {
+  let strays: Buffer[];
+  try { strays = findStrays(a.strays, consoleUid, fsx); } catch (e) { return { lines: [], stuck: [], why: `${a.strays} cannot be read (${codeOf(e)}).` }; }
+  if (strays.length === 0) return { lines: [`${a.strays} holds only the folders of the set-up.`], stuck: [], why: null };
+  const moved = movedDir(a.strays, now);
+  try { fsx.mkdir(moved, 0o700); } catch (e) { return { lines: [], stuck: [], why: `${moved} cannot be made (${codeOf(e)}). Nothing was moved.` }; }
+  let st: Stats;
+  try { st = fsx.lstat(moved); } catch (e) { return { lines: [], stuck: [], why: `${moved} cannot be read (${codeOf(e)}). Nothing was moved.` }; }
+  if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== 0 || (st.mode & 0o7777) !== 0o700) {
+    return { lines: [], stuck: [], why: `${moved} is not a real folder of root with mode 0700. Nothing was moved.` };
+  }
+  const lines: string[] = [];
+  const stuck: string[] = [];
+  for (const n of strays) {
+    try {
+      fsx.rename(entryPath(a.strays, n), entryPath(moved, n));
+      lines.push(`moved ${shown(n)} to ${moved}`);
+    } catch (e) {
+      stuck.push(`${shown(n)} stays in ${a.strays} (${codeOf(e)}): move it out of that folder, then run the set-up again.`);
+    }
+  }
+  if (strays.some((n) => LOADED_NAMES.includes(n.toString("latin1")))) lines.push(RESTART_SESSIONS_LINE);
+  return { lines, stuck, why: null };
+}
+
+// The layout check of the homes folder, as the console runs it (homesLayoutNow of
+// server/chief/homeslayout.ts): its real path, the entries, the accounts from root's own files.
+export type LayoutFs = { lstat: (p: string) => Stats; readdir: (p: string) => string[]; realpath: (p: string) => string; readFile: (p: string) => string };
+const REAL_LAYOUT_FS: LayoutFs = { lstat: lstatSync, readdir: (p) => readdirSync(p), realpath: realpathSync, readFile: (p) => readFileSync(p, "utf8") };
+export function layoutNow(a: LayoutAction, ids: LayoutIds, fsx: LayoutFs = REAL_LAYOUT_FS): string | null {
+  const root = noTrailingSlash(a.layout);
+  let real: string;
+  try { real = fsx.realpath(root); } catch (e) { return `${root}: no real path (${codeOf(e)})`; }
+  let files: AccountFiles;
+  try { files = { passwd: fsx.readFile("/etc/passwd"), group: fsx.readFile("/etc/group") }; } catch (e) { return `the account files cannot be read (${codeOf(e)})`; }
+  const lstat = (p: string): LayoutStat => {
+    const st = fsx.lstat(p);
+    return { uid: st.uid, gid: st.gid, mode: st.mode, link: st.isSymbolicLink(), dir: st.isDirectory() };
+  };
+  const p = homesLayoutProblem({
+    root, real, chiefDir: `${real}/chief`, lstat,
+    entries: { readdir: fsx.readdir, consoleUid: ids.consoleUid },
+    accounts: { files, chiefUid: ids.chiefUid, workerUid: ids.workerUid },
+  });
+  return p === null ? null : `${p.path}: ${p.why}`;
+}
+
+// ---- BEGIN COPY of server/chief/homeslayout.ts (all of it after its import line).
+// strong-root.homes.test.ts fails when the two texts differ: change that file, then copy it here.
+
+export type HomesMode = "ok" | "older" | "wrong";
+
+// THE rule for the mode of AGENT_HOME_ROOT (the strong check of hardened.ts, `doctor` through it,
+// and homesLayoutProblem). "older": the layout of an older set-up; strong, and the Server page
+// asks for the set-up step.
+export function homesRootMode(mode: number, twoAccount: boolean): HomesMode {
+  const m = mode & 0o7777;
+  if (!twoAccount) return m === 0o3770 ? "ok" : "wrong";
+  return m === 0o2750 ? "ok" : m === 0o3770 ? "older" : "wrong";
+}
+
+export const homesRootWant = (twoAccount: boolean): string => (twoAccount ? "2750" : "3770");
+
+// What lstat gives of one entry (never followed).
+export type LayoutStat = { uid: number; gid: number; mode: number; link: boolean; dir: boolean };
+export type HomesProblem = { path: string; why: string };
+
+// The entries of AGENT_HOME_ROOT with two accounts, and who owns each ("root" or the console):
+// the set-up makes them (bin/lib/strong-root.ts). Also allowed: cron-master (the console's: the
+// home of the retired cron master on an older install) and lost+found (root's: a homes folder
+// that is a file system of its own). Any other entry is a problem.
+export const HOMES_ENTRIES: Readonly<Record<string, "root" | "console">> = {
+  clones: "root", chief: "root", uploads: "console", settings: "console", "cron-spool": "console",
+  "cron-master": "console", "lost+found": "root",
+};
+
+// The local accounts (/etc/passwd, /etc/group: the set-up makes local accounts).
+export type AccountFiles = { passwd: string; group: string };
+const fields = (text: string, n: number): string[][] =>
+  text.split("\n").map((l) => l.split(":")).filter((f) => f.length >= n && f[0] !== "" && !f[0].startsWith("#"));
+const passwdOf = (f: AccountFiles, uid: number): { name: string; gid: number } | null => {
+  const e = fields(f.passwd, 4).find((x) => x[2] === String(uid));
+  return e && /^\d+$/.test(e[3]) ? { name: e[0], gid: Number(e[3]) } : null;
+};
+// The group of the second account's folders (`gid`) must be that account's own group, and the
+// workers' account must not be in it. null: no problem, or no entry to compare.
+export function chiefGroupProblem(f: AccountFiles, gid: number, chiefUid: number | null, workerUid: number | null): string | null {
+  const worker = workerUid === null ? null : passwdOf(f, workerUid);
+  if (worker !== null) {
+    const line = fields(f.group, 4).find((x) => x[2] === String(gid));
+    if (worker.gid === gid || (line !== undefined && line[3].split(",").includes(worker.name))) {
+      return `the workers' account (uid ${workerUid}) is in its group (gid ${gid})`;
+    }
+  }
+  const chief = chiefUid === null ? null : passwdOf(f, chiefUid);
+  if (chief !== null && chief.gid !== gid) return `group gid ${gid}, want the group of the second account (gid ${chief.gid})`;
+  return null;
+}
+
+const octal = (mode: number): string => (mode & 0o7777).toString(8).padStart(4, "0");
+// A path without its trailing "/" ("/" stays): lstat must see the last entry itself.
+export const noTrailingSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, "") || "/" : p);
+const errCode = (e: unknown): string => {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : e instanceof Error ? e.message : String(e);
+};
+
+// `dir` and each folder above it, up to "/".
+function chain(dir: string): string[] {
+  const out = [dir];
+  for (let d = dir; dirname(d) !== d; d = dirname(d)) out.push(dirname(d));
+  return out;
+}
+
+// The first problem of the homes layout, or null. `root` is AGENT_HOME_ROOT as the settings give
+// it, `real` its real path, `chiefDir` the second account's folder in `real`. A problem is:
+// - a link, in the path of the settings (strong-setup refuses a link there and the helper resolves
+//   the real path) or in the real path (a change after the realpath);
+// - an owner that is not root;
+// - "other" write on any folder;
+// - `real` not in its rule (homesRootMode), and group write on any folder above it;
+// - `chiefDir` with the group of `real`, or (with `accounts`) a group that chiefGroupProblem refuses;
+// - (with `entries`) an entry of `real` that is not in HOMES_ENTRIES, or not a real folder of its
+//   owner (`consoleUid` for the console's entries).
+// A `chiefDir` that does not exist yet is no problem: nothing lives there.
+export function homesLayoutProblem(o: {
+  root: string; real: string; chiefDir: string; lstat: (p: string) => LayoutStat;
+  entries?: { readdir: (p: string) => string[]; consoleUid: number };
+  accounts?: { files: AccountFiles; chiefUid: number | null; workerUid: number | null };
+}): HomesProblem | null {
+  const read = (p: string): LayoutStat | HomesProblem => {
+    try { return o.lstat(p); } catch (e) { return { path: p, why: `unreadable (${errCode(e)})` }; }
+  };
+  const isProblem = (s: LayoutStat | HomesProblem): s is HomesProblem => "why" in s;
+  const root = noTrailingSlash(o.root);
+
+  const chief = read(o.chiefDir);
+  if (isProblem(chief)) {
+    if (!chief.why.includes("ENOENT")) return chief;
+  } else {
+    if (chief.link) return { path: o.chiefDir, why: "a link" };
+    if (chief.uid !== 0) return { path: o.chiefDir, why: `owner uid ${chief.uid}, want root` };
+    if (chief.mode & 0o002) return { path: o.chiefDir, why: `mode ${octal(chief.mode)}, others can write` };
+  }
+  let realGid: number | null = null;
+  for (const p of chain(o.real)) {
+    const s = read(p);
+    if (isProblem(s)) return s;
+    if (s.link) return { path: p, why: "a link" };
+    if (s.uid !== 0) return { path: p, why: `owner uid ${s.uid}, want root` };
+    if (s.mode & 0o002) return { path: p, why: `mode ${octal(s.mode)}, others can write` };
+    if (p === o.real) {
+      realGid = s.gid;
+      if (homesRootMode(s.mode, true) !== "ok") return { path: p, why: `mode ${octal(s.mode)}, want ${homesRootWant(true)}` };
+    } else if (s.mode & 0o020) {
+      return { path: p, why: `mode ${octal(s.mode)}, its group can write` };
+    }
+  }
+  if (!isProblem(chief)) {
+    if (realGid !== null && chief.gid === realGid) return { path: o.chiefDir, why: `the workers' group (gid ${realGid})` };
+    const a = o.accounts;
+    const why = a ? chiefGroupProblem(a.files, chief.gid, a.chiefUid, a.workerUid) : null;
+    if (why !== null) return { path: o.chiefDir, why };
+  }
+  if (o.entries) {
+    let names: string[];
+    try { names = o.entries.readdir(o.real); } catch (e) { return { path: o.real, why: `unreadable (${errCode(e)})` }; }
+    for (const name of [...names].sort()) {
+      const path = `${o.real}/${JSON.stringify(name).slice(1, -1)}`;
+      const owner = Object.hasOwn(HOMES_ENTRIES, name) ? HOMES_ENTRIES[name] : undefined;
+      if (owner === undefined) return { path, why: "an entry that the set-up does not make" };
+      const s = read(`${o.real}/${name}`);
+      if (isProblem(s)) return { path, why: s.why };
+      if (s.link || !s.dir) return { path, why: s.link ? "a link" : "not a folder" };
+      const want = owner === "root" ? 0 : o.entries.consoleUid;
+      if (s.uid !== want) return { path, why: `owner uid ${s.uid}, want ${owner === "root" ? "root" : `the console (uid ${want})`}` };
+    }
+  }
+  if (root !== o.real) {
+    for (const p of chain(root)) {
+      const s = read(p);
+      if (!isProblem(s) && s.link) return { path: p, why: "a link" };
+    }
+  }
+  return null;
+}
+// ---- END COPY of server/chief/homeslayout.ts
+
 // The uid of an account and the gid of a group, from root's own lookup.
 function idsOf(exec: Exec, owner: string, group: string): { uid: number; gid: number } | string {
   const u = exec(["id", "-u", "--", owner]);
@@ -700,7 +1318,12 @@ export type ApplyDeps = {
   exec?: Exec; writeFile?: (path: string, text: string) => void; dir?: (a: DirAction) => string | null; envFile: string; log?: (s: string) => void;
   // The accounts whose uids fill the marks (the plan's options).
   opts?: Pick<StrongOpts, "agentUser" | "chiefUser">;
+  // The strays and layout actions (tests): the real file system and the clock by default.
+  strays?: (a: StraysAction) => StraysResult; layout?: (a: LayoutAction) => string | null;
+  // The last line of a run that passed (`--homes` has its own).
+  done?: string;
 };
+export type LayoutIds = { consoleUid: number; chiefUid: number; workerUid: number };
 
 // Run the plan as root, step by step. The first action that fails stops it: the step, what
 // failed and the output are printed, and the exit code is 1.
@@ -708,8 +1331,12 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
   const exec = d.exec ?? realExec;
   const log = d.log ?? ((s) => console.log(s));
   const write = d.writeFile ?? ((p: string, t: string) => writeFileSync(p, t, { mode: 0o600 }));
+  let changed = false;
+  let sessions = false;
+  // A stop after a change of the helper or its config still asks for the new starts.
   const fail = (s: Step, what: string, out: string) => {
     log(`✖ ${s.id}: ${what}\n${printable(out.trim()).split("\n").slice(-12).map((l) => `    ${l}`).join("\n")}`);
+    if (sessions) log(HELPER_SESSIONS_LINE);
     return 1;
   };
   // The uid of each account of a mark, read when a mark is first met (the account exists then).
@@ -741,20 +1368,43 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
     if (Buffer.byteLength(r.out) > SETTINGS_MAX) return { why: `${d.envFile} is larger than ${SETTINGS_MAX} bytes` };
     return { text: r.out };
   };
-  let changed = false;
+  // The uid of an account, by root's lookup (the strays and layout actions).
+  const idOf = (name: string): number | null => {
+    const r = exec(["id", "-u", name]);
+    return r.code === 0 && /^[0-9]+$/.test(r.out.trim()) ? Number(r.out.trim()) : null;
+  };
+  let stuck: string[] = [];
   for (const s of steps) {
     log(`→ ${s.id}: ${s.why}`);
     for (const a of s.actions) {
       if ("run" in a) {
         if (a.unless && exec(a.unless).code === 0) continue;
-        const argv = a.run.map((x) => (x === CHANGED_MARK ? (changed ? "1" : "0") : x));
+        const argv = a.run.map((x) => (x === CHANGED_MARK ? (changed ? "1" : "0") : x === SESSIONS_MARK ? (sessions ? "1" : "0") : x));
         const r = exec(argv, a.as ? { as: a.as } : {});
         if (r.code !== 0) return fail(s, a.fail ?? line(argv), r.out);
         if (a.changes) changed = true;
-        if (a.say && r.out.trim()) log(printable(r.out.trim()).split("\n").slice(-6).map((l) => `    ${l}`).join("\n"));
+        if (a.sessions) sessions = true;
+        if (a.say && r.out.trim()) log(printable(r.out.trim()).split("\n").slice(-12).map((l) => `    ${l}`).join("\n"));
       } else if ("dir" in a) {
         const why = (d.dir ?? ((x: DirAction) => { const ids = idsOf(exec, x.owner, x.group); return typeof ids === "string" ? ids : ensureSharedDir(x, ids); }))(a);
         if (why !== null) return fail(s, `folder ${a.dir}`, why);
+      } else if ("strays" in a) {
+        const r = (d.strays ?? ((x: StraysAction): StraysResult => {
+          const uid = idOf(x.owner);
+          return uid === null ? { lines: [], stuck: [], why: `no account ${x.owner}` } : moveStrays(x, uid, new Date());
+        }))(a);
+        if (r.why !== null) return fail(s, r.why, "");
+        for (const l of r.lines) log(`    ${printable(l)}`);
+        stuck = [...stuck, ...r.stuck];
+      } else if ("layout" in a) {
+        // An entry that stays: the run fails at its end, with that entry's line.
+        if (stuck.length > 0) continue;
+        const why = (d.layout ?? ((x: LayoutAction): string | null => {
+          const [consoleUid, chiefUid, workerUid] = [idOf(x.consoleUser), idOf(x.chiefUser), idOf(x.agentUser)];
+          if (consoleUid === null || chiefUid === null || workerUid === null) return `no uid of ${x.consoleUser}, ${x.chiefUser} or ${x.agentUser}`;
+          return layoutNow(x, { consoleUid, chiefUid, workerUid });
+        }))(a);
+        if (why !== null) return fail(s, `the layout of ${a.layout}: ${why}`, "");
       } else if ("settingsCheck" in a) {
         const read = readSettings(a.as);
         if ("why" in read) return fail(s, read.why, "");
@@ -772,10 +1422,13 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
           const r = exec([...a.check, tmp]);
           if (r.code !== 0) { exec(["rm", "-f", tmp]); return fail(s, `${a.check.join(" ")} ${tmp}`, r.out); }
         }
+        // A change of the helper's config only when its bytes differ from the file in place.
+        const same = a.sessions === true && exec(["cmp", "-s", "--", tmp, a.write]).code === 0;
         for (const argv of [["chown", `${a.owner}:${a.group}`, tmp], ["chmod", a.mode.toString(8), tmp], ["mv", "-f", tmp, a.write]]) {
           const r = exec(argv);
           if (r.code !== 0) return fail(s, line(argv), r.out);
         }
+        if (a.sessions && !same) sessions = true;
       } else {
         // The settings file is the console user's: that user reads it and writes it. systemd reads it
         // for the console: root writes only a text that systemd reads with the new values, and
@@ -806,7 +1459,12 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
       }
     }
   }
-  log(`✔ Strong protection is set up. ${PRODUCT} runs with it now (on a server where it did not run: from its first start).`);
+  // An entry that could not move: the other steps ran, and the run fails here.
+  if (stuck.length > 0) {
+    log(`✖ Entries stay in the homes folder:\n${stuck.map((l) => `    ${printable(l)}`).join("\n")}`);
+    return 1;
+  }
+  log(d.done ?? `✔ Strong protection is set up. ${PRODUCT} runs with it now (on a server where it did not run: from its first start).`);
   return 0;
 }
 
@@ -1006,7 +1664,7 @@ export const realPipe: Pipe = (argv, o) => pipeRun(["runuser", "-u", o.as, "--",
 // its code folder `app`, with a clean env. Its own `timeout` ends it too.
 export function factsArgv(app: string, home: string, path: string): string[] {
   return [
-    "sh", "-c", `cd "$1" && exec timeout -s KILL ${FACTS_SECONDS} env -i HOME="$2" PATH="$3" node_modules/.bin/tsx ${NAMES.cliEntry} strong-setup --print-facts`,
+    "sh", "-c", `cd "$1" && exec timeout -s KILL ${FACTS_SECONDS} env -i HOME="$2" PATH="$3" TSX_DISABLE_CACHE=1 node_modules/.bin/tsx ${NAMES.cliEntry} strong-setup --print-facts`,
     "sh", app, home, path,
   ];
 }
@@ -1137,11 +1795,12 @@ export function processRefusal(p: Proc, copy: string): string | null {
 // One root file from the copy: root reads root's file, writes it under a new name with its owner
 // and mode, and renames it into place (a process that has the old one open keeps it). The same
 // bytes in a regular file: no copy. The owner and the mode are set each time.
-function fromRootCopy(src: string, dest: string, mode: string): Action[] {
-  const same = ["sh", "-c", 'test -f "$2" && test ! -L "$2" && cmp -s -- "$1" "$2"', "sh", src, dest];
+// sessions: the new file counts as a change of the helper (SESSIONS_MARK).
+function fromRootCopy(src: string, dest: string, mode: string, sessions = false): Action[] {
+  const same = ["sh", "-c", SAME_FILE, "sh", src, dest];
   return [
     { run: ["install", "-o", "root", "-g", "root", "-m", mode, "-T", "--", src, `${dest}.new`], unless: same },
-    { run: ["mv", "-f", "-T", "--", `${dest}.new`, dest], unless: same },
+    { run: ["mv", "-f", "-T", "--", `${dest}.new`, dest], unless: same, ...(sessions ? { sessions: true as const } : {}) },
     { run: ["chown", "root:root", "--", dest] },
     { run: ["chmod", mode, "--", dest] },
   ];
@@ -1203,20 +1862,113 @@ export const CONSOLE_STOPPED_CHECK = [
 // ------------------------------------------------------------------ the run from a root copy
 
 const USAGE = `strong-root.ts --user <console user> --app <its running code folder> [--dry-run]
-  Root's set-up of strong protection from a root copy of a release (see the head of this file).`;
+  Root's set-up of strong protection from a root copy of a release (see the head of this file).
+strong-root.ts --homes --user <console user> --app <its running code folder> [--dry-run]
+  The set-up step of the agents' homes folder only, on a server with the second account (homesPlan).`;
+
+// ------------------------------------------------------------------ --homes
+
+// The set-up step of the homes folder on a server that strong protection already runs on with the
+// second account (deploy/RUNBOOK.md, "Close the agents' homes folder"). From a root copy, as the
+// full run; it reads no fact (every path is root's own: STRONG_DEFAULTS, the helper's config) and it
+// may run while the console runs. Its steps: first the agent accounts cannot add cron or at jobs
+// (a job that stops the run stops it before any other change); the helper's config gets the second
+// account's temp folder and the console's tsconfig; that folder; the helper of the copy; the homes
+// folder 2750, its strays out, its folders; the check; the line that asks for new starts of the
+// persistent sessions when the helper or its config changed (a later stop prints it too). The SSH
+// step comes second (sshd's drop-in file, then a reload of sshd). Nothing else: no package,
+// account, group, sudoers, settings file or restart of the console.
+export function homesPlan(o: StrongOpts, app: string, u: string, copy: string, conf: string): Step[] {
+  const names = accountsRefusal(o);
+  if (names) throw new Error(names);
+  const homes = chiefHomes(o);
+  const nextConf = confWithKeys(conf, { CHIEF_TMP_DIR: chiefTmpDir(o), CHIEF_TSCONFIG: `${app}/tsconfig.json` });
+  return [
+    jobsStep(o),
+    sshStep(o),
+    {
+      id: "helper-config",
+      why: `${o.helperConf} gets CHIEF_TMP_DIR and CHIEF_TSCONFIG (the second account's temp folder, the console's tsconfig.json); its other lines stay. A helper that runs now ignores both keys.`,
+      actions: [{ write: o.helperConf, text: nextConf, mode: 0o644, owner: "root", group: "root", sessions: true }],
+    },
+    { id: "chief-tmp", why: `The temp folder of ${o.chiefUser}: ${chiefTmpDir(o)}, its own, 0700.`, actions: chiefTmpActions(o) },
+    { id: "helper", why: `The helper of the release: ${o.helper}.`, actions: fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) },
+    {
+      id: "homes",
+      why: `The homes folder: root's, ${o.group}, 2750 (only root adds an entry); each entry that the set-up does not make moves out; its folders as the set-up makes them.`,
+      actions: [
+        { run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U:%G" -- "$1")" = "$2"', "sh", o.homesRoot, `root:${o.group}`], fail: `${o.homesRoot} is not a real folder of root:${o.group}.` },
+        { run: ["chmod", "2750", o.homesRoot] },
+        { strays: o.homesRoot, owner: u },
+        ...homesDirs(o, u),
+        { dir: homes, owner: "root", group: o.chiefUser, mode: 0o3770 },
+      ],
+    },
+    {
+      id: "check",
+      why: `Check: ${u} can start the helper as both accounts; the layout of the homes folder.`,
+      actions: [
+        { run: ["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.agentUser}.` },
+        { run: ["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.chiefUser}.` },
+        layoutAction(o, u),
+      ],
+    },
+    sessionsStep(o, ""),
+  ];
+}
+export const HOMES_DONE = "✔ The agents' homes folder is set up. The console's next sample of the Server page shows it.";
+
+// Why `--homes` does not run on this server, or null (each check before any change).
+export type HomesFs = { lstat: (p: string) => Stats; realpath: (p: string) => string; readFile: (p: string) => string };
+const REAL_HOMES_FS: HomesFs = { lstat: lstatSync, realpath: realpathSync, readFile: (p) => readFileSync(p, "utf8") };
+export function homesRefusal(o: StrongOpts, app: string, who: Who, exec: Exec, fsx: HomesFs, oldHomes: string[]): string | null {
+  const st = (p: string): Stats | null => { try { return fsx.lstat(p); } catch { return null; } };
+  const chief = st(chiefHomes(o));
+  if (exec(["id", "-u", o.chiefUser]).code !== 0 || chief === null) {
+    return `This server has one account for all agents (no account ${o.chiefUser}, or no ${chiefHomes(o)}): the homes folder stays 3770. Nothing was changed.`;
+  }
+  const g = exec(["getent", "group", o.group]);
+  const gid = Number(g.out.trim().split(":")[2]);
+  if (g.code !== 0 || !Number.isInteger(gid)) return `There is no group ${o.group}. Nothing was changed.`;
+  const h = st(o.homesRoot);
+  if (h === null || h.isSymbolicLink() || !h.isDirectory() || h.uid !== 0 || h.gid !== gid) {
+    return `${o.homesRoot} is not a real folder of root:${o.group}. Nothing was changed.`;
+  }
+  for (let d = dirname(o.homesRoot); ; d = dirname(d)) {
+    const x = st(d);
+    if (x === null || x.isSymbolicLink() || !x.isDirectory() || x.uid !== 0 || (x.mode & 0o022) !== 0) {
+      return `${d} (above the homes folder) is not a real folder of root that only root can write. Nothing was changed.`;
+    }
+    if (d === "/") break;
+  }
+  const old = oldLayoutRefusal({ persistent: [] }, o, { oldHomes });
+  if (old !== null) return old;
+  const c = st(o.helperConf);
+  if (c === null || c.isSymbolicLink() || !c.isFile() || c.uid !== 0 || (c.mode & 0o022) !== 0) {
+    return `${o.helperConf} is not a file of root that only root can write: run the full set-up (strong-setup). Nothing was changed.`;
+  }
+  const t = `${app}/tsconfig.json`;
+  let real: string | null;
+  try { real = fsx.realpath(t); } catch { real = null; }
+  const ts = st(t);
+  if (real !== t || ts === null || !ts.isFile()) return `${t} is not a file at its own real path: is --app the running code folder of ${who.user}? Nothing was changed.`;
+  return null;
+}
 
 export type RootCopyDeps = {
   proc: Proc; out: (s: string) => void; err: (s: string) => void;
   copyFs?: CopyFs; exec?: Exec; pipe?: Pipe; dir?: (a: DirAction) => string | null; writeFile?: (path: string, text: string) => void;
   findOldHomes?: (o: StrongOpts, consoleUid: number) => string[];
+  homesFs?: HomesFs; strays?: ApplyDeps["strays"]; layout?: ApplyDeps["layout"];
 };
 
 export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<number> {
-  let user: string | undefined, app: string | undefined, dryRun = false;
+  let user: string | undefined, app: string | undefined, dryRun = false, homesOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") { d.out(USAGE); return 0; }
     if (a === "--dry-run") dryRun = true;
+    else if (a === "--homes") homesOnly = true;
     else if (a === "--user" && i + 1 < argv.length) user = argv[++i];
     else if (a === "--app" && i + 1 < argv.length) app = argv[++i];
     else { d.err(`✖ Unknown: ${a}\n${USAGE}`); return 2; }
@@ -1230,6 +1982,26 @@ export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<numb
   try {
     const who = lookupUser(user, exec);
     if (!who) { d.err(`✖ There is no account ${user} on this server.`); return 1; }
+    if (homesOnly) {
+      const o = STRONG_DEFAULTS;
+      const fsx = d.homesFs ?? REAL_HOMES_FS;
+      const no = homesRefusal(o, app, who, exec, fsx, (d.findOldHomes ?? findOldHomes)(o, who.uid));
+      if (no) { d.err(`✖ ${no}`); return 1; }
+      const steps = homesPlan(o, app, user, copy, fsx.readFile(o.helperConf));
+      if (dryRun) {
+        const ids = idOrNull(exec, user);
+        let strays: string;
+        try {
+          const found = ids === null ? [] : findStrays(o.homesRoot, ids);
+          strays = found.length === 0 ? "Strays: none." : `Strays (they would move): ${found.map((n) => JSON.stringify(n.toString("utf8"))).join(", ")}`;
+        } catch (e) {
+          strays = `Strays: ${o.homesRoot} cannot be read (${codeOf(e)}).`;
+        }
+        d.out([planText(steps), strays].join("\n"));
+        return 0;
+      }
+      return applyPlan(steps, { exec, envFile: "", log: d.out, opts: o, dir: d.dir, writeFile: d.writeFile, strays: d.strays, layout: d.layout, done: HOMES_DONE });
+    }
     // The running code's Node: <home of the install>/node, as install.sh makes it.
     const raw = await readFacts(d.pipe ?? realPipe, user, who.home, app, `${join(dirname(app), "node", "bin")}:/usr/bin:/bin`);
     const facts = checkFacts(raw, who);
@@ -1245,6 +2017,10 @@ export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<numb
 }
 
 const realOr = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
+const idOrNull = (exec: Exec, name: string): number | null => {
+  const r = exec(["id", "-u", name]);
+  return r.code === 0 && /^[0-9]+$/.test(r.out.trim()) ? Number(r.out.trim()) : null;
+};
 
 // The process of this run, as the checks see it: root's umask fixed (Node's folder of the tools is
 // made with it), and the real paths of Node and of this file.

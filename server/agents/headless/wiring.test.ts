@@ -14,15 +14,19 @@ import { hostOf } from "../host.js";
 import { typeIntoAgentWhy, type ReplyTerminals } from "../../issues/reply.js";
 import { HEADLESS_MAX_BYTES, HeadlessHost } from "./host.js";
 import {
-  HEADLESS_HELD, HeadlessWiring, STREAM_FLAGS, acceptInbound, endHeadless, headless, headlessArgs, headlessWanted,
+  HEADLESS_HELD, HEADLESS_NOT_STOPPED, HeadlessWiring, STREAM_FLAGS, acceptInbound, endHeadless, headless, headlessArgs, headlessWanted,
   hookPoster, initHeadless, removeHeadless, setHeadlessOffHost, startHeadless, streamEnv, type WiringDeps,
 } from "./wiring.js";
 import { SessionStore, type AgentRecord } from "../store.js";
 import { EventHub, type ConsoleEvent } from "../../events.js";
 import { spawnAgent, type SpawnDeps } from "../spawn.js";
 import { resumeAgent, switchAccount, type RecoveryCtx } from "../recovery.js";
+import { CHIEF_PROMPT_REV } from "../../chief/paths.js";
+import { chiefCurrent } from "../../chief/chiefaccount.js";
 import { agentExitHandler } from "../exit.js";
 import { registerAgentApi } from "../api.js";
+import { ACTOR_HEADER, FLEET_ACTOR } from "../../master/acted.js";
+import { promptKeySeq } from "../prompt.js";
 import type { LimitLogin as LoginInfo } from "../../chief/limit/service.js";
 
 const FAKE = fileURLToPath(new URL("../testdata/headless/fake-stream-claude.mjs", import.meta.url));
@@ -658,6 +662,25 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
     const rec = (await store.load(W))!;
     expect(rec.runModel).toEqual(expect.any(String));
     expect(argvOf(W)).toContain(rec.runModel);
+    // The chief core off: no rev and no account on the record.
+    expect(rec.chiefRev).toBeUndefined();
+    expect(rec.chiefAs).toBeUndefined();
+  });
+
+  it("the chief core on: the resume writes chiefRev and chiefAs (the account of this start), as the terminal path", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude());
+    vi.stubEnv("CHIEF_ENABLED", "1");
+    vi.stubEnv("CHIEF_USER_AUTH", "log");
+    vi.stubEnv("CHIEF_CONSOLE_URL", "http://127.0.0.1:4999");
+    const store = new SessionStore(join(tmp, "store"));
+    consoleRig({ load: (id) => store.load(id) });
+    await store.save(record(W, { status: "done" }));
+    expect(await resumeAgent((await store.load(W))!, ctxOf(store))).toBe("cold");
+    const rec = (await store.load(W))!;
+    expect(rec.chiefRev).toBe(CHIEF_PROMPT_REV);
+    // No helper in this test: the console's own account.
+    expect(rec.chiefAs).toBe("console");
+    expect(chiefCurrent(rec)).toBe(true);
   });
 
   it("postHook through the console's own hook route: the idle hook sets the record idle; a refusal of the route is one log line", async () => {
@@ -720,10 +743,11 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
     expect(logs).toEqual(["[headless] boot skipped: EIO"]);
   });
 
-  it("the flag off: stop, close and delete end the program of a worker of an earlier run with the flag on; held by a live console: 409", async () => {
+  it("the flag off: stop, close and delete end the program of a worker of an earlier run with the flag on; held by a live console: 409, not marked as acted", async () => {
     const store = new SessionStore(join(tmp, "store"));
     const app = Fastify();
-    registerAgentApi(app, { terminals: apiTerminals() as never, store, hub: new EventHub(), workspaceDir: join(tmp, "ws") });
+    const marked: string[] = [];
+    registerAgentApi(app, { terminals: apiTerminals() as never, store, hub: new EventHub(), workspaceDir: join(tmp, "ws"), acted: { mark: (id) => { marked.push(id); } } });
     const S = W, C = "bbbbbbbb-1111-4111-8111-111111111111", D = "cccccccc-1111-4111-8111-111111111111", H = "dddddddd-1111-4111-8111-111111111111";
     try {
       const earlier = rig();                           // the run with the flag on; then a restart with it off
@@ -735,7 +759,13 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
       const pids = new Map([S, C, D, H].map((id) => [id, pidOf(id)]));
       expect(headless()).toBeNull();
       setHeadlessOffHost({ runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: PREFIX });
-      const post = (id: string, act: string) => app.inject({ method: "POST", url: `/api/agents/${id}/${act}` });
+      // As the fleet master's CLI: a change that goes on is marked, a refused one is not.
+      const post = (id: string, act: string) => app.inject({ method: "POST", url: `/api/agents/${id}/${act}`, headers: { [ACTOR_HEADER]: FLEET_ACTOR } });
+      // The page: this console does not run its headless workers (no Interrupt); a terminal agent: no mark.
+      await store.save(record("ffffffff-1111-4111-8111-111111111111", { status: "idle", host: undefined }));
+      const page = (await app.inject({ method: "GET", url: "/api/agents" })).json().sessions as Array<{ id: string; hostOff?: boolean }>;
+      expect(Object.fromEntries(page.map((x) => [x.id.slice(0, 1), x.hostOff ?? null]))).toEqual({ a: true, b: true, c: true, d: true, f: null });
+      expect((await app.inject({ method: "GET", url: `/api/agents/${H}` })).json().hostOff).toBe(true);
       // Stop: the program ends before the answer; the record and the folder stay; its end is taken.
       expect((await post(S, "stop")).statusCode).toBe(202);
       expect(ended(pids.get(S)!)).toBe(true);
@@ -751,12 +781,17 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
       expect(ended(pids.get(D)!)).toBe(true);
       expect(existsSync(join(tmp, "run", D))).toBe(false);
       expect(await store.load(D)).toBeNull();
-      // Held by the console that runs it: 409, nothing changes.
-      for (const act of ["close", "delete"]) {
+      expect(marked).toEqual([S, C, D]);
+      // Held by the console that runs it: 409, nothing changes (the stop too: its program lives),
+      // and nothing is marked: the master must see the worker's next real change.
+      for (const act of ["stop", "close", "delete"]) {
         const res = await post(H, act);
         expect([res.statusCode, res.json().error]).toEqual([409, HEADLESS_HELD]);
       }
+      expect(marked).toEqual([S, C, D]);
       expect(live.w.host.has(H)).toBe(true);
+      expect(ended(pids.get(H)!)).toBe(false);
+      expect((await store.load(H))?.status).toBe("idle");
       expect(ourUnits().filter((u) => !u.includes(H))).toEqual([]);
       // The flag on again: the stopped worker's end is not reported a second time.
       live.w.shutdown();
@@ -765,5 +800,101 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
       expect(later.exits).toEqual([]);
       expect(later.w.host.has(H)).toBe(true);
     } finally { await app.close(); }
+  });
+
+  it("the flag off: a stop of its scope that fails gives 500 (not marked as acted); the lock goes, no reattach here, and the flag on takes the worker back", async () => {
+    const store = new SessionStore(join(tmp, "store"));
+    const app = Fastify();
+    const marked: string[] = [];
+    registerAgentApi(app, { terminals: apiTerminals() as never, store, hub: new EventHub(), workspaceDir: join(tmp, "ws"), acted: { mark: (id) => { marked.push(id); } } });
+    try {
+      const earlier = rig();
+      await launchFake(earlier.w, W);
+      await store.save(record(W, { status: "idle" }));
+      earlier.w.shutdown();
+      const pid = pidOf(W);
+      // Another unit prefix: its systemctl stop finds no such scope, and the program lives on.
+      setHeadlessOffHost({ runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: `${PREFIX}x-` });
+      const res = await app.inject({ method: "POST", url: `/api/agents/${W}/stop`, headers: { [ACTOR_HEADER]: FLEET_ACTOR } });
+      expect([res.statusCode, res.json()]).toEqual([500, { error: HEADLESS_NOT_STOPPED }]);
+      expect(marked).toEqual([]);
+      expect(ended(pid)).toBe(false);
+      expect((await store.load(W))?.status).toBe("idle");
+      expect(existsSync(join(tmp, "run", W, "writer.lock"))).toBe(false);
+      expect(existsSync(join(tmp, "run", W, "pid"))).toBe(true);
+      // A worker with a folder and no pid file (its start never ran): stopped, and its lock goes.
+      const N = "eeeeeeee-1111-4111-8111-111111111111";
+      mkdirSync(join(tmp, "run", N), { recursive: true });
+      await store.save(record(N, { status: "idle" }));
+      expect((await app.inject({ method: "POST", url: `/api/agents/${N}/stop` })).statusCode).toBe(202);
+      expect(existsSync(join(tmp, "run", N, "writer.lock"))).toBe(false);
+      // The flag on again: the console takes it back (its lock is free) and it answers.
+      const later = consoleRig();
+      await later.w.boot(store);
+      expect(later.w.host.has(W)).toBe(true);
+      expect(pidOf(W)).toBe(pid);
+      expect(later.exits).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  it("the pane's Interrupt: the host ends the turn of a live headless worker (the user's Esc); a terminal agent, an ended worker, a bad or unknown id: no write", async () => {
+    const store = new SessionStore(join(tmp, "store"));
+    const app = Fastify();
+    const typed: Array<[string, string]> = [];
+    registerAgentApi(app, { terminals: apiTerminals() as never, store, hub: new EventHub(), workspaceDir: join(tmp, "ws"), onTyped: (id, d) => { typed.push([id, d]); } });
+    const T = "bbbbbbbb-1111-4111-8111-111111111111";
+    const controls = () => { try { return readFileSync(join(tmp, `${W}.fake.log`), "utf8").split("\n").filter((l) => l.includes('"control_request"')).length; } catch { return 0; } };
+    const post = (id: string) => app.inject({ method: "POST", url: `/api/agents/${id}/interrupt` });
+    try {
+      const r = consoleRig();
+      await launchFake(r.w, W, "[fake sleep=5000] long");
+      await store.save(record(W, { status: "running" }));
+      await store.save(record(T, { status: "running", host: undefined }));
+      await until("the turn", () => fakeGot(W).length === 1);
+      const res = await post(W);
+      expect([res.statusCode, res.json()]).toEqual([200, { sent: true }]);
+      await until("the interrupt", () => controls() === 1);
+      expect(typed).toEqual([[W, promptKeySeq("esc")]]);
+      // A terminal agent (no host owns it): its Interrupt is Esc through the keys route.
+      expect([(await post(T)).statusCode, (await post(T)).json()]).toEqual([409, { reason: "not-live" }]);
+      // The keys route's 404: not an agent id, or no such agent.
+      for (const id of ["a.b", "99999999-1111-4111-8111-111111111111"]) {
+        const bad = await post(id);
+        expect([bad.statusCode, bad.json()]).toEqual([404, { reason: "agent-gone" }]);
+      }
+      // An ended worker: nothing is written.
+      r.w.host.kill(W);
+      await until("its end", () => !r.w.host.has(W));
+      expect((await post(W)).statusCode).toBe(409);
+      expect(controls()).toBe(1);
+      expect(typed).toHaveLength(1);
+    } finally { await app.close(); }
+  });
+
+  it("stopAsWriter: a pid file that comes after an earlier look and a program that lives on: failed, and this host keeps nothing of it", async () => {
+    const earlier = rig();
+    await launchFake(earlier.w, W);
+    earlier.w.shutdown();
+    const pid = pidOf(W);
+    // Another unit prefix: its stop finds no scope. hasSession false: the old race (no pid file
+    // at the first look), which made the old code reattach and keep the worker.
+    const h = new HeadlessHost({ runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: `${PREFIX}x-` });
+    try {
+      vi.spyOn(h, "hasSession").mockResolvedValue(false);
+      expect(await h.stopAsWriter(W)).toBe("failed");
+      expect(h.has(W)).toBe(false);
+      expect(existsSync(join(tmp, "run", W, "writer.lock"))).toBe(false);
+      const inner = h as unknown as { fds: Map<string, number>; timer: unknown };
+      expect([inner.fds.size, inner.timer]).toEqual([0, null]);
+      expect(ended(pid)).toBe(false);
+      expect(existsSync(join(tmp, "run", W, "pid"))).toBe(true);
+    } finally { h.shutdown(); }
+    // The flag on again: the console takes it back and nothing reported its end.
+    const store = new SessionStore(join(tmp, "store"));
+    await store.save(record(W, { status: "idle" }));
+    const later = consoleRig();
+    await later.w.boot(store);
+    expect(later.w.host.has(W)).toBe(true);
+    expect(later.exits).toEqual([]);
   });
 });

@@ -4,6 +4,7 @@
 //   GET  /api/queue, /api/queue/:id         any session
 //   GET  /api/queue/:id/media/:name         any session (a preview's image)
 //   GET  /api/queue/:id/page                any session (the checked rich part, as JSON)
+//   GET  /api/queue/:id/doc                 USER only: the text of a doc item (the one route that carries it)
 //   POST /api/queue                         AGENT | LEAD | MASTER | COORDINATOR
 //   POST /api/queue/:id/answer              USER (by: "user"); the master's
 //                                           `auto` answer goes to AutoAnswer
@@ -208,6 +209,22 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     if (!c.ok) return reply.code(422).send({ error: ERR.pageRefused });
     return reply.header("x-content-type-options", "nosniff").header("cache-control", "private, no-store")
       .send({ css: c.page.css, html: c.page.html, ...(item.html.height !== undefined ? { height: item.html.height } : {}) });
+  }));
+
+  // The document of a doc item (doc.ts), as the queue stored it (its file, QueueStore.docPath): for
+  // the paired user only (gateUser); the Queue fetches it when the ticket opens, and Download saves
+  // it. Never a page of the console (an attachment, in a sandbox). The name in the header keeps only
+  // [A-Za-z0-9._-].
+  app.get("/api/queue/:id/doc", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    const id = idOf(req);
+    const item = await d.store.get(id);
+    const text = item?.doc ? await d.store.docText(id) : null;
+    if (!item?.doc || text === null) return reply.code(404).send({ error: ERR.notFound });
+    return reply.header("content-type", "text/markdown; charset=utf-8")
+      .header("content-disposition", `attachment; filename="${item.doc.name.replace(/[^A-Za-z0-9._-]/g, "_")}"`)
+      .header("content-security-policy", "sandbox")
+      .header("x-content-type-options", "nosniff").header("cache-control", "private, no-store").send(text);
   }));
 
   app.post("/api/queue", guard(async (req, reply) => {

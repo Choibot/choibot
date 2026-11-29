@@ -7,7 +7,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentLoginStatus, agentAuthCommand, agentAuthOf, agentLoginStatus, type AgentAuth } from "./agentlogin.js";
+import { AgentLoginStatus, UNKNOWN_KEEP_MS, agentAuthCommand, agentAuthOf, agentLoginStatus, cappedRead, knownSignedIn, signinHold, knownSignedOut, type AgentAuth } from "./agentlogin.js";
 import { ClaudeLogin } from "./claudelogin.js";
 import { SUDO_ENV_KEEP } from "./terminal.js";
 
@@ -43,11 +43,54 @@ describe("the helper call", () => {
     expect(agentAuthOf({ ...STRONG, AGENT_SUDO_BIN: "/x/sudo", AGENT_EXEC_HELPER: "/x/helper" })?.exec).toEqual({ sudo: "/x/sudo", helper: "/x/helper", uid: 1001 });
   });
 
-  it("the status: Claude's answer; a helper that fails reads as no login", async () => {
+  it("the status: Claude's answer; a helper that fails reads as no login AND as not known (three states)", async () => {
     const a = agentAuthOf(STRONG, X)!;
     const fake = (stdout: string, err: Error | null = null) => ((_b: string, _a: string[], _o: unknown, cb: (e: Error | null, out: string) => void) => { cb(err, stdout); }) as never;
     expect(await agentLoginStatus(a, fake('{"loggedIn":true,"email":"ada@example.invalid","subscriptionType":"max"}'))).toEqual({ loggedIn: true, email: "ada@example.invalid", plan: "Max" });
-    expect(await agentLoginStatus(a, fake("", new Error("sudo: a password is required")))).toEqual({ loggedIn: false, email: null, plan: null });
+    // Claude says "not logged in" (its exit code is not 0): a known sign-out.
+    expect(await agentLoginStatus(a, fake('{"loggedIn":false}', new Error("exit 1")))).toEqual({ loggedIn: false, email: null, plan: null });
+    // No answer of Claude: sudo refused, a timeout, a crash, words that are not its JSON.
+    for (const [out, err] of [["", new Error("sudo: a password is required")], ["", new Error("killed: timeout")], ["Error: boom", null], ['{"email":"x"}', null], ["null", null]] as const) {
+      expect(await agentLoginStatus(a, fake(out, err)), out).toEqual({ loggedIn: false, email: null, plan: null, unknown: true });
+    }
+  });
+
+  it("knownSignedOut: true only for a known sign-out; a read with no answer, or a throw, is not one", async () => {
+    expect(await knownSignedOut(async () => ({ loggedIn: false, email: null, plan: null }))).toBe(true);
+    expect(await knownSignedOut(async () => ({ loggedIn: false, email: null, plan: null, unknown: true }))).toBe(false);
+    expect(await knownSignedOut(async () => ({ loggedIn: true, email: null, plan: null }))).toBe(false);
+    expect(await knownSignedOut(async () => { throw new Error("boom"); })).toBe(false);
+  });
+});
+
+describe("the read of the hold: known, and capped", () => {
+  it("signinHold: holds only for a known sign-out; no answer in time, a throw or a sign-in holds nothing", async () => {
+    const OUT = { loggedIn: false, email: null, plan: null };
+    expect(await signinHold(async () => OUT)()).toBe(true);
+    expect(await signinHold(async () => ({ ...OUT, unknown: true }))()).toBe(false);
+    expect(await signinHold(async () => ({ ...OUT, loggedIn: true }))()).toBe(false);
+    expect(await signinHold(async () => { throw new Error("boom"); })()).toBe(false);
+    const t0 = Date.now();
+    expect(await signinHold(() => new Promise((done) => setTimeout(() => done(OUT), 2_000)), 20)()).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it("knownSignedIn: true only for a known sign-in; a read with no answer, or a throw, is not one", async () => {
+    expect(await knownSignedIn(async () => ({ loggedIn: true, email: null, plan: null }))).toBe(true);
+    expect(await knownSignedIn(async () => ({ loggedIn: true, email: null, plan: null, unknown: true }))).toBe(false);
+    expect(await knownSignedIn(async () => ({ loggedIn: false, email: null, plan: null }))).toBe(false);
+    expect(await knownSignedIn(async () => { throw new Error("boom"); })).toBe(false);
+  });
+
+  it("cappedRead: an answer in time is the answer; no answer in time is not known (no sign-out, no sign-in)", async () => {
+    const OUT = { loggedIn: false, email: null, plan: null };
+    expect(await cappedRead(async () => OUT, 50)()).toEqual(OUT);
+    const never = cappedRead(() => new Promise(() => {}), 20);
+    const t0 = Date.now();
+    expect(await never()).toMatchObject({ loggedIn: false, unknown: true });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(await knownSignedOut(never)).toBe(false);
+    expect(await knownSignedIn(never)).toBe(false);
   });
 });
 
@@ -64,6 +107,18 @@ describe("the kept status read", () => {
     await s.read();
     expect(runs).toBe(1);
     now = 60_000;
+    await s.read();
+    expect(runs).toBe(2);
+  });
+  it("a read with no answer is kept only a short time: Check again reads again soon", async () => {
+    let now = 0;
+    let runs = 0;
+    const s = new AgentLoginStatus(async () => { runs++; return { loggedIn: false, email: null, plan: null, unknown: true as const }; }, { now: () => now });
+    await s.read();
+    now = UNKNOWN_KEEP_MS - 1;
+    await s.read();
+    expect(runs).toBe(1);
+    now = UNKNOWN_KEEP_MS;
     await s.read();
     expect(runs).toBe(2);
   });

@@ -1,9 +1,11 @@
 // Flag-off golden tests: with CHIEF_ENABLED off, prompts and argv must stay
 // byte-identical to the fixtures captured by scripts/chief-golden.ts.
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claudeRuntime } from "../agents/runtimes/claude.js";
 import { spawnAgent, type SpawnDeps } from "../agents/spawn.js";
@@ -23,6 +25,7 @@ import { chiefFlag } from "./paths.js";
 import { ReminderDeliverer } from "./remind/deliver.js";
 import { setupReminders, type SetupRemindersDeps } from "./remind/setup.js";
 
+const run = promisify(execFile);
 const golden = (name: string) => readFileSync(join(__dirname, "testdata", "golden", name), "utf8");
 const REC = { id: "11111111-2222-3333-4444-555555555555", repo: "/ws/app-shop" };
 const FLEET = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
@@ -68,20 +71,39 @@ describe("flag-off spawn and resume", () => {
   type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string> };
   const flagValue = (a: string[], flag: string) => a[a.indexOf(flag) + 1];
 
-  it("spawn and resume: argv prompt is agentPrompt(rec, root), no snapshot flag, env undefined", async () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  // `method`: the build method (agents/method.ts). AGENT_SPEC_FIRST=0 gives today's prompt for
+  // every agent; without the key a repo agent gets the chief-off worker text, a workspace agent
+  // nothing.
+  const cases: [string, "0" | undefined, boolean, boolean][] = [
+    ["workspace agent, AGENT_SPEC_FIRST=0", "0", false, false],
+    ["repo agent, AGENT_SPEC_FIRST=0: today's prompt", "0", true, false],
+    ["repo agent, no key: agentPrompt(rec, root, undefined, undefined, true)", undefined, true, true],
+    ["workspace agent, no key: today's prompt", undefined, false, false],
+  ];
+  for (const [name, key, withRepo, method] of cases) it(`spawn and resume, ${name}; no snapshot flag, env undefined`, async () => {
+    vi.stubEnv("AGENT_SPEC_FIRST", key);
     const workspaceDir = await mkdtemp(join(tmpdir(), "flagoff-ws-"));
     const storeDir = await mkdtemp(join(tmpdir(), "flagoff-store-"));
     try {
+      const repo = join(workspaceDir, "app");
+      if (withRepo) {
+        await run("git", ["init", "-b", "main", repo]);
+        await run("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"]);
+      }
       const store = new SessionStore(storeDir);
       const spawned: Spawned[] = [];
       const deps: SpawnDeps = {
         terminals: { spawn: (o: Spawned) => { spawned.push(o); }, kill: () => {} } as unknown as SpawnDeps["terminals"],
         store, hub: new EventHub(), workspaceDir, worktreeRoot: join(workspaceDir, ".wt"), port: 3100,
       };
-      const r = await spawnAgent(deps, { prompt: "look around" });
+      const r = await spawnAgent(deps, { prompt: "look around", ...(withRepo ? { repo } : {}) });
       if (!r.ok) throw new Error(r.error);
       const rec = (await store.load(r.id)) as AgentRecord;
-      const want = agentPrompt(rec, resolveWidgetsDataDir());
+      expect(rec.repo).toBe(withRepo ? repo : "");
+      const want = method ? agentPrompt(rec, resolveWidgetsDataDir(), undefined, undefined, true) : agentPrompt(rec, resolveWidgetsDataDir());
+      expect(want.includes("## Build method")).toBe(method);
       expect(flagValue(spawned[0].args, "--append-system-prompt")).toBe(want);
       expect(spawned[0].args).not.toContain("--system-prompt-snapshot");
       expect(spawned[0].env).toBeUndefined();

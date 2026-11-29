@@ -399,7 +399,7 @@ export class ChiefTelegram {
       if (!item) return { code: 404, body: { error: "not found" } };
       if (!isOpen(item) && !isHeldAuto(item)) return { code: 409, body: { error: "already answered" } };
       const awaiting: Awaiting | null = cb.action === "c"
-        ? (item.kind === "pr" || item.kind === "preview" ? "changes" : null)
+        ? (item.kind === "pr" || item.kind === "preview" || item.kind === "doc" ? "changes" : null)
         : (item.kind === "choice" ? "other" : item.kind === "question" ? "reply" : null);
       if (!awaiting) return { code: 400, body: { error: `no ${cb.action === "c" ? "changes" : "reply"} on a ${item.kind} item` } };
       await q.store.write({ ...item, telegram: { ...item.telegram, awaiting } });

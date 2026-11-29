@@ -2,11 +2,14 @@
 // scripts/install-test/run.sh (a throwaway folder with fakes); here are the rules that a read
 // of the file can hold.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { CLI_NAME, CLI_SHORT_NAME, DISPLAY_NAME } from "../../server/brand.js";
 import { NODE_MIN } from "../../server/setup/steps.js";
+import { commandFileForm, commandFileText } from "../../server/commandfile.js";
 
 const FILE = fileURLToPath(new URL("../../install.sh", import.meta.url));
 const whole = readFileSync(FILE, "utf8");
@@ -23,6 +26,31 @@ describe("install.sh", () => {
     expect(value("CLI_SHORT")).toBe(CLI_SHORT_NAME);
     // Every other place uses the variables.
     expect(code.filter((l) => /ChoiBot|choibot/.test(l.replace(/CHOIBOT_[A-Z]+/g, "")) && !/^(NAME|CLI)=/.test(l))).toEqual([]);
+  });
+
+  // The console knows the forms of this file (server/commandfile.ts): it writes a file in the
+  // older form new, in this form, at its start. A run of write_command in a temp HOME.
+  it("writes the command file in the form that the console knows as the new one", () => {
+    const fn = whole.match(/^write_command\(\) \{\n[\s\S]*?\n\}\n/m)?.[0] ?? "";
+    expect(fn).toContain("TSX_DISABLE_CACHE=1");
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "install-cmd-")));
+    try {
+      const base = join(home, value("CLI"));
+      execFileSync("sh", ["-c", `${fn}\nwrite_command`], {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, NAME: value("NAME"), CLI: value("CLI"), CLI_SHORT: value("CLI_SHORT"),
+          BASE: base, APP: join(base, "app"), NODE_DIR: join(base, "node"), START_PATH: "/usr/bin",
+        } as unknown as NodeJS.ProcessEnv,
+        stdio: "pipe",
+      });
+      const file = join(base, "bin", value("CLI"));
+      const got = readFileSync(file, "utf8");
+      expect(got).toBe(commandFileText({ name: DISPLAY_NAME, base, cli: CLI_NAME }, "new"));
+      expect(commandFileForm(got)).toBe("new");
+      expect(statSync(file).mode & 0o7777).toBe(0o755);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("parses as sh and as bash, and runs nothing when the download was cut", () => {

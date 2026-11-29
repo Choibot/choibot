@@ -16,7 +16,7 @@ import { registerFilesApi } from "./files/api.js";
 import { editorOff, startCodeServer, registerEditorProxy } from "./codeserver.js";
 import { SessionStore } from "./agents/store.js";
 import {
-  AGENT_DTACH_DIR_RESOLVED, agentSessionName, TerminalManager, helperAgentEnv, probedAgentExec, scrollbackDirFor, type AgentExec,
+  AGENT_DTACH_DIR_RESOLVED, agentSessionName, endConsoleChiefSessionsAtBoot, TerminalManager, helperAgentEnv, probedAgentExec, scrollbackDirFor, type AgentExec,
 } from "./agents/terminal.js";
 import { registerAgentApi, makeRecoveryCtx } from "./agents/api.js";
 import { WidgetStore } from "./widgets/store.js";
@@ -66,10 +66,13 @@ import { gh, ghJson } from "./gh/exec.js";
 import { listRepos as listGhRepos } from "./gh/repos.js";
 import { registerSettingsApi } from "./settings/api.js";
 import { registerShareSettings, shareToolFromEnv } from "./settings/share.js";
+import { registerMethodSettings } from "./settings/method.js";
 import { registerModelSettings, wrongModelLine } from "./settings/model.js";
 import { registerVersionApi, registerVersionHeader, versionInfo } from "./release.js";
+import { commandFileAtBoot } from "./commandfile.js";
 import { BotCheck, testTelegramApi } from "./settings/telegram.js";
 import { consoleStepProbes, makesStale, registerSetupApi } from "./setup/api.js";
+import { TOUR_LIVE, TourStore, registerTourApi, tourEligible, watchTour } from "./setup/tour.js";
 import { registerSetupActions, type SetupLogin } from "./setup/actions.js";
 import { FirstAgent } from "./setup/firstagent.js";
 import { GithubLogin } from "./setup/ghlogin.js";
@@ -81,7 +84,7 @@ import { readRecurring, USED_DAYS, usedRepos } from "./gh/appused.js";
 import { listAppRepos } from "./gh/apprepos.js";
 import { setupGitForApp } from "./gh/appsetup.js";
 import { setGithubTokenSource } from "./gh/handoff.js";
-import { consoleAddress, pushRepos } from "./setup/probes.js";
+import { consoleAddress, isLeadHelper, pushRepos } from "./setup/probes.js";
 import { RepoPick } from "./setup/repopick.js";
 import { guideDir, guideOn, registerGuideApi } from "./guide/api.js";
 import { Guide } from "./guide/guide.js";
@@ -112,7 +115,7 @@ import { MasterBridge, QUEUED_TEXT, cardChatOf, makePhotoSaver, makeSetupLogger,
 import { moveCards } from "./chief/queue/cardmove.js";
 import { registerMasterApi } from "./master/api.js";
 import { ensureFleetMaster, ensureFleetMasterAtBoot, FLEET_MASTER_ID } from "./master/master.js";
-import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe } from "./agents/agentlogin.js";
+import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe, signinHold } from "./agents/agentlogin.js";
 import { shareCommitName } from "./setup/commitname.js";
 import { isClone, setCloneExec } from "./agents/agentclone.js";
 import { setTranscriptReaders } from "./agents/sessionread.js";
@@ -152,11 +155,11 @@ import { claudeRuntime } from "./agents/runtimes/claude.js";
 import { bootRelaunch, busyNow, registerRelaunchRoute, relaunchForChief, restartSession, RelaunchRetry, type ChiefRelaunchCtx } from "./chief/relaunch.js";
 import { ChiefTelegram } from "./chief/telegram.js";
 import { HardenedMonitor, codeRouteGate, hardenedDeployment, parseAgentUid, setAgentHelper } from "./chief/hardened.js";
-import { chiefAccount, chiefFacts, chiefMisconfigured, chiefWanted, chiefTestSwitch } from "./chief/chiefaccount.js";
+import { accountUnmanagedLine, chiefAccount, chiefFacts, chiefMisconfigured, chiefWanted, chiefTestSwitch } from "./chief/chiefaccount.js";
 import { ChiefWait, startWaited } from "./chief/chiefwait.js";
 import { filesGuard, registerCodeRouteGate } from "./chief/coderoutes.js";
 import { wsUserOk, armCodeRouteGate, echoFirstProtocol, terminalWsGate } from "./chief/wsgate.js";
-import { agentHomeRoot, persistentHome, writeHomeFile, setChiefGitSafe } from "./chief/homes.js";
+import { agentHomeRoot, homesLayoutNow, persistentHome, writeHomeFile, setChiefGitSafe } from "./chief/homes.js";
 import { QueueActions } from "./chief/queue/actions.js";
 import { AuditLog } from "./chief/queue/auto.js";
 import { addItem } from "./chief/queue/add.js";
@@ -196,6 +199,9 @@ async function main() {
     console.error("Refusing to start: set CONSOLE_COOKIE_SECRET to a strong, non-default value.");
     process.exit(1);
   }
+  // The installer's command file in the older form: written new (tsx with no cache). Not awaited;
+  // a failure is one warn line (server/commandfile.ts).
+  void commandFileAtBoot(process.cwd());
 
   const hub = new EventHub();
   const store = new SessionStore(agentDataDir(process.env, process.cwd()));
@@ -264,6 +270,9 @@ async function main() {
       });
     }
   }
+  // The second account set and the chief core not active: no helper runs, so the console does not
+  // manage a session of that account until a boot with the core active (one line).
+  { const line = accountUnmanagedLine(); if (line !== null) console.warn(line); }
   // Design B of strong protection (agents/agentclone.ts): with the helper, each new agent of a repo
   // works in its own clone, made as the agent.
   setCloneExec(agentExec ?? null);
@@ -309,6 +318,9 @@ async function main() {
   const waitsLogin = (id: string): boolean => loginHold.waitsFor(id) && chiefWait?.waitsFor(id) !== true;
   // The agents that a sign-out ends in silence (agents/exit.ts `quiet`, agents/api.ts).
   const quietExits = new Set<string>();
+  // The role agents that strong protection stops: their exit gives "error" in silence
+  // (agents/exit.ts `refused`, agents/recovery.ts refuseRoleAgent).
+  const refusedExits = new Set<string>();
   // The console's own model calls (the guide, Fill in, the clean-up words, the Brain review): with
   // no tool, on the one login. Strong protection: through the helper, on the agents' login.
   const modelRun = (): { run: ClaudeRun; agentLogin: boolean } =>
@@ -323,7 +335,7 @@ async function main() {
 
   // PTY exit → terminal forgotten by the manager; reflect it as status + persist.
   const exitHandler = agentExitHandler({
-    services: () => services, store, hub, relaunching, quiet: quietExits,
+    services: () => services, store, hub, relaunching, quiet: quietExits, refused: refusedExits,
   });
   const terminals = new TerminalManager({
     onExit: exitHandler,
@@ -446,6 +458,8 @@ async function main() {
     : undefined;
   const agentApi = registerAgentApi(app, {
     terminals, store, hub, acted, widgets,
+    // The pane's Interrupt of a headless worker counts as the user's Esc (onWebInput is set below).
+    onTyped: (id, data) => onWebInput(id, data),
     workspaceDir: resolveWorkspaceDir(),
     chief: chief?.gate, areas,
     // A lead's close asks it (spec §13): an active core only.
@@ -550,15 +564,16 @@ async function main() {
   const recoveryCtx = makeRecoveryCtx({
     terminals, store,
     workspaceDir: resolveWorkspaceDir(),
-    chiefWait, loginHold,
+    chiefWait, loginHold, refusedExits,
   });
   // The cron spool (Task 2c-8, rulings P4 and P11): hardened only. Agents
-  // queue cron changes in <AGENT_HOME_ROOT>/cron-spool, made here at boot;
+  // queue cron changes in <AGENT_HOME_ROOT>/cron-spool, made here at boot (by the root step when the second account is set);
   // the user applies them in the Agents list's Cron pane. Otherwise no spool route exists.
   const cronSpool = spoolRoutes(chief?.gate);
   const spoolRoot = cronSpool ? agentHomeRoot() : null;
   if (spoolRoot !== null) {
-    void ensureSpoolDir(spoolRoot).catch((e) => console.warn(`[cron] spool dir not ready: ${e instanceof Error ? e.message : e}`));
+    // With the second account set, the root step makes cron-spool (the homes folder is root's).
+    void ensureSpoolDir(spoolRoot, { make: !chiefWanted() }).catch((e) => console.warn(`[cron] spool dir not ready: ${e instanceof Error ? e.message : e}`));
   }
   registerCronApi(app, {
     hub, spool: cronSpool, gate: chief?.gate,
@@ -572,6 +587,10 @@ async function main() {
     } : undefined,
   });
   registerUsageApi(app);
+  // The layout of the agents' homes folder (chief/homes.ts homesLayoutNow): one line at boot, and a
+  // warning of the Server page with each sample.
+  const homesAtBoot = homesLayoutNow();
+  if (homesAtBoot) console.warn(`[chief] the agents' homes folder needs a set-up step: ${homesAtBoot.path} (${homesAtBoot.why}); see deploy/RUNBOOK.md, "Close the agents' homes folder"`);
   // The Server page (health/api.ts): the state of the server, read only, for the paired user.
   registerHealthApi(app, {
     gate: chief?.gate,
@@ -581,6 +600,7 @@ async function main() {
       sessionName: agentSessionName,
       worktreeDir: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
       fixed: fixedPlaces({ env: process.env, checkout: process.cwd(), dataDirs: [resolveAppDataDir(), AGENT_DTACH_DIR_RESOLVED] }),
+      homes: () => homesLayoutNow(),
     }),
   });
   registerServiceApi(app, { services, store: serviceStore, terminals, wsGate: termGate });
@@ -709,6 +729,8 @@ async function main() {
   registerShareSettings(app, { setting: shareTool, envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
   // The model of an agent with none of its own (agents/model.ts); a value that is not a model: one line.
   registerModelSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
+  // The build method switch (agents/method.ts): a save applies at once.
+  registerMethodSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
   const wrongModel = wrongModelLine();
   if (wrongModel) console.warn(wrongModel);
   // Which version runs (Settings, "Version"; the updater's check after a start): read once, now.
@@ -717,26 +739,58 @@ async function main() {
   const stepLogin = (): SetupLogin => (githubApp ? { state: () => githubApp.loginState(), start: (o) => githubApp.start(o) } : setupLogin);
   // The set-up steps and their state (setup/steps.ts): the list `doctor` prints, for the browser.
   const setupBot = new BotCheck({ apiBase: tgApiBase });
+  const stepProbes = () => consoleStepProbes({
+    env: process.env, repoDir: process.cwd(), agents: store, agentStatus: agentStatus ? () => agentStatus.read() : null,
+    ...(githubApp ? { githubApp: () => githubApp.tokenState() } : {}),
+    ...(chiefWait ? { persistent: { status: chiefStatus ? () => chiefStatus.read() : null, waits: () => chiefWait.waits(), problem: chiefProblem } } : {}),
+    chief: chief && { problem: chief.misconfigured, devices: chief.devices, queue: chief.queue },
+    areas, bot: (token) => setupBot.info(token),
+    link: settings.link ? async () => (await settings.link!.view()).account : undefined,
+  });
+  // The tour of the rooms (setup/tour.ts, design C2–C5): a new install where leads run, once the
+  // switch is on (T3). A console with an agent record or a merged pull request gets every room (C5).
+  const tour = new TourStore({
+    file: join(resolveAppDataDir(), "tour.json"),
+    eligible: tourEligible({ live: TOUR_LIVE, newInstall: newInstall(), chiefOk: !!chief && chief.misconfigured === null, leadsRun: !!areas }),
+    existing: async () => (await store.list()).length > 0 || ((await stepProbes().merged?.())?.count ?? 0) > 0,
+    prWaits: async () => !!chief && (await chief.queue.list()).some((i) => i.kind === "pr" && i.status === "open"),
+    onChange: () => hub.emitEvent({ type: "tour" }),
+  });
+  // Decided now, before any agent of this run can make a record (the fleet master, the Coordinator,
+  // a lead): a record made first reads as an existing console, and a new console gets no tour (lead
+  // review of #184). The decision reads local files only (the agent records, the Queue's tickets).
+  await tour.view().catch((e) => console.warn("[tour] the first read failed:", e instanceof Error ? e.message : e));
   const setupSteps = registerSetupApi(app, {
     newInstall: newInstall(),
     ...(githubAppOn ? { githubApp: true } : {}),
     strong: () => chief?.hardened() === true,
-    probes: () => consoleStepProbes({
-      env: process.env, repoDir: process.cwd(), agents: store, agentStatus: agentStatus ? () => agentStatus.read() : null,
-      ...(githubApp ? { githubApp: () => githubApp.tokenState() } : {}),
-      ...(chiefWait ? { persistent: { status: chiefStatus ? () => chiefStatus.read() : null, waits: () => chiefWait.waits(), problem: chiefProblem } } : {}),
-      chief: chief && { problem: chief.misconfigured, devices: chief.devices, queue: chief.queue },
-      areas, bot: (token) => setupBot.info(token),
-      link: settings.link ? async () => (await settings.link!.view()).account : undefined,
-    }),
+    tour: () => tour.order(),
+    onSteps: (steps) => tour.observe(steps),
+    probes: stepProbes,
   });
+  registerTourApi(app, { ...(chief ? { gate: chief.gate } : {}), store: tour, steps: () => setupSteps.read() });
   // A pull request ticket changed: the next read of the list checks again (setup/api.ts makesStale).
   hub.subscribe((e) => { if (makesStale(e)) setupSteps.forget(); });
+  // The room of the next step opens on the event that makes it (a lead's helper starts, waits for
+  // the login, stops; a pull request ticket comes), not on a poll of the page (lead review F4 of #186).
+  hub.subscribe(watchTour({
+    store: tour,
+    helper: async (id) => { const r = await store.load(id); return !!r && isLeadHelper(r); },
+    forget: () => setupSteps.forget(),
+    read: () => setupSteps.read(),
+    last: () => setupSteps.last(),
+    emit: () => hub.emitEvent({ type: "tour" }),
+  }));
   const issuesDir = resolveIssuesDataDir();
   const issueStore = new IssueStore(issuesDir, (issue) => hub.emitEvent({ type: "issue", issue }));
   const issuesUserId = parseIssuesUserId(process.env.TELEGRAM_ISSUES_USER_ID);
   const issuesTg = tgToken && issuesUserId ? createTelegramClient({ token: tgToken, baseUrl: tgApiBase }) : undefined;
-  const spawnDeps = makeSpawnDeps({ terminals, store, hub, workspaceDir: issuesWorkspace, usage: () => usageWithin(4_000) });
+  // The first agent and an issue agent wait for the agents' sign-in too, as a worker (agents/api.ts
+  // signedOut): the same hold. The minute's check of the agents' API starts them (one store).
+  const spawnDeps = makeSpawnDeps({
+    terminals, store, hub, workspaceDir: issuesWorkspace, usage: () => usageWithin(4_000),
+    ...(agentStatus ? { hold: signinHold(() => agentStatus.read()) } : {}),
+  });
   // The actions of the Set-up page (USER only). Nothing of them runs until the user presses.
   const setupRepos = new RepoPick({
     workspaceDir: issuesWorkspace,
@@ -780,6 +834,7 @@ async function main() {
         model: makeGuideModel({ ...modelRun(), runDir: join(dir, "run"), env: process.env }),
         limitUntil: async () => limitUntil(await getUsage(), Date.now()),
         ...(githubAppOn ? { githubApp: true } : {}),
+        tour: () => tour.order(),
       }),
     });
   }
@@ -1140,7 +1195,7 @@ async function main() {
       gate: chief.gate, agents: store, leadsDir: chief.paths.leadsDir, events: fleetEvents,
       waits: (id) => waitsForLogin(id),
       waitsLogin: (id) => waitsLogin(id),
-      areas: leadDeps?.areas ?? { read: unreachable, setRepos: unreachable, setAvatar: unreachable },
+      areas: leadDeps?.areas ?? { read: unreachable, setRole: unreachable, setRepos: unreachable, setAvatar: unreachable },
       runtimes: leads ?? { ensure: unreachable },
       ensureLead: (area) => (leadDeps ? ensureLead(leadDeps, area) : unreachable()),
     });
@@ -1306,6 +1361,9 @@ async function main() {
     try { promptWatcher.dispose(); } catch { /* best effort */ }
     // After close no request can bump a device's lastUsedAt: flush the rest.
     void app.close()
+      // The mark of the Coordinator's last digest: with no wait, an exit before its write makes the
+      // next boot give those lines a second time.
+      .finally(() => coordinatorFeed?.written())
       .finally(() => chief?.devices.flush().catch((e) => console.warn("[chief] device flush on shutdown failed:", e)))
       .finally(() => process.exit(0));
   };
@@ -1445,6 +1503,9 @@ async function main() {
   chiefWait?.onSignedIn((ids) => startWaited(ids, waitedStarts()));
   void runAgentBoot({
     retireCronMaster: () => retireCronMaster({ store, kill: (id) => terminals.kill(id) }),
+    // A session of the console's account that a boot with the chief core off left in the workers'
+    // dtach folder, for each id that now runs as the second account.
+    consoleSessions: () => endConsoleChiefSessionsAtBoot(store),
     // Then the Coordinator: repaired when its record exists, and made on a console that has a
     // fleet master (the first start after the update: the hand-over needs no user step). A new
     // install has neither: its Coordinator starts with the Master or with the first event.
@@ -1493,7 +1554,7 @@ async function main() {
             console.warn("[chief] queue digest re-add failed:", e);
           }
         },
-        bootRelaunch: (ids) => bootRelaunch(ids, { store, relaunch: (id) => relaunchForChief(id, ctx), retry }),
+        bootRelaunch: (ids) => bootRelaunch(ids, { store, relaunch: (id, o) => relaunchForChief(id, ctx, o), retry }),
         startMonitor: () => {
           const agentUid = parseAgentUid(process.env.CHIEF_AGENT_UID);
           const monitor = new HardenedMonitor({

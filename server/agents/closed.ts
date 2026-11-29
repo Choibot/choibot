@@ -63,16 +63,32 @@ export type ResumeClosedDeps = ReopenDeps & {
   resume: (rec: AgentRecord, opts: { prompt?: string }) => Promise<"resumed" | "cold" | "alive" | "waits">;
 };
 
+// The most that the start of a waiting worker takes as its first task (the first task and the
+// lines kept after it), in bytes: below the size of one argument of a process (128 KiB).
+export const WAIT_PROMPT_MAX_BYTES = 100_000;
+
 // A new prompt for a closed agent whose session is stopped: reopen it and
 // resume the same session with the prompt as its first turn. Returns false
 // (and does nothing) when the agent is not closed or its session is still up;
 // the caller then types the prompt into the live terminal as usual.
+// "kept": the agent is a worker that waits for a login (store.ts waitsLogin): it has no session
+// to take the line. The line goes after its first task, and the agent reopens, so it starts with
+// both when a login is back. The caller says "kept", not "sent". A line that would make the first
+// task too large is not kept: false.
 export async function resumeClosedWithPrompt(
   deps: ResumeClosedDeps, id: string, prompt: string,
-): Promise<boolean> {
+): Promise<boolean | "kept"> {
   const rec = await deps.store.load(id);
   if (!rec || rec.closedAt === undefined || isPersistentKind(rec.kind)) return false;
   if (await deps.isLive(id)) return false;
+  if (rec.waitsLogin) {
+    const first = rec.waitsLogin.prompt;
+    const kept = first.trim() ? `${first}\n\n${prompt}` : prompt;
+    if (Buffer.byteLength(kept) > WAIT_PROMPT_MAX_BYTES) return false;
+    await deps.store.patch(id, { waitsLogin: { ...rec.waitsLogin, prompt: kept } });
+    await reopenIfClosed(deps, id);
+    return "kept";
+  }
   await deps.resume(rec, { prompt });
   await reopenIfClosed(deps, id);
   deps.emit({ type: "agent-status", agentId: id, status: "idle" });

@@ -8,12 +8,17 @@ export type AgentSession = {
   // A limit in the way of the agent (server/agents/store.ts): its last turn was cut; it has no
   // session yet; it started on another login than the default one.
   stop?: { why: "limit" | "model" | "login"; text: string; at: number };
-  waitsLogin?: { until: number | null };
+  // signin: the wait is for the Claude sign-in of the agents (signed out), not for room.
+  waitsLogin?: { until: number | null; signin?: true };
   startedOn?: { from: string; until: number | null };
   // Chief (spec §13): the agent id that spawned this one (a lead's workers carry the lead id).
   spawnedBy?: string;
   // The model of its last start (server/agents/store.ts runModel), and its own pick.
   runModel?: string; model?: string;
+  // "headless": the worker runs with a message stream, not in a terminal (server/agents/store.ts).
+  host?: "headless";
+  // A headless worker that this console does not run (its flag is off here): no Interrupt.
+  hostOff?: true;
 };
 export type RepoInfo = { name: string; path: string; branch: string };
 export type ChangedFile = {
@@ -39,6 +44,11 @@ export async function fetchAgents(): Promise<{ sessions: AgentSession[] }> {
 export async function fetchAgent(id: string): Promise<AgentSession> {
   const r = await chiefFetch(`/api/agents/${id}`); if (!r.ok) throw new Error("load agent");
   return r.json();
+}
+// The Interrupt of a headless worker (server/agents/api.ts; a terminal agent gets Esc through the
+// keys route): true when it was sent.
+export async function interruptAgent(id: string): Promise<boolean> {
+  try { return (await chiefFetch(`/api/agents/${encodeURIComponent(id)}/interrupt`, { method: "POST" })).ok; } catch { return false; }
 }
 export async function fetchRepos(): Promise<{ repos: RepoInfo[] }> {
   const r = await chiefFetch("/api/repos"); if (!r.ok) throw new Error("load repos"); return r.json();
@@ -77,6 +87,17 @@ export async function spawnAgent({ repo, prompt = "", baseBranch, createFrom, br
 }
 export async function stopAgent(id: string): Promise<void> {
   await chiefFetch(`/api/agents/${id}/stop`, { method: "POST" });
+}
+// The pane's Stop. Refused: the server's line (why nothing changed), else null. Fastify's own error
+// body (a throw: `statusCode` and the status text as `error`) has no line for a person.
+export async function stopFromPane(id: string): Promise<{ ok: true } | { ok: false; why: string | null }> {
+  try {
+    const r = await chiefFetch(`/api/agents/${encodeURIComponent(id)}/stop`, { method: "POST" });
+    if (r.ok) return { ok: true };
+    const body = await r.json().catch(() => null) as { error?: unknown; statusCode?: unknown } | null;
+    const line = typeof body?.error === "string" && body.statusCode === undefined ? body.error : null;
+    return { ok: false, why: refusalSentence(r.status, body as { error?: string } | null, "Stopping an agent") ?? line };
+  } catch { return { ok: false, why: null }; }
 }
 export async function resumeAgent(id: string): Promise<void> {
   const r = await chiefFetch(`/api/agents/${id}/resume`, { method: "POST" });

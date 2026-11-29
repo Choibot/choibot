@@ -11,11 +11,12 @@ import type { EventHub } from "../events.js";
 import { createWorktree, hardenedRefRefusal, startCommit, validBranchName } from "./worktree.js";
 import { CLONE_CLAUDE_ONLY, agentClones, cloneFolders, cloneForAgent } from "./agentclone.js";
 import { agentPrompt } from "./argv.js";
+import { specFirst } from "./method.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { pick, isRuntimeId } from "./runtimes/index.js";
 import type { Preset } from "./runtimes/types.js";
 import { isAgentModel, MODEL_REFUSAL, startModel, type AgentModel } from "./model.js";
-import { agentClaudeConfigDir, claudeHooksPath } from "./runtimes/claude.js";
+import { agentClaudeConfigDir, claudeHooksPath, noProjectSources } from "./runtimes/claude.js";
 import { discard } from "./reconcile.js";
 import { listRepos, ensureBaseBranch, defaultBranch } from "./repos.js";
 import { accountExists, isAccountId, listAccounts, preferredAccount, DEFAULT_ACCOUNT, type AccountPaths } from "./accounts.js";
@@ -23,8 +24,10 @@ import { loginUse, pickLogin } from "./loginuse.js";
 import type { UsageResult } from "../usage.js";
 import { chiefPromptFor } from "../chief/brain/prompt.js";
 import { chiefActive, CHIEF_PROMPT_REV, agentIdentityEnv } from "../chief/paths.js";
+import { sessionAccount } from "../chief/chiefaccount.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { headless } from "./headless/wiring.js";
+import { workerLaunchRole } from "../chief/leads/workdir.js";
 
 // Sentinel the launcher sends for a "no repo" agent that runs at the workspace
 // root. A blank/absent repo means the same thing.
@@ -41,6 +44,9 @@ export type SpawnDeps = {
   // The usage of each login (usage.ts usageWithin), for the pick of a login with room. Absent
   // (tests, a caller with no meter): the usual login, as before.
   usage?: () => UsageResult | null | Promise<UsageResult | null>;
+  // The Claude sign-in of the agents is KNOWN to be signed out (agentlogin.ts knownSignedOut):
+  // a new Claude agent on the default login waits for it (resolveAccount). Absent: no hold.
+  hold?: () => Promise<boolean>;
 };
 
 // Env defaults in one place, so the agents API and server/index.ts (issue
@@ -48,9 +54,10 @@ export type SpawnDeps = {
 export function makeSpawnDeps(d: {
   terminals: TerminalManager; store: SessionStore; hub: EventHub;
   workspaceDir?: string; worktreeRoot?: string; accounts?: AccountPaths; usage?: () => UsageResult | null | Promise<UsageResult | null>;
+  hold?: () => Promise<boolean>;
 }): SpawnDeps {
   return {
-    terminals: d.terminals, store: d.store, hub: d.hub, accounts: d.accounts, usage: d.usage,
+    terminals: d.terminals, store: d.store, hub: d.hub, accounts: d.accounts, usage: d.usage, ...(d.hold ? { hold: d.hold } : {}),
     workspaceDir: d.workspaceDir ?? resolveWorkspaceDir(),
     worktreeRoot: d.worktreeRoot ?? process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
     port: Number(process.env.PORT ?? 3000),
@@ -63,12 +70,14 @@ export type SpawnRequest = {
   runtime?: unknown; account?: unknown; model?: unknown;
   // Server-side only — the HTTP route never copies these from the request body.
   kind?: "issue"; issueId?: string; label?: string; spawnedBy?: string;
+  // A worker of a lead with a role: no repo, its cwd is the area's work folder (chief/leads/workdir.ts).
+  workDir?: string;
 };
 
 export type SpawnResult =
   // waitsLogin: no Claude login has room, so the agent has no session yet. It starts when a
   // login comes back (`until`, if known) or when the user moves it.
-  | { ok: true; id: string; status: "running" | "idle"; waitsLogin?: { until: number | null }; startedOn?: { from: string; until: number | null } }
+  | { ok: true; id: string; status: "running" | "idle"; waitsLogin?: { until: number | null; signin?: true }; startedOn?: { from: string; until: number | null } }
   | { ok: false; code: 400 | 500; error: string };
 
 // Resolve the `account` a request names into a record value: undefined for
@@ -76,10 +85,23 @@ export type SpawnResult =
 // the id for a known named account, or an error string. Accounts are a Claude
 // login; a Codex agent naming one is a mistake worth a 400, not a silent drop.
 // `startedOn`: the default login had no room, so `account` is another login. `waits`: no login
-// has room now: the agent must not start a session (it would stop at once).
-export type ResolvedAccount = { account?: string; startedOn?: { from: string; until: number | null }; waits?: { until: number | null } };
+// has room now: the agent must not start a session (it would stop at once). `waits.signin`: the
+// sign-in of the agents is known to be signed out (`hold`): the session would stop at Claude's
+// own login screen.
+export type ResolvedAccount = { account?: string; startedOn?: { from: string; until: number | null }; waits?: { until: number | null; signin?: true } };
 
 export async function resolveAccount(
+  want: unknown, runtimeId: AgentRuntimeId, accounts?: AccountPaths, usage?: () => UsageResult | null | Promise<UsageResult | null>,
+  hold?: () => Promise<boolean>,
+): Promise<ResolvedAccount | { error: string }> {
+  const r = await resolveLogin(want, runtimeId, accounts, usage);
+  // Only a Claude agent on the default login (the sign-in that `hold` reads) waits. A named
+  // login, a Codex agent and an agent that already waits for room are as before.
+  if ("error" in r || runtimeId !== "claude" || r.account !== undefined || r.waits || !hold) return r;
+  return (await hold().catch(() => false)) ? { waits: { until: null, signin: true } } : r;
+}
+
+async function resolveLogin(
   want: unknown, runtimeId: AgentRuntimeId, accounts?: AccountPaths, usage?: () => UsageResult | null | Promise<UsageResult | null>,
 ): Promise<ResolvedAccount | { error: string }> {
   const wanted = typeof want === "string" ? want.trim() : want;
@@ -146,7 +168,7 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   });
   if (refRefused) return { ok: false, code: 400, error: refRefused };
   // Same rule for the account: settled before any side effect.
-  const resolved = await resolveAccount(req.account, runtimeId, accounts, deps.usage);
+  const resolved = await resolveAccount(req.account, runtimeId, accounts, deps.usage, deps.hold);
   if ("error" in resolved) return { ok: false, code: 400, error: resolved.error };
   const account = resolved.account;
   // No login has room: the record is made, but no session starts now (it would stop at its
@@ -165,10 +187,10 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   const extra: Partial<AgentRecord> = {
     ...(req.kind ? { kind: req.kind } : {}),
     ...(req.issueId ? { issueId: req.issueId } : {}),
-    ...(chief ? { chiefRev: CHIEF_PROMPT_REV } : {}),
+    ...(chief ? { chiefRev: CHIEF_PROMPT_REV, chiefAs: sessionAccount(id) } : {}),
     ...(req.spawnedBy ? { spawnedBy: req.spawnedBy } : {}),
     ...(resolved.startedOn && !waits ? { startedOn: resolved.startedOn } : {}),
-    ...(waits ? { waitsLogin: { until: waits.until, prompt: prompt ?? "" } } : {}),
+    ...(waits ? { waitsLogin: { until: waits.until, prompt: prompt ?? "", ...(waits.signin ? { signin: true as const } : {}) } } : {}),
     // Kept until Claude takes it in (store.ts): a start before that sends it again.
     ...((prompt ?? "").trim() && !waits && runtimeId === "claude" ? { firstPrompt: prompt, firstPromptAt: Date.now() } : {}),
     // The model of this start (an agent that waits starts later: its start writes it).
@@ -177,14 +199,15 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   const wantedLabel = (req.label ?? "").trim();
 
   // A workspace agent (no repo, or the explicit sentinel) runs at the
-  // workspace ROOT with no worktree, branch, or fork point.
+  // workspace ROOT with no worktree, branch, or fork point. A worker of a lead with a role runs
+  // in its work folder instead (req.workDir).
   let record: AgentRecord;
   let cwd: string;
-  if (!repo || repo === WORKSPACE_REPO) {
+  if (req.workDir || !repo || repo === WORKSPACE_REPO) {
     const label = wantedLabel || (prompt ?? "").trim().slice(0, 50) || "workspace";
-    cwd = workspaceDir;
+    cwd = req.workDir ?? workspaceDir;
     record = {
-      id, label, repo: "", worktree: workspaceDir, branch: "", baseBranch: "",
+      id, label, repo: "", worktree: cwd, branch: "", baseBranch: "",
       sessionId: null, hookToken: randomUUID(), status: initialStatus, createdAt: Date.now(),
       cwd, runtime: runtimeId, ...(account ? { account } : {}), ...(model ? { model } : {}), ...extra,
     };
@@ -250,13 +273,20 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     await store.save(record);
     if (waits) {
       hub.emitEvent({ type: "agent-status", agentId: id, status: initialStatus });
-      return { ok: true, id, status: initialStatus, waitsLogin: { until: waits.until } };
+      return { ok: true, id, status: initialStatus, waitsLogin: { until: waits.until, ...(waits.signin ? { signin: true as const } : {}) } };
     }
     const runtime = pick(record);
     // Every agent gets the widgets instruction; worktree agents also get the
     // shared-docs one (plus the issue prompt for kind "issue"). Computed once
     // so prepare() and buildArgs() carry the SAME prompt.
-    const preset: Preset = { ...(runModel ? { model: runModel } : {}), systemPrompt: agentPrompt(record, resolveWidgetsDataDir(), await chiefPromptFor(record.kind, { repoDir: process.cwd() })) };
+    // A role lead's worker gets its role's prompt. A worker in a work folder with no role for it, in
+    // a folder that is not this workspace's (by its real path), or under strong protection fails
+    // the start, as does an areas.json that cannot be read.
+    const role = await workerLaunchRole(record, workspaceDir);
+    const preset: Preset = {
+      ...(runModel ? { model: runModel } : {}),
+      systemPrompt: agentPrompt(record, resolveWidgetsDataDir(), await chiefPromptFor(record.kind, { repoDir: process.cwd() }), role ?? undefined, specFirst()),
+    };
     const prepared = await runtime.prepare(record, {
       port, workspaceDir, systemPrompt: preset.systemPrompt, accounts,
     });
@@ -265,11 +295,11 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     const env = chief ? { ...(prepared.env ?? {}), ...agentIdentityEnv(record) } : prepared.env;
     if (record.host === "headless" && hw) {
       // The prompt is the first message of the stream, not an arg.
-      const args = runtime.buildArgs(preset, { prompt: "", settingsPath, cwd, promptSnapshotOff: chief });
+      const args = runtime.buildArgs(preset, { prompt: "", settingsPath, cwd, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
       await hw.launch(id, { cwd, args, command: runtime.bin(), env, settingsPath });
       await hw.first(id, prompt);
     } else {
-      const args = runtime.buildArgs(preset, { prompt: prompt ?? "", settingsPath, cwd, promptSnapshotOff: chief });
+      const args = runtime.buildArgs(preset, { prompt: prompt ?? "", settingsPath, cwd, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
       // persist: host the CLI in a detached dtach session so it survives a restart.
       const bin = runtime.bin();
       terminals.spawn({ id, cwd, args, command: bin, env, persist: true, helperLaunch: runtime.helperLaunch?.(bin, args, record) });

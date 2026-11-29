@@ -8,7 +8,7 @@ import { envKey, names } from "../names.mjs";
 
 export type Env = Record<string, string | undefined>;
 
-export const CHIEF_PROMPT_REV = 16;
+export const CHIEF_PROMPT_REV = 18;
 
 export function resolveChiefDataDir(env: Env = process.env): string {
   if (env.CHIEF_DATA_DIR) return env.CHIEF_DATA_DIR;
@@ -123,8 +123,19 @@ export function chiefTunables(env: Env = process.env): ChiefTunables {
   };
 }
 
-export function chiefCli(repoDir: string): string {
-  return `${repoDir}/node_modules/.bin/tsx ${repoDir}/${names().cliEntry}`;
+// One shell word: a plain path as it is, any other text in single quotes.
+function shellWord(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+// The line that runs the console CLI. pinned (the persistent agents of the second account:
+// chiefaccount.ts kindRunsAsChief): it starts in the console's folder, uses the console's own
+// tsconfig.json whatever the agent's cwd is, and reads no tsx cache (TSX_DISABLE_CACHE=1: tsx
+// keeps its cache in a shared temp folder). Not pinned: the text of today.
+export function chiefCli(repoDir: string, pinned = false): string {
+  const r = shellWord(repoDir);
+  const line = `${r}/node_modules/.bin/tsx${pinned ? ` --tsconfig ${r}/tsconfig.json` : ""} ${r}/${names().cliEntry}`;
+  return pinned ? `env -C ${r} TSX_DISABLE_CACHE=1 ${line}` : line;
 }
 
 // The identity keys of an agent: CHOIBOT_AGENT_ID / CHOIBOT_AGENT_PASS on an install with the old

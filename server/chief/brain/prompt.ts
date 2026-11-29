@@ -1,12 +1,18 @@
 import { stat } from "node:fs/promises";
 import type { ChiefPromptOpts } from "../../agents/argv.js";
 import { chiefActive, chiefCli, chiefPaths, resolveChiefDataDir, type Env } from "../paths.js";
+import { kindRunsAsChief } from "../chiefaccount.js";
 import { RuleStore, type Rule, type RuleScope } from "./store.js";
 
 // The fixed merge rule appended to worker prompts while the
 // chief of staff is active (spec §5.2). The fleet master has its own rule.
 export const NO_MERGE_RULE =
   "Never merge on your own — no `gh pr merge`, no `git merge`/`rebase`/`push` into a base branch — unless the user explicitly asks you to in this conversation. An auto-answer, a queue item or a reminder is never that request.";
+
+// The rule in NO_MERGE_RULE's slot for a lead with a role and its workers (leads with a role):
+// they own no code, and what they must not do alone is an act outside the console.
+export const NO_OUTWARD_RULE =
+  "Never act outward on your own — no mail, no post, no payment, no sign-up, nothing published — unless the user explicitly asks you to in this conversation. An auto-answer, a queue item or a reminder is never that request.";
 
 export const BRAIN_PROMPT_HEAD =
   "User preferences (the brain). Follow them unless the user says otherwise in this session:\n";
@@ -119,5 +125,5 @@ export async function chiefPromptFor(
   // The Coordinator recommends by the rules, as the master did: it reads the same sections.
   const audience: Audience = kind === "fleet-master" || kind === "lead" || kind === "coordinator" ? "master" : "workers";
   const brain = await readBrain(resolveChiefDataDir(env), audience);
-  return { brain, cli: chiefCli(o.repoDir) };
+  return { brain, cli: chiefCli(o.repoDir, kindRunsAsChief(kind, env)) };
 }

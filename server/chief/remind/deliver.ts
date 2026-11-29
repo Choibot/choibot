@@ -66,8 +66,8 @@ export type ReminderDelivererDeps = {
   orphansTo?: string;
   // A closed worker whose session is stopped: reopen it and resume the same
   // session with `line` as its first turn (resumeClosedFor). True only when
-  // the line went out that way.
-  resumeClosed: (agentId: string, line: string) => Promise<boolean>;
+  // the line went out that way. "kept": a worker that waits for a login keeps it for its start.
+  resumeClosed: (agentId: string, line: string) => Promise<boolean | "kept">;
   // A closed worker whose session is still up: clear closedAt
   // (agents/closed.ts reopenIfClosed; the rail moves it on agent-reopened).
   reopen: (agentId: string) => Promise<unknown>;
@@ -284,7 +284,7 @@ export class ReminderDeliverer {
     }
     const cur = await this.markDelivering(r.id, { keepFailures: true });
     if (!cur) return;
-    let sent: boolean;
+    let sent: boolean | "kept";
     try {
       sent = await this.d.resumeClosed(rec.id, formatReminderLine(cur, rec.id));
     } catch (e) {
@@ -292,6 +292,11 @@ export class ReminderDeliverer {
       return;
     }
     if (!sent) return this.back(cur.id, "the agent was reopened or live again before its resume");
+    // A worker that waits for a login: the line is in its first task, and no session starts now.
+    if (sent === "kept") {
+      this.log(`[remind] ${cur.id}: ${rec.id} waits for a login; the line is kept for the start of its first task`);
+      return this.finish(cur.id, rec.id);
+    }
     this.awaitingStart.set(rec.id, this.now());
     return this.finish(cur.id, rec.id);
   }
@@ -415,10 +420,12 @@ export function resumeFor(d: {
 // hold). True only when the line went out as the first turn of the resumed
 // (or cold-started) session: a session another path brought back meanwhile
 // ("alive") got no prompt, so false, and the next tick types the line into it.
-export function resumeClosedFor(d: ResumeClosedDeps): (agentId: string, line: string) => Promise<boolean> {
+// "kept": a closed worker that waits for a login keeps the line for its start (closed.ts).
+export function resumeClosedFor(d: ResumeClosedDeps): (agentId: string, line: string) => Promise<boolean | "kept"> {
   return (agentId, line) => withTypingLock(agentId, async () => {
     let outcome: Awaited<ReturnType<ResumeClosedDeps["resume"]>> | undefined;
     const done = await resumeClosedWithPrompt({ ...d, resume: async (rec, o) => (outcome = await d.resume(rec, o)) }, agentId, line);
+    if (done === "kept") return "kept";
     return done && outcome !== "alive";
   });
 }

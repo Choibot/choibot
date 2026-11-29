@@ -115,7 +115,11 @@ export async function runAgents(sub: string | undefined, rest: string[], overrid
         if (d.stdinIsTTY) throw new CliError("spawn reads JSON on stdin");
         try { spec = JSON.parse(await d.readStdin()); }
         catch (e) { throw new CliError(`invalid JSON on stdin: ${msg(e)}`); }
-        if (!spec || typeof spec.repo !== "string" || !spec.repo.trim()) throw new CliError("spawn: \"repo\" (repo name) is required");
+        // A lead may leave out "repo" (leads with a role): its workers start in its work folder, and
+        // the console refuses a code lead. Every other caller names a repo.
+        const who = typeof d.flags.agent === "string" ? d.flags.agent : envRead(d.env, "AGENT_ID");
+        const noRepo = !!spec && spec.repo === undefined && !!who?.startsWith("lead-");
+        if (!spec || (!noRepo && (typeof spec.repo !== "string" || !spec.repo.trim()))) throw new CliError("spawn: \"repo\" (repo name) is required");
         if (typeof spec.prompt !== "string" || !spec.prompt.trim()) throw new CliError("spawn: \"prompt\" is required");
         if (spec.base !== undefined && typeof spec.base !== "string") throw new CliError("spawn: \"base\" must be a branch name");
         // The Claude login of the new agent. With none, the console takes the default login, or
@@ -131,11 +135,15 @@ export async function runAgents(sub: string | undefined, rest: string[], overrid
           if ("error" in t) throw new CliError(`spawn: ${t.error}`);
           title = t.title;
         }
-        const { repos } = (await call("GET", "/api/repos")) as { repos: { name: string; path: string }[] };
-        const match = repos.find((r) => r.name === (spec.repo as string).trim());
-        if (!match) throw new CliError(`unknown repo: ${spec.repo}`);
+        let where: { repo?: string; baseBranch?: string } = {};
+        if (!noRepo) {
+          const { repos } = (await call("GET", "/api/repos")) as { repos: { name: string; path: string }[] };
+          const match = repos.find((r) => r.name === (spec.repo as string).trim());
+          if (!match) throw new CliError(`unknown repo: ${spec.repo}`);
+          where = { repo: match.path, ...(spec.base ? { baseBranch: spec.base as string } : {}) };
+        }
         print(await call("POST", "/api/agents", {
-          repo: match.path, prompt: spec.prompt, ...(title ? { title } : {}), ...(spec.base ? { baseBranch: spec.base } : {}),
+          ...(where.repo ? { repo: where.repo } : {}), prompt: spec.prompt, ...(title ? { title } : {}), ...(where.baseBranch ? { baseBranch: where.baseBranch } : {}),
           ...(typeof spec.account === "string" ? { account: spec.account.trim() } : {}),
           ...(typeof spec.model === "string" ? { model: spec.model.trim() } : {}),
         }));

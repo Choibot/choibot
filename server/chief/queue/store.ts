@@ -15,7 +15,7 @@ export type NewItem = Omit<QueueItem, "id" | "createdAt" | "updatedAt" | "status
 
 export const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
 const FILE_RE = /^(q[0-9a-z]{8})\.json$/;
-const KINDS = ["pr", "choice", "preview", "question", "deploy", "limit"] as const satisfies readonly QueueItem["kind"][];
+const KINDS = ["pr", "choice", "preview", "question", "doc", "deploy", "limit"] as const satisfies readonly QueueItem["kind"][];
 const STATUSES = ["open", "answered", "auto", "undone", "withdrawn", "snoozed"] as const satisfies readonly QueueItem["status"][];
 const NEW_ID_TRIES = 10;
 
@@ -44,6 +44,7 @@ const storedItem = obj({
   choice: obj({ options: z.array(obj({ key: z.string(), label: z.string(), detail: z.string().optional() })) }).optional(),
   preview: obj({ images: z.array(z.string()), url: z.string().optional() }).optional(),
   html: obj({ bytes: z.number(), height: z.number().optional() }).optional(),
+  doc: obj({ name: z.string(), bytes: z.number().int().nonnegative() }).optional(),
   share: obj({ docId: z.string(), link: z.string(), at: z.number(), device: z.string(), checked: z.boolean() }).optional(),
   deploy: obj({
     live: z.string(), target: z.string(), count: z.number(), more: z.number(), note: z.string().optional(),
@@ -72,6 +73,7 @@ const storedItem = obj({
 }).refine((i) => (i.kind !== "pr" || i.pr !== undefined)
   && (i.kind !== "choice" || i.choice !== undefined)
   && (i.kind !== "preview" || i.preview !== undefined)
+  && (i.kind !== "doc" || i.doc !== undefined)
   && (i.kind !== "deploy" || i.deploy !== undefined)
   && (i.kind !== "limit" || i.limit !== undefined));
 
@@ -177,7 +179,22 @@ export class QueueStore {
     return join(this.mediaDir, id, "page.html");
   }
 
-  // Call inside withItem(id) only. Also deletes the item's media folder.
+  // The stored text of a doc item (types.ts `doc`): <dir>/media/<id>/doc.md. The media route never
+  // serves it (its name is not an image name); only GET /api/queue/:id/doc and the share read it.
+  docPath(id: string): string {
+    this.file(id); // rejects a malformed id
+    return join(this.mediaDir, id, "doc.md");
+  }
+
+  // The text of a doc item, or null when its file is not there.
+  async docText(id: string): Promise<string | null> {
+    try { return await readFile(this.docPath(id), "utf8"); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+  }
+
+  // Call inside withItem(id) only. Also deletes the item's media folder (its images, page and document).
   async remove(id: string): Promise<void> {
     await rm(this.file(id), { force: true });
     await rm(join(this.mediaDir, id), { recursive: true, force: true });

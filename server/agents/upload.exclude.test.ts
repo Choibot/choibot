@@ -1,10 +1,10 @@
-import { describe, it, expect } from "vitest";
-import { mkdtemp, rm, readFile, writeFile, mkdir, appendFile } from "node:fs/promises";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { mkdtemp, rm, readFile, writeFile, mkdir, appendFile, chmod } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureChoiBotExcluded } from "./upload.js";
+import { EXCLUDE_GIT_MS, ensureChoiBotExcluded } from "./upload.js";
 
 const run = promisify(execFile);
 
@@ -25,7 +25,24 @@ async function touchBoth(dir: string): Promise<void> {
   await writeFile(join(dir, ".choibot/x"), "x");
 }
 
+afterEach(() => { vi.unstubAllEnvs(); });
+
 describe("ensureChoiBotExcluded", () => {
+  it("a git that hangs: the call ends at its time limit and writes nothing", async () => {
+    expect(EXCLUDE_GIT_MS).toBe(10_000);
+    const dir = await mkdtemp(join(tmpdir(), "excl-hang-"));
+    try {
+      await mkdir(join(dir, "bin"));
+      await writeFile(join(dir, "bin", "git"), "#!/bin/sh\nexec sleep 30\n");
+      await chmod(join(dir, "bin", "git"), 0o755);
+      vi.stubEnv("PATH", `${join(dir, "bin")}:${process.env.PATH ?? ""}`);
+      const t0 = Date.now();
+      await ensureChoiBotExcluded(dir, undefined, 300);
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      await expect(readFile(join(dir, ".git", "info", "exclude"), "utf8")).rejects.toThrow();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it("ignores .choibot/ and .choibot-hooks.json in a repo", async () => {
     const dir = await makeRepo();
     try {

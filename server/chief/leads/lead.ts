@@ -8,7 +8,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { preferredAccountIfExists } from "../../agents/accounts.js";
 import { runGit } from "../../agents/git.js";
-import { resumeAgent, type RecoveryCtx } from "../../agents/recovery.js";
+import { refuseRoleAgent, resumeAgent, type RecoveryCtx } from "../../agents/recovery.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../../agents/store.js";
 import type { TerminalManager } from "../../agents/terminal.js";
 import type { EventHub } from "../../events.js";
@@ -21,16 +21,20 @@ import { homeRecordPatch, persistentHome, persistentHomeRoot, prepareHome, warnL
 import type { Env } from "../paths.js";
 import { AREA_RE, leadId, type AreaStore } from "./areas.js";
 import { leadLegacyHome } from "./prompt.js";
+import { ROLE_STRONG_ERR, roleById } from "./roles.js";
+import { hardenedDeployment } from "../hardened.js";
 import { leadDigestGap, leadQuiet, type LeadQuietDeps } from "./quiet.js";
 
 export { leadId };
+// A role lead's charter: made at each launch from the role and about.md (charter.ts).
+export { ABOUT_MAX, readAbout, roleCharter, writeAbout } from "./charter.js";
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export type LeadDeps = {
   store: SessionStore;
   recoveryCtx: RecoveryCtx;
-  // The chief data dir: charter.md and report.md stay in <chiefDir>/leads/<area>/.
+  // The chief data dir: charter.md (or a role lead's about.md) and report.md stay in <chiefDir>/leads/<area>/.
   chiefDir: string;
   areas: AreaStore;
   terminals: Pick<TerminalManager, "has" | "hasSession">;
@@ -112,6 +116,12 @@ async function doEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   // d.env decides the home, the record patch and the warning; resumeAgent and
   // runGit read process.env (production passes no env, so they agree).
   const env = d.env ?? process.env;
+  // A lead with a role needs basic protection on this version: an area made before the move to
+  // strong protection does not start, and nothing of it changes. The caller logs the reason
+  // (the boot repair: one line).
+  // Strong protection: a lead with a role does not run on this version; a live session from
+  // before the move is stopped (agents/recovery.ts refuseRoleAgent).
+  if (roleById((await d.areas.read())[area]?.role) && hardenedDeployment(env)) await refuseRoleAgent(leadId(area), d.recoveryCtx);
   const id = leadId(area);
   const consoleDir = join(d.chiefDir, "leads", area);
   const legacy = leadLegacyHome(d.chiefDir, area);
@@ -137,7 +147,8 @@ async function doEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   await mkdir(consoleDir, { recursive: true, mode: 0o700 });
   const entry = (await d.areas.read())[area];
   const repos = entry?.repos ?? [];
-  await writeCharter(join(consoleDir, "charter.md"), area, repos);
+  // A role lead has no charter.md: its charter is made at each launch (charter.ts).
+  if (!roleById(entry?.role)) await writeCharter(join(consoleDir, "charter.md"), area, repos);
   let rec: AgentRecord | null = await d.store.load(id);
   if (!rec) {
     // Never spawnedBy: the master would then drop the lead's own lead-errored line.
@@ -219,8 +230,11 @@ export function masterAccept(
 export function startLeadRuntime(d: LeadRuntimeDeps & { leadId: string; starting?: boolean; recordExists?: boolean }): LeadRuntime {
   const id = d.leadId;
   let exists = d.recordExists === true;
+  // The lines of its workers with no repo (a lead with a role) name its area, not "workspace".
+  const area = id.startsWith("lead-") ? id.slice("lead-".length) : "";
   const events = new EventQueue({
     hub: d.hub, agents: d.agents, issues: d.issues, acted: d.acted,
+    ...(AREA_RE.test(area) ? { noRepoLabel: area } : {}),
     accept: async (rec) => {
       if (rec.spawnedBy !== id || isPersistentKind(rec.kind)) return false;
       try { return await d.areas.isLiveLead(id); } catch { return false; }

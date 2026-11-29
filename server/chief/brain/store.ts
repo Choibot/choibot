@@ -357,7 +357,7 @@ const isStr = (v: unknown): v is string => typeof v === "string";
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const optStr = (v: unknown) => v === undefined || isStr(v);
 const inSet = (set: object, v: unknown) => isStr(v) && Object.hasOwn(set, v);
-const QUEUE_KINDS = { pr: 1, choice: 1, preview: 1, question: 1 } satisfies Record<QueueKind, 1>;
+const QUEUE_KINDS = { pr: 1, choice: 1, preview: 1, question: 1, doc: 1 } satisfies Record<QueueKind, 1>;
 const AUDIENCES = { all: 1, workers: 1, master: 1 } satisfies Record<NonNullable<RuleScope["audience"]>, 1>;
 const ORIGINS = { "user-line": 1, master: 1, panel: 1, memory: 1, distill: 1 } satisfies Record<RuleOrigin, 1>;
 const RULE_KINDS = { correction: 1, decision: 1, preference: 1 } satisfies Record<RuleKind, 1>;

@@ -1,11 +1,13 @@
 // The claude argv builder moved into the runtime adapter (runtimes/claude.ts);
 // re-exported here so existing imports keep working.
 export { buildClaudeArgs } from "./runtimes/claude.js";
-import { NO_MERGE_RULE, brainPrompt } from "../chief/brain/prompt.js";
-import { queueAgentPrompt } from "../chief/queue/prompt.js";
+import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../chief/brain/prompt.js";
+import type { Role } from "../chief/leads/roles.js";
+import { queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { join } from "node:path";
 import { envKey, names } from "../names.mjs";
+import { buildMethodWorker } from "./method.js";
 
 // Standing instruction appended to every worktree (repo) agent's system
 // prompt: how to surface docs/artifacts in the console's Docs view. Workspace
@@ -81,14 +83,27 @@ export function agentPrompt(
   rec: { kind?: string; repo?: string; id: string; clone?: boolean; baseBranch?: string },
   widgetsRoot: string,
   chief?: ChiefPromptOpts,
+  // The role of the worker's lead (leads with a role): used only with the chief, for a worker with no repo.
+  role?: Pick<Role, "workerRules">,
+  // The build method (method.ts): only `true` adds it, for an agent with a repo. The callers pass
+  // specFirst(); absent or false, the prompt is today's, byte for byte.
+  method?: boolean,
 ): string {
   const widgets = widgetsPrompt(join(widgetsRoot, rec.id));
+  const withMethod = method === true && !!rec.repo;
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;
   const base = rec.repo && rec.clone === true && chief ? `${withDocs}\n\n${clonePushPrompt(chief.cli, rec.baseBranch || "main")}` : withDocs;
-  // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> brain. The queue
-  // paragraph replaces ISSUE_AGENT_PROMPT for issue agents.
-  if (!chief) return base;
-  const withQueue = `${base}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}`;
+  // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> build
+  // method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents. Without
+  // the chief the build method comes last.
+  if (!chief) return withMethod ? `${base}\n\n${buildMethodWorker({ chief: false })}` : base;
+  // A role lead's worker: the rule against outward acts in the merge rule's slot, the role's
+  // rules, and the role queue text (the doc item form, no word of code work). It has no repo,
+  // so no build method.
+  const withQueue = role && !rec.repo
+    ? `${base}\n\n${TOKEN_RULES}\n\n${NO_OUTWARD_RULE}\n\n${role.workerRules}\n\n${queueRolePrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}`
+    : `${base}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}` +
+      (withMethod ? `\n\n${buildMethodWorker({ chief: true })}` : "");
   return chief.brain !== "" ? `${withQueue}\n\n${brainPrompt(chief.brain)}` : withQueue;
 }

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerFilesApi, runInDir } from "./api.js";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 
 const run = promisify(execFile);
 
@@ -529,5 +530,50 @@ describe("files refusal of console secrets", () => {
     const files: string[] = a.json().files;
     expect(files).toEqual(expect.arrayContaining(["agent-wt/notes.md", "agent-wt/.env", "console/.env.example", "console/src/index.ts"]));
     for (const f of files) expect(f).not.toMatch(/^console\/\.env$|\.env\.bak|\.agent-data|^data\/|\.git\/|\.ssh|\.credentials\.json|\.git-credentials|\.config\/gh/);
+  });
+});
+
+// Leads with a role (R4): a role lead's workers work in <workspace>/<WORK_FOLDER>/<area>/, a plain
+// folder with no .git. The Files view shows it and its files like any folder of the workspace.
+describe("the work folder of a lead with a role", () => {
+  let base: string;
+  let root: string;
+  let work: string;
+  let wapp: FastifyInstance;
+  beforeAll(async () => {
+    base = await realpath(await mkdtemp(join(tmpdir(), "files-work-")));
+    root = join(base, "ws");
+    work = join(root, WORK_FOLDER, "research");
+    await mkdir(join(work, "sources"), { recursive: true });
+    await mkdir(join(root, "app"));
+    await writeFile(join(work, "report.md"), "# Prices\n");
+    await writeFile(join(work, "sources", "list.md"), "- one\n");
+    wapp = Fastify();
+    registerFilesApi(wapp, { workspaceDir: root });
+    await wapp.ready();
+  });
+  afterAll(async () => {
+    await wapp.close();
+    await rm(base, { recursive: true, force: true });
+  });
+  const wlist = (p?: string) => wapp.inject({ method: "GET", url: `/api/files/list${p ? `?path=${encodeURIComponent(p)}` : ""}` });
+
+  it("the workspace lists lead-work, and lead-work lists the area", async () => {
+    expect(((await wlist()).json().items as { name: string; type: string }[]).map((i) => [i.name, i.type]))
+      .toEqual([["app", "dir"], [WORK_FOLDER, "dir"]]);
+    expect(((await wlist(join(root, WORK_FOLDER))).json().items as { name: string }[]).map((i) => i.name)).toEqual(["research"]);
+  });
+  it("the area's folder lists its files, and a file opens", async () => {
+    const res = await wlist(work);
+    expect(res.statusCode).toBe(200);
+    expect((res.json().items as { name: string }[]).map((i) => i.name)).toEqual(["sources", "report.md"]);
+    const file = await wapp.inject({ method: "GET", url: `/api/files/content?path=${encodeURIComponent(join(work, "report.md"))}` });
+    expect(file.statusCode).toBe(200);
+    expect(file.json().content).toBe("# Prices\n");
+  });
+  it("Quick Open in the area's folder lists every file (the folder has no git)", async () => {
+    const res = await wapp.inject({ method: "GET", url: `/api/files/all?root=${encodeURIComponent(work)}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().files).toEqual(["report.md", "sources/list.md"]);
   });
 });

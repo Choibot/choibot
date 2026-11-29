@@ -25,6 +25,7 @@ function good(over: Partial<Probes> = {}): Probes {
     repos: async () => ({ onBox: 2, canPush: "shop" }),
     devices: async () => ({ pairing: true, count: 2 }),
     agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
+    leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
     merged: async () => ({ count: 1 }),
     telegram: async () => ({ ...NO_TG, bot: "ok", account: true, tickets: true, master: true }),
     leads: async () => ({ on: true, live: 1 }),

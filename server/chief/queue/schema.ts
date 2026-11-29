@@ -18,7 +18,7 @@ const LABEL_MAX = 40, DETAIL_MAX = 200, WHY_MAX = 300, URL_MAX = 256, BRANCH_MAX
 const KEYS = ["A", "B", "C", "D", "E", "F"];
 const RULE_ID = /^r_[0-9a-z]{5}$/;
 // The kinds an agent may add. Never `deploy`: only the console itself makes that item (spec §5.7).
-const KINDS = ["pr", "choice", "preview", "question"] as const;
+const KINDS = ["pr", "choice", "preview", "question", "doc"] as const;
 
 type Res<T> = { ok: true; value: T } | { ok: false; error: string };
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
@@ -42,6 +42,7 @@ export type AddInputValue = {
   pr?: { url: string } | { branch: string };
   preview?: { images: string[]; url?: string };
   html?: { file: string; height?: number };
+  doc?: { file: string };
 };
 
 const option = z.object({
@@ -66,6 +67,8 @@ const htmlBody = z.object({
   file: z.string().min(1).max(IMAGE_MAX),
   height: z.number().int().min(RICH_HEIGHT_MIN).max(RICH_HEIGHT_MAX).optional(),
 }).strict();
+// The document of a doc item: one Markdown file of the agent's folder (doc.ts reads it).
+const docBody = z.object({ file: z.string().min(1).max(IMAGE_MAX) }).strict();
 const addBody = z.object({
   kind: z.enum(KINDS),
   // One line: control characters and whitespace runs collapse before the length check.
@@ -76,6 +79,7 @@ const addBody = z.object({
   pr: prBody.optional(),
   preview: previewBody.optional(),
   html: htmlBody.optional(),
+  doc: docBody.optional(),
 }).superRefine((b, ctx) => {
   // One main form per ticket. With a page, the page carries the content and the body is its short
   // summary: Telegram, the master and a search read only the body, so it is required, and a long
@@ -92,7 +96,21 @@ const addBody = z.object({
       });
     }
   }
-  const need = (name: "options" | "pr" | "preview", kind: QueueKind): void => {
+  // A doc item: the document carries the content, so the same rule with "document" for "page". A
+  // document cannot be removed from its item, so the message has no way out of it.
+  if (b.kind === "doc") {
+    const n = bodyLength(b.body);
+    if (b.body.trim() === "") ctx.addIssue({ code: "custom", path: ["body"], message: "is required with a document: write a short summary (what it is, the one or two facts that decide, what to answer)" });
+    else if (n > RICH_BODY_MAX) {
+      ctx.addIssue({
+        code: "custom", path: ["body"],
+        message: `with a document, the body is a short summary of at most ${RICH_BODY_MAX} characters (this one has ${n}). `
+          + "Write what it is, the one or two facts that decide and what to answer; keep the rest in the document only.",
+      });
+    }
+    if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for doc items" });
+  }
+  const need = (name: "options" | "pr" | "preview" | "doc", kind: QueueKind): void => {
     if (b.kind === kind && b[name] === undefined) ctx.addIssue({ code: "custom", path: [name], message: `is required for ${kind} items` });
     // A pr item may carry screenshots (overview decision 65): one ticket for a PR and its look.
     if (name === "preview" && b.kind === "pr") return;
@@ -100,7 +118,7 @@ const addBody = z.object({
       ctx.addIssue({ code: "custom", path: [name], message: name === "preview" ? "is only for preview and pr items" : `is only for ${kind} items` });
     }
   };
-  need("options", "choice"); need("pr", "pr"); need("preview", "preview");
+  need("options", "choice"); need("pr", "pr"); need("preview", "preview"); need("doc", "doc");
   b.options?.forEach((o, i) => {
     if (o.key !== KEYS[i]) ctx.addIssue({ code: "custom", path: ["options", i, "key"], message: `must be ${KEYS[i]} (keys run A.. in order)` });
   });
@@ -119,6 +137,7 @@ export function parseAddInput(body: unknown, o: { previewEnabled: boolean }): Re
   if (d.pr) v.pr = d.pr.url !== undefined ? { url: d.pr.url } : { branch: validBranchName(d.pr.branch!)! };
   if (d.preview) v.preview = d.preview.url === undefined ? { images: d.preview.images } : { images: d.preview.images, url: d.preview.url };
   if (d.html) v.html = d.html.height === undefined ? { file: d.html.file } : { file: d.html.file, height: d.html.height };
+  if (d.doc) v.doc = { file: d.doc.file };
   return { ok: true, value: v };
 }
 
@@ -157,7 +176,7 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
     return { ok: true, value, ...(text ? { text } : {}), ...(images.length > 0 ? { images } : {}) };
   };
   switch (item.kind) {
-    case "pr": case "preview":
+    case "pr": case "preview": case "doc":
       if (value === "approve") return done(false);
       if (value === "changes") return done(true, true);
       return fail("value must be approve or changes");

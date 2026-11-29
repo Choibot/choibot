@@ -112,6 +112,7 @@ export const REPLY_TEXT = {
   startFailed: "Start failed — tap Fix to retry.",
   starting: "Agent is starting — send this again in a moment.",
   tooLarge: TOO_LARGE_TEXT,
+  kept: "Kept — the agent reads it when it starts (it waits for a Claude login).",
 } as const;
 
 export type ReplyDeps = {
@@ -123,7 +124,8 @@ export type ReplyDeps = {
   sleep?: (ms: number) => Promise<void>;
   // Resumes a closed agent whose session is stopped, with `text` as its first
   // turn. True when it did; false sends the text to the live terminal as usual.
-  resumeClosed?: (agentId: string, text: string) => Promise<boolean>;
+  // "kept": a closed worker that waits for a login keeps the reply for its start (agents/closed.ts).
+  resumeClosed?: (agentId: string, text: string) => Promise<boolean | "kept">;
   // sendToAgent's readiness check (index.ts sets it from chiefActive).
   checkReady?: boolean;
   // The chief's capture of a reply typed into the agent (spec §6.2 source 2);
@@ -156,10 +158,12 @@ export async function handleReply(d: ReplyDeps, issueId: string, msg: TgMessage)
     const record = (change: (i: Issue) => Issue = (i) => i) =>
       d.store.mutate(issueId, (i) => change({ ...i, chatMessageIds: [...i.chatMessageIds, msg.message_id] }));
     const say = (t: string) => d.actions.postInQueue(issueId, t);
-    const send = async (): Promise<SendResult> =>
-      (await d.resumeClosed?.(cur.agentId!, text))
-        ? "sent"
-        : sendToAgent(d.terminals, cur.agentId!, text, d.sleep, { checkReady: d.checkReady });
+    // "kept": a closed worker that waits for a login keeps the reply for its start (agents/closed.ts).
+    const send = async (): Promise<SendResult | "kept"> => {
+      const resumed = await d.resumeClosed?.(cur.agentId!, text);
+      if (resumed === "kept") return "kept";
+      return resumed ? "sent" : sendToAgent(d.terminals, cur.agentId!, text, d.sleep, { checkReady: d.checkReady });
+    };
     // After a "sent" reply is recorded: the user's own words (no screenshot
     // note) go to the brain. Not awaited and best effort, so the reply path
     // never waits on it; a duplicate `rule:` hint is posted after this step.
@@ -206,8 +210,9 @@ export async function handleReply(d: ReplyDeps, issueId: string, msg: TgMessage)
         }
         if (!(await d.agents.load(cur.agentId))) { await record(); await say(REPLY_TEXT.closed); return; }
         const sent = await send();
-        if (sent !== "sent") { await refused(sent); return; }
+        if (sent !== "sent" && sent !== "kept") { await refused(sent); return; }
         await record(reopened);
+        if (sent === "kept") await say(REPLY_TEXT.kept);
         captured();
         return;
       }
@@ -220,8 +225,9 @@ export async function handleReply(d: ReplyDeps, issueId: string, msg: TgMessage)
           return;
         }
         const sent = await send();
-        if (sent !== "sent") { await refused(sent); return; }
+        if (sent !== "sent" && sent !== "kept") { await refused(sent); return; }
         await record((i) => ({ ...i, status: i.status === "needs-input" ? "running" : i.status }));
+        if (sent === "kept") await say(REPLY_TEXT.kept);
         captured();
         return;
       }

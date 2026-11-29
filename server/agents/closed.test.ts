@@ -4,7 +4,7 @@ import Fastify from "fastify";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeAgent, purgeClosedAgents, reopenIfClosed, resumeClosedWithPrompt, CLOSED_TTL_MS } from "./closed.js";
+import { closeAgent, purgeClosedAgents, reopenIfClosed, resumeClosedWithPrompt, CLOSED_TTL_MS, WAIT_PROMPT_MAX_BYTES } from "./closed.js";
 import { registerAgentApi } from "./api.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import { EventHub } from "../events.js";
@@ -299,5 +299,35 @@ describe("resumeClosedWithPrompt (a new prompt for a closed agent)", () => {
     await live.store.save(rec("l", { closedAt: 5, status: "idle" }));
     expect(await resumeClosedWithPrompt(live.deps, "l", "hi")).toBe(false);
     expect([...resumed, ...live.resumed]).toEqual([]);
+  });
+
+  // Lead review N1: a closed worker that waits for a login has no session to take the line. The
+  // line is kept for its start, after its first task, and the answer says "kept", not "sent".
+  it("a closed worker that waits for a login keeps the line for its start, in order", async () => {
+    const { store, emitted, resumed, deps } = await setup();
+    await store.save(rec("w", { closedAt: 5, status: "idle", waitsLogin: { until: null, prompt: "first task", signin: true } }));
+    expect(await resumeClosedWithPrompt(deps, "w", "also the footer")).toBe("kept");
+    expect(await resumeClosedWithPrompt(deps, "w", "then the header")).toBe(false); // open now: not closed
+    const after = await store.load("w");
+    expect(after?.waitsLogin).toEqual({ until: null, prompt: "first task\n\nalso the footer", signin: true });
+    expect(after?.closedAt).toBeUndefined();
+    expect(resumed).toEqual([]);
+    expect(emitted).toContainEqual({ type: "agent-reopened", agentId: "w" });
+    // Its status stays: it still waits (no "idle" of a session that came up).
+    expect(emitted.filter((e) => e.type === "agent-status")).toEqual([]);
+  });
+
+  it("a line that the start cannot take is not kept: false, and nothing changes", async () => {
+    const { store, deps } = await setup();
+    const prompt = "x".repeat(WAIT_PROMPT_MAX_BYTES - 10);
+    await store.save(rec("w", { closedAt: 5, status: "idle", waitsLogin: { until: 9, prompt } }));
+    // 5 letters, 10 bytes: under the cap in letters, over it in bytes.
+    expect(await resumeClosedWithPrompt(deps, "w", "é".repeat(5))).toBe(false);
+    const after = await store.load("w");
+    expect(after?.waitsLogin).toEqual({ until: 9, prompt });
+    expect(after?.closedAt).toBe(5);
+    // Up to the cap, in bytes: it is kept.
+    expect(await resumeClosedWithPrompt(deps, "w", "abcdefgh")).toBe("kept");
+    expect(Buffer.byteLength((await store.load("w"))!.waitsLogin!.prompt)).toBe(WAIT_PROMPT_MAX_BYTES);
   });
 });

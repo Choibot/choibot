@@ -28,6 +28,10 @@ describe("leadsStatus", () => {
   it("warns on an area with no repos (its lead spawns nothing)", () => {
     expect(leadsStatus({ rows: [lead("app", "idle", [])] }).tone).toBe("warn");
   });
+  it("does not warn on a lead with a role: it has no repos by design", () => {
+    expect(leadsStatus({ rows: [{ ...lead("research", "idle", []), role: { id: "research", name: "Research" } }, lead("web", "idle")] }))
+      .toEqual({ tone: "ok", text: "2 leads · 2 live" });
+  });
   it("says a read failed", () => {
     expect(leadsStatus({ error: "x" }).tone).toBe("err");
   });

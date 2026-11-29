@@ -8,3 +8,5 @@ AGENT_PATH=/usr/local/lib/choibot/bin:/usr/local/lib/choibot/node/bin:/usr/local
 AGENT_UID=<uid of the agent account>
 CHIEF_UID=<uid of the second account>
 CHIEF_DTACH_DIR=/run/choibot-dtach-chief
+CHIEF_TMP_DIR=/home/choibot-chief/.tmp
+CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json

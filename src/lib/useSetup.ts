@@ -51,20 +51,23 @@ export function useSetup(o: { on: boolean; pollMs?: number }): SetupView {
 // Is the Set-up page the home of this console (a new install, until its first merged pull
 // request)? `home` is false until the server says so, so a console of today never shows it. The hint of
 // the last load is read before the first paint.
-export function useSetupHome(): { home: boolean; leave: () => void } {
+// known: this browser kept "home", or the server answered (the first frames of the tour's stage
+// wait for it: lib/stageMove stageKnown).
+export function useSetupHome(): { home: boolean; known: boolean; leave: () => void } {
   const [home, setHome] = useState(false);
+  const [known, setKnown] = useState(false);
   // The user leaves the "done" screen for the console. The server gives the same answer on the
   // next load: after the first merged pull request, the Set-up page is not the home.
   const leave = useCallback(() => { writeHomeHint(false); setHome(false); }, []);
-  useLayoutEffect(() => { if (readHomeHint()) setHome(true); }, []);
+  useLayoutEffect(() => { if (readHomeHint()) { setHome(true); setKnown(true); } }, []);
   useEffect(() => {
     let on = true;
     void fetchSetupHome().then((h) => {
       if (h === null) return;
       writeHomeHint(h);
-      if (on) setHome(h);
+      if (on) { setHome(h); setKnown(true); }
     });
     return () => { on = false; };
   }, []);
-  return { home, leave };
+  return { home, known, leave };
 }

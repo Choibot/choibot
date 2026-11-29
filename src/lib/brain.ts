@@ -58,11 +58,31 @@ export function protectionWords(b: BrainData): { level: string; telegram: string
   };
 }
 
-// Who a rule is for, when it is not every agent; null for every agent.
-export function scopeLabel(s: RuleScope): string | null {
+// Who a rule is for: the choice a person makes when adding or editing a rule.
+export type RuleFor = "all" | "workers" | "master";
+export const FOR_CHOICES: readonly { value: RuleFor; label: string }[] = [
+  { value: "all", label: "All agents" },
+  { value: "workers", label: "Workers only" },
+  { value: "master", label: "Master and leads" },
+];
+export const RULE_WORDS = {
+  intro: "Instructions that your agents follow. Agents get a new rule at their next start.",
+  placeholder: "Write one sentence\u2026",
+  forLabel: "For",
+};
+
+export const forOf = (s: RuleScope): RuleFor => s.audience ?? "all";
+
+// The scope to send when the choice changes; undefined when it is the same (nothing to send).
+export function nextScope(cur: RuleScope, who: RuleFor): RuleScope | undefined {
+  return forOf(cur) === who ? undefined : { ...cur, audience: who };
+}
+
+// Who a rule is for, in words. The audience comes first (as in the prompt sections), then the area.
+export function scopeLabel(s: RuleScope): string {
   if (s.audience === "master") return "Master and leads";
   if (s.audience === "workers") return "Workers only";
-  return s.area === "*" ? null : `Area ${s.area}`;
+  return s.area === "*" ? "All agents" : `Area ${s.area}`;
 }
 
 // ---- reads for the Settings sections: rows, off (flag off), or what went wrong ----
@@ -91,7 +111,7 @@ export function rulesStatus(r: Read<RuleRow>): SectionStatus {
   if ("off" in r) return { tone: "off", text: "The chief of staff is off: agents get no rules." };
   if ("error" in r) return { tone: "err", text: `Cannot read the rules: ${r.error}` };
   if (r.rows.length === 0) return { tone: "off", text: "No rules yet." };
-  return { tone: "ok", text: `${plural(r.rows.length, "rule")}. Agents get them in their prompt when they start.` };
+  return { tone: "ok", text: `${plural(r.rows.length, "rule")}.` };
 }
 
 export function devicesStatus(r: Read<Device>): SectionStatus {
@@ -120,10 +140,12 @@ async function post(url: string, body: unknown, deps: Deps = {}): Promise<Action
 
 const ruleUrl = (id: string) => `/api/brain/rules/${encodeURIComponent(id)}`;
 
-// A new rule for every agent: active at once (a USER add writes its confirm).
-export const addRule = (text: string, deps?: Deps) =>
-  post("/api/brain/rules", { text, scope: { area: "*" }, kind: "preference", via: "tab" }, deps);
+// A new rule for the chosen agents: active at once (a USER add writes its confirm).
+export const addRule = (text: string, who: RuleFor, deps?: Deps) =>
+  post("/api/brain/rules", { text, scope: who === "all" ? { area: "*" } : { area: "*", audience: who }, kind: "preference", via: "tab" }, deps);
 // The user's new text is confirmed in the same write, so the rule stays fit for auto answers.
-export const editRule = (id: string, text: string, deps?: Deps) => post(ruleUrl(id), { text, confirm: true, via: "tab" }, deps);
+// The scope goes along only when it is given (a changed choice).
+export const editRule = (id: string, text: string, scope: RuleScope | undefined, deps?: Deps) =>
+  post(ruleUrl(id), { text, ...(scope ? { scope } : {}), confirm: true, via: "tab" }, deps);
 export const removeRule = (id: string, deps?: Deps) => post(ruleUrl(id), { retire: { why: "removed in Settings" }, via: "tab" }, deps);
 export const revokeDevice = (label: string, deps?: Deps) => post(`/api/brain/devices/${encodeURIComponent(label)}/revoke`, {}, deps);

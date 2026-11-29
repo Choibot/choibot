@@ -1200,6 +1200,7 @@ describe("item callbacks and awaited replies", () => {
   const QUESTION: NewItem = { ...base, kind: "question", title: "How?", blocking: true };
   // The review kind that still takes `approve` (a pr item never does, overview decision 60).
   const PREVIEW: NewItem = { ...base, kind: "preview", title: "Stats page", blocking: false, preview: { images: ["1.png"] } };
+  const DOC: NewItem = { ...base, kind: "doc", title: "Notes", blocking: false, doc: { name: "notes.md", bytes: 7 } };
 
   async function itemSetup(o: {
     misconfigured?: string | null; onSend?: (chatId: number, text: string) => unknown; cfg?: ChiefTgDeps["cfg"];
@@ -1483,6 +1484,26 @@ describe("item callbacks and awaited replies", () => {
     expect(t.chief.route(reply("rename it\n\nand split the migration", hintId))).toBe("handled");
     await t.chief.idle();
     expect((await t.get(id)).answer).toMatchObject({ value: "changes", text: "rename it\n\nand split the migration" });
+  });
+
+  it("a doc: Looks good answers approve; Changes… awaits changes and the quoted reply answers changes; Reply… is refused", async () => {
+    const t = await itemSetup();
+    const a = await t.add(DOC);
+    t.chief.route(tap(`q:a:${a.id}`, a.card));
+    await t.chief.idle();
+    expect(await t.get(a.id)).toMatchObject({ status: "answered", answer: { value: "approve", by: "user", via: "telegram" } });
+    const c = await t.add(DOC);
+    t.chief.route(tap(`q:c:${c.id}`, c.card));
+    await t.chief.idle();
+    expect((await t.get(c.id)).telegram?.awaiting).toBe("changes");
+    t.chief.route(reply("add the sources", c.card));
+    await t.chief.idle();
+    expect((await t.get(c.id)).answer).toMatchObject({ value: "changes", text: "add the sources", via: "telegram" });
+    const r = await t.add(DOC);
+    t.chief.route(tap(`q:r:${r.id}`, r.card));
+    await t.chief.idle();
+    expect(await t.get(r.id)).toMatchObject({ status: "open" });
+    expect((await t.get(r.id)).telegram?.awaiting).toBeUndefined();
   });
 
   it("q:r: a choice awaits other, a question awaits reply; the quoted reply answers reply with its text", async () => {

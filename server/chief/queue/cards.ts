@@ -11,7 +11,7 @@ import {
 import { COORDINATOR_ID } from "../../coordinator/paths.js";
 import { hasImages, type QueueItem } from "./types.js";
 
-export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", deploy: "⟳", limit: "◷" };
+export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷" };
 
 const flat = (s: string): string => s.replace(/[\r\n\u2028\u2029\u0085]+/g, " ");
 // A line of agent text that starts (after blanks or invisible format
@@ -48,6 +48,13 @@ export const PAGE_NOTE = "This ticket has a page: open it in the console";
 function pageNote(item: QueueItem, consoleUrl: string | undefined): string {
   if (!item.html) return "";
   return isHttps(consoleUrl) ? `${PAGE_NOTE} — ${consoleUrl.replace(/\/+$/, "")}` : PAGE_NOTE;
+}
+
+// A doc item's document is shown only in the console, as a page is.
+export const DOC_NOTE = "This ticket has a document: open it in the console";
+function docNote(item: QueueItem, consoleUrl: string | undefined): string {
+  if (item.kind !== "doc") return "";
+  return isHttps(consoleUrl) ? `${DOC_NOTE} — ${consoleUrl.replace(/\/+$/, "")}` : DOC_NOTE;
 }
 
 // An open pr item has no Approve (overview decision 60): the card says what closes it.
@@ -101,7 +108,7 @@ function parts(item: QueueItem, o: TextOpts): Parts {
       ? `★ ${by} suggests ${flat(rec.value)} — rule ${ids.join(", ")}${text !== undefined ? `: "${flat(text)}"` : ""}`
       : `★ ${by} suggests ${flat(rec.value)} — ${flat(rec.why)}`;
   }
-  const note = [[waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl)].filter(Boolean).join("\n");
+  const note = [[waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl)].filter(Boolean).join("\n");
   return { head, body: unmark(item.body), note, star };
 }
 
@@ -126,7 +133,7 @@ function hhmm(at: number, tz?: string, zone = false): string {
 function valueWord(item: QueueItem, value: string): string {
   if (value === "reply") return "replied";
   if (item.kind === "pr") return value === "approve" ? "approved" : value === "changes" ? "changes" : value;
-  if (item.kind === "preview") return value === "approve" ? "looks good" : value === "changes" ? "changes" : value;
+  if (item.kind === "preview" || item.kind === "doc") return value === "approve" ? "looks good" : value === "changes" ? "changes" : value;
   return value;
 }
 
@@ -189,6 +196,7 @@ export function queueCardKeyboard(item: QueueItem, consoleUrl: string): InlineKe
       break;
     }
     case "question": rows.push([cb("Reply…", `q:r:${id}`)]); break;
+    case "doc": rows.push([cb("Looks good", `q:a:${id}`), cb("Changes…", `q:c:${id}`)]); break;
     case "deploy":
       // A run that goes shows no button: a second press does nothing (spec §5.7).
       if (isRunning(item.deploy)) return { inline_keyboard: [] };

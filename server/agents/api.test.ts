@@ -6,13 +6,14 @@ import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { registerAgentApi } from "./api.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import { EventHub } from "../events.js";
 import { makeGate } from "../chief/gate.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER, type CallerDeps } from "../chief/auth.js";
 import { AreaStore } from "../chief/leads/areas.js";
+import { WORK_FOLDER, areaWorkDir } from "../chief/leads/workdir.js";
 
 const run = promisify(execFile);
 
@@ -1436,7 +1437,7 @@ describe("lead spawn limits (chief)", () => {
 
   // A workspace with repos app-shop and indexer; areas.json gives app-shop to
   // lead-app-shop and indexer to its own area. `areas: false` omits the store.
-  async function setup(o: { areas?: boolean } = {}) {
+  async function setup(o: { areas?: boolean; strong?: boolean } = {}) {
     const root = await mkdtemp(join(tmpdir(), "lead-spawn-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const workspaceDir = join(root, "ws");
@@ -1452,15 +1453,19 @@ describe("lead spawn limits (chief)", () => {
     await store.save(rec({ id: "lead-app-shop", kind: "lead", area: "app-shop" }));
     await store.save(rec({ id: "lead-nowhere", kind: "lead", area: "nowhere" }));
     await store.save(rec({ id: "w1" }));
+    await store.save(rec({ id: "lead-research", kind: "lead", area: "research" }));
     const areas = new AreaStore(join(root, "areas.json"), { exists: async () => true });
     await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
     await areas.set("indexer", { repos: ["indexer"] });
+    await areas.setRole("research", "research");
+    await areas.set("research", { repos: [], leadId: "lead-research" });
     const terminals = fakeTerminals();
     const app = Fastify();
     cleanups.push(() => app.close());
     registerAgentApi(app, {
       terminals: terminals as any, store, hub: new EventHub(), workspaceDir, worktreeRoot,
-      chief: chiefGate(null, store), ...(o.areas === false ? {} : { areas }),
+      chief: o.strong ? makeGate({ misconfigured: null, userAuth: "log", strong: true, deps: { devices: { verify: async () => null }, agents: store } }) : chiefGate(null, store),
+      ...(o.areas === false ? {} : { areas }),
     });
     const spawn = (headers: Record<string, string>, payload: Record<string, unknown>) =>
       app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go", ...payload } });
@@ -1476,8 +1481,74 @@ describe("lead spawn limits (chief)", () => {
         expect(stdout.match(/^worktree /gm)).toHaveLength(1);
       }
     };
-    return { spawn, store, repos, untouched };
+    return { spawn, store, repos, untouched, workspaceDir, terminals };
   }
+
+  // Leads with a role: the workers of a role lead have no repo and start in the area's work folder.
+  it.each([["no repo", {}], ["an empty repo", { repo: "" }], ["the workspace sentinel", { repo: "__workspace__" }], ["the Claude runtime", { runtime: " claude " }]])(
+    "a role lead with %s → 202: a worker in the area's work folder, spawnedBy the lead", async (_n, payload) => {
+      const { spawn, store, workspaceDir, terminals } = await setup();
+      // The start reads the role from the chief's areas.json (the setup's file).
+      for (const [k, v] of Object.entries({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_DATA_DIR: dirname(workspaceDir) })) vi.stubEnv(k, v);
+      cleanups.push(async () => { vi.unstubAllEnvs(); });
+      const res = await spawn(agent("lead-research"), { title: "Read the sources", ...payload });
+      expect(res.statusCode).toBe(202);
+      const dir = areaWorkDir(workspaceDir, "research");
+      expect((await stat(dir)).mode & 0o777).toBe(0o700);
+      const r = (await store.load(res.json().id))!;
+      expect(r).toMatchObject({ repo: "", worktree: dir, cwd: dir, branch: "", baseBranch: "", spawnedBy: "lead-research", label: "Read the sources" });
+      expect(terminals.spawned.at(-1)!.cwd).toBe(dir);
+    });
+
+  // R3-D8: the Codex runtime reads its sessions from the record's worktree: a role worker runs on
+  // Claude only.
+  it("a role lead's worker on a runtime that is not Claude → 400, no record, no work folder", async () => {
+    const { spawn, untouched, workspaceDir } = await setup();
+    for (const runtime of ["codex", "anything"]) {
+      const res = await spawn(agent("lead-research"), { runtime });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: "this lead's workers run on Claude only" });
+    }
+    await untouched();
+    expect(existsSync(areaWorkDir(workspaceDir, "research"))).toBe(false);
+  });
+
+  it("a role lead with a repo → 403, no record, no work folder", async () => {
+    const { spawn, repos, untouched, workspaceDir } = await setup();
+    for (const repo of [repos["app-shop"], repos.indexer, "anything"]) {
+      const res = await spawn(agent("lead-research"), { repo });
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toEqual({ error: "this lead's workers have no repo" });
+    }
+    await untouched();
+    expect(existsSync(areaWorkDir(workspaceDir, "research"))).toBe(false);
+  });
+
+  it("strong protection: a role lead starts no worker (403), nothing is made", async () => {
+    const { spawn, untouched, workspaceDir } = await setup({ strong: true });
+    const res = await spawn(agent("lead-research"), {});
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "not available with strong protection on this version" });
+    await untouched();
+    expect(existsSync(areaWorkDir(workspaceDir, "research"))).toBe(false);
+  });
+
+  it("strong protection: a code lead's answers are as today", async () => {
+    const { spawn, untouched } = await setup({ strong: true });
+    const res = await spawn(agent("lead-app-shop"), {});
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "a lead spawns only in its area's repos" });
+    await untouched();
+  });
+
+  it("a role lead whose work folder cannot be made → 409 with the reason, no record", async () => {
+    const { spawn, untouched, workspaceDir } = await setup();
+    await writeFile(join(workspaceDir, WORK_FOLDER), "a file");
+    const res = await spawn(agent("lead-research"), {});
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatch(/not a folder/);
+    await untouched();
+  });
 
   it("a lead in a repo outside its area (indexer) → 403, no worktree, no record", async () => {
     const { spawn, repos, untouched } = await setup();

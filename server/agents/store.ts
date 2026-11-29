@@ -1,8 +1,10 @@
 // server/agents/store.ts
 import type { AgentModel } from "./model.js";
-import { mkdir, readFile, writeFile, readdir, stat, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, readFile, writeFile, readdir, rename, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { basename, join } from "node:path";
 import { isAgentId } from "../ids.js";
+import { onChain } from "../chief/files.js";
 
 export type AgentRuntimeId = "claude" | "codex";
 
@@ -49,6 +51,9 @@ export type AgentRecord = {
   // with while chiefActive(). Absent = launched with the flag off; a flag-off
   // launch clears it (spec §5.2).
   chiefRev?: number;
+  // The account of that launch (chief/chiefaccount.ts sessionAccount), written with chiefRev and
+  // cleared with it. Another value than today's makes the record stale (chiefCurrent).
+  chiefAs?: "chief" | "agent" | "console";
   // kind "lead" only: the area the lead owns (spec §13).
   area?: string;
   // The agent id that spawned this one, set by the server from the caller's
@@ -58,6 +63,9 @@ export type AgentRecord = {
   // at its limit, or the model does not work for the login (stopwhy.ts). Set when the agent
   // stops; gone when it works again.
   stop?: { why: "limit" | "model" | "login"; text: string; at: number };
+  // Strong protection stopped or refused this agent (a lead with a role or a role worker,
+  // recovery.ts refuseRoleAgent): the reason. Gone at its next start.
+  refused?: { text: string; at: number };
   // The user moved the agent to another login while `stop` was set: at the next start of its
   // session the console tells it to go on, one time. `to`: the name of the new login.
   goOn?: { to: string; at: number; signedOut?: true };
@@ -69,8 +77,9 @@ export type AgentRecord = {
   startedOn?: { from: string; until: number | null };
   // No login had room when the agent was made: it has no session yet. It starts when a login
   // comes back or when the user moves it. `prompt`: its first message, kept until then (it
-  // never goes to a page).
-  waitsLogin?: { until: number | null; prompt: string };
+  // never goes to a page). `signin`: the wait is for the Claude sign-in of the agents (it is
+  // known to be signed out), not for room: the agent starts when the user logs in again.
+  waitsLogin?: { until: number | null; prompt: string; signin?: true };
   // The first message of a Claude agent, kept until Claude takes it in (the UserPromptSubmit
   // hook; the Stop hook too, as two hooks at the same time can save it back). A start with no
   // session to resume before that (a move to another login, a restart, a relaunch) sends it
@@ -99,10 +108,15 @@ export function isPersistentKind(kind?: string): boolean {
   return isMasterKind(kind) || kind === "lead" || kind === "coordinator";
 }
 
+// A record file that is not valid JSON: one warn line per file and boot.
+const warnedBad = new Set<string>();
+
 // The id is the file name, and Fastify decodes %2F in a route param
 // (`x%2F..%2Ffleet-master` arrives as `x/../fleet-master`). So an id that is
 // not an agent id never reaches the file system: load gives null, save throws,
 // delete and patch do nothing. list() reads the names readdir gives, unchanged.
+// The writes of one record go one after the other (one chain per file), and
+// each writes the whole file or nothing (a temp file, then a rename).
 export class SessionStore {
   constructor(private dir: string) {}
   private file(id: string) { return join(this.dir, `${id}.json`); }
@@ -110,17 +124,35 @@ export class SessionStore {
 
   async save(rec: AgentRecord): Promise<void> {
     if (!isAgentId(rec.id)) throw new Error(`invalid agent id: ${String(rec.id).slice(0, 64)}`);
+    const path = this.file(rec.id);
+    await onChain(path, () => this.write(path, rec));
+  }
+  // The temp file is in the same folder and its name does not end in ".json", so list()
+  // never reads it. It takes the mode of the file it replaces; a new file gets the mode
+  // of a plain write. The caller holds onChain(path).
+  private async write(path: string, rec: AgentRecord): Promise<void> {
     await this.ensure();
-    await writeFile(this.file(rec.id), JSON.stringify(rec, null, 2));
+    const data = JSON.stringify(rec, null, 2);
+    let mode: number | undefined;
+    try { mode = (await stat(path)).mode & 0o777; } catch { /* a new record */ }
+    const tmp = join(this.dir, `.${basename(path)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
+    try {
+      await writeFile(tmp, data, { flag: "wx", ...(mode !== undefined ? { mode } : {}) });
+      if (mode !== undefined) await chmod(tmp, mode); // the umask can narrow it
+      await rename(tmp, path);
+    } catch (err) {
+      await unlink(tmp).catch(() => { /* not made */ });
+      throw err;
+    }
   }
   async load(id: string): Promise<AgentRecord | null> {
     if (!isAgentId(id)) return null;
     return this.read(this.file(id));
   }
   // Whether the record file is there, for "agent gone" decisions (queue
-  // Deliverer and scanner, plan decision 37): save is a plain writeFile, so
-  // load() can read a half-written record as null. False only on ENOENT (or an
-  // id that is not an agent id); any other stat error counts as present.
+  // Deliverer and scanner, plan decision 37): load() reads a record file that
+  // is not valid JSON as null. False only on ENOENT (or an id that is not an
+  // agent id); any other stat error counts as present.
   async exists(id: string): Promise<boolean> {
     if (!isAgentId(id)) return false;
     try {
@@ -131,8 +163,10 @@ export class SessionStore {
     }
   }
   private async read(path: string): Promise<AgentRecord | null> {
+    let text: string;
+    try { text = await readFile(path, "utf8"); } catch { return null; }
     try {
-      const raw = JSON.parse(await readFile(path, "utf8")) as
+      const raw = JSON.parse(text) as
         AgentRecord & { claudeSessionId?: string | null };
       // Records predating the runtime split store the session id under the old
       // key and carry no runtime. Normalize both on read, so nothing downstream
@@ -143,7 +177,14 @@ export class SessionStore {
         sessionId: rest.sessionId ?? claudeSessionId ?? null,
         runtime: rest.runtime ?? "claude",
       };
-    } catch { return null; }
+    } catch {
+      // The id only: the text holds a token, and a parse error quotes a part of it.
+      if (!warnedBad.has(path)) {
+        warnedBad.add(path);
+        console.warn(`[agents] the record ${basename(path, ".json")} is not valid JSON: it reads as no record`);
+      }
+      return null;
+    }
   }
   async list(): Promise<AgentRecord[]> {
     await this.ensure();
@@ -151,13 +192,20 @@ export class SessionStore {
     const recs = await Promise.all(names.map((n) => this.read(join(this.dir, n))));
     return recs.filter((r): r is AgentRecord => r !== null).sort((a, b) => a.createdAt - b.createdAt);
   }
+  // The load and the save are in the record's chain: two patches at one time keep both.
   async patch(id: string, fields: Partial<AgentRecord>): Promise<void> {
-    const rec = await this.load(id);
-    if (!rec) return;
-    await this.save({ ...rec, ...fields });
+    if (!isAgentId(id)) return;
+    const path = this.file(id);
+    await onChain(path, async () => {
+      const rec = await this.read(path);
+      if (rec) await this.write(path, { ...rec, ...fields });
+    });
   }
   async delete(id: string): Promise<void> {
     if (!isAgentId(id)) return;
-    try { await unlink(this.file(id)); } catch { /* already gone */ }
+    const path = this.file(id);
+    await onChain(path, async () => {
+      try { await unlink(path); } catch { /* already gone */ }
+    });
   }
 }

@@ -21,6 +21,8 @@ import {
   type Action, type CopyFs, type DirFs, type Exec, type Pipe, type Proc, type StrongFacts,
 } from "./strong-root.js";
 
+// The strays and layout actions of a fake run: they read no real folder.
+const NO_FS = { strays: () => ({ lines: [], stuck: [], why: null }), layout: () => null };
 const FILE = fileURLToPath(new URL("./strong-root.ts", import.meta.url));
 const COPY = "/var/lib/choibot-update/root-copy/857";
 // A hosted server in the release layout (H2): settings and data outside the code folder.
@@ -220,7 +222,7 @@ describe("the facts of a root copy run", () => {
 
   it("are read as the console user from its running code, with its own time limit, through a pipe with a cap", async () => {
     const argv = factsArgv("/opt/choibot/app", "/home/choibot", "/opt/choibot/node/bin:/usr/bin:/bin");
-    expect(argv[2]).toBe('cd "$1" && exec timeout -s KILL 90 env -i HOME="$2" PATH="$3" node_modules/.bin/tsx bin/choibot.ts strong-setup --print-facts');
+    expect(argv[2]).toBe('cd "$1" && exec timeout -s KILL 90 env -i HOME="$2" PATH="$3" TSX_DISABLE_CACHE=1 node_modules/.bin/tsx bin/choibot.ts strong-setup --print-facts');
     expect(argv.slice(4)).toEqual(["/opt/choibot/app", "/home/choibot", "/opt/choibot/node/bin:/usr/bin:/bin"]);
     const seen: { as: string; max: number; ms: number }[] = [];
     const pipe = (r: Awaited<ReturnType<Pipe>>): Pipe => async (_a, o) => { seen.push(o); return r; };
@@ -285,8 +287,15 @@ describe("the facts of a root copy run", () => {
 });
 
 describe("the plan of a root copy (H4: the update of the root parts)", () => {
+  it("the two account names are plain user names (USER_RE) before any step is planned; another name stops the plan", () => {
+    for (const k of ["agentUser", "chiefUser"] as const) {
+      expect(() => strongPlan(FACTS, { ...STRONG_DEFAULTS, [k]: "a b" })).toThrow('The account name "a b" is not a plain user name. Nothing was changed.');
+      expect(() => strongPlan(FACTS, { ...STRONG_DEFAULTS, [k]: "x*" }, undefined, { copy: COPY })).toThrow('The account name "x*" is not a plain user name. Nothing was changed.');
+    }
+  });
+
   it("the console stopped first; no fresh check, no restart; then the same steps as a first set-up", () => {
-    expect(fromCopy().map((s) => s.id)).toEqual(["stopped", "settings-check", "packages", "accounts", "tools", "private", "shared", "helper", "agent-git", "chief-git", "settings", "check"]);
+    expect(fromCopy().map((s) => s.id)).toEqual(["stopped", "settings-check", "packages", "accounts", "tools", "private", "shared", "helper", "agent-git", "chief-git", "jobs", "ssh", "settings", "check", "sessions"]);
     const stopped = fromCopy()[0].actions[0] as Run;
     expect(stopped.run).toEqual(["bash", "-c", CONSOLE_STOPPED_CHECK, "bash", "1000", NAMES.unit, "/sys/fs/cgroup"]);
     expect(stopped.fail).toBe("The console (choibot.service) runs. The update stops it before this set-up.");
@@ -310,7 +319,9 @@ describe("the plan of a root copy (H4: the update of the root parts)", () => {
     for (const [src, dest] of [[`${COPY}/gh/bin/gh`, "/usr/local/lib/choibot/bin/gh"], [`${COPY}/app/deploy/choibot-agent-exec`, "/usr/local/bin/choibot-agent-exec"]]) {
       const same = ["sh", "-c", 'test -f "$2" && test ! -L "$2" && cmp -s -- "$1" "$2"', "sh", src, dest];
       expect(r).toContainEqual({ run: ["install", "-o", "root", "-g", "root", "-m", "0755", "-T", "--", src, `${dest}.new`], unless: same });
-      expect(r).toContainEqual({ run: ["mv", "-f", "-T", "--", `${dest}.new`, dest], unless: same });
+      // A new helper counts as a change for the line of the persistent sessions.
+      const mark = dest === "/usr/local/bin/choibot-agent-exec" ? { sessions: true } : {};
+      expect(r).toContainEqual({ run: ["mv", "-f", "-T", "--", `${dest}.new`, dest], unless: same, ...mark });
       // The same bytes are not enough: the owner and the mode are set each time (no `unless`).
       expect(r).toContainEqual({ run: ["chown", "root:root", "--", dest] });
       expect(r).toContainEqual({ run: ["chmod", "0755", "--", dest] });
@@ -332,8 +343,11 @@ describe("the plan of a root copy (H4: the update of the root parts)", () => {
     expect(lines.some((l) => l.includes(RESTART_STEP) || l.includes(CONSOLE_GROUP_CHECK))).toBe(false);
     for (const l of lines) {
       expect(l).not.toMatch(/systemctl (restart|stop|kill|try-restart|reload-or-restart)|\bkill(all)?\b|\bpkill\b|loginctl|terminate-user|dtach -/);
-      // The only removals: the new and old names of a swap of the tools, and the check's own temp file.
-      for (const m of l.matchAll(/rm -(?:rf|f) -- ([^\n;|&]+)/g)) expect(m[1].trim()).toMatch(/^("\$2\.new" "\$2\.old"|"\$2\.old"|"\$2\.new"|"\$f")$/);
+      // The only removals: the new and old names of a swap of the tools, the check's own temp file,
+      // the temp file of a failed write of a cron or at deny file (the jobs step), and in the ssh
+      // step a new drop-in file of this run, the second name of the old one (its text stays), the
+      // temp file of the backup copy (a link to the copy) and a second name that got no link yet.
+      for (const m of l.matchAll(/rm -(?:rf|f) -- ([^\n;|&]+)/g)) expect(m[1].trim()).toMatch(/^("\$2\.new" "\$2\.old"|"\$2\.old"|"\$2\.new"|"\$f"|"\$t"|"\$kept"|"\$bt"|"\$k")$/);
       expect(l).not.toMatch(/^rm /);
     }
     // The socket folders and the homes: made or checked, never emptied (systemd-tmpfiles --create keeps what is in a folder).
@@ -368,7 +382,7 @@ describe("the run of a root copy plan, with a fake exec", () => {
     writeFileSync(join(dir, "console.env"), "# mine\nPORT=3100\nAGENT_EXEC_HELPER=/old\nCHIEF_ENABLED=1\n");
     const { exec, calls } = fakeExec();
     const log: string[] = [];
-    expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(0);
+    expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(0);
     expect(calls[0]).toMatch(/^bash -c systemctl is-active --quiet "user@\$1\.service" \|\| \{ echo "The user manager does not run/);
     const text = readFileSync(join(dir, "console.env"), "utf8");
     expect(text.split("\n").slice(0, 4)).toEqual(["# mine", "PORT=3100", "AGENT_EXEC_HELPER=/usr/local/bin/choibot-agent-exec", "CHIEF_ENABLED=1"]);
@@ -380,7 +394,7 @@ describe("the run of a root copy plan, with a fake exec", () => {
   const run = (text: string, exec = fakeExec().exec) => {
     writeFileSync(join(dir, "console.env"), text);
     const log: string[] = [];
-    const code = applyPlan(fromCopy(facts()), { exec, dir: () => null, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) });
+    const code = applyPlan(fromCopy(facts()), { exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) });
     return { code, log: log.join("\n"), text: readFileSync(join(dir, "console.env"), "utf8") };
   };
   const NEW = { AGENT_EXEC_HELPER: "/usr/local/bin/choibot-agent-exec", CHIEF_AGENT_UID: "1001", AGENT_DTACH_DIR: "/run/choibot-dtach" };
@@ -489,7 +503,7 @@ describe("the run of a root copy plan, with a fake exec", () => {
     const text = `${right}NOTE="open\n`;
     writeFileSync(join(dir, "console.env"), text);
     const log: string[] = [];
-    expect(applyPlan(strongPlan(facts(), { ...STRONG_DEFAULTS, acceptUsed: true }), { exec: fakeExec().exec, dir: () => null, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) })).toBe(1);
+    expect(applyPlan(strongPlan(facts(), { ...STRONG_DEFAULTS, acceptUsed: true }), { exec: fakeExec().exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) })).toBe(1);
     expect(log.join("\n")).toContain(`✖ settings: ${join(dir, "console.env")}: the quoted value of line ${Object.keys(keys).length + 1} does not end.`);
     expect(readFileSync(join(dir, "console.env"), "utf8")).toBe(text);
   });
@@ -533,14 +547,14 @@ describe("the run of a root copy plan, with a fake exec", () => {
     const { exec } = fakeExec();
     const zero: Exec = (argv, x = {}) => (argv[0] === "id" && argv[1] === "-u" && argv.at(-1) === "choibot-agent" ? { code: 0, out: "0\n" } : exec(argv, x));
     const log: string[] = [];
-    expect(applyPlan(fromCopy(facts()), { exec: zero, dir: () => null, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) })).toBe(1);
+    expect(applyPlan(fromCopy(facts()), { exec: zero, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (x) => log.push(x) })).toBe(1);
     expect(log.join("\n")).toContain("the uid of choibot-agent");
   });
 
   it("the console runs: it stops at the first step, before any change", () => {
     const { exec, calls } = fakeExec({ stopped: false });
     const log: string[] = [];
-    expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
+    expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
     expect(calls).toHaveLength(1);
     expect(log.join("\n")).toContain("✖ stopped: The console (choibot.service) runs. The update stops it before this set-up.");
   });
@@ -553,7 +567,7 @@ describe("the run of a root copy plan, with a fake exec", () => {
     const out: string[] = [];
     const err: string[] = [];
     const run = (f: unknown, args = ["--user", "choibot", "--app", "/opt/choibot/app", "--dry-run"]) =>
-      runRootCopy(args, { proc, copyFs: copyTree(), exec, pipe: pipe(f), findOldHomes: () => [], out: (s) => out.push(s), err: (s) => err.push(s) });
+      runRootCopy(args, { proc, copyFs: copyTree(), exec, pipe: pipe(f), findOldHomes: () => [], ...NO_FS, out: (s) => out.push(s), err: (s) => err.push(s) });
     expect(await run(FACTS)).toBe(0);
     expect(out.join("\n")).toContain("# stopped: ");
     expect(out.join("\n")).toContain(`bash -c `);
@@ -875,7 +889,7 @@ describe("the settings write against main's (bin/lib/env.ts parseEnv and seriali
         if (argv[0] === "sh" && argv[2]?.startsWith("umask 077") && x.as) { writeFileSync(argv[4], x.input ?? ""); return { code: 0, out: "" }; }
         return { code: 0, out: "" };
       };
-      expect(applyPlan(strongPlan({ ...FACTS, envFile: file }, { ...STRONG_DEFAULTS, acceptUsed: true }), { exec, dir: () => null, envFile: file, writeFile: () => {}, log: () => {} })).toBe(0);
+      expect(applyPlan(strongPlan({ ...FACTS, envFile: file }, { ...STRONG_DEFAULTS, acceptUsed: true }), { exec, dir: () => null, ...NO_FS, envFile: file, writeFile: () => {}, log: () => {} })).toBe(0);
       expect(Object.fromEntries(parseEnv(readFileSync(file, "utf8")))).toEqual(Object.fromEntries(parseEnv(main(TEXTS[0]).text)));
       expect(readFileSync(file, "utf8").startsWith("# the console of the owner\nPORT=3100\nCHOIBOT_USER_TOKEN=t0k\n")).toBe(true);
     } finally {

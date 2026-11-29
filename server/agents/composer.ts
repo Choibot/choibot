@@ -9,6 +9,8 @@ import type { CaptureLine } from "../chief/brain/capture.js";
 import { hostOf, TOO_LARGE_TEXT } from "./host.js";
 
 export const MAX_TEXT = 32_000;
+// The page's one line when a line is kept for the start of a worker that waits for a login.
+export const KEPT_HINT = "Kept: it goes in when the worker starts (it waits for a Claude login).";
 export const DEDUP_KEEP = 200;
 const MSG_ID_RE = /^[\w-]{8,64}$/;
 
@@ -23,7 +25,8 @@ export type ComposerDeps = {
   isBusy?: (id: string) => Promise<boolean>;
   // A closed agent whose session is stopped: resume it with `text` as its
   // first turn, as a Telegram reply does (agents/closed.ts). True when it did.
-  resumeClosed?: (agentId: string, text: string) => Promise<boolean>;
+  // "kept": a closed worker that waits for a login keeps the line for its start (closed.ts).
+  resumeClosed?: (agentId: string, text: string) => Promise<boolean | "kept">;
   // The fleet master's inbox tracker (server/master/draft.ts): fed with the
   // bytes we type, before the paste, as web input is.
   onTyped?: (agentId: string, data: string) => void;
@@ -37,6 +40,8 @@ export type ComposerDeps = {
 
 export type InputResult =
   | { code: 200; body: { delivered: true; duplicate?: true; busy?: true } }
+  // A closed worker that waits for a login: the line waits in its first task (closed.ts).
+  | { code: 200; body: { kept: true; hint: string } }
   | { code: 400; body: { error: string } }
   | { code: 404; body: { reason: "agent-gone" } }
   // `dialog`: the line waits because Claude asks a question on the agent's screen (the reason
@@ -93,9 +98,12 @@ export class ComposerGate {
       const t = hostOf(id) ?? this.d.terminals;
       const attached = t.has(id);
       if (!attached && !(await t.hasSession(id))) {
-        if (!opts.noResume && (await this.d.resumeClosed?.(id, text))) {
+        const resumed = opts.noResume ? false : await this.d.resumeClosed?.(id, text);
+        if (resumed) {
           if (fromUser) this.d.onUserLine?.(id);
           this.remember(id, msgId);
+          // A closed worker that waits for a login (closed.ts): the line is kept for its start.
+          if (resumed === "kept") return { code: 200, body: { kept: true, hint: KEPT_HINT } };
           return { code: 200, body: { delivered: true } };
         }
         return { code: 409, body: { reason: "not-live" } };
@@ -156,8 +164,9 @@ export function registerComposerApi(app: FastifyInstance, gate: ComposerGate, ca
     const { id } = req.params as { id: string };
     const r = await gate.input(id, req.body);
     // Only a delivered, non-duplicate line is captured (plan ambiguity 14).
-    if (!capture || r.code !== 200 || r.body.duplicate) return reply.code(r.code).send(r.body);
+    // A line kept for the start of a waiting worker is the user's line too; its own hint stays.
+    if (!capture || r.code !== 200 || ("duplicate" in r.body && r.body.duplicate)) return reply.code(r.code).send(r.body);
     const hint = await captureLine(capture, req, id, (req.body as { text: string }).text);
-    return reply.code(r.code).send(hint ? { ...r.body, hint } : r.body);
+    return reply.code(r.code).send(hint && !("kept" in r.body) ? { ...r.body, hint } : r.body);
   });
 }

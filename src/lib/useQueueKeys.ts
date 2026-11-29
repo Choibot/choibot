@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
-import { canAccept } from "./queueDetail";
+import { canAccept, isReview } from "./queueDetail";
 
 export type QueueAction =
   | { t: "move"; by: 1 | -1 } | { t: "approve" } | { t: "changes" } | { t: "pick"; key: "A" | "B" | "C" | "D" | "E" | "F" }
@@ -48,8 +48,8 @@ export function keyToAction(key: string, o: {
     case "v": return o.voiceEnabled ? { t: "voice", down: true } : null;
     case "?": return { t: "help" };
     case "s": return f ? { t: "snooze" } : null;
-    case "a": return f && (f.kind === "pr" || f.kind === "preview") ? { t: "approve" } : null;
-    case "c": return f && (f.kind === "pr" || f.kind === "preview") ? { t: "changes" } : null;
+    case "a": return f && isReview(f) ? { t: "approve" } : null;
+    case "c": return f && isReview(f) ? { t: "changes" } : null;
     case "r": return f && (f.kind === "choice" || f.kind === "question") ? { t: "reply" } : null;
     case "o": return f && hasHttpUrl(f) ? { t: "open" } : null;
     // `m` opens the Merge confirm step of a pr ticket; it never merges by itself.

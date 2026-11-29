@@ -110,7 +110,7 @@ const ruleText = z.string().min(1).max(RULE_TEXT_MAX).refine(nonBlank);
 const scopeBody = z.object({
   area: z.string().regex(AREA_RE),
   repo: baseName(256, 100).optional(),
-  kind: z.enum(["pr", "choice", "preview", "question"]).optional(),
+  kind: z.enum(["pr", "choice", "preview", "question", "doc"]).optional(),
   audience: z.enum(["all", "workers", "master"]).optional(),
 });
 // `via` over HTTP is the confirm line's tab | cli, never telegram (§6.1).

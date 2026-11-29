@@ -126,7 +126,56 @@ describe("parseAddInput html (the rich part)", () => {
   });
 });
 
+describe("parseAddInput doc (the document ticket)", () => {
+  const d = { kind: "doc", title: "Notes", body: "What it is and what to answer.", doc: { file: "notes/a.md" } };
+  it("takes one document file and a short body", () => {
+    expect(parseAddInput(d, noPreview)).toEqual({ ok: true, value: d });
+    expect(parseAddInput({ ...d, blocking: true }, noPreview)).toEqual({ ok: true, value: { ...d, blocking: true } });
+  });
+  it("needs doc for kind doc and refuses it for each other kind", () => {
+    expect(parseAddInput({ kind: "doc", title: "t", body: "b" }, noPreview)).toEqual({ ok: false, error: "doc: is required for doc items" });
+    const others = [
+      { kind: "question", title: "t", body: "b" },
+      { kind: "choice", title: "t", body: "b", options: opts },
+      { kind: "pr", title: "t", body: "b", pr: { branch: "agent/x" } },
+      { kind: "preview", title: "t", body: "b", preview: { images: ["a.png"] } },
+    ];
+    for (const k of others) {
+      expect(parseAddInput({ ...k, doc: { file: "a.md" } }, { previewEnabled: true })).toEqual({ ok: false, error: "doc: is only for doc items" });
+    }
+  });
+  it("takes no html, preview, options or pr", () => {
+    expect(parseAddInput({ ...d, html: { file: "a.html" } }, noPreview)).toEqual({ ok: false, error: "html: is not for doc items" });
+    expect(parseAddInput({ ...d, preview: { images: ["a.png"] } }, { previewEnabled: true })).toEqual({ ok: false, error: "preview: is only for preview and pr items" });
+    expect(parseAddInput({ ...d, options: opts }, noPreview)).toEqual({ ok: false, error: "options: is only for choice items" });
+    expect(parseAddInput({ ...d, pr: { branch: "agent/x" } }, noPreview)).toEqual({ ok: false, error: "pr: is only for pr items" });
+  });
+  it("needs a body of at most the summary limit", () => {
+    expect(parseAddInput({ ...d, body: "  " }, noPreview)).toEqual({ ok: false, error: "body: is required with a document: write a short summary (what it is, the one or two facts that decide, what to answer)" });
+    expect(parseAddInput({ ...d, body: "x".repeat(RICH_BODY_MAX) }, noPreview).ok).toBe(true);
+    expect(parseAddInput({ ...d, body: "x".repeat(RICH_BODY_MAX + 1) }, noPreview)).toEqual({
+      ok: false,
+      error: "body: with a document, the body is a short summary of at most 500 characters (this one has 501). "
+        + "Write what it is, the one or two facts that decide and what to answer; keep the rest in the document only.",
+    });
+    expect(parseAddInput({ ...d, body: "x".repeat(BODY_MAX + 1) }, noPreview)).toEqual({ ok: false, error: "body: must be at most 1500 characters" });
+  });
+  it("doc.file is a strict object of 1 to 512 characters", () => {
+    expect(parseAddInput({ ...d, doc: { file: "x".repeat(509) + ".md" } }, noPreview).ok).toBe(true);
+    for (const doc of [{}, { file: "" }, { file: 1 }, { file: "x".repeat(510) + ".md" }, { file: "a.md", name: "b" }, "a.md", [{ file: "a.md" }], null]) {
+      expect(parseAddInput({ ...d, doc }, noPreview).ok).toBe(false);
+    }
+  });
+});
+
 describe("validateUserAnswer", () => {
+  it("validates doc as a review: approve, or changes with text", () => {
+    expect(validateUserAnswer(item("doc"), { value: "approve" })).toEqual({ ok: true, value: "approve" });
+    expect(validateUserAnswer(item("doc"), { value: "changes" })).toEqual({ ok: false, error: "changes needs text" });
+    expect(validateUserAnswer(item("doc"), { value: "changes", text: "shorter" })).toEqual({ ok: true, value: "changes", text: "shorter" });
+    expect(validateUserAnswer(item("doc"), { value: "reply", text: "x" }).ok).toBe(false);
+    expect(validateUserAnswer(item("doc"), { value: "A" }).ok).toBe(false);
+  });
   it("validates choice", () => {
     expect(validateUserAnswer(item("choice"), { value: "B" })).toEqual({ ok: true, value: "B" });
     expect(validateUserAnswer(item("choice"), { value: "G" }).ok).toBe(false);

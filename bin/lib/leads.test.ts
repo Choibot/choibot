@@ -66,4 +66,33 @@ describe("choibot leads", () => {
     expect(await runLeads("list", [], w.deps)).toBe(0);
     expect(JSON.parse(w.out.join(""))).toEqual(rows);
   });
+  it("start --role sends the role, no repos and the about text; --about is optional", async () => {
+    const w = world({ "POST /api/leads": () => ({ body: { id: "lead-research" } }) },
+      { flags: { role: "research", about: "We build a protocol.", "user-token": "ut" } });
+    expect(await runLeads("start", ["research"], w.deps)).toBe(0);
+    expect(w.calls[0].body).toEqual({ area: "research", repos: [], role: "research", about: "We build a protocol." });
+    expect(Object.keys(w.calls[0].headers).filter((k) => k.startsWith("x-choibot"))).toEqual(["x-choibot-user"]);
+    const n = world({ "POST /api/leads": () => ({ body: { id: "lead-research" } }) }, { flags: { role: "research", "user-token": "ut" } });
+    expect(await runLeads("start", ["research"], n.deps)).toBe(0);
+    expect(n.calls[0].body).toEqual({ area: "research", repos: [], role: "research" });
+  });
+  it("start: --role with --repos, an empty --role, and --about with no --role are error lines; nothing is sent", async () => {
+    for (const [flags, line] of [
+      [{ role: "research", repos: "a" }, "--role and --repos do not go together: a lead with a role has no repos"],
+      [{ role: true }, "--role needs a role name: research"],
+      [{ repos: "a", about: "x" }, "--about needs --role"],
+      [{ role: "research", about: true }, "--about needs a text"],
+    ] as const) {
+      const w = world({}, { flags: { ...flags, "user-token": "ut" } });
+      expect(await runLeads("start", ["research"], w.deps)).toBe(1);
+      expect(w.err).toEqual([line]);
+      expect(w.calls).toEqual([]);
+    }
+  });
+  it("start --role prints the route's error line", async () => {
+    const w = world({ "POST /api/leads": () => ({ status: 409, body: { error: "a lead with a role needs basic protection on this version" } }) },
+      { flags: { role: "research", "user-token": "ut" } });
+    expect(await runLeads("start", ["research"], w.deps)).toBe(1);
+    expect(w.err).toEqual(["a lead with a role needs basic protection on this version"]);
+  });
 });

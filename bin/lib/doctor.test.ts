@@ -1,10 +1,15 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 vi.mock("./exec.js", () => ({ which: vi.fn(), run: vi.fn() }));
 import { which, run } from "./exec.js";
 import { runChecks, formatChecks, hasRequiredFailure, protectionLine } from "./doctor.js";
 import { CONSOLE_UNIT_TEMPLATE } from "./units.js";
 import { names } from "../../server/names.mjs";
 import { join } from "node:path";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { commandFilePath, commandFileText } from "../../server/commandfile.js";
+import { JOBS_HINT, SSH_HINT, type JobsIo } from "./agentjobs.js";
+import { HELPER_CONF, TSCONFIG_HINT } from "./helperconf.js";
 
 beforeEach(() => {
   vi.mocked(which).mockResolvedValue("/usr/bin/tool");
@@ -200,6 +205,7 @@ describe("doctor", () => {
       "workspace",
       "agent env",
       "linger",
+      "command",
       "gh",
       "code-server",
     ]);
@@ -464,6 +470,28 @@ describe("doctor chief mode report (hardened deployment)", () => {
       .toBe(`mode: weak (gate assumed): homes ${fx.homes} owner uid ${SELF} is CHIEF_AGENT_UID`);
   });
 
+  // The mode rule of server/chief/homeslayout.ts, as the server's check reads it.
+  it("the second account: AGENT_HOME_ROOT 2750 and 3770 pass the homes rule, 2770 does not; one account wants 3770", async () => {
+    const { chmodSync } = await import("node:fs");
+    await world([]);
+    const two = env({ CHIEF_PERSISTENT_UID: String(AGENT + 1) });
+    for (const m of [0o2750, 0o3770]) {
+      chmodSync(fx.homes, m);
+      expect((await chiefOf(two)).detail).not.toMatch(/homes \S+ mode/);
+    }
+    chmodSync(fx.homes, 0o2770);
+    expect((await chiefOf(two)).detail).toContain(`homes ${fx.homes} mode 2770, want 2750 or 3770`);
+    chmodSync(fx.homes, 0o2750);
+    expect((await chiefOf(env())).detail.split("\n")[1]).toBe(`mode: weak (gate assumed): homes ${fx.homes} mode 2750, want 3770`);
+  });
+
+  it("the second account: one line for the layout of the homes folder (the Server page's warning); none with one account", async () => {
+    await world([]);
+    const two = (await chiefOf(env({ CHIEF_PERSISTENT_UID: String(AGENT + 1) }))).detail.split("\n");
+    expect(two.filter((l) => l.startsWith("homes layout: "))).toEqual([`homes layout: ${fx.homes} owner uid ${SELF}, want root`]);
+    expect((await chiefOf(env())).detail).not.toContain("homes layout");
+  });
+
   it("names AGENT_CLAUDE_CONFIG_DIR when it is unset: hardened claude agents are refused (ruling F1)", async () => {
     await world([]);
     expect((await chiefOf(env({ AGENT_CLAUDE_CONFIG_DIR: null }))).detail.split("\n")[5])
@@ -603,5 +631,141 @@ describe("doctor chief mode report (hardened deployment)", () => {
       "         mode: strong (gate assumed)",
       "✔ git    /usr/bin/git",
     ]);
+  });
+});
+
+describe("doctor: the command file", () => {
+  it("says which form the installer's command file has", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "doctor-cmd-")));
+    try {
+      const app = join(base, "app");
+      const path = commandFilePath(app);
+      const cli = path.slice(path.lastIndexOf("/") + 1);
+      const v = { name: "ChoiBot", base, cli };
+      const line = async () => (await runChecks(app)).find((r) => r.name === "command")!;
+      expect(await line()).toMatchObject({ ok: true, required: false, detail: `no file at ${path}` });
+      mkdirSync(join(base, "bin"));
+      writeFileSync(path, commandFileText(v, "new"));
+      expect(await line()).toMatchObject({ ok: true, detail: `${path} (tsx with no cache)` });
+      writeFileSync(path, commandFileText(v, "old"));
+      expect(await line()).toMatchObject({
+        ok: false, detail: `${path}: the older installer's form (tsx with its cache)`, hint: "the console writes it new at its next start",
+      });
+      writeFileSync(path, `${commandFileText(v, "old")}echo more\n`);
+      expect(await line()).toMatchObject({ ok: false, detail: `${path}: not the installer's text (not changed)`, hint: "run the installer again to write it new" });
+      rmSync(path);
+      writeFileSync(join(base, "t"), commandFileText(v, "new"));
+      symlinkSync(join(base, "t"), path);
+      expect(await line()).toMatchObject({ ok: false, detail: `${path}: not a regular file (not changed)` });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("doctor: the jobs line", () => {
+  const PASSWD = "choibot-agent:x:1001:1001::/x:/bin/false\nchoibot-chief:x:1002:1002::/x:/bin/false\n";
+  const files = (f: Record<string, string>): JobsIo => ({
+    read: (p) => (p in f ? { text: f[p] } : { missing: true }),
+    exists: () => false,
+  });
+  const jobs = async (env: Record<string, string>, io: JobsIo) =>
+    (await runChecks("/nonexistent-repo", { env: new Map(Object.entries(env)), jobsIo: io })).find((r) => r.name === "jobs");
+
+  it("is there only for a strong install", async () => {
+    const io = files({ "/etc/passwd": PASSWD });
+    expect(await jobs({}, io)).toBeUndefined();
+    expect(await jobs({ CHIEF_AGENT_UID: "x" }, io)).toBeUndefined();
+    expect(await jobs({ CHIEF_AGENT_UID: "1001" }, io)).toMatchObject({ required: false });
+  });
+
+  it("checks the workers' account and the second account", async () => {
+    const denied = files({ "/etc/passwd": PASSWD, "/etc/cron.deny": "choibot-agent\nchoibot-chief\n", "/etc/at.deny": "choibot-agent\nchoibot-chief\n" });
+    expect(await jobs({ CHIEF_AGENT_UID: "1001", CHIEF_PERSISTENT_UID: "1002" }, denied))
+      .toMatchObject({ ok: true, detail: "choibot-agent and choibot-chief: cannot add cron or at jobs, no linger file" });
+    const half = files({ "/etc/passwd": PASSWD, "/etc/cron.deny": "choibot-agent\n", "/etc/at.deny": "choibot-agent\n" });
+    expect(await jobs({ CHIEF_AGENT_UID: "1001", CHIEF_PERSISTENT_UID: "1002" }, half)).toMatchObject({
+      ok: false,
+      detail: "choibot-chief can add cron jobs (not listed in /etc/cron.deny); choibot-chief can add at jobs (not listed in /etc/at.deny)",
+      hint: JOBS_HINT,
+    });
+    expect(await jobs({ CHIEF_AGENT_UID: "1001" }, half)).toMatchObject({ ok: true, detail: "choibot-agent: cannot add cron or at jobs, no linger file" });
+  });
+});
+
+describe("doctor: the ssh line", () => {
+  const PASSWD = "choibot-agent:x:1001:1001::/x:/bin/false\nchoibot-chief:x:1002:1002::/x:/bin/false\n";
+  const files = (f: Record<string, string>): JobsIo => ({
+    read: (p) => (p in f ? { text: f[p] } : { missing: true }),
+    exists: (p) => p === "/usr/sbin/sshd",
+  });
+  const ssh = async (env: Record<string, string>, io: JobsIo) =>
+    (await runChecks("/nonexistent-repo", { env: new Map(Object.entries(env)), jobsIo: io })).find((r) => r.name === "ssh");
+
+  it("is there only for a strong install, after the jobs line; one hint when the file does not deny both accounts", async () => {
+    const io = files({ "/etc/passwd": PASSWD });
+    expect(await ssh({}, io)).toBeUndefined();
+    const env = { CHIEF_AGENT_UID: "1001", CHIEF_PERSISTENT_UID: "1002" };
+    const names = (await runChecks("/nonexistent-repo", { env: new Map(Object.entries(env)), jobsIo: io })).map((r) => r.name);
+    expect(names.indexOf("ssh")).toBe(names.indexOf("jobs") + 1);
+    expect(await ssh(env, io)).toMatchObject({ ok: false, required: false, hint: SSH_HINT });
+    const both = files({ "/etc/passwd": PASSWD, "/etc/ssh/sshd_config.d/choibot-agents.conf": "DenyUsers choibot-agent choibot-chief\n" });
+    expect(await ssh(env, both)).toMatchObject({ ok: true });
+  });
+});
+
+describe("doctor: the tsconfig line (the helper's CHIEF_TSCONFIG)", () => {
+  const PASSWD = "choibot-agent:x:1001:1001::/x:/bin/false\nchoibot-chief:x:1002:1002::/x:/bin/false\n";
+  const repo = mkdtempSync(join(tmpdir(), "doctor-ts-"));
+  const real = realpathSync(repo);
+  afterAll(() => rmSync(repo, { recursive: true, force: true }));
+  const io = (conf: string | null | { unreadable: string }): JobsIo => ({
+    read: (p) => {
+      if (p === "/etc/passwd") return { text: PASSWD };
+      if (p !== HELPER_CONF) return { missing: true };
+      return conf === null ? { missing: true } : typeof conf === "string" ? { text: conf } : conf;
+    },
+    exists: () => false,
+  });
+  const both = { CHIEF_AGENT_UID: "1001", CHIEF_PERSISTENT_UID: "1002" };
+  const line = async (env: Record<string, string>, i: JobsIo, dir = repo) =>
+    (await runChecks(dir, { env: new Map(Object.entries(env)), jobsIo: i })).find((r) => r.name === "tsconfig");
+
+  it("is there only with the second account, and only warns", async () => {
+    const i = io(`CHIEF_TSCONFIG=${real}/tsconfig.json\n`);
+    expect(await line({}, i)).toBeUndefined();
+    expect(await line({ CHIEF_AGENT_UID: "1001" }, i)).toBeUndefined();
+    expect(await line(both, i)).toEqual({ name: "tsconfig", required: false, ok: true, detail: `${real}/tsconfig.json` });
+  });
+
+  it("reads the key as the helper does: spaces, a carriage return, the last line wins", async () => {
+    expect(await line(both, io(`# x\nCHIEF_TSCONFIG=/old/tsconfig.json\n  CHIEF_TSCONFIG = ${real}/tsconfig.json \r\n`))).toMatchObject({ ok: true });
+    expect(await line(both, io(`CHIEF_TSCONFIG=${real}/tsconfig.json\nCHIEF_TSCONFIG=/old/tsconfig.json\n`))).toMatchObject({ ok: false });
+    expect(await line(both, io(`#CHIEF_TSCONFIG=${real}/tsconfig.json\n`))).toMatchObject({ ok: false });
+  });
+
+  it("names a value of another code folder (a folder that moved)", async () => {
+    expect(await line(both, io("CHIEF_TMP_DIR=/x\nCHIEF_TSCONFIG=/srv/old-app/tsconfig.json\n"))).toEqual({
+      name: "tsconfig", required: false, ok: false,
+      detail: `CHIEF_TSCONFIG in ${HELPER_CONF} is /srv/old-app/tsconfig.json, not the file of the running code folder (${real}/tsconfig.json)`,
+      hint: TSCONFIG_HINT,
+    });
+  });
+
+  it("compares with the real path of the code folder", async () => {
+    const link = join(repo, "link");
+    mkdirSync(join(repo, "app"));
+    symlinkSync(join(repo, "app"), link);
+    expect(await line(both, io(`CHIEF_TSCONFIG=${real}/app/tsconfig.json\n`), link)).toMatchObject({ ok: true, detail: `${real}/app/tsconfig.json` });
+    expect(await line(both, io(`CHIEF_TSCONFIG=${link}/tsconfig.json\n`), link)).toMatchObject({ ok: false });
+  });
+
+  it("a missing key, an empty value, a missing or unreadable config: never ok", async () => {
+    expect(await line(both, io("CHIEF_TMP_DIR=/x\n"))).toMatchObject({ ok: false, detail: `CHIEF_TSCONFIG is not in ${HELPER_CONF}: the second account starts nothing`, hint: TSCONFIG_HINT });
+    expect(await line(both, io("CHIEF_TSCONFIG=\n"))).toMatchObject({ ok: false, hint: TSCONFIG_HINT });
+    expect(await line(both, io(null))).toMatchObject({ ok: false, detail: `${HELPER_CONF} is missing`, hint: TSCONFIG_HINT });
+    expect(await line(both, io({ unreadable: "EACCES" }))).toMatchObject({ ok: false, detail: `${HELPER_CONF} is not readable (EACCES)` });
   });
 });

@@ -30,6 +30,8 @@ const LEAVE_EASE = "cubic-bezier(.4, 0, .6, 1)";
 const ENTER_EASE = "cubic-bezier(.2, 0, 0, 1)";
 
 export const END_LINE = "Your first agent opened a pull request, and you merged it. From now on, each decision your agents need from you comes to the Queue as a ticket.";
+// The end of the tour (design C7): every room opens at the merge.
+export const TOUR_END_LINE = "All rooms are open. Explore.";
 const FOOT = "A step is done when its check passes on your server. Nothing else can mark a step done.";
 
 const reduced = (): boolean =>
@@ -139,7 +141,7 @@ function EndCard({ rows, nav, phone, onPick }: { rows: SetupRow[]; nav: SetupNav
   return (
     <Card phone={phone} data-end="">
       <h2 className={s.endTitle}><span className={s.endMark} aria-hidden><CheckIcon size={12} /></span>Set-up is done</h2>
-      <p className={c.why}>{END_LINE}</p>
+      <p className={c.why}>{rows.some((r) => r.tour) ? TOUR_END_LINE : END_LINE}</p>
       <div className={s.end}>
         <h3 className={s.groupHead}>What next. Each one is optional.</h3>
         <ul className={s.options}>
@@ -233,6 +235,7 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
         <Rail rows={rows} still={!seen} />
         <div className={s.line}>
           <span className={s.lineText} role="status">{headline(rows)}</span>
+          {nav.onOpenAll && <button type="button" className={s.openAll} onClick={nav.onOpenAll}>Open all rooms</button>}
           {tools}
         </div>
         {banner}

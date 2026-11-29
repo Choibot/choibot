@@ -2,13 +2,15 @@
 // itself (titles, the one line of why, the order) is server/setup/steps.ts, which the browser
 // imports too: the rows are on screen at once, and the answer of the server fills in each state.
 // Only a machine check on the server marks a step done; nothing here can.
-import { STEPS, type StepId, type StepStatus } from "../../server/setup/steps";
+import { stepsFor, type StepId, type StepStatus } from "../../server/setup/steps";
 import { USER_CLI } from "../../server/brand";
 import { chiefFetch } from "./chief";
 
 // protection: "strong" when the agents run under their own account on the server.
 // githubApp: the ChoiBot GitHub app switch is on: "Connect GitHub" and "Pick a repo" are one row.
-export type SetupAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean };
+// tour: the console has a tour (a new console): the list of the tour, the lead before the first
+// helper. Every other console keeps the old list.
+export type SetupAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean };
 
 // done: its check passes. turn: open, and nothing is in its way. waits: a step before it is
 // open. optional: open, and the set-up is done without it. checking: no answer yet.
@@ -23,6 +25,9 @@ export type SetupRow = {
   // now: the GitHub approval, then the choice of the repo ("Pick a repo"'s own check).
   app?: true;
   part?: "github" | "repo";
+  // The row is a step of the tour order (answer.tour): its card can differ ("agent": the lead
+  // starts the helper, SetupList TourHelperStep).
+  tour?: true;
 };
 
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
@@ -32,18 +37,16 @@ const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 // may leave out (`sometimes`: the second sign-in) is shown only when the answer holds it.
 export function setupRows(answer: SetupAnswer | null): SetupRow[] {
   const got = new Map((answer?.steps ?? []).filter((s) => s && str(s.id)).map((s) => [s.id, s]));
-  const rows = STEPS.filter((step) => !step.sometimes || got.has(step.id)).map((step): SetupRow => {
+  const rows = stepsFor(answer?.tour === true).filter((step) => !step.sometimes || got.has(step.id)).map((step): SetupRow => {
     const optional = step.optional === true;
     const s = got.get(step.id);
-    const base = { id: step.id, title: step.title, why: step.why, optional };
+    const base = { id: step.id, title: step.title, why: step.why, optional, ...(answer?.tour === true ? { tour: true as const } : {}) };
     if (!s || !str(s.text)) return { ...base, state: "checking", text: "" };
     const state: RowState = s.state === "done" ? "done" : s.state === "blocked" ? "waits" : optional ? "optional" : "turn";
     return { ...base, state, text: s.text, ...(str(s.error) ? { error: s.error } : {}) };
   });
   return answer?.githubApp === true ? oneGithubStep(rows) : rows;
 }
-
-const titleOf = (id: StepId): string => STEPS.find((s) => s.id === id)?.title ?? id;
 
 // The ChoiBot GitHub app: GitHub's two screens (the approval, then the choice of repos) are one
 // step on the page. The two checks of the server stay two; here "Pick a repo" goes into the row
@@ -59,7 +62,7 @@ export function oneGithubStep(rows: SetupRow[]): SetupRow[] {
     const { error: _gone, ...ghBase } = gh;
     one = { ...ghBase, state: repo.state === "checking" ? "checking" : "turn", text: repo.text, ...(repo.error ? { error: repo.error } : {}), app: true, part: "repo" };
   } else one = { ...gh, app: true, part: "github" };
-  const waitRepo = `First: ${titleOf("repo")}.`;
+  const waitRepo = `First: ${repo.title}.`;
   return rows.filter((r) => r.id !== "repo").map((r) => {
     if (r.id === "github") return one;
     return r.state === "waits" && r.text === waitRepo ? { ...r, text: `First: ${gh.title}.` } : r;
@@ -112,6 +115,7 @@ export async function fetchSetup(deps: { fetch?: typeof chiefFetch } = {}): Prom
     steps: body.steps, checkedAt: typeof body.checkedAt === "number" ? body.checkedAt : 0, home: body.home === true,
     protection: body.protection === "strong" ? "strong" : "basic",
     ...(body.githubApp === true ? { githubApp: true } : {}),
+    ...(body.tour === true ? { tour: true } : {}),
   };
 }
 

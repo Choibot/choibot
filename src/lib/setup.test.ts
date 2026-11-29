@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { STEPS, type StepStatus } from "../../server/setup/steps";
+import { STEPS, TOUR_STEPS, type StepStatus } from "../../server/setup/steps";
 import { fetchSetup, fetchSetupHome, firstTurn, headline, progress, readHomeHint, setupRows, setupStatus, stateWord, writeHomeHint, SETUP_HOME_KEY, type SetupAnswer } from "./setup";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -159,5 +159,34 @@ describe("the second sign-in's row", () => {
     expect(withIt.find((r) => r.id === "persistent")).toMatchObject({ state: "optional", optional: true, text: "The fleet master waits for this sign-in.", title: "Sign in for your assistant" });
     // It never counts in the required steps.
     expect(progress(withIt).total).toBe(progress(without).total);
+  });
+});
+
+describe("the list of a console with a tour", () => {
+  it("draws the tour order only when the answer says tour; the lead is required and has its tour title", () => {
+    const steps = TOUR_STEPS.map((s) => step(s.id, "todo", "x"));
+    const rows = setupRows({ ...answer(steps), tour: true });
+    expect(rows.map((r) => r.id)).toEqual(TOUR_STEPS.map((s) => s.id));
+    expect(rows.find((r) => r.id === "lead")).toMatchObject({ title: "Make your lead", optional: false, state: "turn" });
+    expect(rows.find((r) => r.id === "agent")).toMatchObject({ title: "Your lead starts a helper" });
+    expect(progress(rows).total).toBe(9);
+    // No tour (every console before it, and an older server): the old list, as it was.
+    const old = setupRows(answer(steps));
+    expect(old.map((r) => r.id)).toEqual(STEPS.filter((s) => !s.sometimes).map((s) => s.id));
+    expect(old.find((r) => r.id === "lead")).toMatchObject({ title: "A lead for your repo", optional: true });
+    expect(setupRows({ ...answer(steps), tour: "yes" as never }).map((r) => r.id)).toEqual(old.map((r) => r.id));
+  });
+
+  it("the one GitHub row still takes the wait of the repo in the tour list", () => {
+    const steps = [step("github", "todo", "GitHub is not connected."), step("repo", "blocked", "First: Connect GitHub."), step("lead", "blocked", "First: Pick a repo.")];
+    const rows = setupRows({ ...answer(steps), tour: true, githubApp: true });
+    expect(rows.find((r) => r.id === "lead")).toMatchObject({ state: "waits", text: "First: Connect GitHub." });
+  });
+
+  it("fetchSetup keeps tour only when it is true", async () => {
+    const read = (body: unknown) => fetchSetup({ fetch: (async () => json(200, body)) as never });
+    expect((await read({ ...HALF, tour: true })).tour).toBe(true);
+    expect(await read({ ...HALF, tour: 1 })).not.toHaveProperty("tour");
+    expect(await read(HALF)).not.toHaveProperty("tour");
   });
 });

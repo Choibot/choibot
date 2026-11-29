@@ -30,7 +30,7 @@ const isStr = (v) => typeof v === "string";
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const optStr = (v) => v === undefined || isStr(v);
 const inSet = (arr, v) => isStr(v) && arr.includes(v);
-const KINDS = ["pr", "choice", "preview", "question"];
+const KINDS = ["pr", "choice", "preview", "question", "doc"];
 const AUDIENCES = ["all", "workers", "master"];
 const ORIGINS = ["user-line", "master", "panel", "memory", "distill"];
 const RULE_KINDS = ["correction", "decision", "preference"];

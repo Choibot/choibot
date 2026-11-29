@@ -90,6 +90,17 @@ describe("sweepDeadAgents", () => {
     expect(dead).toEqual(["lead-web"]);
   });
 
+  it("leaves a worker that waits for a login with room or for the sign-in alone (its record says so): no error, no ping", async () => {
+    await store.save(rec("w-room", { status: "running", waitsLogin: { until: NOW + 60_000, prompt: "x" } }));
+    await store.save(rec("w-signin", { status: "idle", waitsLogin: { until: null, prompt: "y", signin: true } }));
+    await store.save(rec("w-dead", { status: "running" }));
+    const marked = await sweepDeadAgents({ store, terminals: fakeTerminals(), onDead, now });
+    expect(marked).toEqual(["w-dead"]);
+    expect((await store.load("w-room"))?.status).toBe("running");
+    expect((await store.load("w-signin"))?.status).toBe("idle");
+    expect(dead).toEqual(["w-dead"]);
+  });
+
   it("never re-notifies an agent already marked error or done", async () => {
     await store.save(rec("a", { status: "error" }));
     await store.save(rec("b", { status: "done" }));

@@ -90,9 +90,11 @@ const byUser = (i: QueueItem): boolean => i.status === "withdrawn" && !CLOSED_WH
 // The user withdrew it and no sync saw zero rows since: the console adds no limit ticket.
 const holds = (i: QueueItem): boolean => byUser(i) && i.limit?.quietAt === undefined;
 
-// The block of an agent now, as a row's key: an agent that waits for a login, or a limit stop.
+// The block of an agent now, as a row's key: an agent that waits for a login with room, or a limit
+// stop. A worker that waits for the sign-in (waitsLogin.signin) is no limit: no row.
+const waitsRoom = (rec: AgentRecord): boolean => !!rec.waitsLogin && !rec.waitsLogin.signin;
 function keyOf(rec: AgentRecord): string | null {
-  if (rec.waitsLogin) return `${rec.id}@w${rec.createdAt}`;
+  if (rec.waitsLogin) return waitsRoom(rec) ? `${rec.id}@w${rec.createdAt}` : null;
   return rec.stop?.why === "limit" ? `${rec.id}@${rec.stop.at}` : null;
 }
 
@@ -171,7 +173,7 @@ export class LimitTicket {
       this.marks.delete(rec.id);
     }
     const key = keyOf(rec);
-    if (rec.waitsLogin) return { key: key!, state: "waits-login", since: rec.createdAt };
+    if (rec.waitsLogin) return waitsRoom(rec) ? { key: key!, state: "waits-login", since: rec.createdAt } : null;
     // An agent that works now is not blocked (its turn goes on).
     const stop = rec.stop;
     if (!key || stop?.why !== "limit" || rec.status === "running") return null;

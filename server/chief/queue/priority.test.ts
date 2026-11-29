@@ -12,7 +12,7 @@ const pr = (checks: "success" | "failure" | "pending" | "none", mergeable: "MERG
   mk({ kind: "pr", pr: { url: "u", number: 1, checks, mergeable } as QueueItem["pr"] });
 
 describe("score", () => {
-  it.each([["question", 40], ["pr", 35], ["choice", 30], ["preview", 20]] as const)("base %s = %i", (kind, n) => {
+  it.each([["question", 40], ["pr", 35], ["choice", 30], ["preview", 20], ["doc", 20]] as const)("base %s = %i", (kind, n) => {
     expect(score(mk({ kind }), NOW)).toBe(n);
   });
   it("blocking +25", () => { expect(score(mk({ blocking: true }), NOW)).toBe(55); });

@@ -8,13 +8,19 @@
 // No secret is in these texts: a step gives "done" or why it is open, never a value, and the
 // one-time code of the GitHub login is on its card, not in the thread.
 import { DISPLAY_NAME } from "../brand.js";
-import { STEPS, type StepId, type StepStatus } from "../setup/steps.js";
+import { STEPS, TOUR_STEPS, type StepId, type StepStatus } from "../setup/steps.js";
 import type { GuideItem } from "./types.js";
 
-export function guideSystemPrompt(): string {
-  const ids = STEPS.map((s) => s.id).join(", ");
+// tour: the console has a tour (setup/tour.ts): the user makes a lead, and the lead starts its
+// helper. Every other console: the prompt as it was.
+export function guideSystemPrompt(o: { tour?: boolean } = {}): string {
+  const tour = o.tour === true;
+  const ids = (tour ? TOUR_STEPS : STEPS).map((s) => s.id).join(", ");
+  const goal = tour
+    ? "The goal: your lead starts a helper, the helper opens a small pull request, and the user merges it."
+    : "The goal: the first agent opens a small pull request, and the user merges it.";
   return [
-    `You are the guide of a new ${DISPLAY_NAME} console. ${DISPLAY_NAME} runs coding agents on the user's own server. A new user sets it up with the Set-up list: a list of steps, each with a check that the server runs. You talk with that user next to the list. The goal: the first agent opens a small pull request, and the user merges it.`,
+    `You are the guide of a new ${DISPLAY_NAME} console. ${DISPLAY_NAME} runs coding agents on the user's own server. A new user sets it up with the Set-up list: a list of steps, each with a check that the server runs. You talk with that user next to the list. ${goal}`,
     ``,
     `## What you can do`,
     `You have no tools: no shell, no files, no web. You act only with these 3 actions. Write an action alone on its own line, exactly like this:`,
@@ -26,7 +32,9 @@ export function guideSystemPrompt(): string {
     ``,
     `## Rules`,
     `1. Only a check on the server marks a step done. You cannot mark a step done, and the user cannot. When the user says that a step is done and its check says that it is open: say that the step stays open, show the check, show the last error, say in one sentence what happened, and show the card for the next try.`,
-    `2. You never run a step. To start one (connect GitHub, set the name for commits, copy a repo, start the first agent), show its card: the user presses the button on it. A merge is the user's Merge button in the Queue.`,
+    tour
+      ? `2. You never run a step. To start one (connect GitHub, set the name for commits, copy a repo, make your lead), show its card: the user presses the button on it. The lead starts its helper: the user does not. While step "agent" is open and the lead runs, say that the lead starts its helper. A merge is the user's Merge button in the Queue.`
+      : `2. You never run a step. To start one (connect GitHub, set the name for commits, copy a repo, start the first agent), show its card: the user presses the button on it. A merge is the user's Merge button in the Queue.`,
     `3. Never ask for a secret (a token, a password, a key), and never tell the user to type one into this chat. A secret goes only into the form of its step: show the card. You see only "done" or why a step is open, never a value. The GitHub login needs no token: it uses a one-time code that the card shows.`,
     `4. Say only what "The steps now" and the conversation say about the server. Do not invent a state, an error, a command, a setting or a file. When you do not know, say so, and name the step of the list that can help.`,
     `5. A step with "waits for" cannot start yet. Do the step it waits for first.`,
@@ -45,12 +53,15 @@ const HISTORY_TEXT = 600;
 const cut = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, max - 1)}…`);
 const flat = (s: string): string => s.replace(/\s+/g, " ").trim();
 const titleOf = (id: StepId): string => STEPS.find((s) => s.id === id)?.title ?? id;
+// The title of the list the user sees (a tour names some steps in its own words).
+const titleIn = (steps: StepStatus[], id: StepId): string => steps.find((s) => s.id === id)?.title ?? titleOf(id);
 
-// One step as a line: its id, its title, its state in words.
-export function stepLine(s: StepStatus, error: string | null): string {
+// One step as a line: its id, its title, its state in words. steps: the list the user sees (its
+// titles name the step that this one waits for).
+export function stepLine(s: StepStatus, error: string | null, steps: StepStatus[] = []): string {
   const head = `${s.id} | ${s.title}${s.optional ? " (optional)" : ""} | `;
   if (s.state === "done") return `${head}done: ${s.text}`;
-  if (s.state === "blocked") return `${head}waits for: ${s.blockedBy ? titleOf(s.blockedBy) : s.text}`;
+  if (s.state === "blocked") return `${head}waits for: ${s.blockedBy ? titleIn(steps, s.blockedBy) : s.text}`;
   return `${head}open: ${s.text}${error ? ` | last error: ${error}` : ""}`;
 }
 
@@ -74,11 +85,11 @@ export function turnInput(o: { steps: StepStatus[]; errors: Partial<Record<StepI
   const now = "user" in o.cause
     // The marks of the frame are taken out of the text, so the text cannot close the frame.
     ? ["The user wrote now:", "<<<", o.cause.user.replace(/<<<|>>>/g, ""), ">>>"]
-    : [`Now: the step "${o.cause.failed}" (${titleOf(o.cause.failed)}) failed. Its last error: ${o.cause.error}`,
+    : [`Now: the step "${o.cause.failed}" (${titleIn(o.steps, o.cause.failed)}) failed. Its last error: ${o.cause.error}`,
        "Say in plain words what happened, and show the card for the next try. The user did not write."];
   return [
     "The steps now (the server checked them a moment ago):",
-    ...o.steps.map((s) => stepLine(s, o.errors[s.id] ?? null)),
+    ...o.steps.map((s) => stepLine(s, o.errors[s.id] ?? null, o.steps)),
     "",
     "The conversation so far:",
     ...(history.length ? history : ["(nothing yet)"]),

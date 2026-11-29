@@ -38,7 +38,8 @@ export function leadsStatus(r: Read<LeadRow>): SectionStatus {
   if (rows.length === 0) return { tone: "off", text: "No leads yet" };
   const broken = rows.filter((l) => l.status === "error").map((l) => l.area);
   if (broken.length) return { tone: "warn", text: `${broken.length === 1 ? "Lead" : "Leads"} ${broken.join(", ")} stopped with an error` };
-  const noRepos = rows.filter((l) => l.repos.length === 0).map((l) => l.area);
+  // A lead with a role has no repos by design.
+  const noRepos = rows.filter((l) => l.repos.length === 0 && !l.role).map((l) => l.area);
   const live = rows.filter((l) => l.status === "running" || l.status === "idle").length;
   const base = `${plural(rows.length, "lead")} · ${live} live`;
   if (noRepos.length) return { tone: "warn", text: `${base} · ${noRepos.join(", ")} has no repos` };

@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  TerminalManager, PASTE_READY_BOUND_MS, SUDO_ENV_KEEP, agentSessionName, dtachClientPids, helperAgentEnv, helperArgv,
+  TerminalManager, PASTE_READY_BOUND_MS, SUDO_ENV_KEEP, agentSessionName, dtachClientPids, endConsoleChiefSessions, endConsoleChiefSessionsAtBoot, endConsoleSession, workersDtachSocket, helperAgentEnv, helperArgv,
   helperEnv, helperSpawnCommand, liveConsoleDtach, persistCommand, pkillPattern, probeAgentExec, probedAgentExec,
   scrollbackDirFor, sessionTreePids,
 } from "./terminal.js";
@@ -1954,4 +1954,85 @@ describe("the agents' keys through env_keep, never --preserve-env", () => {
       : { code: 0, stdout: "ok\n", stderr: "" });
     expect(await probeAgentExec(x, run)).toBe("choibot-agent-exec: DTACH_DIR is not a directory: /x");
   });
+});
+
+// The first boot step with the second account ends a session of the console's own account in the
+// workers' dtach folder for each id that runs as the second account (a boot with the chief core
+// off started it there; the console then looks for that id only in the second account's folder).
+describe("endConsoleChiefSessions: the console's sessions of the second account's ids in the workers' dtach folder", () => {
+  const self = process.getuid?.() ?? 0;
+  const sock = (dir: string, id = "fleet-master") => join(dir, agentSessionName(id) + ".sock");
+  const lineOf = (id: string, dir: string) => `[chief] ${id}: ended its session of the console's account (${sock(dir, id)}); it runs as the second account`;
+
+  it("only for an id that runs as the second account; only a live session of the console's account", () => {
+    const lines: string[] = [];
+    const ended: string[] = [];
+    const log = (l: string) => lines.push(l);
+    const end = (live: boolean, owner: number | null) => (s: string) =>
+      endConsoleSession(s, { ownerOf: () => owner, live: () => live, kill: (x) => ended.push(x) });
+    const no = () => false;
+    const yes = () => true;
+    expect(endConsoleChiefSessions(["fleet-master"], { asChief: no, dir: "/w", end: end(true, self), log })).toEqual([]);
+    expect(endConsoleChiefSessions(["fleet-master"], { asChief: yes, dir: "/w", end: end(true, self + 1), log })).toEqual([]);
+    expect(endConsoleChiefSessions(["fleet-master"], { asChief: yes, dir: "/w", end: end(true, null), log })).toEqual([]);
+    expect(endConsoleChiefSessions(["fleet-master"], { asChief: yes, dir: "/w", end: end(false, self), log })).toEqual([]);
+    expect(ended).toEqual([]);
+    expect(lines).toEqual([]);
+    expect(endConsoleChiefSessions(["fleet-master"], { asChief: yes, dir: "/w", end: end(true, self), log })).toEqual(["fleet-master"]);
+    expect(ended).toEqual([workersDtachSocket("fleet-master", "/w")]);
+    expect(ended[0]).toBe(sock("/w"));
+    expect(lines).toEqual([lineOf("fleet-master", "/w")]);
+  });
+
+  it("each id once, the ones that run as the second account only", () => {
+    const lines: string[] = [];
+    const ended: string[] = [];
+    const asChief = (id: string) => id !== "w-1";
+    const end = (s: string) => endConsoleSession(s, { ownerOf: () => self, live: () => true, kill: (x) => ended.push(x) });
+    const ids = ["fleet-master", "coordinator", "lead-app-shop", "w-1", "lead-app-shop"];
+    expect(endConsoleChiefSessions(ids, { asChief, dir: "/w", end, log: (l) => lines.push(l) })).toEqual(["fleet-master", "coordinator", "lead-app-shop"]);
+    expect(ended).toEqual(["fleet-master", "coordinator", "lead-app-shop"].map((id) => sock("/w", id)));
+    expect(lines).toEqual(["fleet-master", "coordinator", "lead-app-shop"].map((id) => lineOf(id, "/w")));
+  });
+
+  it("at boot: the fleet master with no record, and each persistent agent that has a record", async () => {
+    const tried: string[] = [];
+    const recs = [
+      { id: "coordinator", kind: "coordinator" }, { id: "lead-app-shop", kind: "lead" }, { id: "w-1" }, { id: "lead-x", kind: "worker" },
+    ] as AgentRecord[];
+    const ended = await endConsoleChiefSessionsAtBoot({ list: async () => recs }, {
+      asChief: () => true, dir: "/w", end: (s) => { tried.push(s); return true; }, log: () => {},
+    });
+    expect(ended).toEqual(["fleet-master", "coordinator", "lead-app-shop"]);
+    expect(tried).toEqual(["fleet-master", "coordinator", "lead-app-shop"].map((id) => sock("/w", id)));
+    // With the real rule (runsAsChief): one account, or no strong protection, ends nothing.
+    expect(await endConsoleChiefSessionsAtBoot({ list: async () => recs }, { dir: "/w", end: () => true, log: () => {} })).toEqual([]);
+  });
+
+  // A machine without dtach shows this test as skipped.
+  const dtach = spawnSync("sh", ["-c", "command -v dtach"], { encoding: "utf8" }).stdout.trim();
+  it.skipIf(!dtach)("ends a real dtach session of the console's account (the process tree goes)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fmend-"));
+    try {
+      const s = sock(dir);
+      // A sleep time that only this test uses, so the process check finds no other process.
+      const nap = `600.${process.pid}${Date.now() % 100_000}`;
+      expect(spawnSync(dtach, ["-n", s, "-Ez", "sleep", nap]).status).toBe(0);
+      const pids = () => spawnSync("pgrep", ["-f", `^${dtach} -n ${s}|^sleep ${nap.replace(".", "\\.")}$`], { encoding: "utf8" }).stdout.trim();
+      const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); return ok(); };
+      expect(await until(() => existsSync(s) && liveConsoleDtach(s))).toBe(true);
+      expect(await until(() => pids() !== "")).toBe(true);
+      const lines: string[] = [];
+      expect(endConsoleChiefSessions(["fleet-master"], { asChief: () => true, dir, log: (l) => lines.push(l) })).toEqual(["fleet-master"]);
+      expect(lines).toHaveLength(1);
+      expect(await until(() => !liveConsoleDtach(s))).toBe(true);
+      expect(await until(() => !existsSync(s))).toBe(true);
+      expect(await until(() => pids() === "")).toBe(true);
+      // Nothing left: a second boot ends nothing and writes no line.
+      expect(endConsoleChiefSessions(["fleet-master"], { asChief: () => true, dir, log: (l) => lines.push(l) })).toEqual([]);
+      expect(lines).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

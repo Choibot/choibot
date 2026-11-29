@@ -467,6 +467,14 @@ describe("lead digests (Task 3-5)", () => {
     expect(lead.digest()).toBe("[events] queue qaaaaaaa1 choice app-shop");
   });
 
+  it("a doc item gives its line as a question item does, with the kind word doc: master and lead digests", async () => {
+    const { master, lead } = fleet();
+    await master.addQueue("qaaaaaaa4", "doc", "app-shop", W);
+    expect(master.digest()).toBe("[events] queue qaaaaaaa4 doc app-shop");
+    expect(lead.digest()).toBe("[events] queue qaaaaaaa4 doc app-shop");
+    expect(queueDigestLine({ itemId: "qaaaaaaa4", kind: "doc", repo: "app-shop" })).toBe("queue qaaaaaaa4 doc app-shop");
+  });
+
   it("a queue item of a master-spawned worker or of the lead itself: master digest only", async () => {
     const { master, lead } = fleet();
     await master.addQueue("qaaaaaaa2", "choice", "app-shop", A);

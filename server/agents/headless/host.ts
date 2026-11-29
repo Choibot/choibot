@@ -88,6 +88,8 @@ export type SpawnOpts = { id: string; cwd: string; command: string; args: string
 export type SpawnResult = { ok: true; notResent: Array<{ uuid: string; text: string }> } | { ok: false; why: string };
 // held: another console holds the worker; nothing was removed.
 export type RemoveResult = "removed" | "held" | "failed";
+// held: as RemoveResult. failed: the program still runs (the stop of its scope failed).
+export type StopResult = "stopped" | "held" | "failed";
 
 type Live = { pid: number; start: string; killed: boolean; deadAt?: number; ending?: boolean };
 // The pid file of the holder: the program's pid, its start time and the boot id.
@@ -209,16 +211,9 @@ export class HeadlessHost implements AgentHost {
           void this.resend(id, this.passedIds(id));
           return true;
         }
-        // Another boot: the program ended with the machine, and no holder writes its exit file.
-        const deadline = p.boot === BOOT_ID ? Date.now() + EXIT_FILE_WAIT_MS : 0;
-        while (exitCodeOf(this.paths(id).exit) === null && Date.now() < deadline) {
-          await sleep(50);
-          this.checkOpen();
-        }
-        await this.drainOut(id);
-        this.checkOpen();
+        const code = await this.takeEnd(id, p);
         ended.killed = killed;
-        ended.code = this.closeDead(id);
+        ended.code = code;
         await this.stopUnit(id); // the end is taken (its pid file is gone): it is reported also after a shutdown
         return false;
       });
@@ -311,6 +306,29 @@ export class HeadlessHost implements AgentHost {
       rmSync(p.state, { recursive: true, force: true });
       return "removed";
     }).catch((err: unknown) => { warn(id, "remove", err); return "failed" as const; });
+  }
+
+  // The stop of a worker that this host does not run (a console with the flag off): writer.lock
+  // first, as remove() ("held": another console runs it; nothing changed). Then, in the same step,
+  // the stop of its scope and one read of its pid file: a program that still runs gives "failed",
+  // and nothing of it is taken here (no FIFO, no live entry, no poll: a pid file that came after
+  // an earlier look changes nothing). Else its end is taken here (its last lines, its exit; its pid
+  // file goes, so a later boot does not report it again). The lock goes in each case.
+  async stopAsWriter(id: string): Promise<StopResult> {
+    if (!SAFE_ID.test(id)) return "failed";
+    const ended: { code?: number | null } = {};
+    const r = await this.serial(id, async (): Promise<StopResult> => {
+      if (existsSync(this.paths(id).run) && !this.claim(id)) return "held";
+      try {
+        await this.stopNow(id);
+        const p = this.owns(id) ? this.savedPid(id) : null;
+        if (this.has(id) || (p && running(p))) return "failed";
+        if (p) ended.code = await this.takeEnd(id, p);
+        return "stopped";
+      } finally { this.release(id); }
+    }).catch((err: unknown) => { warn(id, "stop", err); this.release(id); return "failed" as const; });
+    if ("code" in ended) this.reportExit(id, ended.code ?? null, true);
+    return r;
   }
 
   // The messages that Claude did not take yet, oldest first.
@@ -430,6 +448,19 @@ export class HeadlessHost implements AgentHost {
       await this.stopUnit(id);
     }).catch((err: unknown) => warn(id, "the end of the program", err));
     if ("code" in ended) this.reportExit(id, ended.code ?? null, l.killed);
+  }
+
+  // The end of a program that does not run (its pid file is there): its exit file (in another boot
+  // no holder writes it: the program ended with the machine), its last lines; then closeDead.
+  private async takeEnd(id: string, p: Saved): Promise<number | null> {
+    const deadline = p.boot === BOOT_ID ? Date.now() + EXIT_FILE_WAIT_MS : 0;
+    while (exitCodeOf(this.paths(id).exit) === null && Date.now() < deadline) {
+      await sleep(50);
+      this.checkOpen();
+    }
+    await this.drainOut(id);
+    this.checkOpen();
+    return this.closeDead(id);
   }
 
   // Nothing of a program that ended stays live here; its pid file goes (its end is reported once).

@@ -7,6 +7,7 @@ import { sortOpen } from "../../server/chief/queue/priority";
 import { isGone, isUndelivered } from "../../server/chief/queue/sections";
 import { fmtClock, fmtDay } from "./thread";
 import { closedAt } from "./threadTickets";
+import { isReview } from "./queueDetail";
 import { pressLimit, stepWords } from "../../server/chief/deploy/ticket";
 
 // The row word of a press that ended with no update (server/update).
@@ -125,7 +126,7 @@ export function kindChip(i: QueueItem, now: number): { text: string; block: bool
   if (i.kind === "deploy") return { text: `${i.deploy?.release ? "update" : "deploy"} · from the console`, block: false };
   if (i.kind === "limit") return { text: "usage limit · the agents wait", block: true };
   if (i.blocking) return { text: `${i.kind} · blocks the agent`, block: true };
-  return { text: `${i.kind} · ${i.kind === "pr" || i.kind === "preview" ? "for review" : "not blocking"}`, block: false };
+  return { text: `${i.kind} · ${isReview(i) ? "for review" : "not blocking"}`, block: false };
 }
 
 // "agent 945f47da", "lead console", "fleet master": a short name for the ticket's agent.

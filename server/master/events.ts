@@ -33,7 +33,7 @@ const REPO_RE = /^[\w.-]+$/;
 const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
 // The kinds a digest line may carry. Never `deploy`: the console's own deploy ticket gives the
 // master no event to act on (chief spec §5.7). Checked at run time too, not only by the types.
-const DIGEST_KINDS: ReadonlySet<string> = new Set<QueueKind>(["pr", "choice", "preview", "question"]);
+const DIGEST_KINDS: ReadonlySet<string> = new Set<QueueKind>(["pr", "choice", "preview", "question", "doc"]);
 
 // The running leads' queues, by lead id (spec §13): the master queue's addQueue
 // puts a copy of a lead's worker's item line in that lead's digest.
@@ -60,6 +60,9 @@ export type EventQueueDeps = {
   // staff active): every run of a recurring task adds one `cron <name> <state>` line. The
   // reader reads the run (`choibot cron show`) when it needs the user; the line has no text of the task.
   cron?: boolean;
+  // A lead's queue (leads with a role): the label of its workers with no repo, its area. Absent:
+  // "workspace". It must pass REPO_RE.
+  noRepoLabel?: string;
   cap?: number;
   log?: (s: string) => void;
 };
@@ -217,7 +220,8 @@ export class EventQueue {
     if (isPersistentKind(rec.kind)) return;
     // An agent that a limit cut gets its own line at once (at-limit): no second line "waiting".
     if (kind === "waiting" && rec.stop) return;
-    const ev: FleetEvent = { agentId, repo: repoNameOf(rec), kind, ...(prUrl ? { prUrl } : {}) };
+    const label = !rec.repo && this.d.noRepoLabel !== undefined && REPO_RE.test(this.d.noRepoLabel) ? this.d.noRepoLabel : repoNameOf(rec);
+    const ev: FleetEvent = { agentId, repo: label, kind, ...(prUrl ? { prUrl } : {}) };
     // A failure alert always passes, at once. When in doubt, a kind passes.
     if (!this.d.quiet || alert || (kind !== "waiting" && kind !== "finished" && kind !== "pr-opened")) {
       this.add(ev);
@@ -307,7 +311,7 @@ export class EventQueue {
   // any await). With `leads`, the item agent's record is loaded and an item of
   // a running lead's worker is copied into that lead's digest too (overview
   // decision 35). Rejects when the record load throws: callers .catch(log).
-  // With the quiet policy the master's own line is filtered (a pr or preview
+  // With the quiet policy the master's own line is filtered (a pr, preview or doc
   // item: none; a choice or question: only when a brain rule can match it);
   // the lead's copy is not.
   async addQueue(itemId: string, kind: QueueKind, repo: string, agentId: string): Promise<void> {

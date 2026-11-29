@@ -1,6 +1,7 @@
 // server/health/warn.ts — what needs the user, in plain words: what is wrong, the cause when it
 // is known, and what to do. Pure. The worst level is the dot of the Server row in the sidebar.
 import { DISPLAY_NAME } from "../brand.js";
+import type { HomesProblem } from "../chief/homeslayout.js";
 import type { Disk, Memory } from "./sys.js";
 import { diskName, percent, size, span } from "./words.js";
 
@@ -20,6 +21,9 @@ export const SWAP_HELD_MS = 3 * 60_000;
 // The biggest user of a thing, with its name ("agent Fix the login").
 export type Top = { name: string; amount: string } | null;
 
+// The set-up step of the homes folder (bin/lib/strong-root.ts --homes; deploy/RUNBOOK.md).
+export const HOMES_TODO = "As root on your server, run the homes step of the set-up from a root copy: strong-root.ts --homes --user <console user> --app <its running code folder> (deploy/RUNBOOK.md, \"Close the agents' homes folder\").";
+
 export function warningsOf(s: {
   disks: Disk[];
   memory: Memory | null;
@@ -32,8 +36,20 @@ export function warningsOf(s: {
   topPlace: Top;
   // Most of the used space of that disk is outside the places that the console knows.
   mostOutside?: boolean;
+  // The first difference of the agents' homes folder from the layout of the set-up (chief/homes.ts
+  // homesLayoutNow). Null or absent: none, or no second account.
+  homes?: HomesProblem | null;
 }): Warning[] {
   const out: Warning[] = [];
+  if (s.homes) {
+    out.push({
+      id: "homes",
+      level: "warn",
+      title: "The agents' homes folder needs a set-up step",
+      text: `The agents' homes folder is not in the layout of the set-up: ${s.homes.path} (${s.homes.why}).`,
+      todo: HOMES_TODO,
+    });
+  }
   for (const d of s.disks) {
     if (d.percent < DISK_WARN) continue;
     const full = d.percent >= DISK_ERROR;

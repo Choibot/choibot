@@ -75,6 +75,18 @@ describe("choibot queue list", () => {
     await runQueue("list", [], w.deps);
     expect(JSON.parse(w.out.join("")).map((i: any) => i.id)).toEqual(["qaaaaaaa1"]);
   });
+  it("a doc item's document: its name and its size in the list and in show (the text is never in the JSON); show says so on stderr", async () => {
+    const doc = { name: "notes.md", bytes: 14 };
+    const all = [...items, { id: "qaaaaaaa3", kind: "doc", agentId: "a1", area: "app-shop", doc }];
+    const w = world({ "GET /api/queue": () => ({ body: { items: all } }) });
+    await runQueue("list", [], w.deps);
+    expect(JSON.parse(w.out.join(""))).toEqual(all);
+    expect(w.err).toEqual([]);
+    const one = world({ "GET /api/queue/qaaaaaaa3": () => ({ body: all[2] }) });
+    await runQueue("show", ["qaaaaaaa3"], one.deps);
+    expect(JSON.parse(one.out.join(""))).toEqual(all[2]);
+    expect(one.err).toEqual(["This item has a document (notes.md, 14 bytes): the user sees it in the Queue. It is the copy of your file at the add."]);
+  });
 });
 
 describe("choibot queue list flags", () => {

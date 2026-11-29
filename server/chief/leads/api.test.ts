@@ -11,6 +11,7 @@ import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../a
 import { makeGate } from "../gate.js";
 import { AreaStore } from "./areas.js";
 import { registerLeadsApi } from "./api.js";
+import { ABOUT_MAX } from "./charter.js";
 
 const rec = (id: string, o: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "/ws/app-shop", worktree: `/ws/wt-${id}`, cwd: `/ws/wt-${id}`, branch: `agent/${id}`, baseBranch: "main",
@@ -32,7 +33,7 @@ let ensureLead: ReturnType<typeof vi.fn>;
 const report = () => join(dir, "leads", "app-shop", "report.md");
 
 let waiting = new Set<string>();
-async function build(misconfigured: string | null = null) {
+async function build(misconfigured: string | null = null, o: { strong?: boolean } = {}) {
   dir = mkdtempSync(join(tmpdir(), "chief-leads-api-"));
   const devices = new DeviceStore(join(dir, "user-devices.json"));
   user = { [USER_HEADER]: await devices.add("laptop") };
@@ -43,7 +44,7 @@ async function build(misconfigured: string | null = null) {
   ensureLead = vi.fn(async (a: string) => `lead-${a}`);
   app = Fastify();
   registerLeadsApi(app, {
-    gate: makeGate({ misconfigured, userAuth: "log", deps: { devices, agents } }),
+    gate: makeGate({ misconfigured, userAuth: "log", strong: o.strong, deps: { devices, agents } }),
     areas, agents, leadsDir: join(dir, "leads"), events: { addLead },
     runtimes: { ensure: ensureRt }, ensureLead,
     waits: (id) => waiting.has(id),
@@ -238,7 +239,7 @@ describe("misconfigured with throwing deps (as index.ts registers them)", () => 
     registerLeadsApi(app, {
       gate: makeGate({ misconfigured: "x", userAuth: "log", deps: { devices, agents: { load: boom as never } } }),
       agents: { load: boom as never }, leadsDir: join(dir, "leads"), events: { addLead: boom },
-      areas: { read: boom, setRepos: boom, setAvatar: boom }, runtimes: { ensure: boom }, ensureLead: boom,
+      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom }, runtimes: { ensure: boom }, ensureLead: boom,
     });
     for (const [method, url] of [["GET", "/api/leads"], ["GET", "/api/leads/app-shop"], ["POST", "/api/leads"], ["POST", "/api/leads/report"], ["POST", "/api/leads/app-shop/avatar"]] as const) {
       const r = await app.inject({ method, url, payload: {} });
@@ -255,5 +256,142 @@ describe("misconfigured", () => {
     expect((await app.inject({ method: "GET", url: "/api/leads", headers: user })).statusCode).toBe(503);
     expect((await post("/api/leads", user, { area: "a", repos: [] })).statusCode).toBe(503);
     expect((await post("/api/leads/report", hdr("lead-app-shop"), { text: "x" })).statusCode).toBe(503);
+  });
+});
+
+// Leads with a role (roles.ts): the start body takes a role and an about text; a role area
+// has no repos; the about text has its own user-only routes.
+describe("leads with a role", () => {
+  const about = (area: string) => join(dir, "leads", area, "about.md");
+  const get = (url: string, headers: Record<string, string>) => app.inject({ method: "GET", url, headers });
+  const put = (url: string, headers: Record<string, string>, payload: unknown) =>
+    app.inject({ method: "PUT", url, headers, payload: payload as object });
+
+  it("starts a role lead: the area with its role and no repos, the about text, the runtime then the lead", async () => {
+    const r = await post("/api/leads", user, { area: "research", repos: [], role: "research", about: "We build a protocol." });
+    expect([r.statusCode, r.json()]).toEqual([200, { id: "lead-research" }]);
+    expect(await areas.read()).toEqual({ research: { repos: [], role: "research" } });
+    expect(readFileSync(about("research"), "utf8")).toBe("We build a protocol.");
+    expect(ensureRt).toHaveBeenCalledWith("lead-research", { starting: true, recordExists: true });
+    expect(ensureLead).toHaveBeenCalledWith("research");
+    expect(ensureRt.mock.invocationCallOrder[0]).toBeLessThan(ensureLead.mock.invocationCallOrder[0]);
+  });
+  it("a start again with no about keeps the text; a start with about replaces it", async () => {
+    await post("/api/leads", user, { area: "research", repos: [], role: "research", about: "one" });
+    await areas.set("research", { repos: [], leadId: "lead-research" });
+    expect((await post("/api/leads", user, { area: "research", repos: [], role: "research" })).statusCode).toBe(200);
+    expect(readFileSync(about("research"), "utf8")).toBe("one");
+    expect(await areas.read()).toEqual({ research: { repos: [], leadId: "lead-research", role: "research" } });
+    expect((await post("/api/leads", user, { area: "research", repos: [], role: "research", about: "two" })).statusCode).toBe(200);
+    expect(readFileSync(about("research"), "utf8")).toBe("two");
+  });
+  it("a role with repos is 400 and nothing is written or started", async () => {
+    const r = await post("/api/leads", user, { area: "research", repos: ["app-shop"], role: "research" });
+    expect([r.statusCode, r.json()]).toEqual([400, { error: "a role area has no repos" }]);
+    expect(await areas.read()).toEqual({});
+    expect(ensureLead).not.toHaveBeenCalled();
+  });
+  it("an about text that is too long or holds a control character is 400; nothing is written", async () => {
+    for (const bad of ["a".repeat(ABOUT_MAX + 1), "a\u0000b", "a\rb"]) {
+      const r = await post("/api/leads", user, { area: "research", repos: [], role: "research", about: bad });
+      expect(r.statusCode).toBe(400);
+    }
+    expect(await areas.read()).toEqual({});
+    expect(existsSync(about("research"))).toBe(false);
+    expect(ensureLead).not.toHaveBeenCalled();
+    // ABOUT_MAX itself is taken.
+    expect((await post("/api/leads", user, { area: "research", repos: [], role: "research", about: "a".repeat(ABOUT_MAX) })).statusCode).toBe(200);
+  });
+  it("an unknown role or a role that is not a string is 400", async () => {
+    for (const role of ["astrology", "Research", 1, null]) {
+      expect((await post("/api/leads", user, { area: "research", repos: [], role })).statusCode).toBe(400);
+    }
+    expect(await areas.read()).toEqual({});
+  });
+  it("strong protection: a role lead is 409 with one line; a code lead starts as today", async () => {
+    await app.close(); rmSync(dir, { recursive: true, force: true });
+    await build(null, { strong: true });
+    const r = await post("/api/leads", user, { area: "research", repos: [], role: "research" });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "a lead with a role needs basic protection on this version" }]);
+    expect(await areas.read()).toEqual({});
+    expect(ensureLead).not.toHaveBeenCalled();
+    expect((await post("/api/leads", user, { area: "app-shop", repos: ["app-shop"] })).statusCode).toBe(200);
+  });
+  it("a role on a name that a code area uses is 409; the area does not change", async () => {
+    await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+    const r = await post("/api/leads", user, { area: "app-shop", repos: [], role: "research" });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "the name is in use by another lead: pick another name" }]);
+    expect(await areas.read()).toEqual({ "app-shop": { repos: ["app-shop"], leadId: "lead-app-shop" } });
+    expect(ensureLead).not.toHaveBeenCalled();
+  });
+  it("no role: an about text is 400, and nothing is written", async () => {
+    const r = await post("/api/leads", user, { area: "app-shop", repos: ["app-shop"], about: "x" });
+    expect([r.statusCode, r.json()]).toEqual([400, { error: "about is only for a lead with a role" }]);
+    expect(await areas.read()).toEqual({});
+    expect(ensureLead).not.toHaveBeenCalled();
+  });
+  it("the repos edit (a start with no role) on a role area is 400; the area does not change", async () => {
+    await areas.set("research", { repos: [], role: "research", leadId: "lead-research" });
+    for (const repos of [["app-shop"], []]) {
+      const r = await post("/api/leads", user, { area: "research", repos });
+      expect([r.statusCode, r.json()]).toEqual([400, { error: "a role area has no repos" }]);
+    }
+    expect(await areas.read()).toEqual({ research: { repos: [], role: "research", leadId: "lead-research" } });
+    expect(ensureLead).not.toHaveBeenCalled();
+  });
+  it("the list gives the role's id and name for a role area, and no role key for a code area", async () => {
+    await areas.set("research", { repos: [], role: "research" });
+    await areas.set("app-shop", { repos: ["app-shop"] });
+    const rows = (await get("/api/leads", user)).json() as Array<Record<string, unknown>>;
+    const by = Object.fromEntries(rows.map((x) => [x.area, x]));
+    expect(by.research.role).toEqual({ id: "research", name: "Research" });
+    expect(Object.keys(by["app-shop"])).not.toContain("role");
+  });
+  it("GET and PUT about: the user reads and writes the text of a role area", async () => {
+    await areas.set("research", { repos: [], role: "research" });
+    expect((await get("/api/leads/research/about", user)).json()).toEqual({ about: "" });
+    const w = await put("/api/leads/research/about", user, { about: "We build a protocol." });
+    expect([w.statusCode, w.json()]).toEqual([200, { about: "We build a protocol." }]);
+    expect(readFileSync(about("research"), "utf8")).toBe("We build a protocol.");
+    expect((await get("/api/leads/research/about", user)).json()).toEqual({ about: "We build a protocol." });
+    // No lead is started by an edit: it holds from the lead's next start.
+    expect(ensureLead).not.toHaveBeenCalled();
+  });
+  it("about: 404 for an area with no role and an unknown area; 400 for a bad text", async () => {
+    await areas.set("app-shop", { repos: ["app-shop"] });
+    await areas.set("research", { repos: [], role: "research" });
+    for (const area of ["app-shop", "nope", "..%2Fx"]) {
+      expect((await get(`/api/leads/${area}/about`, user)).statusCode).toBe(404);
+      expect((await put(`/api/leads/${area}/about`, user, { about: "x" })).statusCode).toBe(404);
+    }
+    expect(existsSync(about("app-shop"))).toBe(false);
+    for (const bad of [{ about: "a".repeat(ABOUT_MAX + 1) }, { about: "a\u001bb" }, { about: 3 }, {}]) {
+      expect((await put("/api/leads/research/about", user, bad)).statusCode).toBe(400);
+    }
+    expect(existsSync(about("research"))).toBe(false);
+  });
+  it("about: an agent caller of any level is 403 on both routes, and nothing is written", async () => {
+    await areas.set("research", { repos: [], role: "research" });
+    for (const h of [hdr("lead-app-shop"), hdr("w1"), {}]) {
+      expect((await get("/api/leads/research/about", h)).statusCode).toBe(403);
+      expect((await put("/api/leads/research/about", h, { about: "x" })).statusCode).toBe(403);
+    }
+    expect(existsSync(about("research"))).toBe(false);
+  });
+  it("misconfigured: the about routes answer 503 without touching a dep", async () => {
+    await app.close(); rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), "chief-leads-api-"));
+    const devices = new DeviceStore(join(dir, "user-devices.json"));
+    const boom = (): never => { throw new Error("touched"); };
+    app = Fastify();
+    registerLeadsApi(app, {
+      gate: makeGate({ misconfigured: "x", userAuth: "log", deps: { devices, agents: { load: boom as never } } }),
+      agents: { load: boom as never }, leadsDir: join(dir, "leads"), events: { addLead: boom },
+      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom }, runtimes: { ensure: boom }, ensureLead: boom,
+    });
+    for (const method of ["GET", "PUT"] as const) {
+      const r = await app.inject({ method, url: "/api/leads/research/about", payload: {} });
+      expect([method, r.statusCode, r.json()]).toEqual([method, 503, { error: "chief-misconfigured" }]);
+    }
   });
 });

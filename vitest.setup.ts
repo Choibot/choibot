@@ -12,6 +12,8 @@ const SCRUB = [
   // The data-dir resolvers prefer XDG_DATA_HOME over homedir(): an inherited
   // value would point the tests at the real data dirs.
   "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+  // The build method switch (server/agents/method.ts): the tests pin its default (no key).
+  "AGENT_SPEC_FIRST",
 ];
 for (const k of Object.keys(process.env)) {
   if (k.startsWith("CHIEF_") || k.startsWith("TELEGRAM_") || k.startsWith("CHOIBOT_") || SCRUB.includes(k)) delete process.env[k];

@@ -143,6 +143,20 @@ describe("pane mode", () => {
     expect(shownMode("terminal", true)).toBe("terminal");
     expect(shownMode("terminal", null)).toBe("terminal");
   });
+  it("a headless worker (no terminal): its thread whatever the choice, also with no session file yet", () => {
+    for (const pref of ["thread", "terminal"] as const) {
+      expect(shownMode(pref, true, false)).toBe("thread");
+      expect(shownMode(pref, false, false)).toBe("thread");
+      expect(shownMode(pref, null, false)).toBe("loading");
+    }
+  });
+  it("a worker whose kind is not known yet (its record is not in): never the terminal", () => {
+    expect(shownMode("terminal", true, null)).toBe("loading");
+    expect(shownMode("terminal", null, null)).toBe("loading");
+    expect(shownMode("thread", false, null)).toBe("loading");
+    expect(shownMode("thread", null, null)).toBe("loading");
+    expect(shownMode("thread", true, null)).toBe("thread");
+  });
 });
 
 describe("the quiet signal", () => {

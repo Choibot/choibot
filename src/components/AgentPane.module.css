@@ -114,6 +114,8 @@
 /* A long state ("No output 1 h 20 min") stays whole while the line has room for it: the branch
    gives way first (a long branch name must not cut the amber mark). 13 px: the dot and its gap. */
 .state[data-tone="warn"] { min-width: 0; max-width: calc(100% - 13px); overflow: hidden; text-overflow: ellipsis; }
+/* The server's line for a refused Stop: one line, cut at its end (its title has all of it). */
+.state[data-why] { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sep { flex: none; }
 /* The model ("opus"): a quiet word that the branch gives way to. */
 .model { flex: none; }
@@ -271,6 +273,7 @@ button.files:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1p
 .pane[data-phone] { background: var(--bg-0); }
 /* The amber mark must stay whole ("No output 16 min"). */
 .pane[data-phone] .state[data-tone="warn"] { max-width: none; overflow: visible; }
+.pane[data-phone] .state[data-why] { overflow: hidden; }
 .menuWrap[data-edge] .menu { right: -4px; max-width: calc(100vw - 24px); }
 /* The anchor of the phone's Claude login list (LoginPick): the right end of the header. */
 .loginAnchor { position: relative; flex: none; width: 0; align-self: stretch; }

@@ -8,15 +8,20 @@ import { spawnAgent, type SpawnDeps } from "./spawn.js";
 import { SessionStore } from "./store.js";
 import { EventHub, type ConsoleEvent } from "../events.js";
 import { agentPrompt, widgetsPrompt } from "./argv.js";
+import { buildMethodWorker } from "./method.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { codexRuntime } from "./runtimes/codex.js";
 import { claudeRuntime } from "./runtimes/claude.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
-import { NO_MERGE_RULE, BRAIN_PROMPT_HEAD } from "../chief/brain/prompt.js";
+import { NO_MERGE_RULE, NO_OUTWARD_RULE, BRAIN_PROMPT_HEAD } from "../chief/brain/prompt.js";
+import { AreaStore } from "../chief/leads/areas.js";
+import { roleById } from "../chief/leads/roles.js";
+import { ROLE_WORKER_NO_ROLE_ERR, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 import { queueAgentPrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { RuleStore } from "../chief/brain/store.js";
 import { CHIEF_PROMPT_REV, chiefCli, chiefPaths } from "../chief/paths.js";
+import { chiefCurrent } from "../chief/chiefaccount.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 
 const run = promisify(execFile);
@@ -72,6 +77,26 @@ describe("spawnAgent", () => {
     } finally { await t.cleanup(); }
   });
 
+  it("an issue agent and the first agent wait for a known sign-out as a worker does: a record, no session, the task kept", async () => {
+    const t = await setup();
+    try {
+      const out = { ...t.deps, hold: async () => true };
+      const issue = await spawnAgent(out, { repo: t.repo, prompt: "Fix this issue", runtime: "claude", kind: "issue", issueId: "t7", label: "issue: x" });
+      const first = await spawnAgent(out, { repo: t.repo, prompt: "the first task", label: "First agent" });
+      if (!issue.ok || !first.ok) throw new Error("spawn failed");
+      expect(issue).toMatchObject({ status: "idle", waitsLogin: { until: null, signin: true } });
+      expect(first).toMatchObject({ status: "idle", waitsLogin: { until: null, signin: true } });
+      expect((await t.store.load(issue.id))!.waitsLogin).toEqual({ until: null, prompt: "Fix this issue", signin: true });
+      expect((await t.store.load(first.id))!.waitsLogin).toEqual({ until: null, prompt: "the first task", signin: true });
+      expect(t.spawned).toHaveLength(0);
+      // Signed in: it starts at once, as before.
+      const now = await spawnAgent({ ...t.deps, hold: async () => false }, { repo: t.repo, prompt: "Fix it", runtime: "claude", kind: "issue", issueId: "t8" });
+      if (!now.ok) throw new Error("spawn failed");
+      expect(now.waitsLogin).toBeUndefined();
+      expect(t.spawned).toHaveLength(1);
+    } finally { await t.cleanup(); }
+  });
+
   it("launches an issue agent: kind, issueId, label, and the issue system prompt", async () => {
     const t = await setup();
     try {
@@ -85,7 +110,7 @@ describe("spawnAgent", () => {
       expect(rec).toMatchObject({ kind: "issue", issueId: "t42", label: "issue: login broken", runtime: "claude", repo: t.repo, baseBranch: "main" });
       const args = t.spawned[0].args;
       expect(args[args.indexOf("--append-system-prompt") + 1])
-        .toBe(agentPrompt({ id: r.id, repo: t.repo, kind: "issue" }, resolveWidgetsDataDir()));
+        .toBe(agentPrompt({ id: r.id, repo: t.repo, kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
       expect(args[args.length - 1]).toBe("Fix this issue");
       expect(t.events).toContainEqual({ type: "agent-status", agentId: r.id, status: "running" });
     } finally { await t.cleanup(); }
@@ -102,7 +127,7 @@ describe("spawnAgent", () => {
       expect(rec?.label).toBe("do it");
       const args = t.spawned[0].args;
       expect(args[args.indexOf("--append-system-prompt") + 1])
-        .toBe(agentPrompt({ id: r.id, repo: t.repo }, resolveWidgetsDataDir()));
+        .toBe(agentPrompt({ id: r.id, repo: t.repo }, resolveWidgetsDataDir(), undefined, undefined, true));
     } finally { await t.cleanup(); }
   });
 
@@ -187,17 +212,18 @@ describe("spawnAgent chief identity", () => {
     return Object.keys(JSON.parse(await readFile(join(storeDir, `${id}.json`), "utf8")));
   }
 
-  it("flag off: no env for a default-account claude agent and no chiefRev key on the record", async () => {
+  it("flag off: no env for a default-account claude agent and no chiefRev or chiefAs key on the record", async () => {
     const t = await setup();
     try {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "do it" });
       if (!r.ok) throw new Error(r.error);
       expect(t.spawned[0].env).toBeUndefined();
       expect(await recordKeys(t.storeDir, r.id)).not.toContain("chiefRev");
+      expect(await recordKeys(t.storeDir, r.id)).not.toContain("chiefAs");
     } finally { await t.cleanup(); }
   });
 
-  it("flag on: env carries CHOIBOT_AGENT_ID/CHOIBOT_AGENT_PASS and the record chiefRev", async () => {
+  it("flag on: env carries CHOIBOT_AGENT_ID/CHOIBOT_AGENT_PASS and the record chiefRev and chiefAs (the account of this start)", async () => {
     chiefOn();
     const t = await setup();
     try {
@@ -207,6 +233,24 @@ describe("spawnAgent chief identity", () => {
       if (!rec) throw new Error("no record");
       expect(t.spawned[0].env).toEqual({ CHOIBOT_AGENT_ID: r.id, CHOIBOT_AGENT_PASS: rec.hookToken });
       expect(rec.chiefRev).toBe(CHIEF_PROMPT_REV);
+      // No helper in this test: the console's own account.
+      expect(rec.chiefAs).toBe("console");
+      expect(chiefCurrent(rec)).toBe(true);
+    } finally { await t.cleanup(); }
+  });
+
+  // A spawn makes a worker (a random id): with the second account set, the argv still has no
+  // --setting-sources (runtimes/claude.ts noProjectSources, chief/chiefids.ts).
+  it("the second account set: a spawned worker reads its project sources as before", async () => {
+    chiefOn();
+    vi.stubEnv("CHIEF_PERSISTENT_UID", "4343");
+    const t = await setup();
+    try {
+      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "do it" });
+      if (!r.ok) throw new Error(r.error);
+      expect(t.spawned[0].args).not.toContain("--setting-sources");
+      const a = t.spawned[0].args;
+      expect(JSON.parse(await readFile(a[a.indexOf("--settings") + 1], "utf8")).pluginConfigs).toBeUndefined();
     } finally { await t.cleanup(); }
   });
 
@@ -229,7 +273,8 @@ describe("spawnAgent chief identity", () => {
     } finally { await t.cleanup(); }
   });
 
-  it("--append-system-prompt: flag on carries NO_MERGE_RULE; flag off equals agentPrompt(rec, root)", async () => {
+  // The build method (method.ts) is on with no AGENT_SPEC_FIRST key: a repo agent gets its text.
+  it("--append-system-prompt: flag on carries NO_MERGE_RULE; flag off equals agentPrompt(rec, root) with the build method", async () => {
     const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
     const off = await setup();
     try {
@@ -237,7 +282,7 @@ describe("spawnAgent chief identity", () => {
       if (!r.ok) throw new Error(r.error);
       const rec = await off.store.load(r.id);
       if (!rec) throw new Error("no record");
-      expect(promptOf(off.spawned[0].args)).toBe(agentPrompt(rec, resolveWidgetsDataDir()));
+      expect(promptOf(off.spawned[0].args)).toBe(agentPrompt(rec, resolveWidgetsDataDir(), undefined, undefined, true));
     } finally { await off.cleanup(); }
     chiefOn();
     const on = await setup();
@@ -246,6 +291,87 @@ describe("spawnAgent chief identity", () => {
       if (!r.ok) throw new Error(r.error);
       expect(promptOf(on.spawned[0].args)).toContain(NO_MERGE_RULE);
     } finally { await on.cleanup(); }
+  });
+
+  // Leads with a role (task 3a.3): a role lead's worker gets the role prompt at its start.
+  it("flag on: the worker of a role lead gets the role's rules and the rule against outward acts; an unreadable areas.json fails the start", async () => {
+    chiefOn();
+    const data = await mkdtemp(join(tmpdir(), "spawn-role-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    const areas = new AreaStore(chiefPaths(data).areas, { exists: async () => true });
+    await areas.setRole("research", "research");
+    await areas.set("research", { repos: [], leadId: "lead-research" });
+    const t = await setup();
+    try {
+      const workDir = await ensureAreaWorkDir(t.deps.workspaceDir, "research");
+      const r = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
+      if (!r.ok) throw new Error(r.error);
+      const a = t.spawned[0].args;
+      const sp = a[a.indexOf("--append-system-prompt") + 1];
+      expect(sp).toContain(roleById("research")!.workerRules);
+      expect(sp).toContain(NO_OUTWARD_RULE);
+      expect(sp).not.toContain(NO_MERGE_RULE);
+      // A worker of the user with no repo keeps the code prompt.
+      const u = await spawnAgent(t.deps, { repo: "", prompt: "do it" });
+      if (!u.ok) throw new Error(u.error);
+      const b = t.spawned[1].args;
+      expect(b[b.indexOf("--append-system-prompt") + 1]).toContain(NO_MERGE_RULE);
+      await rm(chiefPaths(data).areas);
+      mkdirSync(chiefPaths(data).areas); // EISDIR on read
+      const f = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
+      expect(f.ok).toBe(false);
+      expect(t.spawned).toHaveLength(2);
+    } finally { await t.cleanup(); await rm(data, { recursive: true, force: true }); }
+  });
+
+  // R3-D5/D6: the checks at the start. The work folder must be this workspace's folder of the
+  // lead's area, by its real path; a work folder with no role for it fails the start.
+  it("flag on: a role worker's folder of another workspace, or of an area with no role, fails the start with the reason; no record", async () => {
+    chiefOn();
+    const data = await mkdtemp(join(tmpdir(), "spawn-role-"));
+    const other = await mkdtemp(join(tmpdir(), "spawn-role-ws2-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    const areas = new AreaStore(chiefPaths(data).areas, { exists: async () => true });
+    await areas.setRole("research", "research");
+    await areas.set("research", { repos: [], leadId: "lead-research" });
+    const t = await setup();
+    try {
+      const away = await ensureAreaWorkDir(other, "research");
+      const r = await spawnAgent(t.deps, { repo: "", workDir: away, spawnedBy: "lead-research", prompt: "find out" });
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.error).toMatch(/is not the work folder of research in this workspace/);
+      const workDir = await ensureAreaWorkDir(t.deps.workspaceDir, "research");
+      const n = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-gone", prompt: "find out" });
+      expect(n.ok).toBe(false);
+      expect(!n.ok && n.error).toContain(ROLE_WORKER_NO_ROLE_ERR);
+      expect(t.spawned).toHaveLength(0);
+      expect(await t.store.list()).toEqual([]);
+    } finally {
+      await t.cleanup();
+      await rm(data, { recursive: true, force: true });
+      await rm(other, { recursive: true, force: true });
+    }
+  });
+
+  // Task 3a.4: a failed start of a role worker removes its record and keeps the work folder.
+  it("a failed start in the work folder keeps the folder and its files", async () => {
+    chiefOn();
+    const data = await mkdtemp(join(tmpdir(), "spawn-role-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    const areas = new AreaStore(chiefPaths(data).areas, { exists: async () => true });
+    await areas.setRole("research", "research");
+    await areas.set("research", { repos: [], leadId: "lead-research" });
+    const t = await setup();
+    try {
+      const workDir = await ensureAreaWorkDir(t.deps.workspaceDir, "research");
+      writeFileSync(join(workDir, "result.md"), "# kept\n");
+      const deps = { ...t.deps, terminals: { spawn: () => { throw new Error("no terminal"); }, kill: () => {} } as unknown as SpawnDeps["terminals"] };
+      const r = await spawnAgent(deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
+      expect(r.ok).toBe(false);
+      expect(!r.ok && r.error).toContain("no terminal");
+      expect(await t.store.list()).toEqual([]);
+      expect(await readFile(join(workDir, "result.md"), "utf8")).toBe("# kept\n");
+    } finally { await t.cleanup(); await rm(data, { recursive: true, force: true }); }
   });
 
   async function brainDir(): Promise<string> {
@@ -292,7 +418,7 @@ describe("spawnAgent chief identity", () => {
     } finally { await t.cleanup(); await rm(dir, { recursive: true, force: true }); }
   });
 
-  it("flag on: a codex agent's AGENTS.md has the queue and reminder paragraphs, then the brain, after the merge rule", async () => {
+  it("flag on: a codex agent's AGENTS.md has the queue and reminder paragraphs, the build method, then the brain, after the merge rule", async () => {
     chiefOn();
     const dir = await brainDir();
     const t = await setup();
@@ -302,7 +428,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x", runtime: "codex" });
       if (!r.ok) throw new Error(r.error);
       const md = await readFile(`${t.spawned[0].env?.CODEX_HOME}/AGENTS.md`, "utf8");
-      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n${BRAIN_PROMPT_HEAD}`);
+      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
       expect(md).toContain("WORKERLINE");
     } finally {
       if (prev === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = prev;

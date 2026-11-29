@@ -3,12 +3,13 @@ import { link, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeHooksPath, claudeRuntime, claudeTranscriptPath, ensureTranscriptAt } from "./claude.js";
+import { claudeHooksPath, claudeRuntime, claudeTranscriptPath, ensureTranscriptAt, hookSettingsJson, noProjectSources, NO_AGENTS_MD } from "./claude.js";
 import { onboardedLaunch } from "./claude-trust.js";
 import { setAgentHelper } from "../../chief/hardened.js";
 import { setTranscriptReaders } from "../sessionread.js";
 import type { AccountPaths } from "../accounts.js";
 import { buildHookSettings } from "../hooks.js";
+import { compactSettings } from "../compact.js";
 import type { AgentRecord } from "../store.js";
 
 const rec = (over: Partial<AgentRecord>) => ({
@@ -108,6 +109,46 @@ describe("claude prepare: the hook settings write", () => {
     const r = rec({ id: "w1", repo: "/ws/app", worktree: dir, cwd: dir });
     expect(await claudeRuntime.prepare(r, ctx)).toEqual({ settingsPath: join(dir, ".choibot-hooks.json") });
     expect(await readFile(join(dir, ".choibot-hooks.json"), "utf8")).toBe(want(r));
+  });
+});
+
+// The persistent agents of a two-account console: the AGENTS.md plugin reads CLAUDE.md files only
+// (a second layer beside --setting-sources user). Every other case: the settings file as before.
+describe("hookSettingsJson: the project sources of the second account", () => {
+  const TWO = {
+    CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4343",
+  };
+  const before = (r: AgentRecord) => JSON.stringify({
+    ...buildHookSettings({ agentId: r.id, token: r.hookToken, port: 3999 }),
+    ...compactSettings(r.kind),
+    skipDangerousModePermissionPrompt: true,
+  });
+  const chiefs = [rec({ id: "fleet-master", kind: "fleet-master" }), rec({ id: "lead-x", kind: "lead" }), rec({ id: "coordinator", kind: "coordinator" })];
+  const worker = rec({ id: "8c1f2a5e-0000-4000-8000-000000000001" });
+
+  it("two accounts: the fleet master, a lead and the Coordinator get pluginConfigs, last", () => {
+    for (const r of chiefs) {
+      expect(noProjectSources(r, TWO)).toBe(true);
+      expect(hookSettingsJson(r, 3999, TWO)).toBe(`${before(r).slice(0, -1)},"pluginConfigs":${JSON.stringify(NO_AGENTS_MD)}}`);
+    }
+  });
+
+  it("a worker, one account, no separate agent uid, the chief off: byte-equal to before", () => {
+    expect(noProjectSources(worker, TWO)).toBe(false);
+    expect(hookSettingsJson(worker, 3999, TWO)).toBe(before(worker));
+    for (const env of [{ ...TWO, CHIEF_PERSISTENT_UID: undefined }, { ...TWO, CHIEF_AGENT_UID: undefined }, {}]) {
+      for (const r of chiefs) {
+        expect(noProjectSources(r, env)).toBe(false);
+        expect(hookSettingsJson(r, 3999, env)).toBe(before(r));
+      }
+    }
+  });
+
+  it("the compact window comes from the same env as the rest", () => {
+    const off = JSON.parse(hookSettingsJson(worker, 3999, { AGENT_COMPACT_WINDOW: "off" })) as { env?: unknown };
+    expect(off.env).toBeUndefined();
+    const set = JSON.parse(hookSettingsJson(worker, 3999, { AGENT_COMPACT_WINDOW: "300000" })) as { env?: Record<string, string> };
+    expect(set.env).toEqual({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000" });
   });
 });
 

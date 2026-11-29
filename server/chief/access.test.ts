@@ -138,6 +138,20 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await allowedFor("user")).toEqual(API);
   });
 
+  it("the tour of the rooms (setup/tour.ts): no level but the user changes the user's view; the Coordinator's read stops at the route's own gateUser", async () => {
+    const TOUR = ["GET /api/setup/tour", "POST /api/setup/tour/open-all", "POST /api/setup/tour/seen"];
+    for (const k of TOUR) expect(API, k).toContain(k);
+    for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
+      const got = await allowedFor(level);
+      for (const k of TOUR) expect(got, `${level} ${k}`).not.toContain(k);
+    }
+    const coordinator = await allowedFor("coordinator");
+    expect(coordinator).toContain("GET /api/setup/tour");
+    expect(coordinator).not.toContain("POST /api/setup/tour/open-all");
+    expect(coordinator).not.toContain("POST /api/setup/tour/seen");
+    expect(await allowedFor("user")).toEqual(expect.arrayContaining(TOUR));
+  });
+
   it("fails closed: a route that no list names is refused for every level but the user", async () => {
     const key = "POST /api/a-route-added-later";
     for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
@@ -259,7 +273,7 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
 
   const DEVICE = "d".repeat(43);
   const CONSOLE = "c".repeat(43);
-  const records: Record<string, Partial<AgentRecord>> = { w1: { id: "w1", hookToken: "tok-w1" }, w2: { id: "w2", hookToken: "tok-w2" }, "fleet-master": { id: "fleet-master", kind: "fleet-master", hookToken: "tok-fleet-master" } };
+  const records: Record<string, Partial<AgentRecord>> = { w1: { id: "w1", hookToken: "tok-w1" }, w2: { id: "w2", hookToken: "tok-w2" }, "fleet-master": { id: "fleet-master", kind: "fleet-master", hookToken: "tok-fleet-master" }, "lead-a": { id: "lead-a", kind: "lead", hookToken: "tok-lead-a" }, coordinator: { id: "coordinator", kind: "coordinator", hookToken: "tok-coordinator" } };
   async function build(env: Record<string, string | undefined>) {
     const app = Fastify();
     apps.push(app);
@@ -273,7 +287,7 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
       },
     });
     const on = registerStrongAccess(app, { gate, agents, queue: { get: async () => null }, pageRoute: PAGE_ROUTE, env });
-    for (const [m, p] of [["get", "/api/agents"], ["get", "/api/agents/:id/thread"], ["get", "/api/agents/:id"], ["post", "/api/chief/pair/first"], ["post", "/api/chief/pair/start"], ["get", "/api/setup/steps"], ["post", "/api/gh/pr/merge"], ["post", "/api/agents/:id/hook"], ["post", "/api/agents/:id/merge"], ["post", "/api/queue/:id/answer"], ["post", "/api/queue/:id/merge"], ["post", "/api/queue/:id/recommend"]] as const) {
+    for (const [m, p] of [["get", "/api/agents"], ["get", "/api/agents/:id/thread"], ["get", "/api/agents/:id"], ["post", "/api/chief/pair/first"], ["post", "/api/chief/pair/start"], ["get", "/api/setup/steps"], ["post", "/api/gh/pr/merge"], ["post", "/api/agents/:id/hook"], ["post", "/api/agents/:id/merge"], ["post", "/api/queue/:id/answer"], ["post", "/api/queue/:id/merge"], ["post", "/api/queue/:id/recommend"], ["get", "/api/setup/tour"], ["post", "/api/setup/tour/open-all"], ["post", "/api/setup/tour/seen"]] as const) {
       app[m](p, async () => ({ ok: true }));
     }
     app.get("/api/version", async () => ({ kind: "release", version: 846 }));
@@ -360,6 +374,25 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
     }
     expect((await app.inject({ method: "POST", url: "/api/queue/q1/recommend", headers: master, payload: {} })).statusCode).toBe(200);
     expect(USER_ALONE_ERR.merge).toMatch(/use the Merge button of the Queue/);
+  });
+
+  it("the tour routes: a worker, a lead, the fleet master and the Coordinator cannot change the view; the paired device passes", async () => {
+    const { app } = await build(HARD);
+    for (const [method, url] of [["GET", "/api/setup/tour"], ["POST", "/api/setup/tour/open-all"], ["POST", "/api/setup/tour/seen"]] as const) {
+      const body = method === "POST" ? { payload: { room: "queue" } } : {};
+      for (const h of [worker(), worker("lead-a"), worker("fleet-master")]) expect((await app.inject({ method, url, headers: h, ...body })).statusCode, `${method} ${url}`).toBe(403);
+      // The Coordinator reads what the page reads: its GET passes this hook and stops at the
+      // route's own gateUser (setup/tour.test.ts). Its writes stop here.
+      expect((await app.inject({ method, url, headers: worker("coordinator"), ...body })).statusCode, `coordinator ${method} ${url}`).toBe(method === "GET" ? 200 : 403);
+      expect((await app.inject({ method, url, headers: { [USER_HEADER]: DEVICE }, ...body })).statusCode, `${method} ${url}`).toBe(200);
+      // A device that is not paired stops here: the page opens its pairing screen, never the rooms
+      // (the route's read-only view for it is for basic protection; lead review F1 of #186).
+      for (const h of [{}, { [USER_HEADER]: "not-a-device" }]) {
+        const r = await app.inject({ method, url, headers: h, ...body });
+        expect(r.statusCode, `no device ${method} ${url}`).toBe(401);
+        expect(r.json()).toMatchObject({ error: "pair-required" });
+      }
+    }
   });
 
   it("no level's list holds a user-alone route", () => {

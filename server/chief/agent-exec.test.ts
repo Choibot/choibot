@@ -8,11 +8,11 @@ import * as pty from "node-pty";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, symlinkSync, writeFileSync,
+  realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { helperEnv, persistCommand, sessionTreePids } from "../agents/terminal.js";
@@ -30,6 +30,12 @@ const DTACH_BIN = existsSync("/home/dev/.local/bin/dtach")
 // The helper's own user (from the passwd file, not $HOME).
 const ME = userInfo();
 const DEFAULT_AGENT_PATH = "/usr/local/bin:/usr/bin:/bin";
+// As the second account the helper starts nothing without its temp folder (CHIEF_TMP_DIR: a 0700
+// folder of that account), a tsconfig.json that this account cannot change (CHIEF_TSCONFIG) and
+// the workers' account on this server (AGENT_UID). The test runs as one uid: a file of root
+// stands for the console's tsconfig.json, and the account "nobody" for the workers' account.
+const ROOT_FILE = "/etc/passwd";
+const NOBODY = Number(execFileSync("id", ["-u", "nobody"], { encoding: "utf8" }).trim());
 
 let root = "";
 let dtachDir = "";
@@ -85,8 +91,8 @@ function run(args: string[], o: { env?: Record<string, string>; input?: string; 
 }
 
 // Run the helper on a terminal (spawn and attach need one).
-function ptyRun(args: string[], env: Record<string, string> = {}): { p: pty.IPty; out: () => string; exited: Promise<number> } {
-  const p = pty.spawn(HELPER, args, { name: "xterm-256color", cols: 80, rows: 24, cwd: "/", env: { ...baseEnv(), ...env } });
+function ptyRun(args: string[], env: Record<string, string> = {}, helper = HELPER): { p: pty.IPty; out: () => string; exited: Promise<number> } {
+  const p = pty.spawn(helper, args, { name: "xterm-256color", cols: 80, rows: 24, cwd: "/", env: { ...baseEnv(), ...env } });
   track(p.pid);
   let out = "";
   p.onData((d) => { out += d; });
@@ -171,6 +177,27 @@ const SECRETS = {
   OTHER_KEY: "other",
   HOME: "/caller/home",
 };
+
+// The conf keys of the second account's temp folder (a new one in /tmp), its tsconfig.json and the
+// workers' account.
+function chiefKeys(): string[] {
+  const t = mkdtempSync("/tmp/hct-");
+  extraDirs.push(t);
+  return [`CHIEF_TMP_DIR=${t}`, `CHIEF_TSCONFIG=${ROOT_FILE}`, `AGENT_UID=${NOBODY}`];
+}
+const keyOf = (keys: string[], k: string): string => keys.find((l) => l.startsWith(`${k}=`))!.slice(k.length + 1);
+
+// The env that a session got: its command writes `env` into a file first.
+async function spawnedEnv(
+  s: string, cwd: string, env: Record<string, string> = {}, helper = HELPER,
+): Promise<Record<string, string>> {
+  sockets.push(s);
+  const out = join(root, `env-${basename(s)}-${Date.now()}.out`);
+  const a = ptyRun(["spawn", s, cwd, "--", "/bin/sh", "-c", 'env > "$0.part"; mv "$0.part" "$0"; exec /bin/cat', out], env, helper);
+  await waitFor(() => existsSync(out), 6000);
+  a.p.kill();
+  return Object.fromEntries(readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+}
 
 beforeEach(() => {
   dtachDir = mkdtempSync("/tmp/hct-");
@@ -1356,7 +1383,7 @@ describe("not hardened (flag off)", () => {
 // helper of another uid never starts in AGENT_HOME_ROOT/chief.
 describe("choibot-agent-exec: the persistent agents' account", () => {
   let chiefDtach = "";
-  const chiefConf = (uid = ME.uid): void => writeConf([`CHIEF_UID=${uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`]);
+  const chiefConf = (uid = ME.uid, keys = chiefKeys()): void => writeConf([`CHIEF_UID=${uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`, ...keys]);
   beforeEach(() => {
     chiefDtach = mkdtempSync("/tmp/hct-");
     extraDirs.push(chiefDtach);
@@ -1459,6 +1486,168 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     expect(inChief.stderr).toMatch(/socket outside DTACH_DIR/);
     expect(await run(["probe"])).toMatchObject({ code: 0, stdout: "ok\n" });
   });
+
+  it("as that account: probe stops with one line when CHIEF_TMP_DIR, CHIEF_TSCONFIG or AGENT_UID is missing or not as it must be", async () => {
+    const keys = chiefKeys();
+    const [tmpKey, tsKey, uidKey] = keys;
+    const tmp = keyOf(keys, "CHIEF_TMP_DIR");
+    const box = mkdtempSync("/tmp/hct-");
+    extraDirs.push(box);
+    const at = (...p: string[]) => join(box, ...p);
+    // A 0700 folder in a folder that every account can write; the same in a sticky folder is taken.
+    mkdirSync(at("open"));
+    chmodSync(at("open"), 0o777);
+    mkdirSync(at("open", "t"), { mode: 0o700 });
+    mkdirSync(at("sticky"));
+    chmodSync(at("sticky"), 0o1777);
+    mkdirSync(at("sticky", "t"), { mode: 0o700 });
+    mkdirSync(at("wide"));
+    chmodSync(at("wide"), 0o750);
+    // 0700 with an access list (an entry with no rights keeps the mode bits).
+    mkdirSync(at("acl"), { mode: 0o700 });
+    execFileSync("setfacl", ["-m", `u:${NOBODY}:---`, at("acl")]);
+    expect(statSync(at("acl")).mode & 0o777).toBe(0o700);
+    symlinkSync(tmp, at("tmplink"));
+    writeFileSync(at("own.json"), "{}");
+    chmodSync(at("own.json"), 0o444);
+    symlinkSync(ROOT_FILE, at("tslink"));
+    const cases: [string[], RegExp][] = [
+      [[tsKey, uidKey], /config: CHIEF_TMP_DIR missing in .* \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[tmpKey, uidKey], /config: CHIEF_TSCONFIG missing in .* \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[tmpKey, tsKey], /config: AGENT_UID missing in .* \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[tmpKey, tsKey, "AGENT_UID=3999999999"], /the workers' account \(AGENT_UID 3999999999\) is not on this server$/],
+      [["CHIEF_TMP_DIR=rel/tmp", tsKey, uidKey], /must be absolute paths$/],
+      [[`CHIEF_TMP_DIR=/tmp/${"x".repeat(60)}`, tsKey, uidKey], /CHIEF_TMP_DIR is longer than 64 bytes$/],
+      [[`CHIEF_TMP_DIR=${at("none")}`, tsKey, uidKey], /CHIEF_TMP_DIR is not there, or not its own real path/],
+      [[`CHIEF_TMP_DIR=${at("tmplink")}`, tsKey, uidKey], /CHIEF_TMP_DIR is not there, or not its own real path/],
+      [[`CHIEF_TMP_DIR=${tmp}/.`, tsKey, uidKey], /CHIEF_TMP_DIR is not there, or not its own real path/],
+      [[`CHIEF_TMP_DIR=${at("own.json")}`, tsKey, uidKey], /CHIEF_TMP_DIR is not a folder/],
+      [[`CHIEF_TMP_DIR=${at("wide")}`, tsKey, uidKey], /CHIEF_TMP_DIR is not a folder of this account with mode 0700/],
+      [["CHIEF_TMP_DIR=/tmp", tsKey, uidKey], /CHIEF_TMP_DIR is not a folder of this account with mode 0700/],
+      [[`CHIEF_TMP_DIR=${at("acl")}`, tsKey, uidKey], /CHIEF_TMP_DIR has an access list: \S+\/acl \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[`CHIEF_TMP_DIR=${at("open", "t")}`, tsKey, uidKey], /CHIEF_TMP_DIR: every account can write .*\/open$/],
+      [[`CHIEF_TMP_DIR=${at("sticky", "t")}`, tsKey, `AGENT_UID=${ME.uid}`], /CHIEF_TMP_DIR: .*\/sticky is of the workers' account$/],
+      [[tmpKey, `CHIEF_TSCONFIG=${at("none.json")}`, uidKey], /CHIEF_TSCONFIG is not there, or not its own real path \(a link in the path\): \S+\/none\.json \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[tmpKey, `CHIEF_TSCONFIG=${at("tslink")}`, uidKey], /CHIEF_TSCONFIG is not there, or not its own real path/],
+      [[tmpKey, "CHIEF_TSCONFIG=/etc", uidKey], /CHIEF_TSCONFIG is not a file that this account reads: \/etc \(run strong-setup again, or its --homes step on a hosted server\)$/],
+      [[tmpKey, `CHIEF_TSCONFIG=${at("own.json")}`, uidKey], /CHIEF_TSCONFIG: .*\/own\.json is of this account$/],
+    ];
+    for (const [extra, why] of cases) {
+      chiefConf(ME.uid, extra);
+      const r = await run(["probe"]);
+      expect([extra.join(" "), r.code, r.stdout]).toEqual([extra.join(" "), 2, ""]);
+      expect(r.stderr.split("\n").filter(Boolean), extra.join(" ")).toHaveLength(1);
+      expect(r.stderr.trim(), extra.join(" ")).toMatch(/^choibot-agent-exec: /);
+      expect(r.stderr.trim(), extra.join(" ")).toMatch(why);
+    }
+    // A 0700 folder of this account in a sticky folder is taken.
+    chiefConf(ME.uid, [`CHIEF_TMP_DIR=${at("sticky", "t")}`, tsKey, uidKey]);
+    expect(await run(["probe"])).toMatchObject({ code: 0, stdout: "ok\n" });
+  });
+
+  it("as that account: spawn, attach, claude-auth and git-safe stop too; kill, pids and alive still work", async () => {
+    chiefConf(ME.uid, chiefKeys().filter((l) => !l.startsWith("CHIEF_TMP_DIR=")));
+    const s = join(chiefDtach, "choibot-fleet-master.sock");
+    const cwd = join(homes, "chief", "fleet-master");
+    mkdirSync(join(cwd, "agent", ".git"), { recursive: true });
+    for (const [args, env] of [
+      [["spawn", s, cwd, "--", "/bin/cat"], {}],
+      [["attach", s], {}],
+      [["claude-auth", "status"], { CLAUDE_CONFIG_DIR: join(ME.homedir, ".hct-none") }],
+      [["git-safe", join(cwd, "agent")], {}],
+    ] as [string[], Record<string, string>][]) {
+      const r = await run(args, { env });
+      expect([args[0], r.code, r.stdout], args[0]).toEqual([args[0], 2, ""]);
+      expect(r.stderr.trim(), args[0]).toMatch(/^choibot-agent-exec: config: CHIEF_TMP_DIR missing in .* \(run strong-setup again, or its --homes step on a hosted server\)$/);
+    }
+    expect(existsSync(s)).toBe(false);
+    expect(await run(["alive", s])).toMatchObject({ code: 0, stdout: "unknown\n" });
+    expect((await run(["pids", s])).code).toBe(0);
+    expect((await run(["kill", s])).code).toBe(0);
+  });
+
+  it("as that account: its sessions and its sign-in get the fixed TMPDIR and TSX_TSCONFIG_PATH, never the caller's; a worker gets neither", async () => {
+    const keys = chiefKeys();
+    const caller = { TMPDIR: "/caller/tmp", TSX_TSCONFIG_PATH: "/caller/tsconfig.json" };
+    mkdirSync(join(root, "fakebin"));
+    writeFileSync(join(root, "fakebin", "claude"), "#!/bin/sh\nenv\n", { mode: 0o755 });
+    const fake = `AGENT_PATH=${join(root, "fakebin")}:/usr/bin:/bin`;
+    const authEnv = { ...caller, CLAUDE_CONFIG_DIR: join(ME.homedir, ".hct-none") };
+    const linesOf = (out: string) => out.split("\n").filter((l) => /^(TMPDIR|TSX_TSCONFIG_PATH)=/.test(l)).sort();
+    chiefConf(ME.uid, [...keys, fake]);
+    const chief = await spawnedEnv(join(chiefDtach, "choibot-fleet-master.sock"), join(homes, "chief", "fleet-master"), caller);
+    expect([chief.TMPDIR, chief.TSX_TSCONFIG_PATH]).toEqual([keyOf(keys, "CHIEF_TMP_DIR"), ROOT_FILE]);
+    const auth = await run(["claude-auth", "status"], { env: authEnv });
+    expect(auth.code).toBe(0);
+    expect(linesOf(auth.stdout)).toEqual([`TMPDIR=${keyOf(keys, "CHIEF_TMP_DIR")}`, `TSX_TSCONFIG_PATH=${ROOT_FILE}`]);
+    // The workers' helper (another uid is the second account): the same keys in its conf change nothing.
+    chiefConf(ME.uid + 1, [...keys, fake]);
+    const worker = await spawnedEnv(join(dtachDir, "choibot-w1.sock"), ws, caller);
+    expect([worker.TMPDIR, worker.TSX_TSCONFIG_PATH]).toEqual([undefined, undefined]);
+    const wAuth = await run(["claude-auth", "status"], { env: authEnv });
+    expect(wAuth.code).toBe(0);
+    expect(linesOf(wAuth.stdout)).toEqual([]);
+  }, 20_000);
+});
+
+// The helper before CHIEF_TMP_DIR and CHIEF_TSCONFIG (its last change on main before them). A
+// console that updated its app but not its root parts runs it: the chiefs must still start. And the
+// workers' branch of the new helper must answer as the old one. From git: where the commit is not
+// there (the public copy has one commit), these tests do not run.
+const OLD_HELPER_COMMIT = "d956d887d30185afcdffc1812679b0931b6579ba";
+const OLD_HELPER = ((): string | null => {
+  try {
+    return execFileSync("git", ["show", `${OLD_HELPER_COMMIT}:deploy/choibot-agent-exec`], {
+      cwd: dirname(HELPER), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch { return null; }
+})();
+describe.skipIf(OLD_HELPER === null)("choibot-agent-exec: the old helper and the new one", () => {
+  let old = "";
+  let chiefDtach = "";
+  beforeEach(() => {
+    mkdirSync(join(root, "old"));
+    old = join(root, "old", "choibot-agent-exec");
+    writeFileSync(old, OLD_HELPER!, { mode: 0o755 });
+    chiefDtach = mkdtempSync("/tmp/hct-");
+    extraDirs.push(chiefDtach);
+    mkdirSync(join(homes, "chief", "fleet-master"), { recursive: true });
+  });
+  const chiefLines = (uid = ME.uid) => [`CHIEF_UID=${uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`];
+
+  it("an app newer than its root parts: the old helper with its old conf starts the chiefs as before; the new helper with that conf refuses with one line", async () => {
+    writeConf([...chiefLines(), `AGENT_UID=${NOBODY}`]);
+    expect(await run(["probe"], { helper: old })).toMatchObject({ code: 0, stdout: "ok\n" });
+    const cwd = join(homes, "chief", "fleet-master");
+    const env = await spawnedEnv(join(chiefDtach, "choibot-fleet-master.sock"), cwd, { TMPDIR: "/caller/tmp" }, old);
+    expect([env.HOME, env.TMPDIR, env.TSX_TSCONFIG_PATH]).toEqual([ME.homedir, undefined, undefined]);
+    // The old helper ignores the new keys.
+    writeConf([...chiefLines(), ...chiefKeys()]);
+    expect(await run(["probe"], { helper: old })).toMatchObject({ code: 0, stdout: "ok\n" });
+    // The new helper with the old conf: the console's probe gets one line, and the chiefs are refused.
+    writeConf([...chiefLines(), `AGENT_UID=${NOBODY}`]);
+    const r = await run(["probe"]);
+    expect([r.code, r.stdout, r.stderr]).toEqual([2, "", `choibot-agent-exec: config: CHIEF_TMP_DIR missing in ${conf} (run strong-setup again, or its --homes step on a hosted server)\n`]);
+  }, 20_000);
+
+  it("the workers' branch: the old and the new helper answer the same, with the new keys in the conf", async () => {
+    writeConf([...chiefLines(ME.uid + 1), ...chiefKeys()]);
+    const f = script("env.sh", "#!/bin/sh\npwd -P\nenv | sort\n");
+    const env = { ...SECRETS, TMPDIR: "/caller/tmp", TSX_TSCONFIG_PATH: "/caller/tsconfig.json", LANG: "C.UTF-8", CHOIBOT_AGENT_ID: "w1" };
+    for (const args of [
+      ["probe"], ["env-check"], ["run", f, ws], ["alive", join(dtachDir, "choibot-w1.sock")], ["pids", join(dtachDir, "choibot-w1.sock")],
+      ["spawn", join(dtachDir, "choibot-w1.sock"), join(homes, "chief", "fleet-master"), "--", "/bin/cat"],
+      ["git-safe", join(homes, "chief", "fleet-master")],
+    ]) {
+      const [a, b] = [await run(args, { env, helper: old }), await run(args, { env })];
+      expect({ code: b.code, stdout: b.stdout, stderr: b.stderr }, args[0]).toEqual({ code: a.code, stdout: a.stdout, stderr: a.stderr });
+    }
+    const [a, b] = [
+      await spawnedEnv(join(dtachDir, "choibot-w2.sock"), ws, env, old),
+      await spawnedEnv(join(dtachDir, "choibot-w3.sock"), ws, env),
+    ];
+    expect(b).toEqual(a);
+  }, 30_000);
 });
 
 // read-thread (strong protection): the console cannot open an agent's session files (its home is
@@ -1666,20 +1855,32 @@ describe("session-ensure", () => {
 // them through the helper, AS the agent: "tasks <n>", then one frame per task file ("<name>
 // <bytes>", the bytes, a newline); "absent" when the folder is not there. Over a cap, or a link
 // anywhere: refused, nothing printed. Its temp folder (in /tmp) never stays.
+// The helpers of live agents make /tmp/choibot-read-tasks.* folders too, at any time: these tests run
+// a copy of the helper whose one change is a name mark of the test (`mark`), and count only those.
 describe("read-tasks", () => {
   const SID = "0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e";
+  const TEMPLATE = "/tmp/choibot-read-tasks.XXXXXXXX";
   let cfg = "";
   let dir = "";
+  let mark = "";
+  let copy = "";
   beforeEach(() => {
+    const text = readFileSync(HELPER, "utf8");
+    expect(text.split(TEMPLATE).length - 1).toBe(1);
+    mark = `choibot-read-tasks.${basename(root)}-`;
+    copy = join(root, "agent-exec-mark");
+    writeFileSync(copy, text.replace(TEMPLATE, `/tmp/${mark}XXXXXXXX`));
+    chmodSync(copy, 0o755);
     cfg = realpathSync(mkdtempSync(join(ME.homedir, ".hct-claude-")));
     dir = join(cfg, "tasks", SID);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileSync(join(cfg, ".credentials.json"), "not a real login", { mode: 0o600 });
   });
   afterEach(() => { rmSync(cfg, { recursive: true, force: true }); });
-  const rk = (args: string[], env: Record<string, string> = {}) => run(["read-tasks", ...args], { env: { CLAUDE_CONFIG_DIR: cfg, ...env } });
-  // The helper's temp folders: none may stay after a call (a pass, a refusal, the time limit).
-  const temps = () => readdirSync("/tmp").filter((n) => n.startsWith("choibot-read-tasks.")).sort();
+  const rk = (args: string[], env: Record<string, string> = {}) => run(["read-tasks", ...args], { env: { CLAUDE_CONFIG_DIR: cfg, ...env }, helper: copy });
+  // The helper's temp folders (of this test only): none may stay after a call (a pass, a refusal,
+  // the time limit).
+  const temps = () => readdirSync("/tmp").filter((n) => n.startsWith(mark)).sort();
   const fresh = () => { rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { mode: 0o700 }); };
   const many = (n: number, body: string) => { for (let i = 1; i <= n; i++) writeFileSync(join(dir, `${i}.json`), body); };
 
@@ -1829,9 +2030,12 @@ describe("git-safe", () => {
   let store = "";
   let log = "";
   const agent = () => join(homes, "chief", "fleet-master", "agent");
+  // The second account's temp folder and tsconfig (chiefKeys); AGENT_UID: the workers' account
+  // (nobody, an account of this server), or as the test sets it.
   const conf = (o: { chief?: number; agentUid?: number | null } = {}) => writeConf([
     `CHIEF_UID=${o.chief ?? ME.uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`, `AGENT_PATH=${join(root, "gitbin")}:/usr/bin:/bin`,
-    ...(o.agentUid === null ? [] : [`AGENT_UID=${o.agentUid ?? ME.uid + 1}`]),
+    ...chiefKeys().filter((l) => !l.startsWith("AGENT_UID=")),
+    ...(o.agentUid === null ? [] : [`AGENT_UID=${o.agentUid ?? NOBODY}`]),
   ]);
   beforeEach(() => {
     chiefDtach = mkdtempSync("/tmp/hct-");

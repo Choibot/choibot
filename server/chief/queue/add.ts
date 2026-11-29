@@ -6,6 +6,8 @@ import type { PrStatus } from "../../gh/status.js";
 import { prSlug } from "../../gh/status.js";
 import { repoNameOf } from "../../master/events.js";
 import type { Caller } from "../auth.js";
+import { readDoc, type DocPart } from "./doc.js";
+import { docRenderCheck, type DocRenderResult } from "./docRender.js";
 import { acceptMedia, readAgentFile } from "./media.js";
 import { checkRich, RICH_MAX_BYTES, RICH_MAX_TEXT } from "./rich.js";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -26,9 +28,14 @@ export type AddDeps = {
   // rejects on any other git error (addItem then leaves aheadAtAdd absent).
   isAncestor: (repoPath: string, branch: string, base: string) => Promise<boolean>;
   areaOf?: (repo: string) => Promise<string>; // Phase 3 (AreaStore.areaOf); default async (r) => r
+  // Leads with a role (areas.ts workerAreaOrNone): the area of a worker with no repo that a live
+  // lead started, or null. Absent (the flag off): every item with no repo has the area of its repo.
+  workerArea?: (rec: AgentRecord) => Promise<string | null>;
+  // The render check of a document (docRender.ts); a test gives its own.
+  docCheck?: (text: string) => Promise<DocRenderResult>;
 };
 export class QueueAddError extends Error {
-  constructor(readonly status: 400 | 404, message: string) { super(message); this.name = "QueueAddError"; }
+  constructor(readonly status: 400 | 404 | 503, message: string) { super(message); this.name = "QueueAddError"; }
 }
 export type CreatedBy = QueueItem["createdBy"];
 
@@ -62,6 +69,10 @@ async function urlPr(d: AddDeps, url: string): Promise<NonNullable<NewItem["pr"]
 export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean }> {
   const rec = await d.agents.load(agentId);
   if (!rec) throw new QueueAddError(404, "unknown agent");
+  // A live lead's worker with no repo: its item's area (the Queue's label) is the lead's area. Its
+  // repo stays "workspace", so a rule scoped to a repo of the area's name never decides it
+  // (eligibility.ts).
+  const workerArea = d.workerArea && !rec.repo ? await d.workerArea(rec) : null;
   const repo = repoNameOf(rec);
   let pr: NewItem["pr"];
   if (input.pr && "url" in input.pr) pr = await urlPr(d, input.pr.url);
@@ -72,7 +83,7 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     pr = { local };
   }
   // A lead's own item (repo "") carries the lead's area; any other item maps its repo.
-  const area = rec.area ?? await (d.areaOf ?? (async (r: string) => r))(repo);
+  const area = rec.area ?? workerArea ?? await (d.areaOf ?? (async (r: string) => r))(repo);
   // The rich part: read from the agent's folder (the boundary of an image, media.ts) and checked
   // before anything is written. A refusal names its reason: nothing is repaired (rich.ts).
   let page: string | undefined;
@@ -82,6 +93,18 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     try { page = new TextDecoder("utf-8", { fatal: true }).decode(f.data); } catch { throw new QueueAddError(400, "html: the file is not UTF-8 text"); }
     const c = checkRich(page);
     if (!c.ok) throw new QueueAddError(400, `html: ${c.error}`);
+  }
+  // The document of a doc item: read and checked like a page (doc.ts), and kept as a copy of its
+  // text in a file beside the item (written below), so a later change of the agent's file does not
+  // change the ticket.
+  let doc: DocPart | undefined;
+  if (input.doc) {
+    const r = await readDoc({ roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, path: input.doc.file, ...asAgentOpt(rec) });
+    if (!r.ok) throw new QueueAddError(400, `doc: ${r.error}`);
+    // Both forms of the document render within the limit, else no ticket (docRender.ts).
+    const c = await (d.docCheck ?? docRenderCheck)(r.doc.text);
+    if (!c.ok) throw new QueueAddError(c.status, `doc: ${c.error}`);
+    doc = r.doc;
   }
   // The images of a preview item, or of a pr item that carries screenshots
   // (overview decision 65), are copied before the item exists, into a folder
@@ -102,25 +125,28 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
       console.warn(`[chief] queue add: media cleanup failed for ${mediaId}: ${(err as NodeJS.ErrnoException | undefined)?.code ?? "error"}`);
     });
   };
-  // The copy of the page, in the item's own folder: the ticket does not change when the agent's
-  // file does. Written as the agent gave it; every read checks it again.
-  if (page !== undefined) {
+  // The copy of the page, or of the document, in the item's own folder: the ticket does not change
+  // when the agent's file does. Written as the agent gave it; every read of a page checks it again.
+  const keep = async (path: (id: string) => string, text: string): Promise<void> => {
     id ??= newItemId();
-    const path = d.store.pagePath(id);
+    const p = path(id);
     try {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await writeFile(path, page, { mode: 0o600, flag: "wx" });
+      await mkdir(dirname(p), { recursive: true, mode: 0o700 });
+      await writeFile(p, text, { mode: 0o600, flag: "wx" });
     } catch (e) {
       await dropFolder(id);
       throw e;
     }
-  }
+  };
+  if (page !== undefined) await keep((i) => d.store.pagePath(i), page);
+  if (doc) await keep((i) => d.store.docPath(i), doc.text);
   const item: NewItem = {
     kind: input.kind, agentId, createdBy, repo, area, title: input.title, body: input.body,
     blocking: input.blocking ?? (input.kind === "question" || input.kind === "choice"),
     ...(pr ? { pr } : {}),
     ...(input.options ? { choice: { options: input.options } } : {}),
     ...(input.preview ? { preview: images ? { ...input.preview, images } : input.preview } : {}),
+    ...(doc ? { doc: { name: doc.name, bytes: Buffer.byteLength(doc.text, "utf8") } } : {}),
     ...(page !== undefined ? { html: { bytes: Buffer.byteLength(page, "utf8"), ...(input.html?.height !== undefined ? { height: input.html.height } : {}) } } : {}),
   };
   if (id === undefined) return d.store.add(item);

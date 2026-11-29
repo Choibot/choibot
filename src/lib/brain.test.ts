@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  addRule, devicesStatus, editRule, fetchBrain, fetchEditorOff, protectionWords, readActiveRules, removeRule, rulesStatus, scopeLabel,
+  addRule, devicesStatus, editRule, fetchBrain, fetchEditorOff, FOR_CHOICES, forOf, nextScope, protectionWords, RULE_WORDS, readActiveRules, removeRule, rulesStatus, scopeLabel,
   userAuthLabel, type RuleRow,
 } from "./brain";
 
@@ -66,12 +66,32 @@ describe("protectionWords", () => {
 });
 
 describe("scopeLabel", () => {
-  it("is null for every agent, else names who gets the rule", () => {
-    expect(scopeLabel({ area: "*" })).toBeNull();
-    expect(scopeLabel({ area: "*", audience: "all" })).toBeNull();
+  it("names who a rule is for; an area rule keeps its area label", () => {
+    expect(scopeLabel({ area: "*" })).toBe("All agents");
+    expect(scopeLabel({ area: "*", audience: "all" })).toBe("All agents");
     expect(scopeLabel({ area: "*", audience: "workers" })).toBe("Workers only");
     expect(scopeLabel({ area: "*", audience: "master" })).toBe("Master and leads");
     expect(scopeLabel({ area: "app-shop", repo: "app-shop" })).toBe("Area app-shop");
+    expect(scopeLabel({ area: "app-shop", audience: "all" })).toBe("Area app-shop");
+    expect(scopeLabel({ area: "app-shop", audience: "workers" })).toBe("Workers only");
+    expect(scopeLabel({ area: "app-shop", audience: "master" })).toBe("Master and leads");
+  });
+});
+describe("the For choice", () => {
+  it("has three choices in order, with the final words", () => {
+    expect(FOR_CHOICES.map((c) => [c.value, c.label])).toEqual([["all", "All agents"], ["workers", "Workers only"], ["master", "Master and leads"]]);
+    expect(RULE_WORDS).toEqual({ intro: "Instructions that your agents follow. Agents get a new rule at their next start.", placeholder: "Write one sentence\u2026", forLabel: "For" });
+  });
+  it("forOf reads the audience, all when there is none", () => {
+    expect(forOf({ area: "*" })).toBe("all");
+    expect(forOf({ area: "github" })).toBe("all");
+    expect(forOf({ area: "*", audience: "workers" })).toBe("workers");
+  });
+  it("nextScope sends nothing when the choice is the same, and keeps area, repo and kind when it changes", () => {
+    expect(nextScope({ area: "github" }, "all")).toBeUndefined();
+    expect(nextScope({ area: "*", audience: "master" }, "master")).toBeUndefined();
+    expect(nextScope({ area: "*" }, "workers")).toEqual({ area: "*", audience: "workers" });
+    expect(nextScope({ area: "github", repo: "r", kind: "pr", audience: "workers" }, "all")).toEqual({ area: "github", repo: "r", kind: "pr", audience: "all" });
   });
 });
 
@@ -91,7 +111,7 @@ describe("readActiveRules and the status lines", () => {
   it("rulesStatus and devicesStatus", () => {
     expect(rulesStatus(null).tone).toBe("load");
     expect(rulesStatus({ rows: [] })).toEqual({ tone: "off", text: "No rules yet." });
-    expect(rulesStatus({ rows: [rule, rule] })).toEqual({ tone: "ok", text: "2 rules. Agents get them in their prompt when they start." });
+    expect(rulesStatus({ rows: [rule, rule] })).toEqual({ tone: "ok", text: "2 rules." });
     expect(rulesStatus({ off: true }).tone).toBe("off");
     expect(rulesStatus({ error: "x" })).toEqual({ tone: "err", text: "Cannot read the rules: x" });
     expect(devicesStatus({ rows: [] })).toEqual({ tone: "off", text: "No paired devices." });
@@ -106,17 +126,25 @@ describe("rule actions", () => {
   };
   it("add is a rule for every agent; edit confirms the new text; remove retires", async () => {
     const f1 = vi.fn(async () => json(200, {}));
-    expect(await addRule("Always run the tests", { fetch: f1 })).toEqual({ ok: true });
+    expect(await addRule("Always run the tests", "all", { fetch: f1 })).toEqual({ ok: true });
     expect(sent(f1)).toMatchObject({ url: expect.stringContaining("/api/brain/rules"), body: { text: "Always run the tests", scope: { area: "*" }, via: "tab" } });
+    expect(sent(f1).body.scope).toEqual({ area: "*" });
+    const fw = vi.fn(async () => json(200, {}));
+    await addRule("Run the tests", "workers", { fetch: fw });
+    expect(sent(fw).body.scope).toEqual({ area: "*", audience: "workers" });
     const f2 = vi.fn(async () => json(200, {}));
-    await editRule("r_aaaaa", "Run the tests", { fetch: f2 });
-    expect(sent(f2)).toMatchObject({ url: expect.stringContaining("/api/brain/rules/r_aaaaa"), body: { text: "Run the tests", confirm: true, via: "tab" } });
+    await editRule("r_aaaaa", "Run the tests", undefined, { fetch: f2 });
+    expect(sent(f2).url).toContain("/api/brain/rules/r_aaaaa");
+    expect(sent(f2).body).toEqual({ text: "Run the tests", confirm: true, via: "tab" });
+    const fm = vi.fn(async () => json(200, {}));
+    await editRule("r_aaaaa", "Run the tests", { area: "*", audience: "master" }, { fetch: fm });
+    expect(sent(fm).body.scope).toEqual({ area: "*", audience: "master" });
     const f3 = vi.fn(async () => json(200, {}));
     await removeRule("r_aaaaa", { fetch: f3 });
     expect(sent(f3).body).toEqual({ retire: { why: "removed in Settings" }, via: "tab" });
   });
   it("a duplicate add says so in words", async () => {
-    expect(await addRule("x y z", { fetch: vi.fn(async () => json(409, { error: "duplicate", id: "r_aaaaa" })) }))
+    expect(await addRule("x y z", "all", { fetch: vi.fn(async () => json(409, { error: "duplicate", id: "r_aaaaa" })) }))
       .toEqual({ ok: false, error: "This rule is there already." });
   });
 });

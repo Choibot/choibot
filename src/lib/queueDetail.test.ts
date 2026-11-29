@@ -16,6 +16,15 @@ describe("detailActions", () => {
     const a = detailActions(item({ kind: "preview" }), false);
     expect(a[0]).toMatchObject({ id: "approve", label: "Looks good" });
   });
+  it("doc: Looks good and Request changes, as a preview; never an accept", () => {
+    expect(detailActions(item({ kind: "doc", choice: undefined }), false)).toEqual([
+      { id: "approve", label: "Looks good", key: "a" },
+      { id: "changes", label: "Request changes", key: "c" },
+      { id: "snooze", label: "Snooze 1 h", key: "s" },
+      { id: "withdraw", label: "Withdraw" },
+    ]);
+    expect(ids(item({ kind: "doc", choice: undefined, recommend: rec }))).not.toContain("accept");
+  });
   it("choice: reply, snooze, withdraw (options are the radio list); accept when recommended", () => {
     expect(ids(item({}))).toEqual(["reply", "snooze", "withdraw"]);
     expect(ids(item({ recommend: rec }))).toEqual(["accept", "reply", "snooze", "withdraw"]);
@@ -54,7 +63,7 @@ describe("prWait (decision 60: the state of an open pr item in place of Approve)
     });
   });
   it("none for the other kinds", () => {
-    for (const kind of ["choice", "question", "preview"] as const) expect(prWait(item({ kind })), kind).toBeNull();
+    for (const kind of ["choice", "question", "preview", "doc"] as const) expect(prWait(item({ kind })), kind).toBeNull();
   });
 });
 
@@ -94,6 +103,7 @@ describe("replyValue", () => {
   it("changes for pr/preview, reply for choice and question", () => {
     expect(replyValue(item({ kind: "pr" }))).toBe("changes");
     expect(replyValue(item({ kind: "preview" }))).toBe("changes");
+    expect(replyValue(item({ kind: "doc" }))).toBe("changes");
     expect(replyValue(item({ kind: "choice" }))).toBe("reply");
     expect(replyValue(item({ kind: "question" }))).toBe("reply");
   });

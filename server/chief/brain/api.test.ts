@@ -235,6 +235,12 @@ describe("POST /api/brain/rules from USER", () => {
     expect(add.source).toEqual({ origin: "panel", agentId: "a1", prUrl: PR });
   });
 
+  it("a rule can be scoped to doc items", async () => {
+    await addId(userHdr, { ...ADD, scope: { area: "app-shop", kind: "doc" } });
+    const [add] = (await ruleEvents()) as Extract<RuleEvent, { ev: "add" }>[];
+    expect(add.scope).toEqual({ area: "app-shop", kind: "doc" });
+  });
+
   it("a duplicate answers 409 {error: duplicate, id} — also of a candidate, so the caller can confirm that id", async () => {
     const cand = await addId(userHdr, { ...ADD, state: "candidate" });
     const res = await post(R, userHdr, { ...ADD, text: "  always RUN the tests!  " });

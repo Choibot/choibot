@@ -26,6 +26,9 @@ import { SetupSettings } from "./SetupSettings";
 // The version this console runs (its own lines).
 import { CodeIcon } from "../SideIcons";
 import { VersionSettings } from "./VersionSettings";
+// The build method (its own lines).
+import { FileIcon } from "../SideIcons";
+import { MethodSettings } from "./MethodSettings";
 
 export type SettingsSection = {
   id: string;          // the page's key for it: lowercase, stable (a link opens it by id)
@@ -40,6 +43,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "accounts", label: "Claude accounts", group: "Agents", icon: <PersonIcon />, Body: AccountsSettings },
   { id: "repos", label: "Repos", group: "Agents", icon: <FolderIcon />, Body: ReposSettings },
   { id: "model", label: "Model", group: "Agents", icon: <DiamondIcon />, Body: ModelSettings },
+  { id: "method", label: "Build method", group: "Agents", icon: <FileIcon />, Body: MethodSettings },
 
   // Add-ons (Telegram, GitHub) come here.
   { id: "telegram", label: "Telegram", group: "Add-ons", icon: <SendIcon />, Body: TelegramSettings },

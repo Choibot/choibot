@@ -10,12 +10,15 @@ let dir: string;
 let made: GithubLogin[];
 const TOKEN = "gho_ThisIsNotARealTokenThisIsNotAReal0000";
 
-// The fake: every call is one line of calls.log. `auth login` prints what gh prints with no
-// terminal (to stderr), then does what the file "mode" says.
+// The fake: every call is one line of calls.log, and its pid is one line of pids. `auth login`
+// prints what gh prints with no terminal (to stderr), then does what the file "mode" says.
+// No command substitution after the trap: bash 5.2 can run the trap while it expands one, and the
+// trap then fails ("unexpected EOF while looking for matching `)'"): no "killed", gh goes on.
 function fakeGh(): string {
   const bin = join(dir, "gh");
   writeFileSync(bin, `#!/usr/bin/env bash
 D="${dir}"
+echo "$$" >> "$D/pids"
 echo "$*" >> "$D/calls.log"
 [ "$1 $2" = "auth setup-git" ] && exit 0
 n=$(grep -c "auth login" "$D/calls.log")
@@ -27,7 +30,7 @@ trap 'echo killed >> "$D/calls.log"; exit 143' TERM
 printf '\\033[33m!\\033[0m First copy your one-time code: \\033[1mAB%02d-CD%02d\\033[0m\\n' "$n" "$n" >&2
 echo "Open this URL to continue in your web browser: https://github.com/login/device" >&2
 echo "debug: ${TOKEN}" >&2
-for i in $(seq 1 200); do
+for i in {1..200}; do
   [ -f "$D/approve" ] && { echo "✓ Authentication complete." >&2; echo "✓ Logged in as ada-dev" >&2; exit 0; }
   [ -f "$D/deny" ] && { echo "failed to authenticate via web browser: access_denied" >&2; exit 1; }
   sleep 0.05
@@ -38,6 +41,10 @@ exit 1
   return bin;
 }
 const calls = (): string[] => (existsSync(join(dir, "calls.log")) ? readFileSync(join(dir, "calls.log"), "utf8").trim().split("\n") : []);
+const pids = (): number[] => (existsSync(join(dir, "pids")) ? readFileSync(join(dir, "pids"), "utf8").trim().split("\n").map(Number) : []);
+const ended = (pid: number): boolean => {
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+};
 const until = async (ok: () => boolean, ms = 4000): Promise<void> => {
   const end = Date.now() + ms;
   while (!ok()) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => setTimeout(r, 20)); }
@@ -49,7 +56,13 @@ function login(o: { codeMs?: number; bin?: string; logs?: string[]; onDone?: () 
 }
 
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "setup-ghlogin-")); made = []; });
-afterEach(() => { for (const l of made) l.stop(); rmSync(dir, { recursive: true, force: true }); });
+// stop() only sends the signal: a fake still writes "killed" after it. The folder goes when every
+// fake has ended.
+afterEach(async () => {
+  for (const l of made) l.stop();
+  await until(() => pids().every(ended));
+  rmSync(dir, { recursive: true, force: true });
+});
 
 describe("what gh prints", () => {
   it("gives the code and the address, with or without colours", () => {

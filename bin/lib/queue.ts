@@ -63,6 +63,7 @@ export async function runQueue(sub: string | undefined, rest: string[], override
         print(item);
         // A page (rich part) is not in the JSON: say that the item has one and where the copy is.
         if (item?.html) d.err(`This item has a page (${item.html.bytes} bytes): the user sees it in the Queue. The body is the text of the ticket. The copy of the page: ${item.html.copy ?? "in the queue's store"}`);
+        if (typeof item?.doc?.bytes === "number") d.err(`This item has a document (${item.doc.name}, ${item.doc.bytes} bytes): the user sees it in the Queue. It is the copy of your file at the add.`);
         return 0;
       }
       case "list": {

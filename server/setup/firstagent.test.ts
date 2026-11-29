@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
-import { FIRST_AGENT_LABEL, FIRST_TASK_PROMPT, FIRST_TASK_TITLE, FirstAgent, NO_SESSION_MS, ticketOf, ticketState, type FirstAgentDeps } from "./firstagent.js";
+import { FIRST_TASK_DIRECT } from "../agents/method.js";
+import { FIRST_AGENT_LABEL, FIRST_TASK_PROMPT, FIRST_TASK_TITLE, FirstAgent, NO_SESSION_MS, firstTaskPrompt, ticketOf, ticketState, type FirstAgentDeps } from "./firstagent.js";
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "setup-first-")); });
@@ -22,7 +23,8 @@ const pr = (id: string, agentId: string, o: Partial<QueueItem> = {}): QueueItem 
   pr: { url: "https://github.com/acme/shop/pull/128", number: 128 }, ...o,
 } as QueueItem);
 
-function make(o: { repo?: { name: string; path: string } | null; repos?: { name: string; path: string }[]; spawnFails?: string; dialog?: (id: string) => Promise<string | null> } = {}) {
+// `env`: the console env the start reads (the build method switch, agents/method.ts). Default: no key.
+function make(o: { repo?: { name: string; path: string } | null; repos?: { name: string; path: string }[]; spawnFails?: string; dialog?: (id: string) => Promise<string | null>; env?: Record<string, string | undefined> } = {}) {
   const records = new Map<string, AgentRecord>();
   const items: QueueItem[] = [];
   const spawned: { prompt: string; repo: string; label: string }[] = [];
@@ -40,6 +42,7 @@ function make(o: { repo?: { name: string; path: string } | null; repos?: { name:
       return { ok: true, id };
     },
     tickets: async () => items,
+    env: o.env ?? {},
     ...(o.dialog ? { dialog: o.dialog as NonNullable<FirstAgentDeps["dialog"]> } : {}),
     changed: () => { changed++; },
     now: () => t,
@@ -55,6 +58,13 @@ describe("the task", () => {
     expect(FIRST_TASK_PROMPT).toMatch(/Do not invent a command/);
     expect(FIRST_TASK_PROMPT).toMatch(/open a pull request/);
     expect(FIRST_TASK_PROMPT).toMatch(/ticket of the pull request to the Queue/);
+  });
+  it("with the build method: the line that it goes direct as line 2; off: today's text", () => {
+    expect(firstTaskPrompt(false)).toBe(FIRST_TASK_PROMPT);
+    const lines = firstTaskPrompt(true).split("\n");
+    expect(lines[0]).toBe("This is the first task in this repo. Keep it small and safe.");
+    expect(lines[1]).toBe(FIRST_TASK_DIRECT);
+    expect([lines[0], ...lines.slice(2)].join("\n")).toBe(FIRST_TASK_PROMPT);
   });
 });
 
@@ -246,7 +256,7 @@ describe("the repo of the first task", () => {
     await first.picked("shop");
     expect(await first.view()).toMatchObject({ repo: "shop", repos: ["api", "shop", "notes"] });
     await first.start();
-    expect(spawned).toEqual([{ prompt: FIRST_TASK_PROMPT, repo: "/ws/shop", label: FIRST_AGENT_LABEL }]);
+    expect(spawned).toEqual([{ prompt: firstTaskPrompt(true), repo: "/ws/shop", label: FIRST_AGENT_LABEL }]);
     expect(JSON.parse(readFileSync(join(dir, "setup", "picked-repo.json"), "utf8"))).toEqual({ repo: "shop" });
   });
 
@@ -321,9 +331,15 @@ describe("start", () => {
     const { first, spawned, changed, logs } = make();
     const r = await first.start();
     expect(r).toMatchObject({ ok: true, view: { repo: "shop", agent: { id: "a1", name: FIRST_AGENT_LABEL, state: "working", startedAt: 1000 } } });
-    expect(spawned).toEqual([{ prompt: FIRST_TASK_PROMPT, repo: "/ws/shop", label: FIRST_AGENT_LABEL }]);
+    expect(spawned).toEqual([{ prompt: firstTaskPrompt(true), repo: "/ws/shop", label: FIRST_AGENT_LABEL }]);
     expect(changed()).toBe(1);
     expect(logs).toEqual(["[setup] the first agent started in shop"]);
+  });
+
+  it("with the build method off (AGENT_SPEC_FIRST=0): today's task text", async () => {
+    const { first, spawned } = make({ env: { AGENT_SPEC_FIRST: "0" } });
+    await first.start();
+    expect(spawned).toEqual([{ prompt: FIRST_TASK_PROMPT, repo: "/ws/shop", label: FIRST_AGENT_LABEL }]);
   });
 
   it("starts no second agent on a second press", async () => {

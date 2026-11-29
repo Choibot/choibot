@@ -13,6 +13,7 @@ describe("agentExitHandler", () => {
   let serviceExits: Array<[string, number, boolean]>;
   let relaunching: Set<string>;
   let quiet: Set<string>;
+  let refused: Set<string>;
   let onExit: (id: string, code: number, killed: boolean) => void;
 
   beforeEach(() => {
@@ -21,6 +22,7 @@ describe("agentExitHandler", () => {
     serviceExits = [];
     relaunching = new Set();
     quiet = new Set();
+    refused = new Set();
     const hub = new EventHub();
     hub.subscribe((e) => { events.push(e); });
     onExit = agentExitHandler({
@@ -31,7 +33,19 @@ describe("agentExitHandler", () => {
       hub,
       relaunching,
       quiet,
+      refused,
     });
+  });
+
+  it("a refused exit (strong protection stopped a role agent): the record is error, the event says quiet, the id leaves the set", () => {
+    refused.add("r");
+    onExit("r", 0, true);
+    expect(patches).toEqual([{ id: "r", fields: { status: "error" } }]);
+    expect(events).toEqual([{ type: "agent-status", agentId: "r", status: "error", quiet: true }]);
+    expect(refused.has("r")).toBe(false);
+    // The next exit of that id is a usual one.
+    onExit("r", 0, true);
+    expect(events.at(-1)).toEqual({ type: "agent-status", agentId: "r", status: "done" });
   });
 
   it("a quiet exit (a sign-out ended it): the record is done, the event says quiet, the id leaves the set", () => {

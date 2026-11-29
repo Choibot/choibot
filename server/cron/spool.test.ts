@@ -308,6 +308,21 @@ describe("ensureSpoolDir (ruling P11)", () => {
     expect(statSync(elsewhere).mode & 0o7777).not.toBe(0o2770);
     await expect(ensureSpoolDir(join(root, "missing"))).rejects.toThrow(/does not exist/);
   });
+
+  it("make false (the second account set): only a check; a missing folder throws with the step that makes it, and nothing is made", async () => {
+    const root = await tmp("spool-root-");
+    await chmod(root, 0o750);
+    await expect(ensureSpoolDir(root, { make: false })).rejects.toThrow(/cron-spool is missing: the root step of strong protection makes it/);
+    expect(existsSync(join(root, "cron-spool"))).toBe(false);
+    // There (as the root step makes it): the same checks and mode as before.
+    await mkdir(join(root, "cron-spool"), { mode: 0o755 });
+    expect(await ensureSpoolDir(root, { make: false })).toBe(join(root, "cron-spool"));
+    expect(statSync(join(root, "cron-spool")).mode & 0o7777).toBe(0o2770);
+    await rm(join(root, "cron-spool"), { recursive: true });
+    const elsewhere = await tmp("spool-elsewhere-");
+    await symlink(elsewhere, join(root, "cron-spool"));
+    await expect(ensureSpoolDir(root, { make: false })).rejects.toThrow(/symlink/);
+  });
 });
 
 // ---- the routes ---------------------------------------------------------------

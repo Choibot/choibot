@@ -41,14 +41,14 @@ function userText(s: string): string | undefined {
   return lines.length ? lines.join("\n  ") : undefined;
 }
 
-// The approve line of a pr or preview goes out only for the exact value "approve" (fail closed):
+// The approve line of a pr, preview or doc goes out only for the exact value "approve" (fail closed):
 // any other value, and any kind this switch does not know, throws, and the Deliverer fails that
 // slot (spec §5.4 step 1; the values validateUserAnswer accepts). No new pr answer is `approve`
 // (decision 60: the item closes on the merge, formatMergedLine); the pr line stays for an
 // approve committed before that rule and still waiting to go out.
-function reviewBody(kind: "pr" | "preview", a: Answer, text: string | undefined): string {
+function reviewBody(kind: "pr" | "preview" | "doc", a: Answer, text: string | undefined): string {
   if (a.value === "changes") return `${kind}: changes requested: ${text ?? ""}`;
-  if (a.value === "approve") return kind === "pr" ? "pr: approved — the user merges; continue or finish" : "preview: looks good";
+  if (a.value === "approve") return kind === "pr" ? "pr: approved — the user merges; continue or finish" : `${kind}: looks good`;
   throw new Error(`${kind} answer must be approve or changes, got ${JSON.stringify(a.value.slice(0, 40))}`);
 }
 
@@ -76,7 +76,7 @@ export function formatAnswerLine(item: QueueItem, a: Answer): string {
       break;
     }
     case "question": body = `question: ${text ?? ""}`; break;
-    case "pr": case "preview": body = reviewBody(kind, a, text); break;
+    case "pr": case "preview": case "doc": body = reviewBody(kind, a, text); break;
     // The console's own ticket has no agent and no answer: no line ever goes out for it.
     case "deploy": throw new Error("a deploy ticket has no answer line");
     case "limit": throw new Error("a usage-limit ticket has no answer line");

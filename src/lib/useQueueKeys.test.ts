@@ -26,6 +26,13 @@ describe("key table", () => {
     expect(act("c", { focused: item({ kind: "pr" }) })).toEqual({ t: "changes" });
     expect(act("c", { focused: item({ kind: "choice" }) })).toBeNull();
   });
+  it("a doc: a approves, c asks for changes, r and m do nothing", () => {
+    const d = item({ kind: "doc", choice: undefined });
+    expect(act("a", { focused: d })).toEqual({ t: "approve" });
+    expect(act("c", { focused: d })).toEqual({ t: "changes" });
+    expect(act("r", { focused: d })).toBeNull();
+    expect(act("m", { focused: d })).toBeNull();
+  });
   it("pick 1-6 for choice only", () => {
     expect(["1", "2", "3", "4", "5", "6"].map((k) => act(k))).toEqual(
       ["A", "B", "C", "D", "E", "F"].map((key) => ({ t: "pick", key })));

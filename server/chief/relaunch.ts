@@ -17,7 +17,7 @@ import { withTypingLock } from "../issues/reply.js";
 import { FLEET_MASTER_ID } from "../master/paths.js";
 import { isAgentId } from "../widgets/paths.js";
 import { gateUser, type ChiefGate } from "./gate.js";
-import { CHIEF_PROMPT_REV } from "./paths.js";
+import { chiefCurrent, sessionAccount, type ChiefAs } from "./chiefaccount.js";
 
 export const INPUT_QUIET_MS = 5_000, OUTPUT_QUIET_MS = 10_000;
 
@@ -35,6 +35,7 @@ export type ChiefRelaunchCtx = RecoveryCtx & {
   waitGone?: (id: string) => Promise<boolean>;   // seams; defaults are the real functions
   resume?: (rec: AgentRecord) => Promise<unknown>;
   canResume?: (rec: AgentRecord, cwd: string) => Promise<boolean>;
+  account?: (id: string) => ChiefAs;             // the account of a new start (default sessionAccount)
 };
 
 export type RelaunchOutcome = "relaunched" | "not-needed" | "cannot-resume" | "retry-on-idle" | "gone" | "failed";
@@ -62,9 +63,25 @@ function canResume(rec: AgentRecord, ctx: ChiefRelaunchCtx): Promise<boolean> {
   return ctx.canResume ? ctx.canResume(rec, cwd) : pick(rec).canResume(rec, cwd);
 }
 
+const ACCOUNT_WORDS: Record<ChiefAs, string> = { chief: "the second account", agent: "the workers' account", console: "the console's account" };
+
+// The account that the record's last session ran as: chiefAs. A record that does not name its
+// account (no chiefRev, or a chiefRev from before chiefAs, store.ts) counts as the console's
+// account: the safe side, so a session of an earlier account never goes on with its old token. A
+// one-account console starts no such record again; on a console with other accounts such a record
+// that cannot resume starts cold once.
+export function ranAs(rec: Pick<AgentRecord, "chiefRev" | "chiefAs">): ChiefAs {
+  return rec.chiefAs ?? "console";
+}
+
 // force skips the chiefRev, status and canResume checks, never the input,
 // output and draft checks. "retry-on-idle" asks the caller to try again after
 // the agent's next idle event or on the retry timer (RelaunchRetry).
+// A session of another account than a new start's (ranAs, e.g. a worker of a boot with the
+// chief core off, which ran as the console's account) whose conversation the new account cannot
+// resume goes on as a cold start, with one line: no session of an earlier account goes on with
+// its old token. It waits for idle and for the quiet input and output as any relaunch, so the
+// boot, the idle retry, the retry tick and the route all start it again once it is quiet.
 export async function relaunchForChief(
   id: string, ctx: ChiefRelaunchCtx, opts: { force?: boolean } = {},
 ): Promise<RelaunchResult> {
@@ -75,10 +92,15 @@ export async function relaunchForChief(
     // it, or a concurrent launch may already have given it the current rev.
     const rec = await ctx.store.load(id);
     if (!rec) return { outcome: "gone" };
-    if (!force && rec.chiefRev === CHIEF_PROMPT_REV) return { outcome: "not-needed" };
+    if (!force && chiefCurrent(rec)) return { outcome: "not-needed" };
     if (!force && rec.status !== "idle") return { outcome: "retry-on-idle" };
     if (busyNow(rec, ctx)) return { outcome: "retry-on-idle" };
-    if (!force && !(await canResume(rec, ctx))) return { outcome: "cannot-resume" };
+    if (!force && !(await canResume(rec, ctx))) {
+      const now = (ctx.account ?? sessionAccount)(id);
+      const was = ranAs(rec);
+      if (was === now) return { outcome: "cannot-resume" };
+      console.warn(`[chief] relaunch ${id}: its session ran as ${ACCOUNT_WORDS[was]}, and ${ACCOUNT_WORDS[now]} cannot resume its conversation; it starts again with a new conversation`);
+    }
     // The exit handler and the sweep skip an id in this set, so the kill
     // reads as neither "done" nor "error". Kept until the respawn settles.
     ctx.relaunching.add(id);
@@ -257,21 +279,25 @@ export class RelaunchRetry {
 }
 
 // The boot relaunch (spec §5.2): of the records reconcileAgents found alive
-// (a reattached session), those whose chiefRev is not the current one
-// (missing, older, or newer after a rollback), the fleet master first, one by
-// one. A dead record was resumed with the env and is not here; a second boot
-// finds every record current and relaunches nothing. Returns the ids tried.
+// (a reattached session), those that are not current (chiefaccount.ts chiefCurrent: a chiefRev
+// missing, older, or newer after a rollback, or another account), the fleet master first, one by
+// one. Each such start gets a new hook token (recovery.ts resumeAgent). A dead record was resumed
+// with the env and is not here; a second boot finds every record current and relaunches nothing.
+// At boot the first try of each id answers "retry-on-idle" (the reattach counts as output), so
+// the retry starts it once it is quiet. A session of an earlier account that cannot be resumed
+// (relaunchForChief) is a cold start then, not before: a busy one goes on until it is idle.
+// Returns the ids tried.
 export async function bootRelaunch(aliveIds: string[], d: {
   store: Pick<SessionStore, "load">;
-  relaunch: (id: string) => Promise<RelaunchResult>;
+  relaunch: (id: string, opts?: { force?: boolean }) => Promise<RelaunchResult>;
   retry: Pick<RelaunchRetry, "arm">;
 }): Promise<string[]> {
-  const stale: string[] = [];
+  const ids: string[] = [];
   for (const id of aliveIds) {
     const rec = await d.store.load(id);
-    if (rec && rec.chiefRev !== CHIEF_PROMPT_REV) stale.push(id);
+    if (rec && !chiefCurrent(rec)) ids.push(id);
   }
-  const order = [...stale.filter((id) => id === FLEET_MASTER_ID), ...stale.filter((id) => id !== FLEET_MASTER_ID)];
+  const order = [...ids.filter((id) => id === FLEET_MASTER_ID), ...ids.filter((id) => id !== FLEET_MASTER_ID)];
   for (const id of order) {
     try {
       const r = await d.relaunch(id);

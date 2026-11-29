@@ -318,6 +318,19 @@ Other scripts from `package.json`:
 | `pnpm build` | `next build`, the production build. |
 | `pnpm start` | The production server (`NODE_ENV=production tsx server/index.ts`). |
 
+### Project layout
+
+| Folder | What is in it |
+| --- | --- |
+| `server/` | The Fastify server (`server/index.ts`) and its parts: agents, chief, cron, setup, GitHub and more. Tests sit next to the code as `*.test.ts`. |
+| `src/` | The Next.js pages (`src/app`), React components (`src/components`) and shared browser code (`src/lib`). |
+| `bin/` | The CLI behind `pnpm choibot` (`bin/choibot.ts`), the old `choibot` name, and the cron runner. |
+| `deploy/` | systemd units, the hardened agent-exec helper and examples, and the operations runbook (`deploy/RUNBOOK.md`). |
+| `scripts/` | Test harnesses, the watchdog, release and public-export tools. |
+| `docs/` | Plans and specs. |
+
+`install.sh` at the root is the one-line installer.
+
 ## Day-2 ops
 
 | Command | What it does |

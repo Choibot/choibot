@@ -1,6 +1,6 @@
 // bin/lib/doctor.ts — the preflight checks behind `pnpm choibot doctor`. Every OS
 // probe goes through ./exec.js so tests can mock the seam instead of the host.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { run, which } from "./exec.js";
@@ -20,10 +20,13 @@ import { readConsoleToken } from "../../server/chief/consoletoken.js";
 import {
   agentSessionUids, checkHardened, hardenedDeployment, parseAgentUid, type HardenedFacts,
 } from "../../server/chief/hardened.js";
-import { agentHomeRoot } from "../../server/chief/homes.js";
+import { agentHomeRoot, homesLayoutNow } from "../../server/chief/homes.js";
 import { chiefFacts, chiefWanted } from "../../server/chief/chiefaccount.js";
 import { checkRepoProtection } from "../../server/agents/git.js";
 import { settingsFile } from "../../server/layout.js";
+import { commandFilePath, readCommandFile } from "../../server/commandfile.js";
+import { jobsLine, realJobsIo, sshLine, type JobsIo } from "./agentjobs.js";
+import { HELPER_CONF, tsconfigLine } from "./helperconf.js";
 
 export type CheckResult = { name: string; ok: boolean; required: boolean; detail: string; hint?: string };
 
@@ -32,7 +35,8 @@ type Check = { name: string; required: boolean; check: () => Promise<CheckOutcom
 // procRoot: the /proc the chief check scans (tests pass a fixture tree).
 // env: the settings to check in place of the .env file's (the running console gives its own).
 // requiredOnly: skip the advisory checks (the step list asks for the required ones only).
-export type DoctorOpts = { procRoot?: string; env?: Map<string, string>; requiredOnly?: boolean };
+// jobsIo: the file reads of the "jobs" check (tests pass fixed files).
+export type DoctorOpts = { procRoot?: string; env?: Map<string, string>; requiredOnly?: boolean; jobsIo?: JobsIo };
 
 // The two keys with no server-side default: everything else in ENV_SCHEMA
 // either has a code default (PORT/HOST/…) or is optional, so a hand-rolled
@@ -127,13 +131,60 @@ function hardenedReport(env: Record<string, string>, repoDir: string, procRoot =
         ? `persistent agents' account: ${facts.chief.problem}`
         : `persistent agents' account: uid ${facts.chief.uid}, dtach dir ${facts.chief.dtachDir}, homes ${facts.chief.homeRoot ?? "AGENT_HOME_ROOT not set"}`]
       : []),
+    // The layout of the homes folder with two accounts (the Server page's warning).
+    ...(facts.chief && homes ? [homesLine(homesLayoutNow(env))] : []),
     `agents: ${agents.length > 0 ? agents.join(", ") : "none"}`,
     ...repoLines(env.WORKSPACE_DIR, selfUid),
   ];
 }
 
+// The real path of the code folder (the helper's config names a real path), or the path itself.
+function realOr(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function homesLine(p: { path: string; why: string } | null): string {
+  return p === null ? "homes layout: ok" : `homes layout: ${p.path} ${p.why}`;
+}
+
+// The installer's command file (server/commandfile.ts): the form of today, the older form (the
+// console writes it new at its next start), or another text.
+async function commandCheck(repoDir: string): Promise<CheckOutcome> {
+  const path = commandFilePath(repoDir);
+  const now = await readCommandFile(path);
+  switch (now.state) {
+    case "none": return { ok: true, detail: `no file at ${path}` };
+    case "new": return { ok: true, detail: `${path} (tsx with no cache)` };
+    case "old": return { ok: false, detail: `${path}: the older installer's form (tsx with its cache)`, hint: "the console writes it new at its next start" };
+    case "other": return { ok: false, detail: `${path}: not the installer's text (not changed)`, hint: "run the installer again to write it new" };
+    case "not-file": return { ok: false, detail: `${path}: not a regular file (not changed)`, hint: "run the installer again to write it new" };
+    case "unreadable": return { ok: false, detail: `${path}: not readable (${now.why})` };
+  }
+}
+
+// The accounts of a strong install: the workers' account (CHIEF_AGENT_UID) and the second
+// account (CHIEF_PERSISTENT_UID, when it is set), or null for another install.
+function agentAccountUids(env: Record<string, string>): number[] | null {
+  const agent = parseAgentUid(env.CHIEF_AGENT_UID);
+  if (agent === null) return null;
+  const chief = parseAgentUid(env.CHIEF_PERSISTENT_UID);
+  return chief === null ? [agent] : [agent, chief];
+}
+
 function checks(repoDir: string, opts: DoctorOpts): Check[] {
   const dotEnv = (): Map<string, string> => opts.env ?? readDotEnv(repoDir);
+  // A .env that cannot be read: no "jobs" line (the ".env" line names the problem).
+  const jobUids = ((): number[] | null => {
+    try {
+      return agentAccountUids(Object.fromEntries(dotEnv()));
+    } catch {
+      return null;
+    }
+  })();
   return [
     {
       name: "platform",
@@ -316,6 +367,14 @@ function checks(repoDir: string, opts: DoctorOpts): Check[] {
         };
       },
     },
+    { name: "command", required: false, check: () => commandCheck(repoDir) },
+    // Only for a strong install.
+    ...(jobUids === null ? [] : [{ name: "jobs", required: false, check: async () => jobsLine(jobUids, opts.jobsIo ?? realJobsIo) }]),
+    ...(jobUids === null ? [] : [{ name: "ssh", required: false, check: async () => sshLine(jobUids, opts.jobsIo ?? realJobsIo) }]),
+    // Only with the second account (its uid is the second of jobUids).
+    ...(jobUids === null || jobUids.length < 2 ? [] : [{
+      name: "tsconfig", required: false, check: async () => tsconfigLine((opts.jobsIo ?? realJobsIo).read(HELPER_CONF), realOr(repoDir)),
+    }]),
     {
       name: "gh",
       required: false,

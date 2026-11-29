@@ -2,7 +2,7 @@
 import { reopenIfClosed, closeAgent } from "./closed.js";
 import { rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { basename, join, dirname } from "node:path";
+import { basename, join, dirname, resolve } from "node:path";
 import { runGit } from "./git.js";
 
 // Validate a directory name: no traversal, no separators.
@@ -34,7 +34,7 @@ import type { UsageResult } from "../usage.js";
 import { resolveAppDataDir } from "../defaults.js";
 import { ClaudeLogin, type ClaudeLoginDeps, type ClaudeLoginReason, type ClaudeLoginState } from "./claudelogin.js";
 import type { LoginHold } from "./loginhold.js";
-import { AgentLoginStatus, agentAuthCommand, agentLoginStatus, type AgentAuth } from "./agentlogin.js";
+import { AgentLoginStatus, agentAuthCommand, agentLoginStatus, cappedRead, knownSignedIn, signinHold, type AgentAuth } from "./agentlogin.js";
 import { CLONE_DIFF_TOO_LARGE, CLONE_NO_GIT, CLONE_NO_HELPER, agentClones, cloneChangedFiles, cloneDiff, cloneExecOrRefuse, cloneGitState, dropCloneReads, isClone } from "./agentclone.js";
 import { ACTOR_HEADER, FLEET_ACTOR } from "../master/acted.js";
 import { CHIEF_ERR, gateMerge, gateRoute, gateUser, type ChiefGate } from "../chief/gate.js";
@@ -43,6 +43,7 @@ import { checkTitle } from "./title.js";
 import { isAgentId } from "../widgets/paths.js";
 import { spawnAgent, makeSpawnDeps, resolveAccount, WORKSPACE_REPO } from "./spawn.js";
 import type { AreaStore } from "../chief/leads/areas.js";
+import { ROLE_WORKER_REPO_ERR, ROLE_WORKER_RUNTIME_ERR, ROLE_WORKER_STRONG_ERR, WORK_FOLDER_NO_GIT, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { readThreadAfter, readThreadBefore, sessionFileFor } from "./threadfile.js";
 import { continueText, goOnText, readStopFile, type StopRead, type StopWhy } from "./stopwhy.js";
@@ -52,7 +53,8 @@ import { isSubagentId } from "./thread.js";
 import { MAX_SUBAGENTS, hasLaterSubagents, newestWrite, openSubagentDir, subagentIdsOf, subagentStates } from "./subagents.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { hostOf } from "./host.js";
-import { HEADLESS_HELD, headless, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
+import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, headless, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
+import { promptKeySeq } from "./prompt.js";
 
 // Build a RecoveryCtx from the same deps registerAgentApi uses, so the boot
 // reconciler (server/index.ts) and the resume endpoint share one launch path —
@@ -82,12 +84,14 @@ export function makeRecoveryCtx(deps: {
   accounts?: AccountPaths;
   chiefWait?: RecoveryCtx["chiefWait"];
   loginHold?: RecoveryCtx["loginHold"];
+  refusedExits?: Set<string>;
 }): RecoveryCtx {
   const workspaceDir = deps.workspaceDir ?? resolveWorkspaceDir();
   const port = Number(process.env.PORT ?? 3000);
   return {
     terminals: deps.terminals, store: deps.store, port, workspaceDir, accounts: deps.accounts,
     ...(deps.chiefWait ? { chiefWait: deps.chiefWait } : {}), ...(deps.loginHold ? { loginHold: deps.loginHold } : {}),
+    ...(deps.refusedExits ? { refusedExits: deps.refusedExits } : {}),
   };
 }
 
@@ -116,6 +120,9 @@ export function registerAgentApi(
     // The read of that login, kept for a short time (agentlogin.ts AgentLoginStatus; the server
     // shares it with the Set-up step). Default: a new one on `claude auth status` through the helper.
     agentStatus?: Pick<AgentLoginStatus, "read" | "forget">;
+    // The cap of that read for the hold of a new worker and the start of a waiting one
+    // (agentlogin.ts HOLD_READ_MS). Tests make it short.
+    holdReadMs?: number;
     // The second sign-in (chief/chiefaccount.ts): the persistent agents' own login, through
     // their own helper, with its own flow (a start for one login never stops the other's), and
     // the agents that wait for it. Absent: one login, as before.
@@ -166,6 +173,9 @@ export function registerAgentApi(
     // The fleet master's act log (server/master/acted.ts). Production passes it;
     // tests may omit it.
     acted?: { mark(id: string): void };
+    // The user's keys from the browser (index.ts onWebInput: presence, the masters' inboxes): the
+    // pane's Interrupt of a headless worker counts as its Esc. Tests may omit it.
+    onTyped?: (agentId: string, data: string) => void;
     // Agent widgets (server/widgets/store.ts): delete removes the agent's
     // widget folder. Tests may omit it.
     widgets?: { removeAgent(id: string): Promise<void> };
@@ -183,10 +193,24 @@ export function registerAgentApi(
 ): { removeAgent: (id: string) => Promise<void>; checkWaiting: () => Promise<void>; limitOps: LimitAgents } {
   const { terminals, store, hub, accounts } = deps;
   const workspaceDir = deps.workspaceDir ?? resolveWorkspaceDir();
-  const spawnDeps = makeSpawnDeps({ terminals, store, hub, workspaceDir, worktreeRoot: deps.worktreeRoot, accounts, usage: deps.usageNow ?? deps.usage });
+  // The sign-in of the agents is known to be signed out (strong protection: its helper reads it):
+  // a new worker waits for it (spawn.ts resolveAccount), and starts when the user logs in again.
+  // `agentStatus` is made below; this runs only on a request. The read is capped (HOLD_READ_MS):
+  // no answer in time is not known, so a spawn is not held.
+  const holdRead = () => cappedRead(() => agentStatus!.read(), deps.holdReadMs)();
+  const signedOut = (): Promise<boolean> => (agentStatus ? signinHold(() => agentStatus!.read(), deps.holdReadMs)() : Promise.resolve(false));
+  // A worker that waits for the sign-in starts only on a KNOWN sign-in (one read with no answer
+  // is not one).
+  const signedIn = (): Promise<boolean> => (agentStatus ? knownSignedIn(holdRead) : Promise.resolve(true));
+  const spawnDeps = makeSpawnDeps({ terminals, store, hub, workspaceDir, worktreeRoot: deps.worktreeRoot, accounts, usage: deps.usageNow ?? deps.usage, hold: signedOut });
 
   // A workspace agent runs at the workspace root with no repo/branch/worktree.
   const isWorkspace = (rec: { repo: string }): boolean => !rec.repo;
+  // An agent with no repo whose folder is not the workspace folder (by its resolved path) has no
+  // git: a role lead's worker in its area's work folder, or a workspace agent of an earlier
+  // workspace setting. Its views never read or revert the projects.
+  const noGit = (rec: { repo: string; cwd?: string }): boolean =>
+    !rec.repo && typeof rec.cwd === "string" && resolve(rec.cwd) !== resolve(workspaceDir);
 
   // The masters (cron, fleet) are agent records, but not workers: each owns no
   // repo and no disposable worktree (its "worktree" is its own agent home dir).
@@ -207,7 +231,8 @@ export function registerAgentApi(
   });
 
   // A stop/resume/delete sent by the fleet master's CLI is marked BEFORE its
-  // agent-status event, so the master's event queue can drop its own echo.
+  // agent-status event, so the master's event queue can drop its own echo. A refused one (it
+  // changes nothing) is not marked: the agent's next real change must reach the master.
   const markActed = (req: FastifyRequest, id: string): void => {
     if (req.headers[ACTOR_HEADER] === FLEET_ACTOR) deps.acted?.mark(id);
   };
@@ -253,9 +278,13 @@ export function registerAgentApi(
   };
   // A record as a page gets it: the first message of an agent that waits for a login stays on
   // the server (the page needs only "it waits" and the time); so does the kept first message.
-  const forPage = <T extends { waitsLogin?: { until: number | null; prompt: string }; firstPrompt?: string; firstPromptAt?: number }>(r: T): T => {
+  // `hostOff`: a headless worker that this console does not run (its flag is off here): the pane
+  // has no Interrupt for it.
+  const forPage = <T extends { waitsLogin?: { until: number | null; prompt: string; signin?: true }; firstPrompt?: string; firstPromptAt?: number; host?: "headless" }>(r: T): T => {
     const { firstPrompt: _f, firstPromptAt: _fa, ...rest } = r;
-    return (rest.waitsLogin ? { ...rest, waitsLogin: { until: rest.waitsLogin.until } } : rest) as unknown as T;
+    const page = rest.host === "headless" && !headless() ? { ...rest, hostOff: true } : rest;
+    const w = page.waitsLogin;
+    return (w ? { ...page, waitsLogin: { until: w.until, ...(w.signin ? { signin: true } : {}) } } : page) as unknown as T;
   };
 
   app.get("/api/agents", async (req: FastifyRequest) => {
@@ -409,7 +438,9 @@ export function registerAgentApi(
     ...(agentAuth ? { command: (sub: "login" | "status") => agentAuthCommand(agentAuth, sub) } : {}),
     ...deps.claudeLogin, paths: accounts ?? accountPaths(),
     // A new login: the kept answer of the old state goes.
-    onDone: (a) => { agentStatus?.forget(); deps.onClaudeLogin?.(a); void startHeld(); },
+    // The agents that wait for this sign-in start now, not at the next minute.
+    // Only where a worker can wait for this sign-in (strong protection: agentStatus).
+    onDone: (a) => { agentStatus?.forget(); deps.onClaudeLogin?.(a); void startHeld(); if (agentStatus) void checkWaiting().catch(() => {}); },
   });
   app.addHook("onClose", async () => claudeLogin.stop());
   // The second sign-in's own flow, through its own helper (never the first one's).
@@ -494,6 +525,24 @@ export function registerAgentApi(
     return typeof repo === "string" && repos.includes(basename(repo)) ? null : "repo outside the lead's area";
   }
 
+  // A lead with a role (leads with a role): its workers have no repo and start in its area's work
+  // folder (chief/leads/workdir.ts), made here. Not with strong protection on this version (R3b).
+  // null: the lead's area has no role, so the code lead's rules above hold.
+  async function roleWorkerStart(leadId: string | undefined, repo: unknown, runtime: unknown): Promise<{ workDir: string } | { code: 400 | 403 | 409; error: string } | null> {
+    const area = leadId ? (await store.load(leadId))?.area : undefined;
+    if (!area || !deps.areas || !(await deps.areas.read())[area]?.role) return null;
+    if (deps.chief?.strong) return { code: 403, error: ROLE_WORKER_STRONG_ERR };
+    if (repo && repo !== WORKSPACE_REPO) return { code: 403, error: ROLE_WORKER_REPO_ERR };
+    // Another runtime reads its sessions from the record's worktree (the work folder): Claude only.
+    const wanted = typeof runtime === "string" ? runtime.trim() : runtime;
+    if (wanted != null && wanted !== "" && wanted !== "claude") return { code: 400, error: ROLE_WORKER_RUNTIME_ERR };
+    try {
+      return { workDir: await ensureAreaWorkDir(workspaceDir, area) };
+    } catch (e) {
+      return { code: 409, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   app.post("/api/agents", async (req: FastifyRequest, reply: FastifyReply) => {
     const { prompt, repo, baseBranch, createFrom, branch, runtime, account, model, title } =
       (req.body as {
@@ -511,6 +560,7 @@ export function registerAgentApi(
       label = t.title;
     }
     let spawnedBy: string | undefined;
+    let workDir: string | undefined;
     if (deps.chief) {
       const caller = await deps.chief.caller(req);
       if (caller.agentId && (caller.level === "master" || caller.level === "lead" || caller.level === "agent")) {
@@ -518,11 +568,14 @@ export function registerAgentApi(
       }
       // Before spawnAgent: a refused lead spawn leaves no worktree and no record.
       if (caller.level === "lead") {
-        const refused = await leadSpawnRefusal(caller.agentId, repo);
+        const role = await roleWorkerStart(caller.agentId, repo, runtime);
+        if (role && "error" in role) return reply.code(role.code).send({ error: role.error });
+        if (role) workDir = role.workDir;
+        const refused = role ? null : await leadSpawnRefusal(caller.agentId, repo);
         if (refused) return reply.code(403).send({ error: refused });
       }
     }
-    const r = await spawnAgent(spawnDeps, { prompt, repo, baseBranch, createFrom, branch, runtime, account, model, ...(label ? { label } : {}), ...(spawnedBy ? { spawnedBy } : {}) });
+    const r = await spawnAgent(spawnDeps, { prompt, repo: workDir ? "" : repo, baseBranch, createFrom, branch, runtime, account, model, ...(label ? { label } : {}), ...(spawnedBy ? { spawnedBy } : {}), ...(workDir ? { workDir } : {}) });
     if (!r.ok) return reply.code(r.code).send({ error: r.error });
     // waitsLogin: no Claude login has room, the agent starts later. startedOn: it started on
     // another login than the default one. The caller (a lead, the page) reads why.
@@ -537,13 +590,40 @@ export function registerAgentApi(
     // The masters run the cron jobs and the fleet: never stopped from here.
     const target = await store.load(id);
     if (target && isMaster(target)) return reply.code(400).send({ error: "a master agent cannot be stopped" });
-    markActed(req, id);
     // A headless worker with the flag off (a run with the flag on started it): its scope stops.
-    if (target?.host === "headless" && !headless()) await stopHeadlessOff(id);
-    else (hostOf(id) ?? terminals).kill(id);
-    await store.patch(id, { status: "done" });
+    // Held by another console: nothing changes (409, as the close and the delete). Its program
+    // still there after the stop: 500. The page shows the `error` line.
+    const offHeadless = target?.host === "headless" && !headless();
+    if (offHeadless) {
+      try { await stopHeadlessOff(id); } catch (e) {
+        if (e instanceof Error && e.message === HEADLESS_HELD) return reply.code(409).send({ error: HEADLESS_HELD });
+        if (e instanceof Error && e.message === HEADLESS_NOT_STOPPED) return reply.code(500).send({ error: HEADLESS_NOT_STOPPED });
+        throw e;
+      }
+    }
+    markActed(req, id);
+    if (!offHeadless) (hostOf(id) ?? terminals).kill(id);
+    // A worker that waits for a login (lead review N2): the user's Stop wins, so the wait ends and
+    // no later sign-in starts it. Its first task stays for a Resume, as for a stopped agent.
+    const wait = target?.waitsLogin;
+    await store.patch(id, { status: "done", ...(wait ? { waitsLogin: undefined, firstPrompt: keptFirst(target, wait.prompt) } : {}) });
     hub.emitEvent({ type: "agent-status", agentId: id, status: "done" });
     return reply.code(202).send({});
+  });
+
+  // The pane's Interrupt of a headless worker: its host ends the current turn, and it counts as the
+  // user's Esc (onTyped). A terminal agent gets Esc through the keys route (agents/prompt-api.ts),
+  // whose answers this route repeats: 404 agent-gone, 409 not-live (no host here holds it live).
+  // Strong protection: USER-only (agent rules are an allow-list), but headless never runs there
+  // (index.ts: AGENT_HEADLESS is ignored in a hardened deployment). Basic protection trusts
+  // loopback: a local process can call it, as it can call the keys and the stop routes.
+  app.post("/api/agents/:id/interrupt", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { id } = req.params as { id: string };
+    if (!isAgentId(id) || !(await store.load(id))) return reply.code(404).send({ reason: "agent-gone" });
+    const h = hostOf(id);
+    if (!h?.interrupt || !(await h.interrupt(id))) return reply.code(409).send({ reason: "not-live" });
+    deps.onTyped?.(id, promptKeySeq("esc"));
+    return reply.code(200).send({ sent: true });
   });
 
   // Delete/resume/reopen answer 404 for an id that is not an agent id, with
@@ -639,13 +719,18 @@ export function registerAgentApi(
     }
   }
 
+  // The first message of a worker that waited, kept as for any Claude agent (store.ts firstPrompt):
+  // none for Codex, for a headless worker or for an empty prompt.
+  const keptFirst = (rec: AgentRecord, prompt: string): string | undefined =>
+    prompt.trim() && (rec.runtime ?? "claude") === "claude" && rec.host !== "headless" ? prompt : undefined;
+
   // The agent starts for the first time: it waited for a login with room (spawn.ts). On the
   // login given, with the first message that was kept for it.
   async function startWaiting(rec: AgentRecord, account: string | undefined, startedOn?: AgentRecord["startedOn"]): Promise<void> {
     const prompt = rec.waitsLogin?.prompt ?? "";
     // From now on the first message is kept as for any Claude agent (store.ts): a start before
     // Claude takes it in sends it again.
-    const firstPrompt = prompt.trim() && (rec.runtime ?? "claude") === "claude" && rec.host !== "headless" ? prompt : undefined;
+    const firstPrompt = keptFirst(rec, prompt);
     const firstPromptAt = firstPrompt !== undefined ? Date.now() : undefined;
     await store.patch(rec.id, { account, waitsLogin: undefined, startedOn, firstPrompt, firstPromptAt });
     const { waitsLogin: _w, ...rest } = rec;
@@ -658,22 +743,35 @@ export function registerAgentApi(
   // Each minute: an agent that waits for a login starts when a login has room again.
   const checking = new Set<string>();
   async function checkWaiting(): Promise<void> {
-    for (const rec of await store.list()) {
-      if (!rec.waitsLogin || rec.closedAt !== undefined || checking.has(rec.id)) continue;
-      checking.add(rec.id);
+    for (const listed of await store.list()) {
+      if (!listed.waitsLogin || listed.closedAt !== undefined || checking.has(listed.id)) continue;
+      checking.add(listed.id);
       try {
-        const r = await resolveAccount(undefined, rec.runtime ?? "claude", accounts, deps.usageNow ?? deps.usage);
+        // Read again: a check that ran at the same time (the minute's, the end of a sign-in) may
+        // have started it after this list was read.
+        const rec = await store.load(listed.id);
+        if (!rec?.waitsLogin || rec.closedAt !== undefined) continue;
+        const r = await resolveAccount(undefined, rec.runtime ?? "claude", accounts, deps.usageNow ?? deps.usage, signedOut);
         if ("error" in r || r.waits) {
           const until = "error" in r ? rec.waitsLogin.until : r.waits!.until;
-          if (until !== rec.waitsLogin.until) await store.patch(rec.id, { waitsLogin: { ...rec.waitsLogin, until } });
+          // A wait for the sign-in stays one until the sign-in is KNOWN (lead review N4): a read
+          // with no answer gives no sign-in hold, so a full login alone would drop the mark.
+          const signin = "error" in r ? rec.waitsLogin.signin
+            : r.waits!.signin ?? (rec.waitsLogin.signin && !(await signedIn()) ? true : undefined);
+          if (until !== rec.waitsLogin.until || signin !== rec.waitsLogin.signin) {
+            const { signin: _s, ...wait } = rec.waitsLogin;
+            await store.patch(rec.id, { waitsLogin: { ...wait, until, ...(signin ? { signin } : {}) } });
+          }
           continue;
         }
+        // It waits for the sign-in and would start on it: only on a known sign-in.
+        if (rec.waitsLogin.signin && r.account === undefined && !(await signedIn())) continue;
         await startWaiting(rec, r.account, r.startedOn);
         console.warn(`[accounts] ${rec.id} waited for a login and starts now on ${r.account ?? DEFAULT_ACCOUNT}`);
       } catch (e) {
-        console.warn(`[accounts] ${rec.id} waits for a login; its start failed: ${e instanceof Error ? e.message : String(e)}`);
+        console.warn(`[accounts] ${listed.id} waits for a login; its start failed: ${e instanceof Error ? e.message : String(e)}`);
       } finally {
-        checking.delete(rec.id);
+        checking.delete(listed.id);
       }
     }
   }
@@ -975,6 +1073,7 @@ export function registerAgentApi(
     const rec = await store.load((req.params as { id: string }).id);
     if (!rec) return reply.code(404).send({ error: "not found" });
     if (isMaster(rec)) return reply.code(400).send(MASTER_NA);
+    if (noGit(rec)) return { diff: "" };
     if (isWorkspace(rec)) return { diff: await workspaceDiff(workspaceDir) };
     // An agent's own clone (strong protection): read as the agent, through the helper.
     if (isClone(rec)) {
@@ -1099,6 +1198,7 @@ export function registerAgentApi(
     const rec = await store.load((req.params as { id: string }).id);
     if (!rec) return reply.code(404).send({ error: "not found" });
     if (isMaster(rec)) return reply.code(400).send(MASTER_NA);
+    if (noGit(rec)) return { files: [] };
     if (isWorkspace(rec)) return { files: await workspaceChangedFiles(workspaceDir) };
     if (isClone(rec)) {
       const x = agentClones();
@@ -1143,6 +1243,7 @@ export function registerAgentApi(
     const rel = (req.body as { rel?: string })?.rel ?? "";
     if (!rel) return reply.code(400).send({ error: "missing rel" });
     if (isClone(rec)) return reply.code(409).send({ error: CLONE_NO_GIT });
+    if (noGit(rec)) return reply.code(400).send({ error: WORK_FOLDER_NO_GIT });
     try {
       if (isWorkspace(rec)) await workspaceDiscardFile(workspaceDir, rel);
       else await discardFileInWorktree(rec.worktree, rec.baseBranch, rel, rec.repo);
@@ -1181,7 +1282,8 @@ export function registerAgentApi(
   // Fully remove an agent: kill its PTY if live, remove the worktree + branch
   // (best-effort — it may already be merged/removed), and delete the record.
   // Shared by the delete route and the closed-agent purge (closed.ts).
-  async function removeAgent(id: string): Promise<void> {
+  // `acted`: called once the removal goes on (none refused it), before the kill and its events.
+  async function removeAgent(id: string, acted: () => void = () => {}): Promise<void> {
     // An agent with its own clone goes only through the helper (its clone is removed as the
     // agent): with no helper the record stays, so a later delete can remove the clone.
     const own = await store.load(id);
@@ -1190,7 +1292,8 @@ export function registerAgentApi(
     // off; held by another console: the record stays.
     const hw = own?.host === "headless" ? headlessRemover() : null;
     if (hw) await removeHeadless(hw, id);
-    else (hostOf(id) ?? terminals).kill(id); // no-op if not live
+    acted();
+    if (!hw) (hostOf(id) ?? terminals).kill(id); // no-op if not live
     const rec = await store.load(id);
     // The master is deletable (kill + forget the record), but it owns no
     // disposable git state: its "worktree" is its own agent home dir, and
@@ -1216,9 +1319,8 @@ export function registerAgentApi(
     if (deps.chief && (await deps.chief.caller(req)).level === "lead") {
       return reply.code(403).send({ error: LEAD_DELETE_REFUSAL });
     }
-    markActed(req, id);
     try {
-      await removeAgent(id);
+      await removeAgent(id, () => markActed(req, id));
     } catch (e) {
       if (e instanceof Error && e.message === CLONE_NO_HELPER) return reply.code(409).send({ error: CLONE_NO_HELPER });
       if (e instanceof Error && e.message === HEADLESS_HELD) return reply.code(409).send({ error: HEADLESS_HELD });
@@ -1248,7 +1350,6 @@ export function registerAgentApi(
       const refusal = await closeRefusal(caller, id, await store.load(id), openItem ?? (async () => null));
       if (refusal) return reply.code(refusal.code).send({ error: refusal.error });
     }
-    markActed(req, id);
     // A headless worker: its program and its folders go first, also with the flag off (its
     // session file stays; a reopen starts it again). Held by another console: nothing changes.
     const hw = (await store.load(id))?.host === "headless" ? headlessRemover() : null;
@@ -1258,6 +1359,7 @@ export function registerAgentApi(
         throw e;
       }
     }
+    markActed(req, id);
     const r = await closeAgent({ store, kill: (x) => (hostOf(x) ?? terminals).kill(x), emit: (e) => hub.emitEvent(e) }, id);
     if (r === "not-found") return reply.code(404).send({ error: "not found" });
     if (r === "master") return reply.code(400).send({ error: "a master agent cannot be closed" });

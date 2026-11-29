@@ -93,6 +93,18 @@ describe("the warnings", () => {
     expect(levelOf(w)).toBe("ok");
   });
 
+  it("the agents' homes folder out of the set-up's layout: one warning, the set-up step to run", () => {
+    const w = warningsOf({ disks: [disk(60)], memory, held: quiet, ...none, homes: { path: "/srv/choibot/agent-homes", why: "mode 3770, want 2750" } });
+    expect(w).toEqual([{
+      id: "homes", level: "warn",
+      title: "The agents' homes folder needs a set-up step",
+      text: "The agents' homes folder is not in the layout of the set-up: /srv/choibot/agent-homes (mode 3770, want 2750).",
+      todo: "As root on your server, run the homes step of the set-up from a root copy: strong-root.ts --homes --user <console user> --app <its running code folder> (deploy/RUNBOOK.md, \"Close the agents' homes folder\").",
+    }]);
+    expect(levelOf(w)).toBe("warn");
+    expect(warningsOf({ disks: [disk(60)], memory, held: quiet, ...none, homes: null })).toEqual([]);
+  });
+
   it("a disk over 85% warns, over 95% is an error, each with the cause and what to do", () => {
     const w = warningsOf({ disks: [disk(91), disk(97, { path: "/data", holdsWork: false })], memory, held: quiet, ...none, topPlace: { name: "the repo shop", amount: "41.0 GB" } });
     expect(w.map((x) => [x.id, x.level, x.title])).toEqual([

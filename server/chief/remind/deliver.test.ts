@@ -43,7 +43,7 @@ function setup(o: {
   resume?: (rec: AgentRecord) => Promise<unknown>;
   // A closed worker's resume with the line as its first turn; the default
   // reopens it (closedAt gone), makes it live and answers true.
-  resumeClosed?: (agentId: string, line: string) => Promise<boolean>;
+  resumeClosed?: (agentId: string, line: string) => Promise<boolean | "kept">;
   noInbox?: boolean;
   orphansTo?: string;
   // A real inbox for every persistent agent (the surface test).
@@ -364,6 +364,20 @@ describe("a closed worker's reminder (closing keeps reminders)", () => {
     expect(t.inputs).toEqual([]);
   });
 
+  // Lead review N1: the line is in the first task of a worker that waits for a login. It reaches
+  // the worker when it starts: delivered, with no wait for a SessionStart (no session starts now).
+  it("a closed worker that waits for a login keeps the line: delivered, and no resume follows", async () => {
+    const t = setup({ records: closedA1(), live: new Set([FLEET_MASTER_ID]), resumeClosed: async () => "kept" });
+    await t.add();
+    await t.deliverer.tick();
+    expect(await t.store.get("r_00000001")).toMatchObject({ state: "delivered" });
+    expect(t.logs.some((l) => /kept for the start/.test(l))).toBe(true);
+    await t.deliverer.tick();
+    expect(t.closedResumes).toHaveLength(1);
+    expect(t.resumed).toEqual([]);
+    expect(t.inputs).toEqual([]);
+  });
+
   it("a resume that did not send the line (reopened or live again meanwhile) puts it back to open for the usual path", async () => {
     const t = setup({ records: closedA1(), live: new Set([FLEET_MASTER_ID]), resumeClosed: async () => false });
     await t.add();
@@ -614,6 +628,14 @@ describe("resumeClosedFor (index.ts's resumeClosed dep)", () => {
     const open = await deps({ rec: { closedAt: undefined } });
     expect(await open.resumeClosed("a1", LINE)).toBe(false);
     expect([...live.calls, ...open.calls]).toEqual([]);
+  });
+
+  // Lead review N1: a closed worker that waits for a login keeps the line for its start.
+  it("a closed worker that waits for a login: the line is kept after its first task, \"kept\"", async () => {
+    const t = await deps({ rec: { waitsLogin: { until: null, prompt: "first task", signin: true } } });
+    expect(await t.resumeClosed("a1", LINE)).toBe("kept");
+    expect(t.calls).toEqual([]);
+    expect((await t.store.load("a1"))?.waitsLogin?.prompt).toBe(`first task\n\n${LINE}`);
   });
 
   it("runs under the agent's typing lock", async () => {

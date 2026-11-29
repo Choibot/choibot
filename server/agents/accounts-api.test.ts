@@ -7,10 +7,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAgentApi } from "./api.js";
+import { reconcileAgents } from "./recovery.js";
 import { SessionStore } from "./store.js";
 import { EventHub } from "../events.js";
 import type { AccountPaths } from "./accounts.js";
-import { AgentLoginStatus, agentLoginStatus } from "./agentlogin.js";
+import { AgentLoginStatus, agentLoginStatus, type LoginRead } from "./agentlogin.js";
 import type { AgentRecord } from "./store.js";
 import { claudeJsonPath } from "./accounts.js";
 import { continueText } from "./consoleline.js";
@@ -172,7 +173,7 @@ describe("accounts api: the Claude login from the page", () => {
   const LINK = "https://claude.com/cai/oauth/authorize?code=true&state=s1";
   const GOOD = "the-good-code#state-1";
 
-  async function withLogin() {
+  async function withLogin(o: { agentStatus?: AgentLoginStatus } = {}) {
     const bin = join(base, "fake-claude");
     await writeFile(bin, `#!/usr/bin/env bash
 if [ "$1 $2" = "auth status" ]; then
@@ -187,9 +188,11 @@ echo "Couldn't log in: That code wasn't accepted."; exit 1
 `, { mode: 0o755 });
     const done: string[] = [];
     const a = Fastify();
+    const terminals = fakeTerminals();
     registerAgentApi(a, {
-      terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: join(base, "ws"), accounts: paths,
+      terminals: terminals as any, store, hub: new EventHub(), workspaceDir: join(base, "ws"), accounts: paths,
       claudeLogin: { bin, env: { PATH: process.env.PATH }, log: () => {} }, onClaudeLogin: (id) => done.push(id),
+      ...(o.agentStatus ? { agentStatus: o.agentStatus } : {}),
     });
     const until = async (state: string) => {
       for (let i = 0; i < 200; i++) {
@@ -199,8 +202,40 @@ echo "Couldn't log in: That code wasn't accepted."; exit 1
       }
       throw new Error(`the login did not reach ${state}`);
     };
-    return { a, until, done };
+    return { a, until, done, terminals };
   }
+
+  it("a worker that waits for the sign-in starts when the sign-in from the page ends, not at the next minute", async () => {
+    // The read of the sign-in (strong protection), kept a long time: the end of the login drops it.
+    const read = async (): Promise<LoginRead> => ({ loggedIn: existsSync(join(base, "in")), email: null, plan: null });
+    const { a, until, terminals } = await withLogin({ agentStatus: new AgentLoginStatus(read, { keepMs: 3_600_000 }) });
+    try {
+      await mkdir(join(base, "ws"), { recursive: true });
+      const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } });
+      expect(res.json().waitsLogin).toEqual({ until: null, signin: true });
+      expect(terminals.spawned).toEqual([]);
+      await a.inject({ method: "POST", url: "/api/accounts/default/login", payload: {} });
+      await a.inject({ method: "POST", url: "/api/accounts/login/code", payload: { code: GOOD } });
+      await until("done");
+      for (let i = 0; i < 200 && terminals.spawned.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(terminals.spawned).toHaveLength(1);
+      expect((await store.load(res.json().id))?.waitsLogin).toBeUndefined();
+    } finally { await a.close(); }
+  });
+
+  it("with no sign-in read (not strong), the end of a sign-in starts no waiting worker: the minute's check does", async () => {
+    const { a, until, terminals } = await withLogin();
+    try {
+      await mkdir(join(base, "ws"), { recursive: true });
+      await store.save({ id: "11111111-1111-4111-8111-111111111111", repo: "", worktree: join(base, "ws"), cwd: join(base, "ws"), branch: "", baseBranch: "", sessionId: null,
+        hookToken: "tok", status: "idle", createdAt: 1, waitsLogin: { until: Date.now() + 60_000, prompt: "x" } } as AgentRecord);
+      await a.inject({ method: "POST", url: "/api/accounts/default/login", payload: {} });
+      await a.inject({ method: "POST", url: "/api/accounts/login/code", payload: { code: GOOD } });
+      await until("done");
+      await new Promise((r) => setTimeout(r, 150));
+      expect(terminals.spawned).toEqual([]);
+    } finally { await a.close(); }
+  });
 
   it("start gives the link; the code ends the login; the answers hold no code", async () => {
     const { a, until } = await withLogin();
@@ -523,7 +558,7 @@ describe("an agent and a Claude login at its limit", () => {
     };
   }
 
-  async function setUp(o: { usage?: () => unknown; usageNow?: () => Promise<unknown>; waitsForUser?: (id: string) => Promise<boolean> } = {}) {
+  async function setUp(o: { usage?: () => unknown; usageNow?: () => Promise<unknown>; waitsForUser?: (id: string) => Promise<boolean>; agentStatus?: AgentLoginStatus; holdReadMs?: number } = {}) {
     const state = { usage: o.usage ?? ONE_FULL };
     const t = terminals();
     const hub = new EventHub();
@@ -534,6 +569,7 @@ describe("an agent and a Claude login at its limit", () => {
       terminals: t as any, store, hub, workspaceDir: join(base, "ws"), accounts: paths, projectsRoot: join(base, "projects"),
       usage: () => state.usage() as never, defaultLoginFile: join(base, "data", "default-login.json"),
       waitsForUser: o.waitsForUser, sleep: async () => {}, ...(o.usageNow ? { usageNow: o.usageNow as never } : {}),
+      ...(o.agentStatus ? { agentStatus: o.agentStatus } : {}), ...(o.holdReadMs ? { holdReadMs: o.holdReadMs } : {}),
     });
     await mkdir(join(base, "ws"), { recursive: true });
     await mkdir(join(base, "projects", "p"), { recursive: true });
@@ -789,6 +825,183 @@ describe("an agent and a Claude login at its limit", () => {
     // One start: a second check starts nothing.
     await api.checkWaiting();
     expect(t.spawned).toHaveLength(1);
+    await a.close();
+  });
+
+  it("the sign-in of the agents is known to be out (strong): a new worker waits for it, and starts at the sign-in", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: false, email: null, plan: null } };
+    const { a, t, api } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().waitsLogin).toEqual({ until: null, signin: true });
+    const id = res.json().id as string;
+    expect(t.spawned).toEqual([]);                    // no session that stops at Claude's login screen
+    expect((await a.inject({ method: "GET", url: `/api/agents/${id}` })).json().waitsLogin).toEqual({ until: null, signin: true });
+    // A read with no answer is not a sign-out: a new worker starts.
+    login.read = { loggedIn: false, email: null, plan: null, unknown: true };
+    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } })).json().waitsLogin).toBeUndefined();
+    expect(t.spawned).toHaveLength(1);
+    // A named login is not held.
+    login.read = { loggedIn: false, email: null, plan: null };
+    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi", account: "work" } })).json().waitsLogin).toBeUndefined();
+    expect(t.spawned).toHaveLength(2);
+    // Still signed out: the check starts nothing. Signed in again: the waiting worker starts.
+    await api.checkWaiting();
+    expect(t.spawned).toHaveLength(2);
+    login.read = { loggedIn: true, email: null, plan: null };
+    await api.checkWaiting();
+    expect(t.spawned).toHaveLength(3);
+    expect(t.spawned[2].args.join(" ")).toContain("the first task");
+    expect((await store.load(id))?.waitsLogin).toBeUndefined();
+    await a.close();
+  });
+
+  it("a worker that waited for room and now waits for the sign-in: its record says so", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: true, email: null, plan: null } };
+    const state = { usage: ALL_FULL };
+    const { a, api } = await setUp({ usage: () => state.usage(), agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    expect((await store.load(id))?.waitsLogin?.signin).toBeUndefined();
+    state.usage = NONE_FULL;
+    login.read = { loggedIn: false, email: null, plan: null };
+    await api.checkWaiting();
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ until: null, signin: true, prompt: "x" });
+    await a.close();
+  });
+
+  it("a worker that waits for the sign-in: Resume, Close + Reopen and a restart start no session; the check starts it with its first message", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: false, email: null, plan: null } };
+    const { a, t, api, events } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } })).json().id as string;
+    const after = events.length;                      // the spawn says "idle" for a waiting worker
+    // A restart of the console: the boot's reconcile.
+    const journal = vi.spyOn(console, "log").mockImplementation(() => {});
+    const boot = await reconcileAgents({ port: 3100, workspaceDir: join(base, "ws"), claudeHooksPathFor: () => join(base, "hooks.json"), writeClaudeHookSettings: async () => {}, store, terminals: t as never });
+    expect(boot.waits).toEqual([id]);
+    // The fields of the boot line stay as they were; waits= comes last.
+    expect(journal).toHaveBeenCalledWith("[reconcile] resumed=0 cold=0 alive=0 failed=0 waits=1");
+    journal.mockRestore();
+    // The Resume of the page.
+    expect((await a.inject({ method: "POST", url: `/api/agents/${id}/resume` })).json()).toMatchObject({ outcome: "waits" });
+    // Close, then Reopen.
+    await a.inject({ method: "POST", url: `/api/agents/${id}/close` });
+    expect((await store.load(id))?.closedAt).toBeDefined();
+    expect((await a.inject({ method: "POST", url: `/api/agents/${id}/reopen` })).json()).toMatchObject({ outcome: "waits" });
+    expect((await store.load(id))?.closedAt).toBeUndefined();
+    expect(t.spawned).toEqual([]);
+    expect(events.slice(after).some((e) => e.type === "agent-status" && e.agentId === id && e.status === "idle")).toBe(false);
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ prompt: "the first task", signin: true });
+    // The sign-in: the check starts it, with its first message.
+    login.read = { loggedIn: true, email: null, plan: null };
+    await api.checkWaiting();
+    expect(t.spawned).toHaveLength(1);
+    expect(t.spawned[0].args.join(" ")).toContain("the first task");
+    await a.close();
+  });
+
+  it("a worker that waits for the sign-in starts only on a known sign-in: a read with no answer leaves it waiting", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: false, email: null, plan: null } };
+    const { a, t, api } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } })).json().id as string;
+    login.read = { loggedIn: false, email: null, plan: null, unknown: true };
+    await api.checkWaiting();
+    expect(t.spawned).toEqual([]);
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ signin: true, prompt: "the first task" });
+    login.read = { loggedIn: true, email: null, plan: null };
+    await api.checkWaiting();
+    expect(t.spawned).toHaveLength(1);
+    await a.close();
+  });
+
+  // Lead review N4: a read with no answer while the logins are full must not turn a wait for the
+  // sign-in into a wait for room only (a later check would start it with no known sign-in).
+  it("a worker that waits for the sign-in keeps the sign-in mark while the read has no answer, also when the logins are full", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: false, email: null, plan: null } };
+    const state = { usage: NONE_FULL };
+    const { a, t, api } = await setUp({ usage: () => state.usage(), agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } })).json().id as string;
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ until: null, signin: true });
+    login.read = { loggedIn: false, email: null, plan: null, unknown: true };
+    state.usage = ALL_FULL;
+    await api.checkWaiting();
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ signin: true, prompt: "the first task" });
+    expect((await store.load(id))?.waitsLogin?.until).toBeGreaterThan(Date.now());
+    state.usage = NONE_FULL;
+    await api.checkWaiting();
+    expect(t.spawned).toEqual([]);
+    // A known sign-in while the logins are full: the wait is for room only now.
+    login.read = { loggedIn: true, email: null, plan: null };
+    state.usage = ALL_FULL;
+    await api.checkWaiting();
+    expect((await store.load(id))?.waitsLogin?.signin).toBeUndefined();
+    expect(t.spawned).toEqual([]);
+    state.usage = NONE_FULL;
+    await api.checkWaiting();
+    expect(t.spawned).toHaveLength(1);
+    await a.close();
+  });
+
+  // Lead review N2: the user's Stop wins over the wait. The first task stays for a later Resume,
+  // as for a stopped agent; a sign-in starts nothing.
+  it("Stop on a worker that waits for the sign-in ends the wait; Resume starts it with its first task", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: false, email: null, plan: null } };
+    const { a, t, api } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } })).json().id as string;
+    expect((await a.inject({ method: "POST", url: `/api/agents/${id}/stop` })).statusCode).toBe(202);
+    const stopped = await store.load(id);
+    expect(stopped?.status).toBe("done");
+    expect(stopped?.waitsLogin).toBeUndefined();
+    expect(stopped?.firstPrompt).toBe("the first task");
+    login.read = { loggedIn: true, email: null, plan: null };
+    await api.checkWaiting();
+    expect(t.spawned).toEqual([]);
+    expect((await a.inject({ method: "POST", url: `/api/agents/${id}/resume` })).json()).toMatchObject({ outcome: "cold" });
+    expect(t.spawned).toHaveLength(1);
+    expect(t.spawned[0].args.join(" ")).toContain("the first task");
+    await a.close();
+  });
+
+  it("two checks at the same time start a waiting worker once: the second reads the record again", async () => {
+    const { a, t, api, state, events } = await setUp({ usage: ALL_FULL });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    state.usage = ONE_FULL;
+    const starts = () => events.filter((e) => e.type === "agent-status" && e.agentId === id && e.status === "running").length;
+    // The first check reads the list, then waits; the second check starts the worker meanwhile.
+    const real = store.list.bind(store);
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    let calls = 0;
+    store.list = async () => { const n = calls++; const l = await real(); if (n === 0) await gate; return l; };
+    try {
+      const late = api.checkWaiting();
+      await new Promise((r) => setTimeout(r, 50));
+      await api.checkWaiting();
+      expect(t.spawned).toHaveLength(1);
+      open();
+      await late;
+      // One start: one spawn, one "running" (a second start writes the first message again).
+      expect(t.spawned).toHaveLength(1);
+      expect(starts()).toBe(1);
+      expect((await store.load(id))?.waitsLogin).toBeUndefined();
+    } finally { store.list = real; await a.close(); }
+  });
+
+  it("strong: the hold of a new worker reads the sign-in with a cap; no answer in time is not known, and the worker starts", async () => {
+    const { a, t } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(() => new Promise<LoginRead>(() => {}), { keepMs: 0 }), holdReadMs: 30 });
+    const t0 = Date.now();
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(res.json().waitsLogin).toBeUndefined();
+    expect(t.spawned).toHaveLength(1);
+    await a.close();
+  });
+
+  it("a worker that waits for room: Resume starts no session", async () => {
+    const { a, t } = await setUp({ usage: ALL_FULL });
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    expect((await a.inject({ method: "POST", url: `/api/agents/${id}/resume` })).json()).toMatchObject({ outcome: "waits" });
+    expect(t.spawned).toEqual([]);
+    expect((await store.load(id))?.waitsLogin?.prompt).toBe("x");
     await a.close();
   });
 

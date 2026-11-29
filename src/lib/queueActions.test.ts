@@ -98,6 +98,13 @@ describe("planAction", () => {
   it("other actions route nowhere", () => {
     expect(planAction({ t: "help" }, ctx(item({})))).toBeNull();
   });
+  it("a doc: approve answers approve; send answers changes with the text; open and merge plan nothing", () => {
+    const d = item({ kind: "doc", choice: undefined });
+    expect(planAction({ t: "approve" }, ctx(d))).toEqual({ t: "answer", item: d, value: "approve" });
+    expect(planAction({ t: "send" }, ctx(d, { draft: " add the sources " }))).toEqual({ t: "answer", item: d, value: "changes", text: "add the sources", sent: true });
+    expect(planAction({ t: "open" }, ctx(d))).toBeNull();
+    expect(planAction({ t: "merge" }, ctx(d))).toBeNull();
+  });
   it("approve on a preview", () => {
     const pv = item({ kind: "preview" });
     expect(planAction({ t: "approve" }, ctx(pv))).toEqual({ t: "answer", item: pv, value: "approve" });

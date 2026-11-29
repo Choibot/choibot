@@ -8,6 +8,7 @@
 // No value goes to a log line or an error text: errors name the file or the step, never a value.
 // `choibot setup` (bin/lib/env.ts writeEnvFile) stays the writer a human runs on the box.
 import { randomBytes } from "node:crypto";
+import { SPEC_FIRST_KEY } from "../agents/method.js";
 import { constants } from "node:fs";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -28,6 +29,8 @@ export const WRITABLE_KEYS = [
   "SHARE_TOOL",
   // The model of an agent with none of its own (server/settings/model.ts): fable | opus | sonnet | haiku.
   "AGENT_MODEL",
+  // The build method switch (server/settings/method.ts): "1" or "0".
+  SPEC_FIRST_KEY,
 ] as const;
 export type WritableKey = (typeof WRITABLE_KEYS)[number];
 

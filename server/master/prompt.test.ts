@@ -120,6 +120,23 @@ describe("fleetMasterSystemPrompt", () => {
       expect(cc).not.toContain("[events]");
     });
   });
+  it("a two-account console: the fleet master's CLI lines start in the console's folder with its tsconfig.json; one account keeps them", () => {
+    const env = {
+      CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001",
+      AGENT_HOME_ROOT: "/h",
+    };
+    const two = fleetMasterSystemPrompt({ ...OPTS, env: { ...env, CHIEF_PERSISTENT_UID: "1002" } });
+    expect(two).toContain("env -C /repo TSX_DISABLE_CACHE=1 /repo/node_modules/.bin/tsx --tsconfig /repo/tsconfig.json /repo/bin/choibot.ts agents");
+    expect(two).toContain("env -C /repo TSX_DISABLE_CACHE=1 /repo/node_modules/.bin/tsx --tsconfig /repo/tsconfig.json /repo/bin/choibot.ts cron");
+    expect(two).not.toContain("/repo/node_modules/.bin/tsx /repo/bin/choibot.ts");
+    expect(fleetMasterSystemPrompt({ ...OPTS, env })).not.toContain("--tsconfig");
+    expect(two).toContain("`/opt/bin/claude agents --json --setting-sources user`");
+    expect(fleetMasterSystemPrompt({ ...OPTS, env })).not.toContain("--setting-sources");
+    // The notes of the retired cron master: one account only.
+    expect(two).not.toContain("retired cron master");
+    expect(two).not.toContain("cron-master");
+    expect(fleetMasterSystemPrompt({ ...OPTS, env })).toContain("The retired cron master kept notes on why each task exists in /h/cron-master/memory. Read /h/cron-master/memory/MEMORY.md before you change a task.");
+  });
   it("hardened (Task 2c-7): names the memory dir in AGENT_HOME_ROOT", () => {
     const env = {
       CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001",

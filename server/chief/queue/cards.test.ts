@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  PAGE_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
+  DOC_NOTE, PAGE_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
   queueCardText,
 } from "./cards.js";
 import type { QueueItem } from "./types.js";
@@ -73,7 +73,7 @@ describe("queueCardText", () => {
   });
 
   it("uses the shared glyph table", () => {
-    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", deploy: "⟳", limit: "◷" });
+    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷" });
   });
 
   it("drops the rule text when it is unknown, and the star line without a recommendation", () => {
@@ -148,6 +148,41 @@ describe("a ticket with a page (the rich part)", () => {
   });
   it("a ticket with no page has no such line", () => {
     expect(queueCardText(item(), { now: NOW, ruleText: RULE, consoleUrl: URL })).not.toContain("has a page");
+  });
+});
+
+// A document ticket (kind doc): the card is a question's card with its body; the document itself
+// is only in the console, and the card says so in one line.
+describe("a document ticket", () => {
+  const URL = "https://console.example";
+  const doc = (over: Partial<QueueItem> = {}) => item({
+    kind: "doc", choice: undefined, recommend: undefined, blocking: false, title: "Market notes",
+    body: "Three sources agree. Answer: does the list look good?", doc: { name: "notes.md", bytes: 25 }, ...over,
+  });
+  it("shows the head with the kind word doc, the title, the body and the line that says where the document is", () => {
+    expect(DOC_NOTE).toBe("This ticket has a document: open it in the console");
+    expect(queueCardText(doc(), { now: NOW, consoleUrl: `${URL}/` })).toBe(
+      "¶ doc · app-shop · agent-3ee90a02 · 12 min\n" +
+      "Market notes\n" +
+      "Three sources agree. Answer: does the list look good?\n" +
+      `${DOC_NOTE} — ${URL}`,
+    );
+    expect(queueCardText(doc(), { now: NOW }).endsWith(`\n${DOC_NOTE}`)).toBe(true);
+  });
+  it("never puts the document text on the card", () => {
+  });
+  it("has Looks good, Changes… and Snooze", () => {
+    expect(queueCardKeyboard(doc(), URL).inline_keyboard).toEqual([
+      [{ text: "Looks good", callback_data: `q:a:${ID}` }, { text: "Changes…", callback_data: `q:c:${ID}` }],
+      [{ text: "Snooze 1h", callback_data: `q:s:${ID}` }],
+    ]);
+  });
+  it.each([["approve", "✓ looks good"], ["changes", "✓ changes"]] as const)("answered %s reads %s", (value, word) => {
+    const i = doc({ status: "answered", answer: { value, by: "user", via: "telegram", at: NOW } });
+    expect(answeredCardText(i, { now: NOW, tz: "UTC" }).split("\n").pop()).toBe(`${word} · you · 14:02`);
+  });
+  it("a ticket of another kind has no document line", () => {
+    expect(queueCardText(item(), { now: NOW, consoleUrl: URL })).not.toContain("has a document");
   });
 });
 

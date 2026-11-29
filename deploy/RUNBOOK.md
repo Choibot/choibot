@@ -189,7 +189,8 @@ cannot read the console's device keys, settings or data (`server/chief/hardened.
 server, one root command sets it up: the agent account and the group `choibot-shared`, root-owned
 copies of Node, Claude Code, gh and dtach in `/usr/local/lib/choibot`, the modes of the console's
 folders, `/srv/choibot/agent-homes`, the socket folder `/run/choibot-dtach`, the exec helper with
-its config and its sudoers file, and the console's settings. It also makes the second account,
+its config and its sudoers file, the console's settings, and the cron, at and SSH steps of both
+agents' accounts (below, "Close the agents' homes folder": the same steps). It also makes the second account,
 `choibot-chief`, for the fleet master, the leads and the Coordinator (below). At its end it starts
 the console again (its user manager) only when this run changed the console's settings or groups,
 when the user manager lacks the second account's group, when the console does not run, or when
@@ -458,7 +459,7 @@ diff`): add `--accept-used-server`. Stop every agent first.
 1. `id choibot-agent` shows the groups `choibot-agent` and `choibot-shared`, and no `sudo`. `sudo -l -U choibot-agent` says it may not run sudo.
 2. As `choibot`: `sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe` prints `ok`; `sudo -n true` is refused.
 3. `choibot doctor` ends with "Protection: Strong."; `choibot doctor --details` shows `mode: strong (gate assumed)` and no `repo …` line.
-4. `ls -ld` shows: the data folder `~choibot/.local/share/choibot` and its `chief` and `cron` 0700; `/opt/choibot/app/.env` 0600; `/srv/choibot/agent-homes` and its `clones` root `choibot-shared` 3770; its `uploads` and `settings` `choibot` `choibot-shared` 2750; `/run/choibot-dtach` `choibot` `choibot-shared` 3770, also after a reboot.
+4. `ls -ld` shows: the data folder `~choibot/.local/share/choibot` and its `chief` and `cron` 0700; `/opt/choibot/app/.env` 0600; `/srv/choibot/agent-homes` root `choibot-shared` 2750; its `clones` root `choibot-shared` 3770; its `uploads` and `settings` `choibot` `choibot-shared` 2750; its `cron-spool` `choibot` `choibot-shared` 2770; `/run/choibot-dtach` `choibot` `choibot-shared` 3770, also after a reboot.
 5. As `choibot-agent`: `cat /opt/choibot/app/.env`, `ls ~choibot`, `ls /opt/choibot/app/.agent-data` are refused; `/usr/local/lib/choibot/bin/claude --version` works; `touch /usr/local/lib/choibot/bin/x` is refused.
 6. `sysctl fs.protected_hardlinks` prints 1.
 7. The login: on the Set-up page, "Log in to Claude" shows a link of claude.com; after the code, the row is done. As root: `ls -l ~choibot-agent/.claude/.credentials.json` (owner `choibot-agent`, 0600); `~choibot/.claude` has no credentials. `choibot login` (as `choibot`) prints "(the login of your agents)". Start a login and press Cancel (or "New link"): within 5 seconds `ps -u choibot-agent -o args` lists no `claude auth login`.
@@ -471,7 +472,7 @@ diff`): add `--accept-used-server`. Stop every agent first.
 12. Run `strong-setup` again: it ends with ✔, says "no restart" (no agent stops), and `/etc/sudoers.d/choibot-agent-exec` and `.env` are the same as before (`sha256sum`); as `choibot-chief`, `git config --global --get-all safe.directory` lists the same entries as before.
 13. As `choibot-agent` and as `choibot`, with no credential, from the server: `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<PORT>/api/agents` (and any other route) prints 403; `/`, `/_next/static/…` and the pairing routes answer. As `choibot`, `choibot doctor` still shows the steps of the running console.
 14. The second account: `id choibot-chief` shows `choibot-chief` and `choibot-shared`, no `sudo`, and not the group of `choibot`; `id choibot-agent` does not show `choibot-chief`; `id choibot` shows `choibot-chief`. `ls -ld /srv/choibot/agent-homes/chief /run/choibot-dtach-chief ~choibot-chief ~choibot-chief/.claude`: `root` `choibot-chief` 3770, `choibot` `choibot-chief` 3770, then 0700 and 0700 of `choibot-chief`; the same after a reboot. As `choibot`: `sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe` prints `ok`. `grep Groups /proc/<pid of the console>/status` holds the gid of `choibot-chief`. As `choibot-chief`: `git config --global --get-all safe.directory` lists only agent folders of `agent-homes/chief`. `strong-setup`'s last step printed "The console (pid …) has the group choibot-chief."
-15. The walls, as `choibot-agent`: it cannot list `/run/choibot-dtach-chief` or `/srv/choibot/agent-homes/chief`, read `~choibot-chief/.claude`, read a hook file of the fleet master, read `/proc/<pid>/environ` of a process of `choibot-chief`, signal it (`kill -0`), or run `sudo -u choibot-chief` anything.
+15. The walls, as `choibot-agent`: it cannot make an entry in `/srv/choibot/agent-homes` (`mkdir /srv/choibot/agent-homes/x` is refused), list `/run/choibot-dtach-chief` or `/srv/choibot/agent-homes/chief`, read `~choibot-chief/.claude`, read a hook file of the fleet master, read `/proc/<pid>/environ` of a process of `choibot-chief`, signal it (`kill -0`), or run `sudo -u choibot-chief` anything.
 
 **The first run on a test server, in this order.** It runs the checks above with the steps that no
 test on the build machine could prove (one account, no root: PRs #105 to #114). Use a new server,
@@ -490,6 +491,117 @@ Stop at the first step that fails, and write down its output.
 9. A Recurring task: check 10 (#108). Make one with `choibot cron add` (`"timeoutMinutes": 1`) and a prompt that runs longer, then `choibot cron run <name>`: it stops within 2 minutes, and the task page says the time was over (sudo relays the stop; the helper ends it 60 seconds after its time in any case). Ask a task to run `git status` in its repo: "dubious ownership" (the known limit).
 10. Delete the agent of step 5: its clone, `agent-homes/settings/<id>.json` and `agent-homes/uploads/<id>/` are gone, and `git -C <the console's repo> for-each-ref refs/agents/` prints nothing.
 11. `strong-setup` again: check 12.
+
+### Close the agents' homes folder
+
+With the second account, the agents' homes folder (`/srv/choibot/agent-homes`) is root's,
+`choibot-shared`, 2750: only root adds an entry. It holds only the folders that the set-up makes
+(`chief`, `clones`, `uploads`, `settings`, `cron-spool`; also `cron-master` of an older install and
+`lost+found`). An older set-up made it 3770. The console checks the layout at its start, with each
+sample of the Server page and in `choibot doctor`; with an older layout the Server page says "The
+agents' homes folder needs a set-up step". The check stops no agent.
+
+The step: as root, from a root copy of the release that you WILL install (the running release has
+no `--homes`): a folder of root that no other account can write, with `node/`, `app/` and `gh/` of
+that release archive. First this step, then the update. Empty the copy folder first, so that no
+file of another release stays in it:
+
+```bash
+rm -rf /root/choibot-copy && install -d -m 0700 /root/choibot-copy
+tar -xzf <the release archive that you will install> -C /root/choibot-copy --no-same-owner
+cd /root/choibot-copy && env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /root/choibot-copy/node/bin/node \
+  /root/choibot-copy/app/bin/lib/strong-root.ts --homes --user choibot --app /opt/choibot/app --dry-run
+# The same line without --dry-run. It ends with "✔ The agents' homes folder is set up."
+```
+
+It reads no fact of the console user, and it may run while the console and its agents run. It:
+- first makes sure that `choibot-agent` and `choibot-chief` cannot add cron or at jobs: it lists
+  both in `/etc/cron.deny` and `/etc/at.deny` (existing lines stay; each change is printed). A deny
+  file whose last line has no new line after it gets one: crontab drops the last character of each
+  line it reads, so such a line names no account (`doctor` counts only the lines that end with a
+  new line). With no `/etc/at.allow` and no `/etc/at.deny`, only root may use at: the step makes no
+  at file then (a new `/etc/at.deny` would let the other accounts use at). When you install the at
+  package later (it brings an `/etc/at.deny`), run the step again. These are system files outside
+  the console's folders. A deny file that is a link, or not a regular file, stops the step, and it
+  changes nothing. After the deny lines, the step stops on: an `/etc/cron.allow` or
+  `/etc/at.allow` that lists one of them (as an exact line); a crontab file or an at job of one of
+  them (in `/var/spool/cron/crontabs` and `/var/spool/cron/atjobs`, or `/var/spool/cron` and
+  `/var/spool/at`); or a linger file of one of them (`/var/lib/systemd/linger`). Then the deny
+  lines are in place and nothing else changed. Its line says what to change: for a job, the
+  commands to remove it as root (`crontab -r -u <account>`; `atq`, then `atrm <job number>`). The
+  step removes no job. It ends with one line, "The result: choibot-agent and choibot-chief cannot
+  add cron or at jobs (...)", read again as root: keep it. `doctor` cannot read the at package's
+  `/etc/at.deny` and says "at: not checked here"; this line is the proof. The step covers crontab,
+  at and lingering only: incron and the user manager of an open session of one of these accounts
+  are outside it;
+- then makes sure that neither account can log in by SSH, also with a key of its own: when an
+  `sshd` program is in `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` or
+  `/bin` (the same test as `doctor`), `/etc/ssh/sshd_config.d/choibot-agents.conf` holds only the
+  line `DenyUsers choibot-agent choibot-chief`, root:root 0644 (a file with that text and another
+  owner or mode gets them, and one line says so). This is a change to a system file outside the
+  console's folders. Each stop prints one line that says why. First, one line names each `.strong-*` file in that folder (a file of an
+  earlier run that was stopped); the step removes none. Before any write, `sshd -t` checks the
+  config as it is: a failure stops the step with sshd's first line and nothing changed. One
+  exception: when the failure ends with the line that sshd's privilege separation folder
+  `/run/sshd` is not there (as with `ssh.socket` before a first login), the step makes it
+  (root:root 0755, one line says so) and runs `sshd -t` once more. Then the step reads
+  `/etc/ssh/sshd_config` and each file it includes, in sshd's order: a `DenyUsers` line after a
+  `Match` line stops the step with nothing changed (inside a `Match` block such a line replaces
+  the global list for the logins that match); the line names both places. As in sshd, a `Match`
+  block ends at the end of the file that holds it (another drop-in such as `60-sftp.conf` with a
+  `Match` block does not stop the step), a keyword may be in double quotes, and a CR before the keyword or at the
+  end of a line is white space. An old file with another text is not printed: the step copies it to
+  `/var/backups/choibot-agents-sshd.conf.old` (root, 0600; an existing copy is never overwritten,
+  the copy gets the next free number `.1`, `.2`, ...; a copy with the same text is used again),
+  and one line names that copy. It also keeps the old file under a second name in the same
+  folder, `.strong-old-XXXXXX` (the include of `*.conf` does not read it), until the end. After
+  the write: `sshd -t`. Then in each run, also when the file was there already:
+  `sshd -T -C user=<account>,host=localhost,addr=127.0.0.1` must name each account in
+  `denyusers` (when it does not, `/etc/ssh/sshd_config` does not include that folder, or includes
+  it only inside a `Match` block: the line says what to add by hand, before its first `Match`
+  line, then reload sshd and run the step again); the same `Match` test again when the file
+  changed (the new line may come after a `Match` line of another file); then sshd reloads
+  (`systemctl try-reload-or-restart` of `ssh.service`, else `sshd.service`; with no unit, sshd
+  reads the file at its next start). Each failure after the write puts back the state from
+  before the run (the old file, or no file) and stops, so the next run does the whole change
+  again; a file that was there before the run is never removed. When the reload fails, the line
+  says that the file is back as it was before the run (or that this run did not change its text),
+  and that the running sshd can have the old list, the new list, or be stopped: look at
+  `systemctl status ssh.service`, repair the reload, then run the step again. From before the
+  first write to the end of the proof, a signal (HUP of a lost SSH session, Ctrl-C, TERM, or PIPE
+  when the output is gone) puts back the same state and stops the step with exit 1; run the step
+  again. From the reload on, a signal ends the step and puts nothing back: the new file stays, and
+  an old text stays under its second name, which the next run names.
+  When a move back fails, the line names the copy of the old text and says that the config can
+  now fail `sshd -t`. On success the kept copy goes; the copy in `/var/backups` stays. A second
+  run writes nothing, and proves and reloads again; with no sshd, one line says so. It ends with
+  "The result: sshd denies choibot-agent and choibot-chief (...)". The proof is `sshd -T` for a
+  login from localhost (127.0.0.1), and it reads `/etc/ssh/sshd_config`, as the sshd of the unit
+  does: it does not cover an sshd started with `-f` and another file or with `-o` options (as in
+  `SSHD_OPTS` of `/etc/default/ssh`), or a second sshd. `doctor`'s "ssh"
+  line reads that file only (sshd -T needs root);
+- writes `CHIEF_TMP_DIR` (`~choibot-chief/.tmp`) and `CHIEF_TSCONFIG` (the console's
+  `tsconfig.json`) into `/etc/choibot-agent-exec.conf` (its other lines stay), makes that folder
+  (`choibot-chief`, 0700) and installs the release's helper. The helper gives the second account's
+  processes these as `TMPDIR` and `TSX_TSCONFIG_PATH`, and starts nothing as that account without
+  them. The temp folder has no age rule: nothing removes its old files. `CHIEF_TSCONFIG` names the
+  code folder of `--app`: when the code goes to another folder, run the step again;
+- sets the homes folder to 2750 and moves each entry that the set-up does not make, or that is not
+  a real folder of its owner, into a new folder of root, `/srv/choibot/agent-homes-moved-<UTC
+  time>` (0700). Nothing is removed: read that folder, then remove it;
+- makes the five folders with their owners and modes (as in check 4 above);
+- checks the helper as both accounts and the layout;
+- prints, when this run changed the helper or its config, "Start the fleet master, the leads and the
+  Coordinator again: ...", also when a later step stops. Then start them again as new sessions: a
+  session that runs keeps the temp folder and the tsconfig of its start. Otherwise it says "This
+  run did not change the helper or its config."
+
+A self-hosted console with no release archive: `strong-setup` again (above) does the same step; on
+a used server it needs `--accept-used-server` (see "On a used server"). A hosted server: the
+operator runs this step from the archive of the release that the update will install, then the
+update. The helper of this release also needs the new config keys: until the step ran, the update
+of a hosted server stops at its root parts (the helper differs from the release), with nothing
+changed, and the old version keeps working.
 
 ## The first boot of a server made from an image (`first-start`)
 

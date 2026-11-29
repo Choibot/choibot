@@ -11,7 +11,8 @@
 //                                             last turn sent no message (SendMessage)
 //   pr-opened                                 no line: its message or its pr item carries it
 //   errored, at-limit, model-error, login-out a line, at once: it skips the digest gap
-//   queue pr | preview | choice | question    a line (the lead reads them and may recommend)
+//   queue pr | preview | choice | question |  a line (the lead reads them and may recommend)
+//     doc
 //   service crashed, cron, lead-*             never in a lead's queue
 // Plain lines come at most once per LEAD_DIGEST_GAP_MS; a failure line sends the batch at once.
 import { readThreadBefore, sessionFileFor } from "../../agents/threadfile.js";

@@ -3,9 +3,10 @@
 //   POST /api/deploy   USER only: start the deploy of the console's own checkout
 // POST is the strongest user-only gate there is (gateUser): the request itself must carry a
 // paired device's token. A loopback request, the cookie session, an agent's hook token, the
-// fleet master's and a lead's token all get 403 pair-required (a request with agent headers is
-// never USER, callerOf). The body is never read: nothing in a request can name a repo, a branch,
-// a commit or a command.
+// fleet master's and a lead's token are all refused (a request with agent headers is never USER,
+// callerOf): 403 pair-required here. With strong protection the access hook (chief/access.ts)
+// answers first: a request with no credential gets 401 pair-required. The body is never read:
+// nothing in a request can name a repo, a branch, a commit or a command.
 import type { FastifyInstance } from "fastify";
 import { gateRoute, gateUser, type ChiefGate } from "../gate.js";
 import type { DeployService } from "./service.js";

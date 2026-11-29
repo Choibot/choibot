@@ -2,6 +2,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { gitHardened, runGit } from "./git.js";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 
 export type RepoInfo = { name: string; path: string; branch: string };
 
@@ -25,7 +26,7 @@ export async function listRepos(workspaceDir: string): Promise<RepoInfo[]> {
   let entries: string[] = [];
   try {
     entries = (await readdir(workspaceDir, { withFileTypes: true }))
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() && e.name !== WORK_FOLDER)
       .map((e) => e.name);
   } catch {
     return [];

@@ -9,6 +9,9 @@ export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "s
 // Decision 39: a persistent agent's item gets no accept and no "Master suggests" line.
 export const canAccept = (i: QueueItem): boolean => !!i.recommend && !isPersistentAgentId(i.agentId) && (i.kind === "choice" || i.kind === "question");
 
+// The kinds the user reviews: their answer is approve or changes (a pr: changes only).
+export const isReview = (i: Pick<QueueItem, "kind">): boolean => i.kind === "pr" || i.kind === "preview" || i.kind === "doc";
+
 // A pr item has no approve (overview decision 60): the user merges, and the merge closes the
 // item. Every view that builds its buttons from this list (the Queue tab, a ticket card in an
 // agent's thread) so offers none; `prWait` gives what to show in its place.
@@ -21,8 +24,8 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
   // The usage-limit ticket: its rows' buttons are its own (LimitPanel); it has no snooze (the
   // agents wait now). Withdraw dismisses it until a new block comes.
   if (i.kind === "limit") return [{ id: "withdraw", label: "Withdraw" }];
-  if (i.kind === "pr" || i.kind === "preview") {
-    if (i.kind === "preview") out.push({ id: "approve", label: "Looks good", key: "a" });
+  if (isReview(i)) {
+    if (i.kind !== "pr") out.push({ id: "approve", label: "Looks good", key: "a" });
     out.push({ id: "changes", label: "Request changes", key: "c" });
   } else {
     if (canAccept(i)) out.push({ id: "accept", label: "Accept suggestion", key: "Enter" });
@@ -35,7 +38,7 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
 }
 
 // The answer value the reply box sends, by kind.
-export const replyValue = (i: QueueItem): "changes" | "reply" => (i.kind === "pr" || i.kind === "preview" ? "changes" : "reply");
+export const replyValue = (i: QueueItem): "changes" | "reply" => (isReview(i) ? "changes" : "reply");
 
 export function recommendLine(i: QueueItem): string | null {
   const r = i.recommend;

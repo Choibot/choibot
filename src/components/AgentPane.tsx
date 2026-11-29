@@ -5,7 +5,8 @@
 // The thread is built from the agent's Claude session file. One switch in the
 // header goes to the raw terminal and back; the choice is kept per browser.
 // With no session file to read (a Codex agent, a new agent with no session
-// yet) the terminal shows, whatever the choice is.
+// yet) the terminal shows, whatever the choice is. A headless worker has no terminal: its
+// thread only (no switch), and its Interrupt goes to its host (no Esc key).
 // Two things the session file cannot tell come from elsewhere:
 //   - a terminal dialog the agent waits on: the prompt card above the composer
 //     (PromptCard, from the server's read of the agent's screen);
@@ -25,8 +26,7 @@ import { LoginList, LoginPick, loginButtonText, useAgentLogin } from "./LoginPic
 import { CheckIcon, FileIcon, MoreIcon } from "./SideIcons";
 import { threadKnown, useThread } from "../lib/useThread";
 import { usePrompt } from "../lib/usePrompt";
-import { chiefFetch } from "../lib/chief";
-import { agentChangedFiles, agentModel, changedFilesMemory, fetchAgent, modelTag, renameAgent } from "../lib/agents";
+import { agentChangedFiles, agentModel, changedFilesMemory, fetchAgent, interruptAgent, modelTag, renameAgent, stopFromPane } from "../lib/agents";
 import { TITLE_MAX } from "../../server/agents/title";
 import { sendKeys } from "../lib/prompt";
 import { hasFiles } from "../lib/upload";
@@ -101,11 +101,16 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // Not given (undefined) for an agent that is not a worker: the pane reads its record once.
 // `account`: the Claude login it runs under, after the model ("opus · @choibot"); absent = the default.
 // `onRenamed`: a worker's new title (its Rename here, or a rename from elsewhere), for the page.
-export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed }: {
+// `headless`: a worker with no terminal (its record's host): the thread only. null: its record is
+// not known yet, and no terminal mounts until it is (a headless worker's socket would only close).
+// `hostOff`: a headless worker that this console does not run (its flag is off here): no Interrupt.
+export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint }: {
   // `stateWord`: a limit is in the way of the agent ("stopped at a limit", "waits for a login").
   agentId: string; label?: string; branch?: string | null; status?: string; stateWord?: string | null; canStop?: boolean; queue?: UseQueue; activity?: { shown: boolean; toggle: () => void }; idleText?: string;
   filesOpen?: boolean; onToggleFiles?: () => void; onBack?: () => void; headExtra?: ReactNode; metaExtra?: string; avatar?: ReactNode;
-  model?: string | null; account?: string | null; onRenamed?: (title: string) => void;
+  model?: string | null; account?: string | null; onRenamed?: (title: string) => void; headless?: boolean | null; hostOff?: boolean;
+  // The message box's own line (Composer `hint`).
+  composerHint?: string;
 }) {
   // A worker (canStop): not a lead and not the master. Only a worker has a
   // Changes rail and widgets.
@@ -116,8 +121,9 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   });
   // The card and the header actions are for the thread. A user who chose the
   // raw terminal sees the dialog there and has the keyboard.
-  const threadPref = pref === "thread";
-  const prompt = usePrompt(agentId, threadPref);
+  // A headless worker has no terminal to choose, and no screen with a dialog to read.
+  const threadPref = headless === true || pref === "thread";
+  const prompt = usePrompt(agentId, threadPref && headless !== true);
   // Rename (a worker): the title is edited in place; Enter saves, Escape leaves. `named`: the title
   // saved here or by a rename from elsewhere (the event), until the page's record has it.
   const [named, setNamed] = useState<string | null>(null);
@@ -134,7 +140,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     },
     onOpen: prompt.refresh,
   });
-  const mode = shownMode(pref, thread.available);
+  const mode = shownMode(pref, thread.available, headless === null ? null : !headless);
   // What the user sent and the agent's file does not show as its own entry yet.
   const outbox = useOutbox(agentId, thread.state, thread.status, thread.skew, thread.kick);
   const choose = useCallback((next: PaneMode) => {
@@ -177,27 +183,30 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
 
   // Interrupt sends Esc, with no question first. With a dialog on screen Esc
   // would answer the dialog (in the trust dialog it exits): the card has the keys.
-  const [flash, setFlash] = useState<{ what: "interrupt" | "stop"; ok: boolean } | null>(null);
+  // `why`: the server's line for a refused Stop (it shows longer: it is a sentence to read).
+  const [flash, setFlash] = useState<{ what: "interrupt" | "stop"; ok: boolean; why?: string | null } | null>(null);
   const [acting, setActing] = useState<"interrupt" | "stop" | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(flashTimer.current), []);
-  const show = useCallback((what: "interrupt" | "stop", ok: boolean) => {
+  const show = useCallback((what: "interrupt" | "stop", ok: boolean, why: string | null = null) => {
     setActing(null);
-    setFlash({ what, ok });
+    setFlash({ what, ok, why });
     clearTimeout(flashTimer.current);
-    flashTimer.current = setTimeout(() => setFlash(null), FLASH_MS);
+    flashTimer.current = setTimeout(() => setFlash(null), why ? FLASH_MS * 3 : FLASH_MS);
   }, []);
   const interrupt = useCallback(() => {
     setActing("interrupt");
-    void sendKeys(agentId, ["esc"]).then((o) => show("interrupt", o.kind === "sent"));
-  }, [agentId, show]);
+    if (headless) void interruptAgent(agentId).then((ok) => show("interrupt", ok));
+    else void sendKeys(agentId, ["esc"]).then((o) => show("interrupt", o.kind === "sent"));
+  }, [agentId, headless, show]);
   // Stop is the list's Stop: the same route, no question first. The status
-  // event that follows updates the list and this header.
+  // event that follows updates the list and this header. Refused: the server's line shows on the
+  // status line (another console holds a headless worker, or its program did not stop).
   const stop = useCallback(() => {
     setActing("stop");
-    void chiefFetch(`/api/agents/${encodeURIComponent(agentId)}/stop`, { method: "POST" })
-      .then((r) => show("stop", r.ok), () => show("stop", false));
+    void stopFromPane(agentId).then((r) => show("stop", r.ok, r.ok ? null : r.why));
   }, [agentId, show]);
+  const stopWhy = flash?.what === "stop" && !flash.ok ? flash.why ?? null : null;
 
   const title = named ?? label;
   const rename = useCallback((raw: string) => {
@@ -236,12 +245,13 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     : nameErr ? "Not renamed"
     : !flash ? null
     : flash.what === "interrupt" ? (flash.ok ? "Interrupt sent" : "Interrupt not sent")
-    : flash.ok ? null : "Not stopped";
+    : flash.ok ? null : stopWhy ?? "Not stopped";
 
   // Under the raw terminal (no session file yet) a known dialog still gets its
   // buttons. An unknown one would only repeat the terminal and its key bar.
   const showCard = card !== null && !(mode === "terminal" && card.kind === "unknown");
-  const showInterrupt = threadPref && running;
+  // A headless worker: Interrupt only where this console runs it (else the route has no host).
+  const showInterrupt = threadPref && running && headless !== null && !(headless && hostOff);
   const showStop = threadPref && canStop && (running || status === "idle");
   const noThread = thread.available === false;
   const files = useChangedCount(agentId, worker);
@@ -314,15 +324,17 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           onBack={onBack} icon={avatar} title={nameInput || (title ?? "Agent")}
           sub={<>
             <span className={s.dot} data-tone={flashText && (nameErr || !flash?.ok) ? "err" : st.tone} aria-hidden />
-            <span className={s.state} data-tone={st.tone} title={nameErr ?? chipTitle} role={st.tone === "warn" || flashText ? "status" : undefined}>{flashText ?? (st.text || "\u00A0")}</span>
+            <span className={s.state} data-tone={st.tone} data-why={stopWhy && !nameErr ? "" : undefined} title={nameErr ?? (stopWhy || chipTitle)} role={st.tone === "warn" || flashText ? "status" : undefined}>{flashText ?? (st.text || "\u00A0")}</span>
             {modelPart}
             {branch && <><span className={s.sep} aria-hidden>·</span><span className={s.branch} title={branch}>{branch}</span></>}
             {metaExtra && <><span className={s.sep} aria-hidden>·</span><span className={s.extra}>{metaExtra}</span></>}
           </>}
           right={<>
             <PaneMenu items={[
-              { key: "thread", label: "Thread", checked: mode !== "terminal", disabled: noThread, onSelect: () => choose("thread") },
-              { key: "terminal", label: "Terminal", checked: mode === "terminal", onSelect: () => choose("terminal") },
+              ...(headless !== false ? [] : [
+                { key: "thread", label: "Thread", checked: mode !== "terminal", disabled: noThread, onSelect: () => choose("thread") },
+                { key: "terminal", label: "Terminal", checked: mode === "terminal", onSelect: () => choose("terminal") },
+              ]),
               ...(activity ? [{ key: "activity", label: "Show activity", sep: true, checked: activity.shown, disabled: mode === "terminal", onSelect: activity.toggle }] : []),
               ...(phoneLogin ? [{ key: "login", label: `Claude login: ${loginButtonText(phoneLogin, 14)}`, sep: true, onSelect: () => { void phoneLogin.load(); setLoginOpen(true); } }] : []),
               ...(worker ? [{ key: "rename", label: "Rename", sep: true, onSelect: () => setNaming(true) }] : []),
@@ -354,8 +366,9 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 : worker ? <button type="button" className={`${s.label} ${s.labelBtn}`} title={title ? `${title} · Rename` : "Rename"} onClick={() => setNaming(true)}>{title ?? "\u00A0"}</button>
                 : <b className={s.label} title={title}>{title ?? "\u00A0"}</b>}
               <small className={s.meta}>
-                <span className={s.dot} data-tone={nameErr ? "err" : st.tone} aria-hidden />
+                <span className={s.dot} data-tone={nameErr || stopWhy ? "err" : st.tone} aria-hidden />
                 {nameErr ? <span className={s.state} data-tone="err" title={nameErr} role="status">Not renamed</span>
+                  : stopWhy ? <span className={s.state} data-tone="err" data-why="" title={stopWhy} role="status">{stopWhy}</span>
                   : st.text && <span className={s.state} data-tone={st.tone} title={chipTitle} role={st.tone === "warn" ? "status" : undefined}>{st.text}</span>}
                 {modelPart}
                 {branch && <><span className={s.sep} aria-hidden>·</span><span className={s.branch} title={branch}>{branch}</span></>}
@@ -363,17 +376,19 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               </small>
             </div>
             {!worker && <LoginPick agentId={agentId} status={status} className={s.login} />}
-            <div className={s.switch} role="group" aria-label="Agent view">
-              <button
-                type="button" className={s.seg} aria-pressed={mode !== "terminal"} disabled={noThread}
-                title={noThread ? "No session file to read: the terminal only" : "The conversation, from the session file"}
-                onClick={() => choose("thread")}
-              >Thread</button>
-              <button
-                type="button" className={s.seg} aria-pressed={mode === "terminal"}
-                title="The raw terminal" onClick={() => choose("terminal")}
-              >Terminal</button>
-            </div>
+            {headless === false && (
+              <div className={s.switch} role="group" aria-label="Agent view">
+                <button
+                  type="button" className={s.seg} aria-pressed={mode !== "terminal"} disabled={noThread}
+                  title={noThread ? "No session file to read: the terminal only" : "The conversation, from the session file"}
+                  onClick={() => choose("thread")}
+                >Thread</button>
+                <button
+                  type="button" className={s.seg} aria-pressed={mode === "terminal"}
+                  title="The raw terminal" onClick={() => choose("terminal")}
+                >Terminal</button>
+              </div>
+            )}
             {activity && mode !== "terminal" && (
               <button
                 type="button" className={`${s.act} ${s.quietAct}`} aria-pressed={activity.shown} onClick={activity.toggle}
@@ -385,7 +400,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 type="button" className={s.act} onClick={interrupt}
                 disabled={acting !== null || card !== null}
                 data-failed={flash?.what === "interrupt" && !flash.ok ? "" : undefined}
-                title={card ? "The agent waits on a prompt: answer it in the card" : "Send Esc to the agent: it stops the current step"}
+                title={card ? "The agent waits on a prompt: answer it in the card" : headless ? "Stop the agent's current step" : "Send Esc to the agent: it stops the current step"}
               >{flash?.what === "interrupt" ? (flash.ok ? "Sent" : "Not sent") : "Interrupt"}</button>
             )}
             {showStop && (
@@ -425,7 +440,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
             <PromptCard prompt={card} who={label} busy={prompt.busy} note={prompt.note} onPress={(keys, rev) => void prompt.press(keys, rev)} />
           </div>
         )}
-        <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} /></div>
+        <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint} /></div>
       </div>
     </div>
   );
@@ -464,7 +479,8 @@ function TitleInput({ value, onSave, onLeave }: { value: string; onSave: (v: str
 type MenuItem = { key: string; label: string; checked?: boolean; disabled?: boolean; sep?: boolean; onSelect: () => void };
 
 // The phone header's "more" menu: the view switch (a check on the one shown), then Interrupt and
-// Stop. A press runs the item and closes the menu; a tap outside or Esc closes it.
+// Stop. A press runs the item and closes the menu; a tap outside or Esc closes it. The first row
+// draws no line above it.
 // `edge`: no files pill after the button (a lead, the fleet master): the menu ends at the button,
 // inside the screen, not under the pill.
 function PaneMenu({ items, edge = false }: { items: MenuItem[]; edge?: boolean }) {
@@ -483,10 +499,10 @@ function PaneMenu({ items, edge = false }: { items: MenuItem[]; edge?: boolean }
       <PhoneIconButton label="More" expanded={open} onClick={() => setOpen((v) => !v)}><MoreIcon /></PhoneIconButton>
       {open && (
         <div className={s.menu} role="menu" aria-label="Agent actions">
-          {items.map((i) => (
+          {items.map((i, n) => (
             <button
               key={i.key} type="button" role={i.checked === undefined ? "menuitem" : "menuitemradio"}
-              aria-checked={i.checked} disabled={i.disabled} className={s.menuItem} data-sep={i.sep ? "" : undefined}
+              aria-checked={i.checked} disabled={i.disabled} className={s.menuItem} data-sep={i.sep && n > 0 ? "" : undefined}
               onClick={() => { setOpen(false); i.onSelect(); }}
             >
               <span className={s.menuCheck} aria-hidden>{i.checked && <CheckIcon />}</span>

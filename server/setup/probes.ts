@@ -9,8 +9,7 @@ import { accessSync, constants } from "node:fs";
 import { isAbsolute } from "node:path";
 import { run, which } from "../../bin/lib/exec.js";
 import { accountPaths, listAccounts } from "../agents/accounts.js";
-import type { ClaudeAccount } from "../../bin/lib/login.js";
-import { agentAuthOf, agentLoginStatus } from "../agents/agentlogin.js";
+import { agentAuthOf, agentLoginStatus, type LoginRead } from "../agents/agentlogin.js";
 import { runGit } from "../agents/git.js";
 import { isPersistentKind, type AgentRecord } from "../agents/store.js";
 import type { DeviceView } from "../chief/auth.js";
@@ -81,7 +80,7 @@ export type BoxDeps = {
   box: () => Promise<BoxFacts>;
   // Strong protection: the read of the agents' login (agentlogin.ts). The server gives its kept
   // read (null: no helper); with none given, the settings decide (the CLI).
-  agentStatus?: (() => Promise<ClaudeAccount>) | null;
+  agentStatus?: (() => Promise<LoginRead>) | null;
   // The GitHub app switch is on: the state of the app's key (gh/applogin.ts). Then the step is
   // done only with that key, never with another login of gh.
   githubApp?: () => Promise<AppTokenState>;
@@ -100,7 +99,10 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
       // Strong protection: the one login is the agents' own, read through the helper.
       const fromSettings = d.agentStatus === undefined ? agentAuthOf(env) : null;
       const agents = d.agentStatus ?? (fromSettings ? () => agentLoginStatus(fromSettings) : null);
-      if (agents) return { installed, loggedIn: (await agents()).loggedIn };
+      if (agents) {
+        const s = await agents();
+        return { installed, loggedIn: s.loggedIn, ...(s.unknown ? { unknown: true } : {}) };
+      }
       const loggedIn = (await listAccounts(accountPaths(env))).some((a) => a.loggedIn);
       return { installed, loggedIn };
     },
@@ -176,8 +178,15 @@ export type ConsoleDeps = {
   link?: () => Promise<{ connected: boolean; name: string | null; tested: boolean }>;
 };
 
-// One set per run of the list: the tickets are read one time for both probes that need them.
-export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "merged" | "telegram" | "leads"> {
+// The record id of a lead: "lead-" and an area name (chief/leads/areas.ts AREA_RE, leadId).
+const LEAD_ID = /^lead-[a-z0-9][a-z0-9-]{0,31}$/;
+// A worker that a lead started (the record's spawnedBy is a lead id). A lead, the fleet master and
+// an agent the user started are not helpers. The step "agent" and the tour's watch (setup/tour.ts
+// watchTour) use this one rule.
+export const isLeadHelper = (r: Pick<AgentRecord, "kind" | "spawnedBy">): boolean => !isPersistentKind(r.kind) && LEAD_ID.test(r.spawnedBy ?? "");
+
+// One set per run of the list: the tickets are read one time for the probes that need them.
+export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "leadAgents" | "merged" | "telegram" | "leads"> {
   const chiefRuns = !!d.chief && d.chief.problem === null;
   let items: Promise<QueueItem[]> | undefined;
   const prTickets = async (): Promise<QueueItem[]> =>
@@ -198,6 +207,21 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
         running: workers.filter((r) => r.status === "running" && r.closedAt === undefined).length,
         pullRequests: (await prTickets()).length,
         tickets: chiefRuns,
+      };
+    },
+
+    // The workers that a lead started (the record's spawnedBy is a lead id: chief/leads/areas.ts
+    // leadId), and the pull request tickets of those workers or of a lead (a lead adds the ticket
+    // of its helper's pull request; the ticket stays after the helper's record is gone). A lead,
+    // the fleet master and an agent the user started are not counted as helpers.
+    async leadAgents() {
+      const helpers = (await d.agents.list()).filter(isLeadHelper);
+      const ids = new Set(helpers.map((r) => r.id));
+      return {
+        started: helpers.length,
+        running: helpers.filter((r) => r.status === "running" && r.closedAt === undefined && !r.waitsLogin).length,
+        waiting: helpers.filter((r) => r.waitsLogin && r.closedAt === undefined).length,
+        pullRequests: (await prTickets()).filter((i) => ids.has(i.agentId) || LEAD_ID.test(i.agentId)).length,
       };
     },
 

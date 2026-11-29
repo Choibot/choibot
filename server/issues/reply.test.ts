@@ -224,6 +224,23 @@ describe("handleReply", () => {
     expect(lastPost(t.bot)).not.toBe(REPLY_TEXT.notLive);
   });
 
+  // Lead review N1: a closed worker that waits for a login keeps the reply for its start. The
+  // chat says so (kept, not sent); the issue goes on as for a sent reply.
+  it("a reply to a closed worker that waits for a login is kept, and the chat says so", async () => {
+    const t = await setup({ status: "needs-input", agentId: "agent-1" }, { terms: fakeTerms() });
+    t.deps.resumeClosed = async () => "kept";
+    await handleReply(t.deps, "t100", reply(215, "also the footer"));
+    expect(t.terms.writes).toEqual([]);
+    expect(lastPost(t.bot)).toBe(REPLY_TEXT.kept);
+    expect(REPLY_TEXT.kept).toBe("Kept — the agent reads it when it starts (it waits for a Claude login).");
+    expect((await t.store.get("t100"))?.status).toBe("running");
+    const done = await setup({ status: "done", agentId: "agent-1" }, { terms: fakeTerms() });
+    done.deps.resumeClosed = async () => "kept";
+    await handleReply(done.deps, "t100", reply(216, "one more thing"));
+    expect(lastPost(done.bot)).toBe(REPLY_TEXT.kept);
+    expect(done.terms.writes).toEqual([]);
+  });
+
   it("skips a re-delivered reply", async () => {
     const t = await setup({ status: "running", agentId: "agent-1" });
     await handleReply(t.deps, "t100", reply(202, "once"));

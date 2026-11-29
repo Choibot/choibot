@@ -1,7 +1,9 @@
-import { claudeRuntime } from "./runtimes/claude.js";
+import { claudeRuntime, NO_AGENTS_MD } from "./runtimes/claude.js";
+import { setAgentHelper } from "../chief/hardened.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, lstat } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, lstat, symlink } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SHARED_DOCS_PROMPT, agentPrompt, widgetsPrompt } from "./argv.js";
@@ -11,17 +13,24 @@ import {
   ensureTranscriptAt,
   shouldResume,
   resumeAgent,
+  masterPreset,
   reconcileAgents,
   switchAccount,
   type RecoveryCtx,
 } from "./recovery.js";
 import { SessionStore, type AgentRecord } from "./store.js";
-import type { AccountPaths } from "./accounts.js";
-import { NO_MERGE_RULE } from "../chief/brain/prompt.js";
+import { agentExitHandler } from "./exit.js";
+import { EventHub, type ConsoleEvent } from "../events.js";
+import { accountPaths, type AccountPaths } from "./accounts.js";
+import { NO_MERGE_RULE, NO_OUTWARD_RULE } from "../chief/brain/prompt.js";
 import { queueAgentPrompt } from "../chief/queue/prompt.js";
 import { chiefCli } from "../chief/paths.js";
 import { CHIEF_PROMPT_REV } from "../chief/paths.js";
+import { bootRelaunch } from "../chief/relaunch.js";
 import { settingModel } from "./model.js";
+import { roleCharter } from "../chief/leads/charter.js";
+import { ROLE_STRONG_ERR, roleById } from "../chief/leads/roles.js";
+import { ROLE_WORKER_NO_ROLE_ERR, areaWorkDir, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 
 describe("claudeTranscriptPath", () => {
   it("maps a worktree cwd + session id to the claude jsonl path", () => {
@@ -31,7 +40,9 @@ describe("claudeTranscriptPath", () => {
         "c50a3784-b588-4d53-8c3d-7da316415a7a",
       ),
     ).toBe(
-      "/home/dev/.claude/projects/-home-dev-workspace-infra--agent-worktrees-agent-a719bb16/c50a3784-b588-4d53-8c3d-7da316415a7a.jsonl",
+      // The root is the default config dir (~/.claude, or $CLAUDE_CONFIG_DIR): the suite's HOME is a
+      // temp folder, so the test reads it as the code does.
+      join(accountPaths().defaultDir, "projects", "-home-dev-workspace-infra--agent-worktrees-agent-a719bb16", "c50a3784-b588-4d53-8c3d-7da316415a7a.jsonl"),
     );
   });
 });
@@ -241,7 +252,8 @@ describe("resumeAgent", () => {
     const byId = Object.fromEntries(spawned.map((s) => [s.id, s.args]));
     const i = byId.r1.indexOf("--append-system-prompt");
     expect(i).toBeGreaterThanOrEqual(0);
-    expect(byId.r1[i + 1]).toBe(agentPrompt({ id: "r1", repo: "r" }, resolveWidgetsDataDir()));
+    // The build method (method.ts) is on with no AGENT_SPEC_FIRST key.
+    expect(byId.r1[i + 1]).toBe(agentPrompt({ id: "r1", repo: "r" }, resolveWidgetsDataDir(), undefined, undefined, true));
     const j = byId.w1.indexOf("--append-system-prompt");
     expect(j).toBeGreaterThanOrEqual(0);
     expect(byId.w1[j + 1]).toBe(widgetsPrompt(join(resolveWidgetsDataDir(), "w1")));
@@ -254,7 +266,7 @@ describe("resumeAgent", () => {
     const args = spawned[0].args;
     const i = args.indexOf("--append-system-prompt");
     expect(i).toBeGreaterThanOrEqual(0);
-    expect(args[i + 1]).toBe(agentPrompt({ id: "i1", repo: "r", kind: "issue" }, resolveWidgetsDataDir()));
+    expect(args[i + 1]).toBe(agentPrompt({ id: "i1", repo: "r", kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
   });
 
   // The hook seam writes a settings FILE, which is a Claude-only shape. A Codex
@@ -397,7 +409,7 @@ describe("resumeAgent chief identity", () => {
 
   it("flag on, claude seam, named account: env holds CLAUDE_CONFIG_DIR and both CHOIBOT_* keys", async () => {
     chiefOn();
-    const named = rec({ id: "n1", account: "work", hookToken: "tok-n1" });
+    const named = rec({ id: "n1", account: "work", hookToken: "tok-n1", chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" });
     const { ctx, spawned } = fakeCtx([named]);
     (ctx as { accounts?: AccountPaths }).accounts = paths;
     await resumeAgent(named, ctx);
@@ -419,6 +431,234 @@ describe("resumeAgent chief identity", () => {
     }
     expect(got["fleet-master"]).not.toContain(NO_MERGE_RULE);
     expect(got.w1).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}`);
+  });
+
+  // Leads with a role (task 3a.3): a resumed worker of a role lead keeps its role prompt, also
+  // when its lead is gone; an areas.json that cannot be read fails the launch.
+  async function roleWs(fn: (o: { data: string; ws: string; dir: string; w: AgentRecord }) => Promise<void>) {
+    const data = await mkdtemp(join(tmpdir(), "chief-rolew-"));
+    const ws = await mkdtemp(join(tmpdir(), "chief-rolews-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    try {
+      await writeFile(join(data, "areas.json"), JSON.stringify({ research: { repos: [], leadId: "lead-research", role: "research" } }));
+      const dir = await ensureAreaWorkDir(ws, "research");
+      const w = rec({ id: "rw1", repo: "", worktree: dir, cwd: dir, spawnedBy: "lead-research", createdAt: 1 });
+      await fn({ data, ws, dir, w });
+    } finally {
+      await rm(data, { recursive: true, force: true });
+      await rm(ws, { recursive: true, force: true });
+    }
+  }
+  const inWs = (c: ReturnType<typeof fakeCtx>, ws: string) => { (c.ctx as { workspaceDir: string }).workspaceDir = ws; return c; };
+
+  it("flag on: a resumed worker of a role lead gets the role's rules; an unreadable areas.json throws", async () => {
+    chiefOn();
+    const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
+    await roleWs(async ({ data, ws, w }) => {
+      const { ctx, spawned } = inWs(fakeCtx([w]), ws);
+      await resumeAgent(w, ctx);
+      const p = promptOf(spawned[0].args);
+      expect(p).toContain("Write files only in the folder that your lead names.");
+      expect(p).toContain(NO_OUTWARD_RULE);
+      expect(p).not.toContain(NO_MERGE_RULE);
+      await rm(join(data, "areas.json"));
+      await mkdir(join(data, "areas.json")); // EISDIR on read
+      const again = inWs(fakeCtx([w]), ws);
+      await expect(resumeAgent(w, again.ctx)).rejects.toThrow();
+      expect(again.spawned).toHaveLength(0);
+    });
+  });
+
+  // R3-D6: a worker in a work folder whose role is not known never starts with the code prompt.
+  it("a worker in a work folder with no known role does not start: areas.json missing, the area with no role, the chief off", async () => {
+    await roleWs(async ({ data, ws, w }) => {
+      const off = inWs(fakeCtx([w]), ws);
+      await expect(resumeAgent(w, off.ctx)).rejects.toThrow(ROLE_WORKER_NO_ROLE_ERR);
+      chiefOn();
+      await writeFile(join(data, "areas.json"), JSON.stringify({ research: { repos: [], leadId: "lead-research" } }));
+      const none = inWs(fakeCtx([w]), ws);
+      await expect(resumeAgent(w, none.ctx)).rejects.toThrow(ROLE_WORKER_NO_ROLE_ERR);
+      await rm(join(data, "areas.json"));
+      const gone = inWs(fakeCtx([w]), ws);
+      await expect(resumeAgent(w, gone.ctx)).rejects.toThrow(ROLE_WORKER_NO_ROLE_ERR);
+      expect([...off.spawned, ...none.spawned, ...gone.spawned]).toHaveLength(0);
+    });
+  });
+
+  // R3-D5: the work folder is checked by its real path before each start.
+  it("a worker whose work folder is of another workspace, or became a link, does not start", async () => {
+    chiefOn();
+    await roleWs(async ({ ws, dir, w }) => {
+      const other = await mkdtemp(join(tmpdir(), "chief-rolews2-"));
+      try {
+        const moved = inWs(fakeCtx([w]), other);
+        await expect(resumeAgent(w, moved.ctx)).rejects.toThrow(/is not the work folder of research in this workspace/);
+        await rm(dir, { recursive: true });
+        await symlink(other, dir);
+        const linked = inWs(fakeCtx([w]), ws);
+        await expect(resumeAgent(w, linked.ctx)).rejects.toThrow(/is not the work folder of research/);
+        expect([...moved.spawned, ...linked.spawned]).toHaveLength(0);
+      } finally { await rm(other, { recursive: true, force: true }); }
+    });
+  });
+
+  // R3-D1/D2: strong protection. The check is keyed on the cwd (no areas.json needed) and comes
+  // before the alive/reattach return: a live session from before the move is stopped.
+  function liveCtx(recs: AgentRecord[], live: Set<string>) {
+    const c = fakeCtx(recs);
+    const killed: string[] = [];
+    Object.assign((c.ctx as { terminals: object }).terminals, {
+      has: (id: string) => live.has(id),
+      hasSession: async (id: string) => live.has(`session:${id}`),
+      reattach: async (id: string) => (live.has(`session:${id}`) ? {} : null),
+      kill: (id: string) => { killed.push(id); live.delete(id); live.delete(`session:${id}`); },
+    });
+    return { ...c, killed };
+  }
+  function strongOn() { chiefOn(); vi.stubEnv("CHIEF_AGENT_UID", "1001"); }
+
+  it("strong protection: a worker in a work folder does not start, also with no areas.json and in another workspace", async () => {
+    strongOn();
+    const data = await mkdtemp(join(tmpdir(), "chief-rolew-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    try {
+      const w = rec({ id: "rw1", repo: "", worktree: "/old/lead-work/research", cwd: "/old/lead-work/research", spawnedBy: "lead-research", createdAt: 1 });
+      const c = liveCtx([w], new Set());
+      await expect(resumeAgent(w, c.ctx)).rejects.toThrow(ROLE_STRONG_ERR);
+      expect(c.spawned).toHaveLength(0);
+      expect(c.killed).toEqual([]);
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("strong protection: a live role worker (held or a dtach session) and a live role lead are stopped, one line each; a live code lead and worker stay", async () => {
+    await roleWs(async ({ data, w }) => {
+      await writeFile(join(data, "areas.json"), JSON.stringify({
+        research: { repos: [], leadId: "lead-research", role: "research" },
+        "app-shop": { repos: ["app-shop"], leadId: "lead-app-shop" },
+      }));
+      const w2 = rec({ ...w, id: "rw2" });
+      const lead = rec({ id: "lead-research", kind: "lead", area: "research", repo: "", worktree: "/d/l", cwd: "/d/l", createdAt: 1 });
+      const code = rec({ id: "lead-app-shop", kind: "lead", area: "app-shop", repo: "", worktree: "/d/c", cwd: "/d/c", createdAt: 1 });
+      const worker = rec({ id: "w1" });
+      // Basic protection: each one is alive, nothing is stopped.
+      chiefOn();
+      const basic = liveCtx([w, w2, lead, code, worker], new Set(["rw1", "session:rw2", "lead-research", "lead-app-shop", "w1"]));
+      for (const r of [w, w2, lead, code, worker]) expect(await resumeAgent(r, basic.ctx), r.id).toBe("alive");
+      expect(basic.killed).toEqual([]);
+      // Strong protection.
+      strongOn();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const live = new Set(["rw1", "session:rw2", "lead-research", "lead-app-shop", "w1"]);
+        const c = liveCtx([w, w2, lead, code, worker], live);
+        for (const r of [w, w2, lead]) await expect(resumeAgent(r, c.ctx), r.id).rejects.toThrow(ROLE_STRONG_ERR);
+        expect(await resumeAgent(code, c.ctx)).toBe("alive");
+        expect(await resumeAgent(worker, c.ctx)).toBe("alive");
+        expect(c.killed).toEqual(["rw1", "rw2", "lead-research"]);
+        expect(c.spawned).toHaveLength(0);
+        expect(warn.mock.calls.map((x) => String(x[0]))).toEqual([
+          `[chief] rw1: its session is stopped: ${ROLE_STRONG_ERR}`,
+          `[chief] rw2: its session is stopped: ${ROLE_STRONG_ERR}`,
+          `[chief] lead-research: its session is stopped: ${ROLE_STRONG_ERR}`,
+        ]);
+      } finally { warn.mockRestore(); }
+    });
+  });
+
+  // R3-D9: a role agent that strong protection stops ends as "error" with the reason, in silence:
+  // the exit handler gets the id before the kill, so no "done" and no "finished" message.
+  function refusedCtx(recs: AgentRecord[], live: Set<string>) {
+    const c = liveCtx(recs, live);
+    const patches: Array<{ id: string; fields: Partial<AgentRecord> }> = [];
+    const events: ConsoleEvent[] = [];
+    const hub = new EventHub();
+    hub.subscribe((e) => { events.push(e); });
+    const refusedExits = new Set<string>();
+    const store = { patch: async (id: string, fields: Partial<AgentRecord>) => { patches.push({ id, fields }); } };
+    const onExit = agentExitHandler({ services: () => ({ handleExit: () => false }), store, hub, relaunching: new Set(), quiet: new Set(), refused: refusedExits });
+    const t = (c.ctx as unknown as { terminals: { has: (id: string) => boolean; kill: (id: string) => void } }).terminals;
+    const kill = t.kill;
+    // A held session fires the exit handler (terminal.ts onExit); a dtach session alone does not.
+    t.kill = (id: string) => { const held = t.has(id); kill(id); if (held) onExit(id, 0, true); };
+    Object.assign(c.ctx, { store: { ...(c.ctx as { store: object }).store, ...store }, refusedExits });
+    return { ...c, patches, events, refusedExits };
+  }
+  const STRONG_MARK = { status: "error", refused: { text: ROLE_STRONG_ERR, at: expect.any(Number) } };
+
+  it("strong protection: a stopped role agent ends as error with the reason, and no done or finished message", async () => {
+    await roleWs(async ({ data, w }) => {
+      await writeFile(join(data, "areas.json"), JSON.stringify({ research: { repos: [], leadId: "lead-research", role: "research" } }));
+      const w2 = rec({ ...w, id: "rw2" });
+      const lead = rec({ id: "lead-research", kind: "lead", area: "research", repo: "", worktree: "/d/l", cwd: "/d/l", createdAt: 1 });
+      strongOn();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const c = refusedCtx([w, w2, lead], new Set(["rw1", "session:rw2", "lead-research"]));
+        for (const r of [w, w2, lead]) await expect(resumeAgent(r, c.ctx), r.id).rejects.toThrow(ROLE_STRONG_ERR);
+        expect(c.killed).toEqual(["rw1", "rw2", "lead-research"]);
+        // The record says error with the reason, before the kill; the held ones end as error again.
+        expect(c.patches).toEqual([
+          { id: "rw1", fields: STRONG_MARK }, { id: "rw1", fields: { status: "error" } },
+          { id: "rw2", fields: STRONG_MARK },
+          { id: "lead-research", fields: STRONG_MARK }, { id: "lead-research", fields: { status: "error" } },
+        ]);
+        expect(c.events).toEqual([
+          { type: "agent-status", agentId: "rw1", status: "error", quiet: true },
+          { type: "agent-status", agentId: "lead-research", status: "error", quiet: true },
+        ]);
+        expect(c.events.some((e) => e.type === "agent-status" && e.status === "done")).toBe(false);
+        // No id stays in the set: a dtach session alone fires no exit, so it never goes in.
+        expect([...c.refusedExits]).toEqual([]);
+      } finally { warn.mockRestore(); }
+    });
+  });
+
+  it("strong protection: a role agent with no session is refused, and nothing of it changes", async () => {
+    strongOn();
+    const data = await mkdtemp(join(tmpdir(), "chief-rolew-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    try {
+      const w = rec({ id: "rw1", repo: "", worktree: "/old/lead-work/research", cwd: "/old/lead-work/research", spawnedBy: "lead-research", createdAt: 1 });
+      const c = refusedCtx([w], new Set());
+      await expect(resumeAgent(w, c.ctx)).rejects.toThrow(ROLE_STRONG_ERR);
+      expect(c.killed).toEqual([]);
+      expect(c.patches).toEqual([]);
+      expect(c.events).toEqual([]);
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("the reason of a refusal goes at the next start", async () => {
+    await roleWs(async ({ ws, w }) => {
+      chiefOn();
+      const marked = rec({ ...w, status: "error", refused: { text: ROLE_STRONG_ERR, at: 1 } });
+      const c = inWs(fakeCtx([marked]), ws);
+      const patches: Array<{ id: string; fields: Partial<AgentRecord> }> = [];
+      Object.assign((c.ctx as { store: object }).store, { patch: async (id: string, fields: Partial<AgentRecord>) => { patches.push({ id, fields }); } });
+      await resumeAgent(marked, c.ctx);
+      expect(c.spawned).toHaveLength(1);
+      expect(patches.some((p) => p.id === "rw1" && "refused" in p.fields && p.fields.refused === undefined)).toBe(true);
+      // A record with no reason gets no such patch.
+      const plain = inWs(fakeCtx([w]), ws);
+      const plainPatches: Array<Partial<AgentRecord>> = [];
+      Object.assign((plain.ctx as { store: object }).store, { patch: async (_id: string, fields: Partial<AgentRecord>) => { plainPatches.push(fields); } });
+      await resumeAgent(w, plain.ctx);
+      expect(plainPatches.some((f) => "refused" in f)).toBe(false);
+    });
+  });
+
+  // R3-D10: the workspace path itself can have the shape <x>/lead-work/<name>.
+  it("strong protection: an agent whose cwd is the workspace folder is not a role agent, also when that path ends in lead-work/<name>", async () => {
+    strongOn();
+    const data = await mkdtemp(join(tmpdir(), "chief-rolew-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    try {
+      const odd = "/srv/lead-work/notes";
+      const a = rec({ id: "wsa", repo: "", worktree: odd, cwd: odd, createdAt: 1 });
+      const c = liveCtx([a], new Set(["wsa"]));
+      inWs(c, odd);
+      expect(await resumeAgent(a, c.ctx)).toBe("alive");
+      expect(c.killed).toEqual([]);
+    } finally { await rm(data, { recursive: true, force: true }); }
   });
 
   it("flag on: a resumed lead gets leadSystemPrompt with its area's repos and charter", async () => {
@@ -444,6 +684,38 @@ describe("resumeAgent chief identity", () => {
       const again = fakeCtx([lead]);
       await resumeAgent(lead, again.ctx);
       expect(again.spawned[0].args.join(" ")).toContain("You are the lead for the app-shop area");
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("flag on: a resumed role lead gets the role's charter and the about text, read at each launch", async () => {
+    chiefOn();
+    const data = await mkdtemp(join(tmpdir(), "chief-leadr-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    try {
+      const dir = join(data, "leads", "research");
+      await mkdir(dir, { recursive: true });
+      // A charter.md beside it is not the role lead's charter.
+      await writeFile(join(dir, "charter.md"), "CHARTER-X\n");
+      await writeFile(join(dir, "about.md"), "ABOUT-ONE");
+      await writeFile(join(data, "areas.json"), JSON.stringify({ research: { repos: [], role: "research", leadId: "lead-research" } }));
+      const lead = rec({ id: "lead-research", kind: "lead", area: "research", repo: "", worktree: "/d/l", cwd: "/d/l", createdAt: 1 });
+      const promptOf = async () => {
+        const { ctx, spawned } = fakeCtx([lead]);
+        await resumeAgent(lead, ctx);
+        const a = spawned[0].args;
+        return a[a.indexOf("--append-system-prompt") + 1];
+      };
+      const role = roleById("research")!;
+      const first = await promptOf();
+      expect(first).toContain(roleCharter(role, "ABOUT-ONE"));
+      expect(first).not.toContain("CHARTER-X");
+      await writeFile(join(dir, "about.md"), "ABOUT-TWO");
+      const second = await promptOf();
+      expect(second).toContain(roleCharter(role, "ABOUT-TWO"));
+      expect(second).not.toContain("ABOUT-ONE");
+      // No about text: the role's charter alone.
+      await rm(join(dir, "about.md"));
+      expect(await promptOf()).toContain(role.charter);
     } finally { await rm(data, { recursive: true, force: true }); }
   });
 
@@ -482,10 +754,10 @@ describe("resumeAgent chief identity", () => {
     expect(spawned[0].env).toBeUndefined();
   });
 
-  it("flag on: writes status idle and chiefRev in one store write", async () => {
+  it("flag on: writes status idle, chiefRev and chiefAs in one store write", async () => {
     chiefOn();
     await withStore(async (store, dir) => {
-      const r = rec({ id: "rv-on" });
+      const r = rec({ id: "rv-on", chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" });
       await store.save(r);
       const patch = vi.spyOn(store, "patch");
       const { ctx } = fakeCtx([r]);
@@ -493,8 +765,98 @@ describe("resumeAgent chief identity", () => {
       await resumeAgent(r, ctx);
       expect(patch).toHaveBeenCalledTimes(1);
       // runModel: the --model of this start (no own model: the console's setting, Opus by default).
-      expect(patch).toHaveBeenCalledWith("rv-on", { status: "idle", chiefRev: CHIEF_PROMPT_REV, runModel: settingModel().model });
+      expect(patch).toHaveBeenCalledWith("rv-on", { status: "idle", chiefRev: CHIEF_PROMPT_REV, chiefAs: "console", runModel: settingModel().model });
       expect((await rawRecord(dir, "rv-on")).chiefRev).toBe(CHIEF_PROMPT_REV);
+      expect((await rawRecord(dir, "rv-on")).hookToken).toBe("t");
+    });
+  });
+
+  // A record of another state (no rev, an older rev, another account): its start writes a new hook
+  // token first, and the hook settings and the env carry that token, never the old one.
+  for (const [what, over] of [
+    ["no rev", {}], ["an older rev", { chiefRev: CHIEF_PROMPT_REV - 1, chiefAs: "console" }],
+    ["another account", { chiefRev: CHIEF_PROMPT_REV, chiefAs: "agent" }],
+  ] as const) {
+    it(`flag on, a record of ${what}: a new hook token before the settings and the env`, async () => {
+      chiefOn();
+      await withStore(async (store, dir) => {
+        const r = rec({ id: "rv-new", hookToken: "old-token", ...over });
+        await store.save(r);
+        const patch = vi.spyOn(store, "patch");
+        const { ctx, spawned } = fakeCtx([r]);
+        (ctx as { store: SessionStore }).store = store;
+        const written: string[] = [];
+        (ctx as { writeClaudeHookSettings?: (x: AgentRecord) => Promise<void> }).writeClaudeHookSettings = async (x) => { written.push(x.hookToken); };
+        await resumeAgent(r, ctx);
+        const raw = await rawRecord(dir, "rv-new");
+        expect(raw.hookToken).not.toBe("old-token");
+        expect(raw.hookToken).toMatch(/^[0-9a-f-]{36}$/);
+        expect(patch.mock.calls[0]).toEqual(["rv-new", { hookToken: raw.hookToken }]);
+        expect(written).toEqual([raw.hookToken]);
+        expect(spawned[0].env).toMatchObject({ CHOIBOT_AGENT_ID: "rv-new", CHOIBOT_AGENT_PASS: raw.hookToken });
+        expect(raw.chiefRev).toBe(CHIEF_PROMPT_REV);
+        expect(raw.chiefAs).toBe("console");
+      });
+    });
+  }
+
+  // One start at a time per id: two starts of one stale record (e.g. the boot and the Resume
+  // route) give one session and one new token, and the live session has the token of the record.
+  it("flag on, two starts of one stale record at once: one start, one new token, the env has the record's token", async () => {
+    chiefOn();
+    await withStore(async (store, dir) => {
+      const r = rec({ id: "rv-two", hookToken: "old-token" });
+      await store.save(r);
+      const patch = vi.spyOn(store, "patch");
+      const { ctx, spawned } = fakeCtx([r]);
+      (ctx as { store: SessionStore }).store = store;
+      (ctx as unknown as { terminals: { has: (id: string) => boolean } }).terminals.has = (id) => spawned.some((s) => s.id === id);
+      expect(await Promise.all([resumeAgent(r, ctx), resumeAgent(r, ctx)])).toEqual(["cold", "alive"]);
+      expect(spawned).toHaveLength(1);
+      const raw = await rawRecord(dir, "rv-two");
+      expect(raw.hookToken).not.toBe("old-token");
+      expect(patch.mock.calls.filter(([, p]) => "hookToken" in p)).toHaveLength(1);
+      expect(spawned[0].env).toMatchObject({ CHOIBOT_AGENT_ID: "rv-two", CHOIBOT_AGENT_PASS: raw.hookToken });
+    });
+  });
+
+  it("a start that fails does not stop the next start of that id; another id does not wait", async () => {
+    chiefOn();
+    await withStore(async (store) => {
+      const a = rec({ id: "rv-fail", hookToken: "old-a" });
+      const b = rec({ id: "rv-other", hookToken: "old-b" });
+      await store.save(a);
+      await store.save(b);
+      const { ctx, spawned } = fakeCtx([a, b]);
+      (ctx as { store: SessionStore }).store = store;
+      let fail = true;
+      let release!: () => void;
+      const held = new Promise<void>((res) => { release = res; });
+      (ctx as { writeClaudeHookSettings?: (x: AgentRecord) => Promise<void> }).writeClaudeHookSettings = async (x) => {
+        if (x.id !== "rv-fail") return;
+        await held;
+        if (fail) { fail = false; throw new Error("no settings"); }
+      };
+      const first = resumeAgent(a, ctx);
+      const second = resumeAgent(a, ctx);
+      // rv-fail's first start is held: rv-other starts at once.
+      expect(await resumeAgent(b, ctx)).toBe("cold");
+      expect(spawned.map((s) => s.id)).toEqual(["rv-other"]);
+      release();
+      await expect(first).rejects.toThrow("no settings");
+      expect(await second).toBe("cold");
+      expect(spawned.map((s) => s.id)).toEqual(["rv-other", "rv-fail"]);
+    });
+  });
+
+  it("flag off: the hook token stays", async () => {
+    await withStore(async (store, dir) => {
+      const r = rec({ id: "rv-keep", hookToken: "old-token", chiefRev: 1 });
+      await store.save(r);
+      const { ctx } = fakeCtx([r]);
+      (ctx as { store: SessionStore }).store = store;
+      await resumeAgent(r, ctx);
+      expect((await rawRecord(dir, "rv-keep")).hookToken).toBe("old-token");
     });
   });
 
@@ -510,6 +872,179 @@ describe("resumeAgent chief identity", () => {
       expect(Object.keys(raw)).not.toContain("chiefRev");
       expect(raw.status).toBe("idle");
     });
+  });
+});
+
+// A console with two accounts whose core is not active at one boot and is active at the next.
+// With the core not active the console sees no session of the second account, skips the leads and
+// the Coordinator, and starts its own fleet master; that start clears chiefRev (recovery.ts: the
+// rev is written only with chiefActive()). At the next boot with the core active, each live record
+// that is not current (chiefaccount.ts chiefCurrent) is relaunched (relaunch.ts bootRelaunch). The
+// start in between is a cold start or a resume (warm): both write the same fields.
+describe("two accounts: the core not active at one boot, active at the next", () => {
+  const TWO = { CHIEF_PERSISTENT_UID: "1002", CHIEF_AGENT_UID: "1001" };
+  const ON = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999" };
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); setAgentHelper(false); });
+
+  // A boot with the core active and CHIEF_PERSISTENT_UID unset writes the current rev for a fleet
+  // master that runs as the workers' account; the old session of the second account is alive at
+  // the next boot with the account set. The account in the record makes it stale.
+  for (const warm of [false, true]) {
+    it(`a boot without the second account, then with it: the fleet master is relaunched (${warm ? "a resume" : "a cold start"} between)`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "recovery-as-"));
+      try {
+        const store = new SessionStore(dir);
+        vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(warm);
+        await store.save(rec({
+          id: "fleet-master", label: "fleet-master", kind: "fleet-master", repo: "", worktree: "/d/fm", cwd: "/d/fm",
+          sessionId: "s-fm", status: "idle", createdAt: 1, hookToken: "tok-chief", chiefRev: CHIEF_PROMPT_REV, chiefAs: "chief",
+        }));
+        for (const [k, v] of Object.entries({ ...ON, CHIEF_AGENT_UID: "1001", AGENT_CLAUDE_CONFIG_DIR: "/home/agent/.claude", AGENT_CHIEF_CLAUDE_CONFIG_DIR: "/home/chief/.claude", AGENT_CHIEF_DTACH_DIR: "/run/chief-dtach" })) vi.stubEnv(k, v);
+        setAgentHelper(true);
+
+        // Boot 1: the core active, no second account. The session of the second account is not seen.
+        const one = fakeCtx([]);
+        (one.ctx as { store: SessionStore }).store = store;
+        const r1 = await reconcileAgents(one.ctx);
+        expect(warm ? r1.resumed : r1.cold).toEqual(["fleet-master"]);
+        expect(one.spawned[0].args.includes("--resume")).toBe(warm);
+        const after1 = await store.load("fleet-master");
+        expect(after1?.chiefRev).toBe(CHIEF_PROMPT_REV);
+        expect(after1?.chiefAs).toBe("agent");
+        // Another account than the last start: a new hook token, in the env too.
+        expect(after1?.hookToken).not.toBe("tok-chief");
+        expect(one.spawned[0].env).toMatchObject({ CHOIBOT_AGENT_PASS: after1?.hookToken });
+
+        // Boot 2: the second account set; its old session is alive and reattached.
+        vi.stubEnv("CHIEF_PERSISTENT_UID", "1002");
+        const two = fakeCtx([], new Set(["fleet-master"]));
+        (two.ctx as { store: SessionStore }).store = store;
+        const r2 = await reconcileAgents(two.ctx);
+        expect(r2.alive).toEqual(["fleet-master"]);
+        const relaunch = vi.fn(async (_id: string) => ({ outcome: "relaunched" as const }));
+        expect(await bootRelaunch(r2.alive, { store, relaunch, retry: { arm: vi.fn() } })).toEqual(["fleet-master"]);
+        expect(relaunch).toHaveBeenCalledWith("fleet-master");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const warm of [false, true]) it(`a live record whose chiefRev is not current is relaunched; the start in between writes no rev (${warm ? "a resume" : "a cold start"})`, async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(warm);
+    const dir = await mkdtemp(join(tmpdir(), "recovery-back-"));
+    try {
+      const store = new SessionStore(dir);
+      const mk = (id: string, kind: AgentRecord["kind"], over: Partial<AgentRecord>) =>
+        rec({ id, label: id, kind, repo: "", worktree: `/d/${id}`, cwd: `/d/${id}`, sessionId: `s-${id}`, status: "idle", createdAt: 1, ...over });
+      // The fleet master was current before; the lead and the Coordinator were launched by an older console.
+      for (const r of [
+        mk("fleet-master", "fleet-master", { chiefRev: CHIEF_PROMPT_REV }),
+        mk("lead-a", "lead", { area: "a", chiefRev: CHIEF_PROMPT_REV - 1 }),
+        mk("coordinator", "coordinator", { chiefRev: CHIEF_PROMPT_REV - 1 }),
+      ]) await store.save(r);
+      for (const [k, v] of Object.entries(TWO)) vi.stubEnv(k, v);
+
+      // Boot 1, the core not active: no session is seen; only the fleet master starts, as the console's.
+      const off = fakeCtx([]);
+      (off.ctx as { store: SessionStore }).store = store;
+      const r1 = await reconcileAgents(off.ctx);
+      expect(off.spawned.map((s) => s.id)).toEqual(["fleet-master"]);
+      expect(warm ? r1.resumed : r1.cold).toEqual(["fleet-master"]);
+      expect(off.spawned[0].args.includes("--resume")).toBe(warm);
+      expect(r1.alive).toEqual([]);
+      expect((await store.load("fleet-master"))?.chiefRev).toBeUndefined();
+      expect((await store.load("lead-a"))?.chiefRev).toBe(CHIEF_PROMPT_REV - 1);
+      expect((await store.load("coordinator"))?.chiefRev).toBe(CHIEF_PROMPT_REV - 1);
+
+      // Boot 2, the core active: the three sessions of the second account are alive.
+      for (const [k, v] of Object.entries(ON)) vi.stubEnv(k, v);
+      const on = fakeCtx([], new Set(["fleet-master", "lead-a", "coordinator"]));
+      (on.ctx as { store: SessionStore }).store = store;
+      const r2 = await reconcileAgents(on.ctx);
+      expect(on.spawned).toEqual([]);
+      expect([...r2.alive].sort()).toEqual(["coordinator", "fleet-master", "lead-a"]);
+      const relaunch = vi.fn(async (_id: string) => ({ outcome: "relaunched" as const }));
+      const arm = vi.fn();
+      const order = await bootRelaunch(r2.alive, { store, relaunch, retry: { arm } });
+      expect(order[0]).toBe("fleet-master");
+      expect([...order].sort()).toEqual(["coordinator", "fleet-master", "lead-a"]);
+      expect(relaunch.mock.calls.map((c) => c[0])).toEqual(order);
+      expect(arm).not.toHaveBeenCalled();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// The persistent agents of a two-account console (chief/chiefaccount.ts runsAsChief) read no
+// project sources: `--setting-sources user` in the argv and the AGENTS.md plugin set to CLAUDE.md
+// files in the --settings file, on a cold start and on a resume. All other records: as before.
+describe("resumeAgent: the project sources of the second account", () => {
+  const TWO = {
+    CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999",
+    CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4343", AGENT_CLAUDE_CONFIG_DIR: "/home/agent/.claude",
+    AGENT_CHIEF_CLAUDE_CONFIG_DIR: "/home/chief/.claude",
+  };
+  const tmps: string[] = [];
+  afterEach(async () => {
+    vi.restoreAllMocks(); vi.unstubAllEnvs(); setAgentHelper(false);
+    while (tmps.length) await rm(tmps.pop()!, { recursive: true, force: true });
+  });
+  const stub = (env: Record<string, string>) => { for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v); setAgentHelper(true); };
+  const persistent = (id: string, kind: AgentRecord["kind"], dir: string) =>
+    rec({ id, kind, label: id, repo: "", worktree: dir, cwd: dir, createdAt: 1, sessionId: "11111111-1111-4111-8111-111111111111", ...(kind === "lead" ? { area: "x" } : {}) });
+  // The real prepare() (no hook seam): the settings file is the one the agent gets.
+  async function start(r: AgentRecord, resumes: boolean, workspaceDir: string) {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(resumes);
+    const { ctx, spawned } = fakeCtx([r]);
+    const c = ctx as { claudeHooksPathFor?: unknown; writeClaudeHookSettings?: unknown; workspaceDir: string };
+    delete c.claudeHooksPathFor; delete c.writeClaudeHookSettings; c.workspaceDir = workspaceDir;
+    await resumeAgent(r, ctx);
+    const a = spawned[0].args;
+    const settings = JSON.parse(await readFile(a[a.indexOf("--settings") + 1], "utf8")) as Record<string, unknown>;
+    return { a, settings };
+  }
+  async function dir(): Promise<string> { const d = await mkdtemp(join(tmpdir(), "recovery-src-")); tmps.push(d); return d; }
+
+  for (const resumes of [false, true]) {
+    it(`two accounts, ${resumes ? "a resume" : "a cold start"}: the fleet master, a lead and the Coordinator`, async () => {
+      stub(TWO);
+      for (const [id, kind] of [["fleet-master", "fleet-master"], ["lead-x", "lead"], ["coordinator", "coordinator"]] as const) {
+        const { a, settings } = await start(persistent(id, kind, await dir()), resumes, await dir());
+        const i = a.indexOf("--setting-sources");
+        expect(a.slice(i - 2, i + 3)).toEqual(["--system-prompt-snapshot", "off", "--setting-sources", "user", "--settings"]);
+        expect(a.includes("--resume")).toBe(resumes);
+        expect(settings.pluginConfigs).toEqual(NO_AGENTS_MD);
+        expect(settings.skipDangerousModePermissionPrompt).toBe(true);
+      }
+    });
+  }
+
+  it("two accounts: a worker reads its project sources as before", async () => {
+    stub(TWO);
+    for (const resumes of [false, true]) {
+      const wt = await dir();
+      const { a, settings } = await start(rec({ id: "8c1f2a5e-0000-4000-8000-000000000001", worktree: wt, cwd: wt }), resumes, await dir());
+      expect(a).not.toContain("--setting-sources");
+      expect(Object.keys(settings)).toEqual(["hooks", "env", "skipDangerousModePermissionPrompt"]);
+    }
+  });
+
+  it("one account, or no separate agent uid: the persistent agents as before", async () => {
+    // One account: hardened, the real prepare. No separate agent uid: not hardened (the seam).
+    stub({ ...TWO, CHIEF_PERSISTENT_UID: "" });
+    const { a, settings } = await start(persistent("fleet-master", "fleet-master", await dir()), true, await dir());
+    expect(a).not.toContain("--setting-sources");
+    expect(Object.keys(settings)).toEqual(["hooks", "env", "skipDangerousModePermissionPrompt"]);
+    vi.unstubAllEnvs(); setAgentHelper(false);
+    for (const [k, v] of Object.entries({ ...TWO, CHIEF_AGENT_UID: "" })) vi.stubEnv(k, v);
+    for (const [id, kind] of [["fleet-master", "fleet-master"], ["lead-x", "lead"], ["coordinator", "coordinator"]] as const) {
+      const r = persistent(id, kind, "/d/unused");
+      const { ctx, spawned } = fakeCtx([r]);
+      await resumeAgent(r, ctx);
+      expect(spawned[0].args).not.toContain("--setting-sources");
+    }
   });
 });
 
@@ -604,5 +1139,87 @@ describe("resumeAgent model", () => {
       await resumeAgent(lead, t.ctx);
       expect(modelOf(t.spawned[0].args)).toBe(want);
     }
+  });
+});
+
+// The lead prompt as the launch makes it (masterPreset), not only as leadSystemPrompt makes it.
+describe("masterPreset: the prompt of a lead at launch", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+  const opts = { cli: "C", brain: "## Master only\n- m [r_1]" };
+  const DEV_WORDS = /\b(repos?|branch(es)?|pull requests?|PRs?|merge[sd]?|merge-pr)\b/i;
+  const golden = readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code.txt"), "utf8");
+  async function promptFor(areas: object, area: string, files: Record<string, string>, workspaceDir?: string): Promise<{ p: string; data: string }> {
+    const data = await mkdtemp(join(tmpdir(), "chief-preset-"));
+    vi.stubEnv("CHIEF_DATA_DIR", data);
+    await writeFile(join(data, "areas.json"), JSON.stringify(areas));
+    await mkdir(join(data, "leads", area), { recursive: true });
+    for (const [name, text] of Object.entries(files)) await writeFile(join(data, "leads", area, name), text);
+    const lead = rec({ id: `lead-${area}`, kind: "lead", area, repo: "", worktree: "/d/l", cwd: "/d/l", createdAt: 1 });
+    const preset = await masterPreset(lead, opts, workspaceDir);
+    return { p: preset?.systemPrompt ?? "", data };
+  }
+
+  it("with the workspace dir: a role lead's prompt names its work folder and the spawn form, with no word of code work", async () => {
+    const { p, data } = await promptFor({ research: { repos: [], role: "research", leadId: "lead-research" } }, "research", { "about.md": "We study a protocol." }, "/ws");
+    try {
+      expect(p).toContain(`Each worker starts in your work folder ${areaWorkDir("/ws", "research")} and writes its files there`);
+      expect(p).toContain('{"title":"<2-5 words>","prompt":"..."}');
+      expect(p).not.toContain("not available");
+      expect(p.match(DEV_WORDS)).toBeNull();
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("strong protection: a lead with a role is refused at launch (a relaunch or a Resume does not pass ensureLead)", async () => {
+    vi.stubEnv("CHIEF_ENABLED", "1");
+    vi.stubEnv("CHIEF_USER_AUTH", "log");
+    vi.stubEnv("CHIEF_CONSOLE_URL", "http://127.0.0.1:4999");
+    vi.stubEnv("CHIEF_AGENT_UID", "1001");
+    await expect(promptFor({ research: { repos: [], role: "research", leadId: "lead-research" } }, "research", {}, "/ws")).rejects.toThrow(ROLE_STRONG_ERR);
+    const { p, data } = await promptFor({ "app-shop": { repos: ["app-shop"], leadId: "lead-app-shop" } }, "app-shop", { "charter.md": "Own the app.\n" }, "/ws");
+    try {
+      expect(p).toContain("You are the lead for the app-shop area");
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("with the workspace dir: a code lead's prompt is still the golden file", async () => {
+    vi.stubEnv("AGENT_SPEC_FIRST", "0");
+    const { p, data } = await promptFor({ "app-shop": { repos: ["app-shop", "ui-kit"], leadId: "lead-app-shop" } }, "app-shop", { "charter.md": "Own the app.\n" }, "/ws");
+    try {
+      expect(p).toBe(golden.replace("/chief/leads/app-shop/memory", join(data, "leads", "app-shop", "memory")));
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("a lead of a role area gets the role prompt: the rule against outward acts, no worker yet, no word of code work", async () => {
+    const { p, data } = await promptFor({ research: { repos: [], role: "research", leadId: "lead-research" } }, "research", { "about.md": "We study a protocol." });
+    try {
+      expect(p).toContain(roleCharter(roleById("research")!, "We study a protocol."));
+      expect(p).toContain(NO_OUTWARD_RULE);
+      expect(p).not.toContain(NO_MERGE_RULE);
+      expect(p).toContain("Workers for this role are not available on this console yet");
+      expect(p.match(DEV_WORDS)).toBeNull();
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  it("a lead of a code area gets today's prompt: equal to the golden file", async () => {
+    vi.stubEnv("AGENT_SPEC_FIRST", "0");
+    const { p, data } = await promptFor({ "app-shop": { repos: ["app-shop", "ui-kit"], leadId: "lead-app-shop" } }, "app-shop", { "charter.md": "Own the app.\n" });
+    try {
+      expect(p).toBe(golden.replace("/chief/leads/app-shop/memory", join(data, "leads", "app-shop", "memory")));
+    } finally { await rm(data, { recursive: true, force: true }); }
+  });
+
+  // The build method (agents/method.ts) is on with no AGENT_SPEC_FIRST key: the code lead gets
+  // its text; a role lead does not.
+  it("with no AGENT_SPEC_FIRST key: a code lead's prompt is the method golden file; a role lead's has no build method", async () => {
+    const methodGolden = readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code-method.txt"), "utf8");
+    const { p, data } = await promptFor({ "app-shop": { repos: ["app-shop", "ui-kit"], leadId: "lead-app-shop" } }, "app-shop", { "charter.md": "Own the app.\n" });
+    try {
+      expect(p).toBe(methodGolden.replace("/chief/leads/app-shop/memory", join(data, "leads", "app-shop", "memory")));
+    } finally { await rm(data, { recursive: true, force: true }); }
+    const role = await promptFor({ research: { repos: [], role: "research", leadId: "lead-research" } }, "research", { "about.md": "We study a protocol." }, "/ws");
+    try {
+      expect(role.p).toContain("You are the lead for the research area");
+      expect(role.p).not.toContain("## Build method");
+    } finally { await rm(role.data, { recursive: true, force: true }); }
   });
 });

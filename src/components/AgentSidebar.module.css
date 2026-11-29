@@ -301,6 +301,18 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   color: var(--ink-2);
 }
 .none { font-family: var(--font-sans); color: var(--ink-2); font-size: var(--text-xs); padding: 4px 8px 4px 33px; line-height: 1.4; }
+/* The tour (design C2): the one line under the row of a new room, until the user goes in. A new
+   row grows in (height + fade, 200 ms) once; with reduced motion it is there at once. */
+.roomHint { font-family: var(--font-sans); color: var(--ink-2); font-size: var(--text-xs); padding: 0 8px 6px 33px; line-height: 1.4; }
+.roomHint[data-sub] { padding-left: 53px; }
+.grow { overflow: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  .grow { animation: growIn 200ms ease-out backwards; }
+}
+@keyframes growIn {
+  from { max-height: 0; min-height: 0; opacity: 0; }
+  to { max-height: 64px; opacity: 1; }
+}
 .row {
   position: relative;
   flex: none;
@@ -543,6 +555,8 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
 .list[data-phone] { padding: 0 0 12px; }
 .list[data-phone] .sec { padding: 16px 16px 4px; font-size: var(--text-sm); }
 .list[data-phone] .none { padding: 4px 16px 4px 45px; font-size: var(--text-sm); }
+.list[data-phone] .roomHint { padding: 0 16px 10px 45px; font-size: var(--text-sm); }
+.list[data-phone] .roomHint[data-sub] { padding-left: 69px; }
 .list[data-phone] .row {
   height: auto;
   min-height: 46px;

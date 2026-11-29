@@ -13,7 +13,7 @@ import type { PromptState } from "../../lib/prompt";
 import { prefetchPrompt } from "../../lib/usePrompt";
 import { PromptCard } from "../PromptCard";
 import { AgentState } from "./FirstAgentStep";
-import { SetupStage } from "./Stage";
+import { END_LINE, SetupStage, TOUR_END_LINE } from "./Stage";
 
 // The ticket of the merge step draws with the console's fonts (next/font, which runs only in the
 // app's build). The stage needs no font file.
@@ -78,6 +78,19 @@ describe("SetupStage", () => {
     expect(count(html, /<button type="button" class="[^"]*option/g)).toBe(2);
     expect(html).toContain("Open the console");
     expect(html).not.toContain("+");
+    // A console with no tour keeps its line.
+    expect(html).toContain(END_LINE);
+    expect(html).not.toContain(TOUR_END_LINE);
+  });
+
+  it("the end of the tour (design C7, T4): one line, every room is open", () => {
+    expect(TOUR_END_LINE).toBe("All rooms are open. Explore.");
+    const done = { install: "done", claude: "done", access: "done", pair: "done", github: "done", repo: "done", lead: "done", agent: "done", merge: "done" } as const;
+    const html = render(view({ ...answer({ ...done, phone: "todo", telegram: "todo" }), tour: true }), () => {});
+    expect(html).toContain("Set-up is done");
+    expect(html).toContain(TOUR_END_LINE);
+    expect(html).not.toContain(END_LINE);
+    expect(html).toContain("Open the console");
   });
 });
 

@@ -1,6 +1,6 @@
 // server/guide/prompt.test.ts — what the guide is told: its rules, its words, and one turn.
 import { describe, expect, it } from "vitest";
-import { STEPS } from "../setup/steps.js";
+import { STEPS, TOUR_STEPS } from "../setup/steps.js";
 import { guideSystemPrompt, HISTORY_ITEMS, stepLine, turnInput } from "./prompt.js";
 import { BOX_DONE, list } from "./testkit.js";
 import type { GuideItem } from "./types.js";
@@ -32,6 +32,31 @@ describe("guideSystemPrompt", () => {
 
   it("has nothing of the fleet master or of an agent: no CLI, no path, no queue command", () => {
     expect(p).not.toMatch(/fleet master|SendMessage|queue add|agents spawn|merge-pr|tsx|\/home\//i);
+  });
+});
+
+describe("guideSystemPrompt of a console with a tour", () => {
+  const p = guideSystemPrompt({ tour: true });
+
+  it("names the steps of the tour, and the goal is the lead's helper and its pull request", () => {
+    expect(p).toContain(`<step> is one of: ${TOUR_STEPS.map((s) => s.id).join(", ")}.`);
+    expect(p).toMatch(/The goal: your lead starts a helper, the helper opens a small pull request, and the user merges it\./);
+    expect(p).not.toMatch(/first agent/);
+  });
+
+  it("the user makes the lead; the lead, not the user, starts the helper", () => {
+    expect(p).toMatch(/\(connect GitHub, set the name for commits, copy a repo, make your lead\)/);
+    expect(p).toMatch(/The lead starts its helper: the user does not\. While step "agent" is open and the lead runs, say that the lead starts its helper\./);
+  });
+
+  it("keeps every rule and the way to talk of the list as it was", () => {
+    const old = guideSystemPrompt();
+    for (const line of old.split("\n").filter((l) => /^[3-6]\. |^## |^Plain words|^The user can do each step|^\[/.test(l))) expect(p).toContain(line);
+  });
+
+  it("a console with no tour gets the prompt as it was", () => {
+    expect(guideSystemPrompt({ tour: false })).toBe(guideSystemPrompt());
+    expect(guideSystemPrompt()).toContain(`<step> is one of: ${STEPS.map((s) => s.id).join(", ")}.`);
   });
 });
 
@@ -69,8 +94,19 @@ describe("turnInput", () => {
     expect(input).toContain("(the console stopped a message of the user");
     expect(input).not.toContain("not for the model");
     expect(input).toMatch(/Now: the step "github" \(Connect GitHub\) failed\. Its last error: The code ran out\./);
+    // The title is the one of the list the user sees (a tour names its steps in its own words).
+    const tourAgent = { id: "agent" as const, title: "Your lead starts a helper", why: "", optional: false, state: "todo" as const, text: "x" };
+    expect(turnInput({ steps: [tourAgent], errors: {}, history: [], cause: { failed: "agent", error: "e" } })).toMatch(/Now: the step "agent" \(Your lead starts a helper\) failed\./);
+    expect(turnInput({ steps: [], errors: {}, history: [], cause: { failed: "agent", error: "e" } })).toContain(`(${STEPS.find((x) => x.id === "agent")!.title}) failed.`);
     const many = Array.from({ length: 60 }, (_, n) => item({ kind: "user", text: `m${n}` }, n));
     expect(turnInput({ steps, errors: {}, history: many, cause: { user: "x" } }).match(/^user: m/gm)).toHaveLength(HISTORY_ITEMS);
+  });
+
+  it("stepLine: a step that waits names the step it waits for with the title of the list the user sees", () => {
+    const helper = { id: "agent" as const, title: "Your lead starts a helper", why: "", optional: false, state: "todo" as const, text: "x" };
+    const merge = { id: "merge" as const, title: "Merge the first PR", why: "", optional: false, state: "blocked" as const, text: "First: Your lead starts a helper.", blockedBy: "agent" as const };
+    expect(turnInput({ steps: [helper, merge], errors: {}, history: [], cause: { user: "hi" } })).toContain("merge | Merge the first PR | waits for: Your lead starts a helper");
+    expect(stepLine(merge, null)).toBe(`merge | Merge the first PR | waits for: ${STEPS.find((x) => x.id === "agent")!.title}`);
   });
 
   it("stepLine: a done step has no error", () => {

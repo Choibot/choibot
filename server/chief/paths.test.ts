@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { names } from "../names.mjs";
 import {
   CHIEF_PROMPT_REV, agentIdentityEnv, chiefActive, chiefCli, chiefFlag, chiefMisconfigured,
   chiefPaths, chiefTunables, chiefUserAuth, resolveChiefDataDir, telegramReady,
@@ -42,7 +47,12 @@ describe("chief paths", () => {
   });
   it("cli, rev, identity env", () => {
     expect(chiefCli("/r")).toBe("/r/node_modules/.bin/tsx /r/bin/choibot.ts");
-    expect(CHIEF_PROMPT_REV).toBe(16);
+    expect(chiefCli("/r", false)).toBe("/r/node_modules/.bin/tsx /r/bin/choibot.ts");
+    expect(chiefCli("/r", true)).toBe("env -C /r TSX_DISABLE_CACHE=1 /r/node_modules/.bin/tsx --tsconfig /r/tsconfig.json /r/bin/choibot.ts");
+    expect(chiefCli("/a b/c'd", true)).toBe(
+      "env -C '/a b/c'\\''d' TSX_DISABLE_CACHE=1 '/a b/c'\\''d'/node_modules/.bin/tsx --tsconfig '/a b/c'\\''d'/tsconfig.json '/a b/c'\\''d'/bin/choibot.ts");
+    expect(chiefCli("/a b")).toBe("'/a b'/node_modules/.bin/tsx '/a b'/bin/choibot.ts");
+    expect(CHIEF_PROMPT_REV).toBe(18);
     expect(agentIdentityEnv({ id: "a", hookToken: "h" })).toEqual({ CHOIBOT_AGENT_ID: "a", CHOIBOT_AGENT_PASS: "h" });
   });
 });
@@ -76,4 +86,69 @@ describe("chiefTunables", () => {
       .toEqual({ ...DEFAULTS, autoThreshold: 0.5, distillAt: "00:00" });
     expect(chiefTunables({ CHIEF_AUTO_THRESHOLD: ".9" }).autoThreshold).toBe(0.9);
   });
+});
+
+// The pinned line runs in the console's folder with the console's own tsconfig.json, whatever the
+// agent's cwd is.
+describe("chiefCli pinned: the same run from any cwd", () => {
+  it("runs in the console's folder with its own tsconfig.json, from any cwd", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "chiefcli-")));
+    try {
+      const repo = join(root, "repo");
+      const entry = join(repo, names().cliEntry);
+      mkdirSync(dirname(entry), { recursive: true });
+      symlinkSync(resolve("node_modules"), join(repo, "node_modules"));
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "repo", private: true }));
+      writeFileSync(join(repo, "tsconfig.json"), JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "probe-mod": ["./real.ts"] } } }));
+      writeFileSync(join(repo, "real.ts"), 'export default "REAL";\n');
+      writeFileSync(entry, 'import x from "probe-mod";\nconsole.log(x, process.cwd());\n');
+      const up = join(root, "up");
+      mkdirSync(join(up, "cwd"), { recursive: true });
+      writeFileSync(join(up, "package.json"), "{");
+      const run = (line: string): string => {
+        const [bin, ...args] = line.split(" ");
+        return execFileSync(bin, args, { cwd: join(up, "cwd"), encoding: "utf8", timeout: 30_000, stdio: "pipe" }).trim();
+      };
+      expect(run(chiefCli(repo, true))).toBe(`REAL ${repo}`);
+      expect(() => run(chiefCli(repo, false))).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  // tsx keeps its cache in <TMPDIR>/tsx-<uid>. A cache entry that differs from the source is used
+  // by a line without TSX_DISABLE_CACHE=1 (the control) and not by the pinned line.
+  it("reads no tsx cache", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "chiefcli-")));
+    try {
+      const repo = join(root, "repo");
+      const entry = join(repo, names().cliEntry);
+      mkdirSync(dirname(entry), { recursive: true });
+      symlinkSync(resolve("node_modules"), join(repo, "node_modules"));
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "repo", private: true }));
+      writeFileSync(join(repo, "tsconfig.json"), "{}");
+      writeFileSync(join(repo, "real.ts"), 'export default "REAL";\n');
+      writeFileSync(entry, 'import x from "../real.ts";\nconsole.log(x);\n');
+      const tmp = join(root, "t");
+      // The runner's own TSX_DISABLE_CACHE never reaches a run: the control reads the cache, and
+      // only the pinned line's own setting turns it off.
+      const { TSX_DISABLE_CACHE: _runner, ...base } = process.env;
+      const run = (line: string): string => {
+        const [bin, ...args] = line.split(" ");
+        return execFileSync(bin, args, { cwd: root, env: { ...base, TMPDIR: tmp }, encoding: "utf8", timeout: 30_000, stdio: "pipe" }).trim();
+      };
+      const pinned = chiefCli(repo, true);
+      const withCache = pinned.replace(" TSX_DISABLE_CACHE=1", "");
+      expect(withCache).not.toBe(pinned);
+      expect(run(withCache)).toBe("REAL");
+      const cacheDir = join(tmp, `tsx-${process.getuid?.() ?? 0}`);
+      const hits = readdirSync(cacheDir).map((n) => join(cacheDir, n)).filter((p) => readFileSync(p, "utf8").includes('\\"REAL\\"') || readFileSync(p, "utf8").includes('"REAL"'));
+      expect(hits.length).toBeGreaterThan(0);
+      for (const p of hits) writeFileSync(p, readFileSync(p, "utf8").replaceAll("REAL", "PLANTED"));
+      expect(run(withCache)).toBe("PLANTED");
+      expect(run(pinned)).toBe("REAL");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

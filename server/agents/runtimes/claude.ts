@@ -32,6 +32,7 @@ export function buildClaudeArgs(preset: Preset, opts: ArgOpts = {}): string[] {
   if (preset.systemPrompt) args.push("--append-system-prompt", preset.systemPrompt);
   args.push("--dangerously-skip-permissions");
   if (opts.promptSnapshotOff) args.push("--system-prompt-snapshot", "off");
+  if (opts.projectSourcesOff) args.push("--setting-sources", "user");
   if (opts.settingsPath) args.push("--settings", opts.settingsPath);
   if (opts.resume) args.push("--resume", opts.resume);
   if (opts.prompt && opts.prompt.trim()) args.push(opts.prompt);
@@ -159,6 +160,30 @@ export function shouldResume(rec: AgentRecord, transcriptExists: boolean): boole
   return Boolean(rec.sessionId) && transcriptExists;
 }
 
+// A persistent agent of the second account (chiefaccount.ts) reads only user settings: it starts
+// with --setting-sources user (buildClaudeArgs), so the login's own settings and the console's
+// --settings file load. Every other agent (a worker, a console in one account or in basic
+// protection): false, and its argv and settings file stay as they were.
+export function noProjectSources(rec: Pick<AgentRecord, "id">, env: Record<string, string | undefined> = process.env): boolean {
+  return runsAsChief(rec.id, env);
+}
+
+// The built-in AGENTS.md plugin of Claude Code, set to read CLAUDE.md files only: a second layer
+// beside --setting-sources user for the same agents.
+export const NO_AGENTS_MD = { "cc-plugin-agents-md@builtin": { options: { instructionFiles: "claude-md" } } } as const;
+
+// The --settings file of an agent. The hooks, and where the session compacts its context
+// (compact.ts). skipDangerousModePermissionPrompt: every agent starts with
+// --dangerously-skip-permissions, and a config that never accepted it shows the bypass dialog
+// first (Enter = "No, exit"). pluginConfigs: only when noProjectSources.
+export function hookSettingsJson(rec: Pick<AgentRecord, "id" | "hookToken" | "kind">, port: number, env: Record<string, string | undefined> = process.env): string {
+  return JSON.stringify({
+    ...buildHookSettings({ agentId: rec.id, token: rec.hookToken, port }), ...compactSettings(rec.kind, env),
+    skipDangerousModePermissionPrompt: true,
+    ...(noProjectSources(rec, env) ? { pluginConfigs: NO_AGENTS_MD } : {}),
+  });
+}
+
 export const claudeRuntime: AgentRuntime = {
   id: "claude",
 
@@ -184,13 +209,7 @@ export const claudeRuntime: AgentRuntime = {
       const why = await ownFolderProblem(dirname(settingsPath));
       if (why) throw new Error(`[chief] ${rec.id}: the hook settings folder is refused: ${why}`);
     } else await mkdir(dirname(settingsPath), { recursive: true });
-    // The hooks, and where the session compacts its context (compact.ts).
-    // skipDangerousModePermissionPrompt: every agent starts with --dangerously-skip-permissions,
-    // and a config that never accepted it shows the bypass dialog first (Enter = "No, exit").
-    const settings = JSON.stringify({
-      ...buildHookSettings({ agentId: rec.id, token: rec.hookToken, port: ctx.port }), ...compactSettings(rec.kind),
-      skipDangerousModePermissionPrompt: true,
-    });
+    const settings = hookSettingsJson(rec, ctx.port);
     // Hardened (ruling 2c-7-a): the worktree or home is agent-writable, so a
     // planted symlink or hard link there is refused, never written through.
     // A persistent agent of the second account: mode 0640, so only the console and

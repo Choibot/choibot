@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
 import type { Shown } from "./thread";
-import { agentTickets, canUndo, closedAt, closedText, threadRows, ticketPhase, type Row } from "./threadTickets";
+import { agentTickets, canUndo, closedAt, closedText, kindWord, threadRows, ticketPhase, type Row } from "./threadTickets";
 
 const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
 const min = (n: number): number => T0 + n * 60_000;
@@ -147,13 +147,22 @@ describe("threadRows", () => {
   });
 });
 
+describe("kindWord", () => {
+  it("a doc ticket is a Document", () => {
+    expect(kindWord(ticket("q1", T0, { kind: "doc" }))).toBe("Document");
+    expect(kindWord(ticket("q1", T0, { kind: "preview" }))).toBe("Preview");
+  });
+});
+
 describe("closedText", () => {
   it("names the answer by kind", () => {
     const a = (kind: QueueItem["kind"], value: string, text?: string, p: Partial<QueueItem> = {}): QueueItem =>
       ticket("q1", T0, { kind, status: "answered", answer: { value, ...(text !== undefined ? { text } : {}), by: "user", via: "tab", at: min(1) }, ...p });
     expect(closedText(a("pr", "approve"))).toBe("Approved");
     expect(closedText(a("preview", "approve"))).toBe("Looks good");
+    expect(closedText(a("doc", "approve"))).toBe("Looks good");
     expect(closedText(a("pr", "changes", "rename x"))).toBe("Changes requested: rename x");
+    expect(closedText(a("doc", "changes", "add the sources"))).toBe("Changes requested: add the sources");
     expect(closedText(a("choice", "B", undefined, { choice: { options: [{ key: "A", label: "one" }, { key: "B", label: "two" }] } }))).toBe("B · two");
     expect(closedText(a("choice", "reply", "neither"))).toBe("neither");
     expect(closedText(a("question", "reply", "at 5 pm"))).toBe("at 5 pm");

@@ -82,6 +82,19 @@ describe("formatAnswerLine", () => {
   it("question", () => {
     expect(formatAnswerLine(mk({ kind: "question", choice: undefined }), ans({ value: "reply", text: "yes" }))).toBe("[queue q7k2m9x1a] question: yes");
   });
+  it("doc: looks good, or changes requested with the text, its lines and its images", () => {
+    const d = mk({ kind: "doc", choice: undefined, doc: { name: "a.md", bytes: 3 } });
+    expect(formatAnswerLine(d, ans({ value: "approve" }))).toBe("[queue q7k2m9x1a] doc: looks good");
+    expect(formatAnswerLine(d, ans({ value: "changes", text: "add the sources" }))).toBe("[queue q7k2m9x1a] doc: changes requested: add the sources");
+    expect(formatAnswerLine(d, ans({ value: "changes", text: "shorter\r\nand a table" }))).toBe("[queue q7k2m9x1a] doc: changes requested: shorter\n  and a table");
+    expect(formatAnswerLine(d, ans({ value: "changes", images: [{ name: "1.png", path: "/x/1.png" }] }))).toBe("[queue q7k2m9x1a] doc: changes requested: (1 image)\n  /x/1.png");
+  });
+  it("doc: approve only on the exact value \"approve\"; any other value throws", () => {
+    const d = mk({ kind: "doc", choice: undefined });
+    for (const value of ["", "Approve", "approved", "approve ", "merge", "reply", "A", "change"]) {
+      expect(() => formatAnswerLine(d, ans({ value }))).toThrow(/doc answer/);
+    }
+  });
   it("auto answers are marked", () => {
     expect(formatAnswerLine(mk(), ans({ by: "master", ruleIds: ["r_8f3k2"] }))).toBe("[queue q7k2m9x1a] auto (rule r_8f3k2): choice: B (Registry-driven)");
     expect(formatAnswerLine(mk(), ans({ by: "master", ruleIds: ["r_1", "r_2"] }))).toBe("[queue q7k2m9x1a] auto (rule r_1, r_2): choice: B (Registry-driven)");

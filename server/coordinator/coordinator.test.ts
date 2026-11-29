@@ -136,4 +136,14 @@ describe("coordinatorSystemPrompt", () => {
     expect(prompt).toContain("/data/coordinator/memory/MEMORY.md");
     expect(coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "c", chief: { cli: "CLI", brain: "" } })).toContain("(The brain is empty.)");
   });
+  it("a two-account console: the sessions list reads only user settings; one account keeps the line", () => {
+    const env = {
+      CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001",
+      AGENT_HOME_ROOT: "/h",
+    };
+    const two = coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "/bin/claude", chief: { cli: "CLI", brain: "" }, env: { ...env, CHIEF_PERSISTENT_UID: "1002" } });
+    expect(two).toContain("`/bin/claude agents --json --setting-sources user`");
+    expect(prompt).toContain("`/bin/claude agents --json`");
+    expect(coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "/bin/claude", chief: { cli: "CLI", brain: "" }, env })).toContain("`/bin/claude agents --json`");
+  });
 });

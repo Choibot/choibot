@@ -8,12 +8,14 @@ import { BODY_MAX } from "./schema.js";
 // a page with a short summary in the body; schema.ts refuses a long body with a page), what the file
 // may hold, the base classes of the console's page and the limits, and that a share outside is the
 // user's press (share.ts). For workers, leads and the master; the Coordinator's prompt is its own.
-export function queueRichPrompt(): string {
+// `role`: the text for a lead with a role and its workers, with no word of code work.
+export function queueRichPrompt(o: { role?: boolean } = {}): string {
   const file = `${names().repoFolder}/tickets/<name>.html`;
+  const change = o.role ? "a before/after of a change" : "a before/after of what a PR changes";
   return (
     `An item of any kind can also carry one page that you write in HTML and CSS: add "html":{"file":"${file}","height":<px>}. ` +
     `A ticket has one main form: never write the same content in the body and in the page. A short ask is the body only. ` +
-    `Use a page for a long ask that needs illustration: a table that compares the options of a choice, steps with values, a before/after of what a PR changes, a checklist of what you checked for a question. ` +
+    `Use a page for a long ask that needs illustration: a table that compares the options of a choice, steps with values, ${change}, a checklist of what you checked for a question. ` +
     `Do not use one for a short ask, for plain text, or for a picture of the UI (that is a screenshot). ` +
     `With a page, the page carries the content and the body is a short summary of at most ${RICH_BODY_MAX} characters: what it is, the one or two facts that decide, and what to answer. ` +
     `Telegram, the fleet master and search get only the body, and the page can fail to show: write the summary so that a person can decide, or know the next step, from the body alone (a summary, not a copy). ` +
@@ -38,6 +40,26 @@ export function queueAgentPrompt(cli: string): string {
     `For UI work, put 1–4 PNG screenshots saved as \`${names().repoFolder}/previews/<topic>-<n>.png\` in the \`pr\` item itself: {"kind":"pr","title":"…","body":"…","pr":{"url":"https://…"},"preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"]}}. ` +
     `Add a \`preview\` item only for a look the user must see while there is no PR yet. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"],"url":"https://…"}}. ` +
     `${queueRichPrompt()} ` +
+    `Never use the AskUserQuestion tool.`
+  );
+}
+
+// The doc item form (kind doc, the queue's document ticket): its body is the summary.
+export const DOC_ITEM_RULE =
+  `A result is a document: add a \`doc\` item: {"kind":"doc","title":"…","body":"<summary, at most ${RICH_BODY_MAX} characters>","doc":{"file":"<path>.md"}}.`;
+
+// queueAgentPrompt for a lead with a role and its workers (leads with a role): the same
+// queue, with the doc item for a result and no word of code work.
+export function queueRolePrompt(cli: string): string {
+  return (
+    `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind doc | choice | preview | question, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}. ` +
+    `${DOC_ITEM_RULE} The file is Markdown; the body says what the document finds, in a few lines. ` +
+    `After an \`add\` with \`"blocking": true\`, end your turn; the answer arrives as your next message, starting with \`[queue <id>]\`. ` +
+    `Indented lines right under a \`[queue <id>]\` line are part of that answer. ` +
+    `If the user answers in chat instead, run \`${cli} queue withdraw <id>\`. ` +
+    `One ask is one item: never add a second item for the same document or the same question. ` +
+    `Add a \`preview\` item only for a look the user must see. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"]}}. ` +
+    `${queueRichPrompt({ role: true })} ` +
     `Never use the AskUserQuestion tool.`
   );
 }

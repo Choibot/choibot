@@ -7,12 +7,12 @@
     "dev": "next dev",
     "server": "tsx watch server/index.ts",
     "build": "next build",
-    "start": "NODE_ENV=production tsx server/index.ts",
+    "start": "NODE_ENV=production TSX_DISABLE_CACHE=1 tsx server/index.ts",
     "test": "vitest run",
     "test:path": "node scripts/path-test/run.mjs",
     "typecheck": "tsc --noEmit",
-    "choibot": "tsx bin/choibot.ts",
-    "choi": "tsx bin/choibot.ts"
+    "choibot": "TSX_DISABLE_CACHE=1 tsx bin/choibot.ts",
+    "choi": "TSX_DISABLE_CACHE=1 tsx bin/choibot.ts"
   },
   "engines": {
     "node": ">=22"

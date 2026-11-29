@@ -1,15 +1,16 @@
 // server/chief/queue/shareDoc.ts — the one HTML file of a ticket that can go outside (share.ts):
-// the title, the body as the first block, then the ticket's page. It is built only from the
+// the title, the body as the first block, then a doc ticket's document or the ticket's page. It is built only from the
 // queue's stored copy, checked again here (rich.ts checkRich), never from text the browser sends.
 // The file is whole by itself: the console's base style and its two fonts are inside it, it holds
 // no script and loads nothing (the policy of the frame, src/lib/richTicket.ts RICH_CSP). It shows
 // in the light theme, and in the dark theme when the reader's device asks for it.
 import { readFile } from "node:fs/promises";
-import { renderMessageMarkdown } from "../../../src/lib/markdown.js";
+import { renderDocMarkdown, renderMessageMarkdown } from "../../../src/lib/markdown.js";
 import { RICH_BASE_CSS, RICH_CSP, RICH_TOKENS } from "../../../src/lib/richTicket.js";
 import { checkRich, type RichPage } from "./rich.js";
 
-export type ShareSource = { title: string; body: string; page: RichPage | null };
+// doc: the stored text of a doc ticket's document (doc.ts), or none.
+export type ShareSource = { title: string; body: string; page: RichPage | null; doc?: string | null };
 export type ShareLook = { fontCss: string; light: Record<string, string>; dark: Record<string, string> };
 
 const escapeText = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -17,16 +18,26 @@ const escapeText = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g,
 // The body as the Queue shows it (markdown, each line on its own line), written again by checkRich:
 // a link becomes its text and its address, as in the frame. The parser's link and table attributes
 // that the check does not take are changed first. Any refusal: the body as plain text.
+const toRich = (md: string): string => md
+  .replace(/ target="_blank" rel="noopener noreferrer"/g, "")
+  .replace(/ align="(left|right|center)"/g, ' style="text-align:$1"')
+  .replace(/<input checked="" disabled="" type="checkbox">/g, "☑")
+  .replace(/<input disabled="" type="checkbox">/g, "☐");
 export function bodyHtml(body: string): string {
   if (!body.trim()) return "";
-  const md = renderMessageMarkdown(body, { breaks: true })
-    .replace(/ target="_blank" rel="noopener noreferrer"/g, "")
-    .replace(/ align="(left|right|center)"/g, ' style="text-align:$1"')
-    .replace(/<input checked="" disabled="" type="checkbox">/g, "☑")
-    .replace(/<input disabled="" type="checkbox">/g, "☐");
-  const c = checkRich(md);
+  const c = checkRich(toRich(renderMessageMarkdown(body, { breaks: true })));
   if (c.ok && c.page.css === "") return c.page.html;
   return `<p>${escapeText(body).replace(/\r?\n/g, "<br>")}</p>`;
+}
+
+// A doc ticket's document, with the rules of the Queue (renderDocMarkdown with no anchor: a link
+// is its text and its address), written again by checkRich. A refusal (a document whose HTML is
+// larger than the check's limit): the text as plain text.
+export function docHtml(text: string): string {
+  if (!text.trim()) return "";
+  const c = checkRich(toRich(renderDocMarkdown(text, { links: false })));
+  if (c.ok && c.page.css === "") return `<article class="share-doc">${c.page.html}</article>`;
+  return `<article class="share-doc"><pre>${escapeText(text)}</pre></article>`;
 }
 
 const TOKEN_VALUE = /^[#\w\s.,()%/-]{1,80}$/;
@@ -56,7 +67,7 @@ export function shareHtml(src: ShareSource, look: ShareLook): string {
     `<style>${look.fontCss}:root{color-scheme:light dark;${tokenCss(look.light)}}` +
     `@media (prefers-color-scheme:dark){:root{${tokenCss(look.dark)}}}${RICH_BASE_CSS}${DOC_CSS}</style>` +
     (src.page ? `<style>${src.page.css}</style>` : "") +
-    `</head><body>${head}${src.page ? src.page.html : ""}</body></html>`
+    `</head><body>${head}${src.doc ? docHtml(src.doc) : ""}${src.page ? src.page.html : ""}</body></html>`
   );
 }
 
@@ -91,13 +102,14 @@ async function readLook(): Promise<ShareLook> {
 /** The console's fonts and its light and dark colours (a missing file: the system's fonts). */
 export const loadLook = (): Promise<ShareLook> => (look ??= readLook());
 
-/** The file of a stored item: `pageSource` is the stored copy of its page (null: no page). */
-export async function buildShareFile(item: { title: string; body: string }, pageSource: string | null): Promise<{ ok: true; html: string } | { ok: false; error: string }> {
+/** The file of a stored item: `pageSource` is the stored copy of its page and `docText` the stored
+ * text of its document (null: none). */
+export async function buildShareFile(item: { title: string; body: string }, pageSource: string | null, docText: string | null = null): Promise<{ ok: true; html: string } | { ok: false; error: string }> {
   let page: RichPage | null = null;
   if (pageSource !== null) {
     const c = checkRich(pageSource);
     if (!c.ok) return { ok: false, error: "The page of this ticket did not pass the check, so it cannot go out." };
     page = c.page;
   }
-  return { ok: true, html: shareHtml({ title: item.title, body: item.body, page }, await loadLook()) };
+  return { ok: true, html: shareHtml({ title: item.title, body: item.body, page, doc: docText }, await loadLook()) };
 }

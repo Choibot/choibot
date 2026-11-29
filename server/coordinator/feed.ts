@@ -119,6 +119,9 @@ export type CoordinatorFeed = {
   lastActivityAt(): number | null;
   // Reads the feed file's times (boot).
   load(): Promise<void>;
+  // Settles when every write of the feed file that started so far is done (it never rejects).
+  // stop() does not wait for the last write: the shutdown waits for this before the exit.
+  written(): Promise<void>;
   stop(): void;
 };
 
@@ -137,6 +140,8 @@ export function makeCoordinatorFeed(d: CoordinatorFeedDeps): CoordinatorFeed {
   let hello = false;
   let waitingSince = now();
   let dialogSeen = false;
+  // The writes of one file go one after the other (onChain): the last one settles last.
+  let lastWrite: Promise<void> = Promise.resolve();
 
   // A session that never says hello and shows no dialog gets its lines after HELLO_WAIT_MS (a
   // hook lost in a console restart must not stop the feed for good).
@@ -164,7 +169,7 @@ export function makeCoordinatorFeed(d: CoordinatorFeedDeps): CoordinatorFeed {
     clear: () => {
       d.events.clear();
       state = { seenAt: Math.max(state.seenAt ?? 0, renderedAt - SEEN_MARGIN_MS), lastDigestAt: now() };
-      void writeFeedFile(d.file, state).catch((e) => log(`[coordinator] feed file not written: ${e instanceof Error ? e.message : String(e)}`));
+      lastWrite = writeFeedFile(d.file, state).catch((e) => log(`[coordinator] feed file not written: ${e instanceof Error ? e.message : String(e)}`));
     },
   };
   const inbox: MasterInbox = new MasterInbox({
@@ -197,6 +202,7 @@ export function makeCoordinatorFeed(d: CoordinatorFeedDeps): CoordinatorFeed {
       return t > 0 ? t : null;
     },
     load: async () => { state = await readFeedFile(d.file); },
+    written: () => lastWrite,
     stop: () => { inbox.stop(); unsub(); },
   };
 }
