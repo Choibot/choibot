@@ -5,6 +5,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { flushSync as flushNow } from "react-dom";
 import { FileExplorer } from "../components/FileExplorer";
 import { NewAgentDialog } from "../components/AgentLauncher";
+import { MenuButton } from "../components/MenuButton";
+import { NewLeadDialog } from "../components/NewLeadDialog";
 import { AgentList, listedAgent } from "../components/AgentList";
 import { AgentPane } from "../components/AgentPane";
 import { LeadAvatar } from "../components/LeadAvatar";
@@ -20,10 +22,15 @@ import { useCronSpool } from "../components/recurring/Changes";
 import { MasterView } from "../components/MasterView";
 import { QueueView } from "../components/QueueView";
 import { ServerPage } from "../components/server/ServerPage";
+import { AllPages } from "../components/AllPages";
+import { PageView } from "../components/PageView";
+import { allCount, MAX_PAGES, shownOf, type PageSel } from "../lib/pages";
+import { usePages } from "../lib/usePages";
 import { useServerLevel } from "../lib/useServer";
 import { PairCard } from "../components/PairCard";
 import { holdPairLink } from "../lib/chief";
 import { SetupPage } from "../components/setup/SetupPage";
+import type { NextTarget } from "../../server/setup/next";
 import type { SetupNav } from "../components/setup/SetupList";
 import { progress, setupRows } from "../lib/setup";
 import { useSetup, useSetupHome } from "../lib/useSetup";
@@ -31,7 +38,9 @@ import { useRooms } from "../lib/useRooms";
 import { roomAt } from "../lib/tour";
 import { SHELL_HOLD_MS, SHELL_WAIT_ATTR, leadComposerHint, leadToOpen, runMove, stageChange, stageFull, stageKnown } from "../lib/stageMove";
 const flushSync = flushNow as (f: () => void) => void;
-import { fetchLeadsState } from "../lib/leads";
+import { fetchLeadsState, useLeadsOn } from "../lib/leads";
+import { useLiveLead } from "../lib/useLiveLead";
+import { ExampleTask } from "../components/setup/ExampleTask";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
 import { parseHashRoute } from "../lib/hashRoute";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -50,8 +59,11 @@ import { remindersEnabled } from "../lib/reminders";
 import { useQueueKeys } from "../lib/useQueueKeys";
 import { agentsCenter, FLEET_MASTER_ID, onQueueRow, openCounts, phoneScreen, queueRowShown, sideRow } from "../lib/queueRow";
 import { COORDINATOR_ID } from "../lib/coordinator";
+import { CoordinatorPane } from "../components/CoordinatorPane";
 import { leadsOf, type Lead } from "../lib/agentGroups";
 import { useEvents } from "../lib/useEvents";
+import { NextStepContext, NextStepLine, useNextStepState } from "../components/setup/NextStepLine";
+import { useFreshHelper } from "../lib/helperSeen";
 import { useIsMobile } from "../lib/useIsMobile";
 import { RAIL_OPEN_KEY, readRailOpen } from "../lib/rail";
 import { useVisualViewportHeight } from "../lib/useVisualViewportHeight";
@@ -65,7 +77,7 @@ import { WaitsForSignIn } from "../components/WaitsForSignIn";
 const agentRecords = agentMemory<AgentSession>();
 
 export default function Page() {
-  const [tab, setTab] = useState<"editor" | "agents" | "services" | "cockpit" | "recurring" | "server" | "settings">("agents");
+  const [tab, setTab] = useState<"editor" | "agents" | "services" | "cockpit" | "recurring" | "server" | "settings" | "page">("agents");
   // The open Settings section (null: the last one on desktop, the list of sections on the phone).
   const [settingsAt, setSettingsAt] = useState<string | null>(null);
   const openSettings = (section: string | null = null) => { setSettingsAt(section); setTab("settings"); };
@@ -89,7 +101,7 @@ export default function Page() {
   // their panels stay renderable for now (editor is still reached via "Open in
   // editor" on an agent's rail).
   const TAB_LABEL: Record<typeof tab, string> = {
-    agents: "Agents", editor: "Editor", services: "Services", cockpit: "GitHub", recurring: "Recurring", server: "Server", settings: "Settings",
+    agents: "Agents", editor: "Editor", services: "Services", cockpit: "GitHub", recurring: "Recurring", server: "Server", settings: "Settings", page: "Page",
   };
   // The Queue row in the Agents list exists only while the chief queue is on (404 hides it; 503
   // shows its misconfigured line). One useQueue() for the row, the counts and the queue view.
@@ -99,7 +111,9 @@ export default function Page() {
   const reminders = useReminders(remindersEnabled(queue.view));
   const [queueOpen, setQueueOpen] = useState(false);
   // A lead row selected in the Agents list (chief on): its pane fills the center.
-  const [leadSel, setLeadSel] = useState<Lead | null>(null);
+  const [leadPick, setLeadSel] = useState<Lead | null>(null);
+  // The open lead with its live wait facts (not the snapshot of the row that opened it).
+  const leadSel = useLiveLead(leadPick);
   useEffect(() => {
     if (queueShown || queue.view === "loading") return;
     setQueueOpen(false); setLeadSel(null);
@@ -160,6 +174,32 @@ export default function Page() {
   const openMaster = () => { selectAgent(null); setMasterOpen(true); };
   const openQueue = () => { selectAgent(null); setQueueOpen(true); };
   const openLead = (l: Lead) => { selectAgent(null); setLeadSel(l); };
+  // The pinned pages (spec item 2): the sidebar's Pages group, and what is open in the "page" tab:
+  // the All pages list, a pinned page, or a widget that is not pinned. A page or a widget that
+  // leaves the lists (unpinned or deleted here or on another device) closes its view.
+  const pages = usePages();
+  const [pageSel, setPageSel] = useState<PageSel | null>(null);
+  const shownPage = tab === "page" && pageSel ? shownOf(pageSel, pages.list, pages.others) : null;
+  // Opened from the All pages list: the phone's back arrow (and an Unpin) goes back to it.
+  const fromAll = pageSel?.kind === "widget" || (pageSel?.kind === "page" && !!pageSel.fromAll);
+  const selectPage = (id: string, all = false) => { selectAgent(null); setPageSel({ kind: "page", id, fromAll: all }); setTab("page"); };
+  const openAllPages = () => { selectAgent(null); setPageSel({ kind: "all" }); setTab("page"); };
+  const selectWidget = (agentId: string, widgetId: string) => { selectAgent(null); setPageSel({ kind: "widget", agentId, widgetId }); setTab("page"); };
+  const closePage = () => { setPageSel(null); setTab("agents"); };
+  useEffect(() => {
+    if (tab === "page" && pages.known && !shownPage) closePage();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, pages.known, shownPage]);
+  const pagesAll = allCount(pages.list, pages.others);
+  const pagesFull = pages.list.length >= MAX_PAGES;
+  // #page=<id>: kept until the list is in, then the page opens, or the link is dropped.
+  const [pendingPage, setPendingPage] = useState<string | null>(null);
+  useEffect(() => {
+    if (!pendingPage || !pages.known) return;
+    setPendingPage(null);
+    if (pages.list.some((p) => p.id === pendingPage)) selectPage(pendingPage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPage, pages.known, pages.list]);
   // The Recurring section: its tasks (one read for the sidebar row's dot and the page), the
   // changes that wait for the user on a protected install, and the task that is open (null: the list).
   const recurring = useRecurring(tab === "recurring");
@@ -184,10 +224,11 @@ export default function Page() {
   const leadPane = (onBack?: () => void) => leadSel && (
     <div className={s.termStack}><div className={s.termFill}>
       {leadSel.id === COORDINATOR_ID
-        ? <AgentPane key={leadSel.id} agentId={leadSel.id} label="Coordinator" idleText="Waiting for events" queue={queue} onBack={onBack} />
-        : leadSel.waits ? <WaitsForSignIn who="This lead" onSetup={goHome} login={leadSel.waitsLogin === true} />
-        : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />}
-                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)} />}
+        ? <CoordinatorPane key={leadSel.id} queue={queue} onBack={onBack} />
+        : leadSel.waits ? <WaitsForSignIn who="Your lead" login={leadSel.waitsLogin === true} onBack={onBack} />
+        : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />} work={{ area: leadSel.area, openAgent: openTicketAgent, openTicket: (id) => { queue.dispatch({ t: "focus", id }); openQueue(); } }}
+                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)}
+                aboveComposer={<ExampleTask area={leadSel.area} />} />}
     </div></div>
   );
   // "Open agent" on a ticket: the thread of its agent (a worker, a lead or the fleet master).
@@ -201,7 +242,7 @@ export default function Page() {
   // The Server page: the dot of its sidebar row, and "open its thread" on an agent's row.
   const serverLevel = useServerLevel();
   const openFromServer = (id: string) => { setTab("agents"); openTicketAgent(id); };
-  // Hash routes (#pair=, #agent=&reconcile, #pr=, #recurring=, #brain=diff): act, then clear the hash.
+  // Hash routes (#pair=, #agent=&reconcile, #pr=, #recurring=, #page=, #brain=diff): act, then clear the hash.
   useEffect(() => {
     const apply = () => {
       const route = parseHashRoute(location.hash);
@@ -212,6 +253,7 @@ export default function Page() {
       else if (route.kind === "pr") seePr({ slug: route.slug, number: route.number });
       // The link of a run's Telegram message: the task's page (a name not in the list shows the list's own "not in the list" state).
       else if (route.kind === "recurring") { setRecurringTask(route.name); setTab("recurring"); }
+      else if (route.kind === "page") setPendingPage(route.id);
       else openSettings("rules"); // #brain=diff (an old Telegram card): the rules are in Settings now
     };
     apply();
@@ -240,6 +282,7 @@ export default function Page() {
   const onSpawned = (id: string) => { setAgentReload((n) => n + 1); selectAgent(id); };
   // Desktop: the New agent form is a dialog opened by the sidebar's "+".
   const [launcherOpen, setLauncherOpen] = useState(false);
+  const [leadDialogOpen, setLeadDialogOpen] = useState(false);
   // A new install: the Set-up page is the home of the console until its first pull request is
   // merged (lib/useSetup; always false on a console of today, which then asks for no step list).
   // Desktop: it fills the center while nothing is open. Phone: it is the first screen until the
@@ -268,6 +311,12 @@ export default function Page() {
   // "+" (a new agent): the lead comes first, not an agent. While the tour keeps Agents closed,
   // no "+"; on a console with no tour it shows as before (lead review F2 of #186).
   const newAgentShown = rooms.ready && rooms.open("agents");
+  const leadsOn = useLeadsOn(rooms.open("leads"));
+  const plusItems = [
+    { key: "lead", label: "New lead", hint: "Plans the work and starts its workers", onPick: () => setLeadDialogOpen(true) },
+    { key: "agent", label: "New agent", hint: "One agent, no lead", onPick: () => setLauncherOpen(true) },
+  ];
+  const leadStarted = (area: string) => { setLeadDialogOpen(false); setAgentReload((n) => n + 1); openLead({ id: "lead-" + area, area, status: "" }); };
   // "Open all rooms" (C3): while the tour has closed rooms. One per screen (lead review F5): the
   // foot of the list, or the stage line of a Set-up screen with no list (the phone's, and the
   // desktop's whole-page stage).
@@ -280,6 +329,9 @@ export default function Page() {
     onOpenTerminal: (id) => { setTab("agents"); selectAgent(id); },
     onLeave: leaveSetup,
   };
+  // The account line, not signed in: the stage card of the Claude step (the current step) on a
+  // console with the tour; Settings > Claude accounts after.
+  const onSignIn = () => { if (setupHome) { setTab("agents"); selectAgent(null); setSetupLeft(false); } else openSettings("accounts"); };
   const soloNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll } : setupNav;
   // T4 (design C7): on a desktop, the stage of the tour is the whole page (no sidebar) until the
   // lead is made. When the Leads room opens on the Set-up screen, the stage moves into its sidebar
@@ -288,6 +340,18 @@ export default function Page() {
   const onSetupScreen = tab === "agents" && center === "empty";
   const fullWanted = stageFull({ desktop: !isMobile, setupHome, tourClosed, leadsOpen: rooms.open("leads"), onSetup: onSetupScreen });
   const [full, setFull] = useState(fullWanted);
+  // The next-step line of the tour (components/setup/NextStepLine): hidden on the Set-up stage.
+  const nextHidden = isMobile ? phoneSetupShown : onSetupScreen || full;
+  const nextState = useNextStepState({ answer: setup.answer, hidden: nextHidden, refresh: setup.refresh });
+  const freshHelper = useFreshHelper(nextState.line, agentId);
+  const nextGo = (t: NextTarget) => {
+    setTab("agents");
+    if (t.kind === "stage") { selectAgent(null); setSetupLeft(false); }
+    else if (t.kind === "lead") openLead({ id: `lead-${t.area}`, area: t.area, status: "" });
+    else if (t.kind === "agent") selectAgent(t.id);
+    else { queue.dispatch({ t: "focus", id: t.id }); openQueue(); }
+  };
+  const nextValue = { ...nextState, hidden: nextHidden, phone: isMobile, go: nextGo, refresh: () => { void setup.refresh(); } };
   const moving = useRef(false);
   const onSetupNow = useRef(onSetupScreen);
   onSetupNow.current = onSetupScreen;
@@ -369,18 +433,21 @@ export default function Page() {
       // The whole-page stage of the tour (design C7): no sidebar, no "+". The one "Open all rooms"
       // is in the stage line; the head keeps what is always shown (the account, the gear, the theme).
       return (
+        <NextStepContext.Provider value={nextValue}>
         <div className={`${s.app} ${s.solo}`}>
           {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
           <main className={`${s.panel} ${s.soloPanel}`} data-stage-full="">
             <SetupPage setup={setup} nav={soloNav} brand={<BrandMark />}
-              headTools={<><div className={s.soloAcct}><AccountLine /></div><SettingsGear open={false} onClick={() => openSettings()} /><ThemeToggle /></>} />
+              headTools={<><div className={s.soloAcct}><AccountLine onSignIn={onSignIn} /></div><SettingsGear open={false} onClick={() => openSettings()} /><ThemeToggle /></>} />
           </main>
         </div>
+        </NextStepContext.Provider>
       );
     }
     const side = sideRow(tab, center);
     const onAgents = (f: () => void) => () => { setTab("agents"); f(); };
     return (
+      <NextStepContext.Provider value={nextValue}>
       <div className={`${s.app} ${s.shell}`} data-shell="">
         {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
         <aside className={s.side} aria-label="Console">
@@ -388,9 +455,9 @@ export default function Page() {
             <BrandMark />
             <span className={s.brandName}>{DISPLAY_NAME}</span>
             {newAgentShown && (
-              <button type="button" className={s.newBtn} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
+              <MenuButton className={s.newBtn} label="New" placement="below" onDirect={leadsOn ? undefined : () => setLauncherOpen(true)} items={plusItems}>
                 <PlusIcon />
-              </button>
+              </MenuButton>
             )}
           </div>
           <div className={s.sideScroll}>
@@ -402,23 +469,34 @@ export default function Page() {
               recurring={{ ...recurringRow, selected: side === "recurring" }}
               server={{ selected: side === "server", onSelect: () => setTab("server"), level: serverLevel }}
               leads={leadRows && { selected: side === "lead" ? leadRows.selected : null, onSelect: (l) => { setTab("agents"); openLead(l); } }}
+              pages={{
+                list: pages.list, selected: side === "page" && shownPage?.kind === "page" ? shownPage.page.id : null, onSelect: selectPage,
+                all: { count: pagesAll, selected: side === "page" && (shownPage?.kind === "all" || shownPage?.kind === "widget"), onSelect: openAllPages },
+              }}
               reminders={reminders}
-              selected={side === "agent" ? agentId : null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp}
+              selected={side === "agent" ? agentId : null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp} fresh={freshHelper}
               onSelect={(id) => { setTab("agents"); selectAgent(id); }} onDeleted={onAgentDeleted}
             />
           </div>
           <div className={s.foot}>
-            <div className={s.acct}><AccountLine /><SettingsGear open={tab === "settings"} onClick={() => (tab === "settings" ? setTab("agents") : openSettings())} /><ThemeToggle /></div>
+            <div className={s.acct}><AccountLine onSignIn={onSignIn} /><SettingsGear open={tab === "settings"} onClick={() => (tab === "settings" ? setTab("agents") : openSettings())} /><ThemeToggle /></div>
             {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
             {openAllBtn}
           </div>
         </aside>
-        <main className={s.panel}>
+        <main className={`${s.panel} ${nextValue.view && !nextHidden ? s.panelNext : ""}`}>
+          <NextStepLine />
           {deprecatedTab}
           {tab === "cockpit" && <CockpitPanel focus={cockpitFocus} />}
           {tab === "recurring" && <RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} />}
           {tab === "server" && <ServerPage onOpenAgent={openFromServer} onOpenExplorer={openInEditor} />}
           {tab === "settings" && <SettingsPage section={settingsAt} onSection={setSettingsAt} chief={queue.view} onOpenAgent={openFromServer} />}
+          {shownPage?.kind === "all" && <AllPages list={pages.list} others={pages.others} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} />}
+          {/* One element for a page and a widget: a widget pinned here keeps its frame as it turns into a page. */}
+          {(shownPage?.kind === "page" || shownPage?.kind === "widget") && (
+            <PageView {...(shownPage.kind === "page" ? { page: shownPage.page } : { other: shownPage.other })} full={pagesFull}
+              onOpenAgent={openFromServer} onGone={fromAll ? openAllPages : closePage} />
+          )}
           {tab === "agents" && (
             <div className={`${s.agents} ${agentId && railShown ? s.agentsActive : ""}`}>
               {agentId ? (
@@ -455,9 +533,11 @@ export default function Page() {
             </div>
           )}
         </main>
+        <NewLeadDialog open={leadDialogOpen} onClose={() => setLeadDialogOpen(false)} onStarted={leadStarted} />
         <NewAgentDialog open={launcherOpen} onClose={() => setLauncherOpen(false)} onManage={(at) => { setLauncherOpen(false); openSettings(at); }}
           onSpawned={(id) => { setLauncherOpen(false); setTab("agents"); onSpawned(id); }} />
       </div>
+      </NextStepContext.Provider>
     );
   }
 
@@ -470,6 +550,7 @@ export default function Page() {
     <PhonePillButton onClick={() => setChangesOpen((v) => !v)} pressed={changesOpen} label="Changed files"><FileIcon /></PhonePillButton>
   );
   return (
+    <NextStepContext.Provider value={nextValue}>
     <div className={s.app}>
       {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
       <main className={s.phone}>
@@ -482,23 +563,23 @@ export default function Page() {
               <BrandMark />
               <h1 className={s.homeTitle}>{DISPLAY_NAME}</h1>
               {newAgentShown && (
-                <button type="button" className={s.round} onClick={() => setLauncherOpen(true)} title="New agent" aria-label="New agent" aria-haspopup="dialog">
+                <MenuButton className={s.round} label="New" placement="below" onDirect={leadsOn ? undefined : () => setLauncherOpen(true)} items={plusItems}>
                   <PlusIcon />
-                </button>
+                </MenuButton>
               )}
             </div>
             <div className={s.homeScroll} ref={homeScroll.ref} onScroll={homeScroll.onScroll}>
               <AgentList
-                phone setup={setupHome ? { ...setupCount, selected: false, onSelect: () => setSetupLeft(false) } : undefined}
+                phone setup={setupHome ? { ...setupCount, selected: false, onSelect: () => setSetupLeft(false), next: nextState.line?.text } : undefined}
                 master={masterRow} queue={queueRow} github={{ selected: false, onSelect: () => setTab("cockpit") }}
                 recurring={{ ...recurringRow, selected: false }}
                 server={{ selected: false, onSelect: () => setTab("server"), level: serverLevel }}
-                leads={leadRows} reminders={reminders} selected={null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp}
+                leads={leadRows} pages={{ list: pages.list, selected: null, onSelect: selectPage, all: { count: pagesAll, selected: false, onSelect: openAllPages } }} reminders={reminders} selected={null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp} fresh={freshHelper}
                 onSelect={(id) => selectAgent(id)} onDeleted={onAgentDeleted}
               />
               <SettingsHomeRow onClick={() => openSettings()} />
               <div className={s.homeFoot}>
-                <div className={s.acct}><AccountLine /><ThemeToggle /></div>
+                <div className={s.acct}><AccountLine onSignIn={onSignIn} /><ThemeToggle /></div>
                 {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
                 {openAllBtn}
               </div>
@@ -512,6 +593,15 @@ export default function Page() {
         )}
         {screen === "recurring" && <div className={s.screen}><RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} onBack={goHome} /></div>}
         {screen === "server" && <div className={s.screen}><ServerPage onBack={goHome} onOpenAgent={openFromServer} onOpenExplorer={openInEditor} /></div>}
+        {screen === "page" && shownPage?.kind === "all" && (
+          <div className={s.screen}><AllPages phone list={pages.list} others={pages.others} onBack={goHome} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} /></div>
+        )}
+        {screen === "page" && (shownPage?.kind === "page" || shownPage?.kind === "widget") && (
+          <div className={s.screen}>
+            <PageView phone {...(shownPage.kind === "page" ? { page: shownPage.page } : { other: shownPage.other })} full={pagesFull}
+              onBack={fromAll ? openAllPages : goHome} onOpenAgent={openFromServer} onGone={fromAll ? openAllPages : goHome} />
+          </div>
+        )}
         {screen === "tab" && (
           <div className={s.screen}>
             <PhoneHeader onBack={goHome} title={TAB_LABEL[tab]} />
@@ -567,8 +657,10 @@ export default function Page() {
           </div>
         </>
       )}
+      <NewLeadDialog open={leadDialogOpen} onClose={() => setLeadDialogOpen(false)} onStarted={leadStarted} />
       <NewAgentDialog open={launcherOpen} onClose={() => setLauncherOpen(false)} onManage={(at) => { setLauncherOpen(false); openSettings(at); }}
         onSpawned={(id) => { setLauncherOpen(false); setTab("agents"); onSpawned(id); }} />
     </div>
+    </NextStepContext.Provider>
   );
 }

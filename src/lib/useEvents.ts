@@ -26,10 +26,61 @@ export type ConsoleEvent =
   | { type: "queue"; item: QueueItem }
   // Mirrors RemindersEvent in server/events.ts: reminders.json changed.
   | { type: "reminders" }
+  // Mirrors WorkEvent in server/events.ts: the work list of a lead area changed.
+  | { type: "work"; area: string }
   // Mirrors TourEvent in server/events.ts: the rooms of the tour changed (lib/useRooms reads them).
-  | { type: "tour" };
+  | { type: "tour" }
+  // Mirrors LeadsEvent in server/events.ts: a lead was removed or brought back.
+  | { type: "leads-changed" };
 
-// `enabled` false opens no EventSource (a view that is off must not hold a stream).
+export type EventListener = { event: (e: ConsoleEvent) => void; open: () => void };
+
+function safely(fn: () => void): void {
+  try { fn(); } catch (e) { console.error(e); }
+}
+
+// One stream of /api/events for all the listeners of a page. Over HTTP/1.1 a browser holds at most
+// 6 connections to one host: a stream for each hook took them all, and every other request of the
+// page (a write too) waited. The stream opens with the first listener and closes with the last.
+// A listener that comes when the stream is already open gets its `open` at once: it would have
+// had it from a stream of its own. A listener that throws does not stop the others.
+export function eventHub(open: typeof openEventStream = openEventStream) {
+  const listeners = new Set<EventListener>();
+  let stream: { close: () => void } | null = null;
+  let live = false;
+  return {
+    add(l: EventListener): () => void {
+      listeners.add(l);
+      if (!stream) {
+        // A fetch reader in place of EventSource (src/lib/sse.ts): it sends the paired device's token.
+        stream = open("/api/events", {
+          open: () => {
+            live = true;
+            for (const x of [...listeners]) if (listeners.has(x)) safely(x.open);
+          },
+          event: (data) => {
+            let e: ConsoleEvent;
+            try { e = JSON.parse(data) as ConsoleEvent; } catch { return; }
+            for (const x of [...listeners]) if (listeners.has(x)) safely(() => x.event(e));
+          },
+        });
+      } else if (live) {
+        queueMicrotask(() => { if (listeners.has(l)) safely(l.open); });
+      }
+      return () => {
+        if (!listeners.delete(l) || listeners.size || !stream) return;
+        stream.close();
+        stream = null;
+        live = false;
+      };
+    },
+    size: () => listeners.size,
+  };
+}
+
+const hub = eventHub();
+
+// `enabled` false adds no listener (a view that is off must not hold a stream).
 // `onOpen` fires when the stream opens, including each automatic reconnect.
 export function useEvents(onEvent: (e: ConsoleEvent) => void, enabled = true, onOpen?: () => void) {
   const cb = useRef(onEvent);
@@ -38,15 +89,6 @@ export function useEvents(onEvent: (e: ConsoleEvent) => void, enabled = true, on
   open.current = onOpen;
   useEffect(() => {
     if (!enabled) return;
-    // A fetch reader in place of EventSource (src/lib/sse.ts): it sends the paired device's token.
-    const stream = openEventStream("/api/events", {
-      open: () => open.current?.(),
-      event: (data) => {
-        let e: ConsoleEvent;
-        try { e = JSON.parse(data) as ConsoleEvent; } catch { return; }
-        cb.current(e);
-      },
-    });
-    return () => stream.close();
+    return hub.add({ event: (e) => cb.current(e), open: () => open.current?.() });
   }, [enabled]);
 }

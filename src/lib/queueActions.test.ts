@@ -145,20 +145,35 @@ describe("planAction", () => {
 
 describe("runAnswer (I2)", () => {
   const plan = { t: "answer" as const, item: item({ kind: "pr" }), value: "changes", text: "fix it", sent: true as const };
+  const noPin = async () => { throw new Error("not a pin ticket"); };
   it("clears the sent draft only once the server took the answer", async () => {
     const cleared: string[] = [];
-    expect(await runAnswer(plan, { respond: async () => true, clearDraft: (id) => cleared.push(id) })).toBe(true);
+    expect(await runAnswer(plan, { respond: async () => true, clearDraft: (id) => cleared.push(id), pin: noPin })).toBe(true);
     expect(cleared).toEqual(["q1"]);
   });
   it("keeps the draft on a 409, a 400 or a network error", async () => {
     const cleared: string[] = [];
-    expect(await runAnswer(plan, { respond: async () => false, clearDraft: (id) => cleared.push(id) })).toBe(false);
+    expect(await runAnswer(plan, { respond: async () => false, clearDraft: (id) => cleared.push(id), pin: noPin })).toBe(false);
     expect(cleared).toEqual([]);
+  });
+  it("a pin ticket's Pin or No goes to pin (not optimistic), never to respond", async () => {
+    const p = item({ kind: "question", choice: undefined, pin: { widget: "rate-x" } });
+    const pins: unknown[][] = [];
+    const respond = async () => { throw new Error("respond on a pin ticket"); };
+    expect(await runAnswer({ t: "answer", item: p, value: "pin" }, { respond, clearDraft: () => {}, pin: async (...a) => { pins.push(a); return true; } })).toBe(true);
+    expect(await runAnswer({ t: "answer", item: p, value: "no" }, { respond, clearDraft: () => {}, pin: async (...a) => { pins.push(a); return false; } })).toBe(false);
+    expect(pins).toEqual([[p, "pin"], [p, "no"]]);
+  });
+  it("a pin ticket with any other value is not sent", async () => {
+    const p = item({ kind: "question", choice: undefined, pin: { widget: "rate-x" } });
+    const calls: unknown[] = [];
+    expect(await runAnswer({ t: "answer", item: p, value: "reply", text: "yes" }, { respond: async () => { calls.push(1); return true; }, clearDraft: () => {}, pin: async () => { calls.push(2); return true; } })).toBe(false);
+    expect(calls).toEqual([]);
   });
   it("an answer that was not typed (a key or button) never touches a draft", async () => {
     const cleared: string[] = [];
     const calls: unknown[][] = [];
-    await runAnswer({ t: "answer", item: item({}), value: "A" }, { respond: async (...a) => { calls.push(a); return true; }, clearDraft: (id) => cleared.push(id) });
+    await runAnswer({ t: "answer", item: item({}), value: "A" }, { respond: async (...a) => { calls.push(a); return true; }, clearDraft: (id) => cleared.push(id), pin: noPin });
     expect(cleared).toEqual([]);
     expect(calls).toEqual([[item({}), "A", undefined, undefined]]);
   });
@@ -220,5 +235,29 @@ describe("planAction: merge (the m key)", () => {
     expect(planAction({ t: "merge" }, ctx(item({ kind: "pr", pr: { local: { repo: "r", branch: "b" } } })))).toBeNull();
     expect(planAction({ t: "merge" }, ctx(item({ kind: "preview" })))).toBeNull();
     expect(planAction({ t: "merge" }, ctx(item({ kind: "deploy" })))).toBeNull();
+  });
+});
+
+// A pin ticket (an agent asks to keep a widget as a page): only Pin or No answers it. No reply,
+// no send, no accept: a typed text never pins.
+describe("planAction: a pin ticket", () => {
+  const pin = item({ kind: "question", choice: undefined, pin: { widget: "rate-x" } });
+  it("pin and no answer with the value pin or no", () => {
+    expect(planAction({ t: "pin" }, ctx(pin))).toEqual({ t: "answer", item: pin, value: "pin" });
+    expect(planAction({ t: "no" }, ctx(pin))).toEqual({ t: "answer", item: pin, value: "no" });
+  });
+  it("no reply focus, no send, no accept, no pick", () => {
+    const rpin = { ...pin, recommend: { value: "pin", why: "w", ruleIds: [], by: "fleet-master" as const, at: 1 } } as QueueItem;
+    for (const a of [{ t: "reply" }, { t: "changes" }, { t: "send" }, { t: "accept" }, { t: "pick", key: "A" }, { t: "approve" }] as const) {
+      expect(planAction(a, ctx(rpin, { draft: "pin", images: ["i1.png"] })), a.t).toBeNull();
+    }
+  });
+  it("pin and no do nothing on any other item, read-only, or a ticket that is not open", () => {
+    for (const o of [{ kind: "question" as const, choice: undefined }, {}, { kind: "preview" as const }]) {
+      expect(planAction({ t: "pin" }, ctx(item(o)))).toBeNull();
+      expect(planAction({ t: "no" }, ctx(item(o)))).toBeNull();
+    }
+    expect(planAction({ t: "pin" }, ctx(pin, { readOnly: true }))).toBeNull();
+    expect(planAction({ t: "pin" }, ctx({ ...pin, status: "answered" } as QueueItem))).toBeNull();
   });
 });

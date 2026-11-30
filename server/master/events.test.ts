@@ -137,6 +137,18 @@ describe("EventQueue mapping", () => {
     expect(q.digest()).toBe("[events] lead-errored app-shop");
   });
 
+  it("a removed lead and a lead that is back: lead-removed <area> and lead-back <area>, not an alert", async () => {
+    const { q } = setup();
+    q.addLead("lead-removed", "app-shop", "lead-app-shop");
+    expect(q.digest()).toBe("[events] lead-removed app-shop");
+    expect(q.hasAlert()).toBe(false);
+    q.addLead("lead-back", "app-shop", "lead-app-shop");
+    expect(digestLine({ agentId: "lead-app-shop", repo: "app-shop", kind: "lead-back" })).toBe("lead-back app-shop");
+    expect(q.hasAlert()).toBe(false);
+    q.addLead("lead-removed", "../x", "lead-x");
+    expect(q.size()).toBe(2);
+  });
+
   it("a lead record without a valid area adds nothing on error", async () => {
     const { hub, q } = setup({ recs: { "lead-x": { id: "lead-x", kind: "lead", repo: "" } } });
     await q.start();

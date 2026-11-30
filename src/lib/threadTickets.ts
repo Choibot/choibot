@@ -7,6 +7,7 @@
 // All item text is untrusted: callers render it as plain text.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { sortOpen } from "../../server/chief/queue/priority";
+import { isPinKept } from "../../server/chief/queue/sections";
 import { CONSOLE_AGENT_ID, DEPLOY_CLOSED, runLine, updateLine } from "../../server/chief/deploy/ticket";
 import { LIMIT_CLOSED } from "../../server/chief/limit/ticket";
 import { toBlocks, type Block, type Shown } from "./thread";
@@ -130,5 +131,6 @@ export const closedMark = (i: QueueItem): "✓" | "×" =>
 // When the ticket closed: the answer's time, else the close time.
 export const closedAt = (i: QueueItem): number => (i.status !== "withdrawn" && i.answer ? i.answer.at : i.closedAt ?? i.updatedAt);
 
-// True while the user can still take the answer back (the Queue view's rule).
-export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean => !readOnly && undoable(i, now, undoMs);
+// True while the user can still take the answer back (the Queue view's rule). Never for a Pin: the
+// page stays, so the user unpins it in the sidebar (sections.ts isPinKept).
+export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean => !readOnly && undoable(i, now, undoMs) && !isPinKept(i);

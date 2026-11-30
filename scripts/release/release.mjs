@@ -119,7 +119,7 @@ export function checkTree(stage) {
     walk(top, join(stage, top));
   }
   // What must never be in a release (format section 3, "NOT in the tar").
-  for (const p of [".env", ".agent-data", ".services-data", ".widgets-data", ".git", ".next/cache", ".next-build", ".next-prev", ".next-failed", "install.log", "failed-step.log", ".tmp"]) {
+  for (const p of [".env", ".agent-data", ".services-data", ".widgets-data", ".pages-data", ".git", ".next/cache", ".next-build", ".next-prev", ".next-failed", "install.log", "failed-step.log", ".tmp"]) {
     try { lstatSync(join(stage, "app", p)); add(`app/${p}: it must not be in a release`); } catch { /* not there: good */ }
   }
   return problems;

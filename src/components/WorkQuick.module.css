@@ -1,0 +1,86 @@
+/* src/components/WorkQuick.module.css — the quick view panel: beside the chat (side) or over it (sheet). */
+.quick { --quick-w: 360px; }
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-2);
+  border-left: 1px solid var(--line);
+  outline: none;
+}
+.head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 8px 0 16px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--line);
+}
+.title { font: var(--weight-semibold) var(--text-sm) var(--font-sans); color: var(--ink-1); }
+.count { margin-left: 6px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.close {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+@media (hover: hover) { .close:hover { background: var(--bg-3); } }
+.close:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+.body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+
+/* Side: a column that grows from 0 to 360 px; the panel inside keeps 360 px, so its text does not reflow. */
+.quick[data-mode="side"] {
+  flex: none;
+  width: 0;
+  overflow: hidden;
+  visibility: hidden;
+  display: flex;
+}
+.quick[data-mode="side"][data-open] { width: var(--quick-w); visibility: visible; }
+.quick[data-mode="side"] .panel { flex: none; width: var(--quick-w); height: 100%; }
+.quick[data-mode="side"][data-animate] { transition: width 200ms ease, visibility 0s linear 200ms; }
+.quick[data-mode="side"][data-animate][data-open] { transition: width 200ms ease, visibility 0s; }
+
+/* Sheet: lies over the chat from the right, with a dim layer. */
+.quick[data-mode="sheet"] {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  visibility: hidden;
+}
+.quick[data-mode="sheet"][data-open] { visibility: visible; }
+.quick[data-mode="sheet"] .dim {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  opacity: 0;
+}
+.quick[data-mode="sheet"][data-open] .dim { opacity: 1; pointer-events: auto; }
+.quick[data-mode="sheet"] .panel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(var(--quick-w), calc(100% - 48px));
+  transform: translateX(100%);
+  box-shadow: var(--shadow);
+}
+.quick[data-mode="sheet"][data-open] .panel { transform: none; pointer-events: auto; }
+.quick[data-mode="sheet"][data-animate] { transition: visibility 0s linear 200ms; }
+.quick[data-mode="sheet"][data-animate][data-open] { transition: visibility 0s; }
+.quick[data-mode="sheet"][data-animate] .dim { transition: opacity 200ms ease; }
+.quick[data-mode="sheet"][data-animate] .panel { transition: transform 200ms ease; }
+
+@media (prefers-reduced-motion: reduce) {
+  .quick, .quick[data-animate], .quick[data-animate][data-open],
+  .quick[data-mode] .dim, .quick[data-mode] .panel { transition: none !important; }
+}

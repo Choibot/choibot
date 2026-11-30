@@ -6,11 +6,12 @@
 // background measures the places one after the other with `du` at the lowest priority, each with
 // a time limit, and the page gets the last answer with its time. One run at a time.
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export type Part = { name: string; bytes: number };
-export type PlaceKind = "repo" | "folder" | "agent" | "closed" | "console" | "claude" | "downloads";
+// "pages": the widget folders that the person keeps as pages (server/pages).
+export type PlaceKind = "repo" | "folder" | "agent" | "closed" | "console" | "claude" | "downloads" | "pages";
 export type PlaceSize = {
   id: string;
   kind: PlaceKind;
@@ -70,6 +71,25 @@ export type PlacesInput = {
   agents: AgentCopy[];
   // The console's own places: its name, and each folder (a folder that is not there is left out).
   fixed: { id: string; kind: PlaceKind; name: string; paths: string[] }[];
+  // A place whose folders are inside other places (the widgets kept as pages: in the console's
+  // checkout or data folder). It is measured first, and each place that holds one of its folders
+  // shows its size less that folder: no byte is in two rows.
+  first?: { id: string; kind: PlaceKind; name: string; paths: string[] };
+};
+
+const within = (p: string, d: string): boolean => p === d || p.startsWith(d + sep);
+
+// A kept folder is taken as it is named, never through a symbolic link. When the folder or the
+// folder above it (the agent's folder of the widgets) is a link, or is not there: null (the folder
+// is left out, and no other place gives bytes for it). Only the folders above those two are
+// resolved, as the other places are.
+const keptPath = (p: string): string | null => {
+  const abs = resolve(p);
+  const up = dirname(abs);
+  try {
+    if (lstatSync(abs).isSymbolicLink() || lstatSync(up).isSymbolicLink()) return null;
+  } catch { return null; }
+  return join(real(dirname(up)), basename(up), basename(abs));
 };
 
 /** One run: every place, measured one after the other. */
@@ -80,6 +100,28 @@ export async function measure(input: PlacesInput, du: Du): Promise<PlaceSize[]> 
   const copies = new Map(input.agents.map((a) => [real(a.worktree), a]));
   const out: PlaceSize[] = [];
   const counted: string[] = [];
+
+  // The first place: each of its folders measured alone. A folder that took too long stays in the
+  // place that holds it (nothing is taken out for it).
+  const inner: { path: string; bytes: number }[] = [];
+  if (input.first) {
+    let found = false;
+    let missed = false;
+    let workDisk = false;
+    for (const p of new Set(input.first.paths.map(keptPath))) {
+      if (p === null) continue;
+      found = true;
+      workDisk ||= onWorkDisk(p);
+      const sizes = await du({ path: p, depth: 0 });
+      if (sizes?.has(p)) inner.push({ path: p, bytes: sizes.get(p) as number });
+      else missed = true;
+    }
+    const bytes = inner.reduce((n, i) => n + i.bytes, 0);
+    if (found) out.push({ id: input.first.id, kind: input.first.kind, name: input.first.name, bytes: missed && bytes === 0 ? null : bytes, parts: [], workDisk });
+  }
+  // The bytes of the first place in a folder, less those in `but` (taken out with it).
+  const innerIn = (dir: string, but?: string): number =>
+    inner.reduce((n, i) => n + (within(i.path, dir) && !(but && within(i.path, but)) ? i.bytes : 0), 0);
 
   let names: string[] = [];
   try { names = readdirSync(workDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { /* no work folder yet */ }
@@ -94,7 +136,7 @@ export async function measure(input: PlacesInput, du: Du): Promise<PlaceSize[]> 
     const copiesBytes = sizes?.get(wtRoot) ?? 0;
     out.push({
       id: `dir:${name}`, kind: repo ? "repo" : "folder", name,
-      bytes: total === null ? null : Math.max(0, total - copiesBytes),
+      bytes: total === null ? null : Math.max(0, total - copiesBytes - innerIn(dir, wtRoot)),
       parts: sizes ? partsOf(dir, sizes, wtRoot) : [], workDisk: true,
     });
     if (!sizes) continue;
@@ -103,14 +145,14 @@ export async function measure(input: PlacesInput, du: Du): Promise<PlaceSize[]> 
       const agent = copies.get(path);
       out.push({
         id: `copy:${name}/${basename(path)}`, kind: agent ? "agent" : "closed", name: agent ? agent.title : basename(path), repo: name,
-        ...(agent ? { agentId: agent.id } : {}), bytes, parts: partsOf(path, sizes), workDisk: true,
+        ...(agent ? { agentId: agent.id } : {}), bytes: Math.max(0, bytes - innerIn(path)), parts: partsOf(path, sizes), workDisk: true,
       });
     }
   }
 
   // The copies of every repo in one folder of their own.
   const wtRoot = isAbsolute(input.worktreeDir) ? real(input.worktreeDir) : null;
-  if (wtRoot && existsSync(wtRoot) && !counted.some((c) => wtRoot === c || wtRoot.startsWith(c + sep))) {
+  if (wtRoot && existsSync(wtRoot) && !counted.some((c) => within(wtRoot, c))) {
     counted.push(wtRoot);
     const sizes = await du({ path: wtRoot, depth: 2 });
     for (const [path, bytes] of sizes ?? []) {
@@ -118,7 +160,7 @@ export async function measure(input: PlacesInput, du: Du): Promise<PlaceSize[]> 
       const agent = copies.get(path);
       out.push({
         id: `copy:${basename(path)}`, kind: agent ? "agent" : "closed", name: agent ? agent.title : basename(path),
-        ...(agent?.repo ? { repo: agent.repo } : {}), ...(agent ? { agentId: agent.id } : {}), bytes, parts: partsOf(path, sizes as Map<string, number>), workDisk: onWorkDisk(path),
+        ...(agent?.repo ? { repo: agent.repo } : {}), ...(agent ? { agentId: agent.id } : {}), bytes: Math.max(0, bytes - innerIn(path)), parts: partsOf(path, sizes as Map<string, number>), workDisk: onWorkDisk(path),
       });
     }
   }
@@ -131,12 +173,12 @@ export async function measure(input: PlacesInput, du: Du): Promise<PlaceSize[]> 
     for (const p of [...new Set(f.paths.map(real))]) {
       // A place inside a folder that was measured already (the console's checkout in the work
       // folder) is in that folder's size.
-      if (!existsSync(p) || counted.some((c) => p === c || p.startsWith(c + sep))) continue;
+      if (!existsSync(p) || counted.some((c) => within(p, c))) continue;
       found = true;
       counted.push(p);
       workDisk ||= onWorkDisk(p);
       const sizes = await du({ path: p, depth: 0 });
-      if (sizes?.has(p)) bytes += sizes.get(p) as number;
+      if (sizes?.has(p)) bytes += Math.max(0, (sizes.get(p) as number) - innerIn(p));
       else missed = true;
     }
     if (found) out.push({ id: f.id, kind: f.kind, name: f.name, bytes: missed && bytes === 0 ? null : bytes, parts: [], workDisk });

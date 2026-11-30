@@ -11,7 +11,7 @@ import { checkHardened, type HardenedFs } from "../../server/chief/hardened.js";
 import { parseEnv } from "./env.js";
 import {
   AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath,
-  oldLayoutRefusal, persistentRecords, planText, runStrongSetup, strongPlan, strongRefusal, sudoersText,
+  oldLayoutRefusal, persistentRecords, planText, runStrongSetup, strongFacts, strongPlan, strongRefusal, sudoersText,
   type Action, type DirAction, type Exec, type StrongFacts, type Who,
 } from "./strong.js";
 
@@ -74,6 +74,19 @@ describe("the facts root takes", () => {
   it("a path is plain: absolute, normal, no part . or .., plain characters", () => {
     for (const p of ["/opt/choibot/app", "/home/choibot/.local/share/choibot", "/a/b-c_d.e"]) expect([p, okPath(p)]).toEqual([p, true]);
     for (const p of ["/", "a/b", "/a/../b", "/a/./b", "/a/", "/a//b", "/a b", "/a\nb", "/a'b", "/a$b", ""]) expect([p, okPath(p)]).toEqual([p, false]);
+  });
+});
+
+describe("the facts of the console user", () => {
+  it("the private folders hold the pin list of the pages, and never the widget folder", () => {
+    const repo = mkdtempSync(join(tmpdir(), "strong-facts-"));
+    try {
+      const env = { HOME: join(repo, "home"), PATH: "" };
+      const f = strongFacts(repo, env);
+      expect(f.privateDirs).toEqual(expect.arrayContaining([join(repo, ".agent-data"), join(repo, ".services-data"), join(repo, ".pages-data")]));
+      expect(f.privateDirs).not.toContain(f.widgetsDir);
+      expect(strongFacts(repo, { ...env, PAGES_DATA_DIR: "/srv/kept/pages" }).privateDirs).toContain("/srv/kept/pages");
+    } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 });
 

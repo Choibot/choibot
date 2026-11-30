@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComposerGate } from "../../agents/composer.js";
 import type { AgentRecord } from "../../agents/store.js";
 import { EventHub } from "../../events.js";
 import type { Caller } from "../auth.js";
-import { QueueActions } from "./actions.js";
+import { FULL_ERR } from "../../pages/store.js";
+import { AGENT_GONE } from "../../widgets/api.js";
+import { PIN_IN_CONSOLE, PIN_NO_UNDO, PIN_OFF, QueueActions, userAnswersOnly, type QueueActionsDeps } from "./actions.js";
 import { get, harness, lines, ok, patch, raw, reset, ruleEvents } from "./actions.fixture.js";
 import { Deliverer } from "./deliver.js";
 import { closedMerged } from "./lines.js";
@@ -34,15 +36,16 @@ const USER: Caller = { level: "user", agentHeaders: false, device: "phone" };
 const agent = (agentId: string): Caller => ({ level: "agent", agentHeaders: true, agentId, kind: "worker" });
 
 // The shared harness (actions.fixture.ts) and QueueActions over it.
-function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState> } = {}) {
+function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState>; pin?: QueueActionsDeps["pin"]; agents?: QueueActionsDeps["agents"] } = {}) {
   const h = harness(root, () => clock, o);
   const actions = new QueueActions({
     store: h.store, rules: h.rules, decisions: h.decisions,
-    agents: { load: async () => null },
+    agents: o.agents ?? { load: async () => null },
     deliverer: o.deliverer ?? h.kicker,
     inbox: { cancel: () => "absent" }, audit: h.audit,
     undoMs: 600_000, now: () => clock, log: h.log,
     mergeState: o.mergeState ?? (async () => ({ state: "not-merged", detail: "open" })),
+    ...(o.pin ? { pin: o.pin } : {}),
   });
   return { ...h, actions };
 }
@@ -844,5 +847,104 @@ describe("deliveryAction on a withdrawn item", () => {
         withdrawal: { msgId: `${id}-w1`, state: "failed", attempts: 1, lastError: "not-live" } }));
       expect(ok(await f.actions.deliveryAction(id, "resend", "withdrawal")).withdrawal).toEqual({ msgId: `${id}-w1`, state: "pending", attempts: 1 });
     }
+  });
+});
+
+// A pin ticket (server/pages): the agent asks the person to keep one of its widgets as a page.
+// Only the person's Pin in the console pins it; the answer is committed only after the pin.
+describe("answerUser: a pin ticket", () => {
+  const pinQ: NewItem = { ...question, title: "Keep Shop numbers?", pin: { widget: "sales" } };
+  const okPin = () => vi.fn<NonNullable<QueueActionsDeps["pin"]>>(async () => ({ ok: true }));
+  const stillOpen = async (f: F, id: string) => {
+    const it = await get(f, id);
+    expect(it.status).toBe("open");
+    expect(it.answer).toBeUndefined();
+    expect(f.kicks).toEqual([]);
+    expect(await lines(f)).toEqual([]);
+  };
+
+  it("Pin pins and sends the answer", async () => {
+    const pin = okPin();
+    const f = setup({ pin });
+    const { id } = await f.store.add(pinQ);
+    const item = ok(await f.actions.answerUser(id, { value: "pin" }, "tab", "laptop"));
+    expect(pin).toHaveBeenCalledWith(W, "sales", "laptop");
+    expect(item).toMatchObject({ status: "answered", answer: { value: "pin", by: "user", via: "tab" } });
+    expect(f.kicks).toEqual([id]);
+  });
+  it("with no device label the pin record names the surface", async () => {
+    const pin = okPin();
+    const f = setup({ pin });
+    const { id } = await f.store.add(pinQ);
+    ok(await f.actions.answerUser(id, { value: "pin" }, "tab"));
+    expect(pin).toHaveBeenCalledWith(W, "sales", "tab");
+  });
+  it("No sends no pin", async () => {
+    const pin = okPin();
+    const f = setup({ pin });
+    const { id } = await f.store.add(pinQ);
+    const item = ok(await f.actions.answerUser(id, { value: "no" }, "tab", "laptop"));
+    expect(pin).not.toHaveBeenCalled();
+    expect(item).toMatchObject({ status: "answered", answer: { value: "no", by: "user" } });
+    expect(f.kicks).toEqual([id]);
+  });
+  it("a full list keeps the ticket open", async () => {
+    const f = setup({ pin: async () => ({ ok: false, code: 409, error: FULL_ERR }) });
+    const { id } = await f.store.add(pinQ);
+    expect(await f.actions.answerUser(id, { value: "pin" }, "tab", "laptop")).toEqual({ code: 409, body: { error: FULL_ERR } });
+    await stillOpen(f, id);
+  });
+  it("a deleted agent or a gone widget keeps the ticket open", async () => {
+    for (const r of [{ code: 409, error: AGENT_GONE }, { code: 404, error: "No such widget." }]) {
+      const f = setup({ pin: async () => ({ ok: false, ...r }) });
+      const { id } = await f.store.add(pinQ);
+      expect(await f.actions.answerUser(id, { value: "pin" }, "tab")).toEqual({ code: r.code, body: { error: r.error } });
+      await stillOpen(f, id);
+    }
+  });
+  it("no pin dep → 503", async () => {
+    const f = setup();
+    const { id } = await f.store.add(pinQ);
+    expect(await f.actions.answerUser(id, { value: "pin" }, "tab")).toEqual({ code: 503, body: { error: PIN_OFF } });
+    await stillOpen(f, id);
+  });
+  it("a pin that throws is not an answer", async () => {
+    const f = setup({ pin: async () => { throw new Error("pin list unreadable"); } });
+    const { id } = await f.store.add(pinQ);
+    await expect(f.actions.answerUser(id, { value: "pin" }, "tab")).rejects.toThrow("pin list unreadable");
+    await stillOpen(f, id);
+  });
+  it("only the console answers it: Telegram, a reply or an image is refused", async () => {
+    const pin = okPin();
+    const f = setup({ pin });
+    const { id } = await f.store.add(pinQ);
+    for (const value of ["pin", "no"]) {
+      expect(await f.actions.answerUser(id, { value }, "telegram")).toEqual({ code: 400, body: { error: PIN_IN_CONSOLE } });
+    }
+    expect((await f.actions.answerUser(id, { value: "reply", text: "pin it" }, "tab")).code).toBe(400);
+    expect((await f.actions.answerUser(id, { value: "pin", images: ["1.png"] }, "tab")).code).toBe(400);
+    expect(pin).not.toHaveBeenCalled();
+    await stillOpen(f, id);
+  });
+  // An undo would reopen the ticket while the page stays in the sidebar: a Pin has no undo.
+  it("a Pin has no undo; a No has the usual one", async () => {
+    const f = setup({ pin: okPin() });
+    const { id } = await f.store.add(pinQ);
+    const pinned = ok(await f.actions.answerUser(id, { value: "pin" }, "tab", "laptop"));
+    expect(await f.actions.undo(id, USER)).toEqual({ code: 409, body: { error: PIN_NO_UNDO, item: pinned } });
+    expect(await f.actions.undo(id, USER, { expectSeq: pinned.answerSeq, via: "telegram" })).toEqual({ code: 409, body: { error: PIN_NO_UNDO, item: pinned } });
+    expect(await get(f, id)).toEqual(pinned);
+    expect(PIN_NO_UNDO).toBe("Unpin the page in the sidebar instead.");
+    const { id: no } = await f.store.add(pinQ);
+    ok(await f.actions.answerUser(no, { value: "no" }, "tab"));
+    expect(ok(await f.actions.undo(no, USER))).toMatchObject({ status: "open" });
+  });
+  it("userAnswersOnly is true for a pin item", async () => {
+    const worker = { load: async () => ({ id: W, kind: "worker" }) as unknown as AgentRecord };
+    const f = setup();
+    const { id } = await f.store.add(pinQ);
+    const { id: plain } = await f.store.add(question);
+    expect(await userAnswersOnly(await get(f, id), worker)).toBe(true);
+    expect(await userAnswersOnly(await get(f, plain), worker)).toBe(false);
   });
 });

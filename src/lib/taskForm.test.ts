@@ -1,7 +1,7 @@
 // src/lib/taskForm.test.ts — the "When" of the task form and the model that the server takes.
 import { describe, expect, it } from "vitest";
 import { buildSchedule, readSchedule, validSchedule } from "../../server/cron/schedule";
-import { HOUR_STEPS, NEW_WHEN, WHEN_KINDS, whenModel, whenOf, whenReady, type WhenState } from "./taskForm";
+import { HOUR_STEPS, NEW_WHEN, WHEN_KINDS, modelOfDraft, modelOfForm, modelSelectOf, otherModelOf, whenModel, whenOf, whenReady, type WhenState } from "./taskForm";
 
 const w = (over: Partial<WhenState>): WhenState => ({ ...NEW_WHEN, ...over });
 
@@ -45,5 +45,32 @@ describe("whenOf", () => {
   it("keeps a schedule that the form cannot show as it is", () => {
     expect(whenOf(null).kind).toBe("keep");
     for (const line of ["*-*-* 08,20:00", "*-*-31 09:00", "*:15", "*:0/15"]) expect([line, whenOf(readSchedule(line)!.schedule).kind]).toEqual([line, "keep"]);
+  });
+});
+
+describe("the model row", () => {
+  it("Save: no key for other, null for Default, the value for a list entry", () => {
+    expect(modelOfForm("other")).toEqual({});
+    expect("model" in modelOfForm("other")).toBe(false);
+    expect(modelOfForm("")).toEqual({ model: null });
+    expect(modelOfForm("haiku")).toEqual({ model: "haiku" });
+    expect(modelOfForm("junk")).toEqual({ model: null });
+  });
+  it("Fill in: the draft's model if the key is there; null or unknown is Default; no key leaves the row", () => {
+    expect(modelOfDraft({ model: "sonnet" }, "haiku")).toBe("sonnet");
+    expect(modelOfDraft({ model: null }, "haiku")).toBe("");
+    expect(modelOfDraft({ model: "junk" }, "haiku")).toBe("");
+    expect(modelOfDraft({}, "haiku")).toBe("haiku");
+    expect(modelOfDraft({}, "other")).toBe("other");
+  });
+  it("the start value, and the Other option that follows the stored model only", () => {
+    expect(modelSelectOf(null)).toBe("");
+    expect(modelSelectOf(undefined)).toBe("");
+    expect(modelSelectOf("opus")).toBe("opus");
+    expect(modelSelectOf("claude-x")).toBe("other");
+    expect(otherModelOf("opus")).toBeNull();
+    expect(otherModelOf(null)).toBeNull();
+    expect(otherModelOf("")).toBeNull();
+    expect(otherModelOf("claude-x")).toBe("claude-x");
   });
 });

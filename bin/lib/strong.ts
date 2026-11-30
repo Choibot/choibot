@@ -53,7 +53,7 @@ import { resolveMasterDataDir } from "../../server/master/paths.js";
 import { names } from "../../server/names.mjs";
 import { resolveCronDataDir } from "./cronspec.js";
 import { parseEnv } from "./env.js";
-import { agentDataDir, servicesDataDir, settingsFile, widgetsDataDir } from "../../server/layout.js";
+import { agentDataDir, pagesDataDir, servicesDataDir, settingsFile, widgetsDataDir } from "../../server/layout.js";
 import {
   RECORDS_MAX, STRONG_DEFAULTS, USER_RE, applyPlan, checkFacts, findOldHomes, lookupUser, okPath, planText, readFacts, realExec, realPipe, strongPlan,
   type Exec, type Pipe, type StrongFacts, type StrongOpts,
@@ -99,7 +99,7 @@ export function strongFacts(repoDir: string, shell: Env = process.env): StrongFa
     app: repoDir, envFile,
     privateDirs: [...new Set([
       resolveAppDataDir(env), resolveChiefDataDir(env), resolveCronDataDir(env), resolveMasterDataDir(env), resolveIssuesDataDir(env),
-      agentData, servicesDataDir(env, repoDir),
+      agentData, servicesDataDir(env, repoDir), pagesDataDir(env, repoDir),
     ])],
     privateFiles: ["install.log", "failed-step.log"].map((f) => join(base, f)).filter((f) => existsSync(f)),
     widgetsDir: widgetsDataDir(env, repoDir),

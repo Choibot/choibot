@@ -36,7 +36,7 @@ async function seedJob(dataDir: string, spec: CronJobSpec, last?: CronRunResult 
   }
 }
 
-type Deps = { listTimers?: () => Promise<Array<{ unit?: string; next_elapse?: string | null; next?: number }>>; timeZone?: () => string; workspaceDir?: string; ticket?: TicketLookup };
+type Deps = { listTimers?: () => Promise<Array<{ unit?: string; next_elapse?: string | null; next?: number }>>; timeZone?: () => string; workspaceDir?: string; ticket?: TicketLookup; env?: Record<string, string | undefined> };
 
 async function makeApp(dataDir: string, extra: Deps = {}): Promise<{
   app: FastifyInstance; hub: EventHub; events: ConsoleEvent[]; cleanup: () => Promise<void>;
@@ -45,7 +45,7 @@ async function makeApp(dataDir: string, extra: Deps = {}): Promise<{
   const events: ConsoleEvent[] = [];
   hub.subscribe((e) => events.push(e));
   const app = Fastify();
-  registerCronApi(app, { hub, cronDataDir: dataDir, listTimers: extra.listTimers ?? (async () => []), timeZone: extra.timeZone ?? (() => "Europe/Paris"), workspaceDir: extra.workspaceDir ?? "/srv/work", ticket: extra.ticket });
+  registerCronApi(app, { hub, cronDataDir: dataDir, listTimers: extra.listTimers ?? (async () => []), timeZone: extra.timeZone ?? (() => "Europe/Paris"), workspaceDir: extra.workspaceDir ?? "/srv/work", ticket: extra.ticket, env: extra.env ?? {} });
   return {
     app, hub, events,
     cleanup: async () => {
@@ -263,7 +263,7 @@ describe("GET /api/cron/jobs", () => {
 
     const res = await app.inject({ method: "GET", url: "/api/cron/jobs" });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ jobs: [], timeZone: "Europe/Paris" });
+    expect(res.json()).toEqual({ jobs: [], timeZone: "Europe/Paris", defaultModel: "opus" });
 
     await cleanup();
   });
@@ -799,7 +799,7 @@ describe("the form routes", () => {
   const HOOK = "hook-token";
   const FORM = { name: "morning-digest", repo: "shop-api", what: "Read the errors of the last day.", when: { kind: "days", days: [0, 1, 2, 3, 4], times: ["08:00"] }, zone: "Europe/Paris", tell: "needs" };
 
-  async function world(o: { gate?: boolean; badSchedule?: boolean; draft?: GuideModel | null } = {}) {
+  async function world(o: { gate?: boolean; badSchedule?: boolean; draft?: GuideModel | null; env?: Record<string, string | undefined> } = {}) {
     const dataDir = await tmp("cron-form-");
     const home = await tmp("cron-form-home-");
     const calls: string[] = [];
@@ -821,6 +821,7 @@ describe("the form routes", () => {
       // dataDir stands for the work folder: the "repos" are folders of it that exist.
       repos: async () => [{ name: "shop-api", path: join(dataDir, "shop-api") }, { name: "web", path: join(dataDir, "web") }],
       ...(o.draft === null ? {} : { draft: model }),
+      env: o.env ?? {},
     });
     await mkdir(join(dataDir, "shop-api"), { recursive: true });
     await mkdir(join(dataDir, "web"), { recursive: true });
@@ -872,7 +873,7 @@ describe("the form routes", () => {
       const res = await w.send("POST", "/api/cron/tasks", {
         ...FORM,
         // What a browser must not decide is not read.
-        schedule: "*-*-* *:*:*", workdir: "/etc", prompt: "other", unit: "choibot.service", model: "opus", account: "boss", timeoutMinutes: 720, enabled: false, notify: "always",
+        schedule: "*-*-* *:*:*", workdir: "/etc", prompt: "other", unit: "choibot.service", account: "boss", timeoutMinutes: 720, enabled: false, notify: "always",
       });
       expect([res.statusCode, res.json()]).toEqual([200, { ok: true, name: "morning-digest" }]);
       expect(await w.spec("morning-digest")).toEqual({
@@ -881,7 +882,7 @@ describe("the form routes", () => {
       });
       expect(w.calls).toEqual(["systemd-analyze calendar Mon..Fri *-*-* 08:00 Europe/Paris"]);
       // The form's own routes and the list show the repo by its name.
-      expect((await w.send("GET", "/api/cron/form")).json()).toEqual({ repos: ["shop-api", "web"], fillIn: true });
+      expect((await w.send("GET", "/api/cron/form")).json()).toEqual({ repos: ["shop-api", "web"], fillIn: true, defaultModel: "opus" });
       const again = await w.send("POST", "/api/cron/tasks", FORM);
       expect([again.statusCode, again.json()]).toEqual([409, { field: "name", error: "A task with this name exists. Choose another name." }]);
     } finally { await w.cleanup(); }
@@ -918,7 +919,7 @@ describe("the form routes", () => {
     try {
       const old: CronJobSpec = { ...SPEC, schedule: "*-12-25 09:00", workdir: join(w.dataDir, "web"), model: "sonnet", effort: "high", account: "work", timeoutMinutes: 45, enabled: false, createdAt: 77 };
       await seedJob(w.dataDir, old);
-      const res = await w.send("POST", "/api/cron/tasks/brief", { ...FORM, name: "other", repo: "web", when: null, what: "New text.", tell: "always", model: "opus", enabled: true });
+      const res = await w.send("POST", "/api/cron/tasks/brief", { ...FORM, name: "other", repo: "web", when: null, what: "New text.", tell: "always", enabled: true });
       expect([res.statusCode, res.json()]).toEqual([200, { ok: true, name: "brief" }]);
       expect(await w.spec("other")).toBeNull();
       // when null: the custom schedule of the task stays as it is.
@@ -928,6 +929,57 @@ describe("the form routes", () => {
       expect([s.schedule, s.workdir, s.notify, s.enabled, s.model, s.account, s.timeoutMinutes, s.createdAt]).toEqual(["Mon..Fri *-*-* 08:00 Europe/Paris", join(w.dataDir, "shop-api"), "on-failure", false, "sonnet", "work", 45, 77]);
       expect((await w.send("POST", "/api/cron/tasks/gone", FORM)).statusCode).toBe(404);
       expect((await w.send("POST", "/api/cron/tasks/Bad_Name", FORM)).json().field).toBe("name");
+    } finally { await w.cleanup(); }
+  });
+
+  it("New task: a model of the list is saved; no model key is the default model", async () => {
+    const w = await world();
+    try {
+      expect((await w.send("POST", "/api/cron/tasks", { ...FORM, model: "haiku" })).statusCode).toBe(200);
+      expect((await w.spec("morning-digest"))!.model).toBe("haiku");
+      expect((await w.send("POST", "/api/cron/tasks", { ...FORM, name: "second" })).statusCode).toBe(200);
+      expect((await w.spec("second"))!.model).toBeNull();
+    } finally { await w.cleanup(); }
+  });
+
+  it.each(["gpt-4", "--dangerously-x", "", 42, "Haiku"])("New task refuses the model %j and writes nothing", async (model) => {
+    const w = await world();
+    try {
+      const res = await w.send("POST", "/api/cron/tasks", { ...FORM, model });
+      expect([res.statusCode, res.json()]).toEqual([400, { field: "model", error: "Choose a model of the list." }]);
+      expect(await readdirSafe(cronPaths(w.dataDir).jobsDir)).toEqual([]);
+    } finally { await w.cleanup(); }
+  });
+
+  it("Change: no model key keeps the model, the effort and the login; null is the default model", async () => {
+    const w = await world();
+    try {
+      await seedJob(w.dataDir, { ...SPEC, model: "claude-sonnet-4-5", effort: "high", account: "work" });
+      expect((await w.send("POST", "/api/cron/tasks/brief", FORM)).statusCode).toBe(200);
+      let s = (await w.spec("brief"))!;
+      expect([s.model, s.effort, s.account]).toEqual(["claude-sonnet-4-5", "high", "work"]);
+      expect((await w.send("POST", "/api/cron/tasks/brief", { ...FORM, model: null })).statusCode).toBe(200);
+      s = (await w.spec("brief"))!;
+      expect([s.model, s.effort, s.account]).toEqual([null, "high", "work"]);
+      expect((await w.send("POST", "/api/cron/tasks/brief", { ...FORM, model: "opus" })).statusCode).toBe(200);
+      expect((await w.spec("brief"))!.model).toBe("opus");
+    } finally { await w.cleanup(); }
+  });
+
+  it("the list and the form say the default model of the setting, read at each request", async () => {
+    const env: Record<string, string | undefined> = { AGENT_MODEL: "sonnet" };
+    const w = await world({ env });
+    try {
+      await seedJob(w.dataDir, { ...SPEC, model: "haiku" });
+      await seedJob(w.dataDir, { ...SPEC, name: "plain" });
+      const list = async () => (await w.send("GET", "/api/cron/jobs")).json();
+      let body = await list();
+      expect(body.defaultModel).toBe("sonnet");
+      expect(body.jobs.map((j: { name: string; model: string | null }) => [j.name, j.model])).toEqual([["brief", "haiku"], ["plain", null]]);
+      expect((await w.send("GET", "/api/cron/form")).json().defaultModel).toBe("sonnet");
+      delete env.AGENT_MODEL;
+      body = await list();
+      expect(body.defaultModel).toBe("opus");
     } finally { await w.cleanup(); }
   });
 
@@ -954,12 +1006,12 @@ describe("the form routes", () => {
   describe("Fill in", () => {
     const answer = (text: string): GuideModel => async () => ({ ok: true, text });
     it("gives the checked fields of the model's answer, and saves nothing", async () => {
-      const w = await world({ draft: answer('Here it is:\n```json\n{"title":"**Backup** check","what":"Check that the backup of last night is complete.","when":{"kind":"days","days":[0,1,2,3,4,5,6],"times":["02:30"]},"repo":"web","tell":"needs","workdir":"/etc","schedule":"*:*","name":"../x"}\n```') });
+      const w = await world({ draft: answer('Here it is:\n```json\n{"title":"**Backup** check","what":"Check that the backup of last night is complete.","when":{"kind":"days","days":[0,1,2,3,4,5,6],"times":["02:30"]},"repo":"web","tell":"needs","model":"haiku","workdir":"/etc","schedule":"*:*","name":"../x"}\n```') });
       try {
         const res = await w.send("POST", "/api/cron/draft", { text: "check the backup every night at 2:30 in web" });
         expect(res.json()).toEqual({ ok: true, draft: {
           title: "Backup check", name: "backup-check", what: "Check that the backup of last night is complete.",
-          when: { kind: "days", days: [0, 1, 2, 3, 4, 5, 6], times: ["02:30"] }, repo: "web", tell: "needs",
+          when: { kind: "days", days: [0, 1, 2, 3, 4, 5, 6], times: ["02:30"] }, repo: "web", tell: "needs", model: "haiku",
         } });
         expect(await readdirSafe(cronPaths(w.dataDir).jobsDir)).toEqual([]);
         expect(w.calls).toEqual([]);
@@ -968,7 +1020,7 @@ describe("the form routes", () => {
     it("drops what is not of the form: a repo that is not in the list, a schedule each few minutes, a wrong tell", async () => {
       const w = await world({ draft: answer('{"title":"X","what":"Do it.","when":{"kind":"minutes","every":5},"repo":"/etc/passwd","tell":"shout"}') });
       try {
-        expect((await w.send("POST", "/api/cron/draft", { text: "x" })).json().draft).toEqual({ title: "X", name: "x", what: "Do it.", when: null, repo: null, tell: null });
+        expect((await w.send("POST", "/api/cron/draft", { text: "x" })).json().draft).toEqual({ title: "X", name: "x", what: "Do it.", when: null, repo: null, tell: null, model: null });
       } finally { await w.cleanup(); }
     });
     it("an answer that is not the form, a plan at its limit, no login: a reason, never a field", async () => {

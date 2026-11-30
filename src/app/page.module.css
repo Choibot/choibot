@@ -255,3 +255,6 @@
   from { transform: translateY(100%); }
   to   { transform: translateY(0); }
 }
+
+/* The next-step line is the first row of the main column (components/setup/NextStepLine). */
+.panelNext { grid-template-rows: auto minmax(0, 1fr); }

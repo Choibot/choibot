@@ -37,6 +37,18 @@ describe("detailActions", () => {
     expect(ids(item({ kind: "question" }))).toEqual(["reply", "snooze", "withdraw"]);
     expect(ids(item({ kind: "question", recommend: rec }))).toEqual(["accept", "reply", "snooze", "withdraw"]);
   });
+  it("a pin item offers Pin and No, no Reply", () => {
+    const pin = item({ kind: "question", choice: undefined, pin: { widget: "rate-x" } });
+    expect(detailActions(pin, false)).toEqual([
+      { id: "pin", label: "Pin", key: "p" },
+      { id: "no", label: "No", key: "n" },
+      { id: "snooze", label: "Snooze 1 h", key: "s" },
+      { id: "withdraw", label: "Withdraw" },
+    ]);
+    // A suggestion never answers it: no accept, even with a recommend on the item.
+    expect(ids(item({ kind: "question", choice: undefined, pin: { widget: "rate-x" }, recommend: rec }))).toEqual(["pin", "no", "snooze", "withdraw"]);
+    expect(ids(pin, true)).toEqual([]);
+  });
   it("decision 39: no accept for a persistent agent's item", () => {
     expect(ids(item({ recommend: rec, agentId: "fleet-master" }))).not.toContain("accept");
   });

@@ -5,7 +5,7 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isStuckAnswer } from "../../server/chief/queue/sections";
 import { sortOpen } from "../../server/chief/queue/priority";
 import type { QueueAction } from "./useQueueKeys";
-import { canAccept, githubUrl, replyValue } from "./queueDetail";
+import { canAccept, githubUrl, isPin, replyValue } from "./queueDetail";
 
 export type ActionPlan =
   | { t: "answer"; item: QueueItem; value: string; text?: string; images?: string[]; sent?: true }
@@ -34,6 +34,11 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   if (f.kind === "deploy") return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
   // The usage-limit ticket: its rows' buttons only (LimitPanel). No key answers or snoozes it.
   if (f.kind === "limit") return null;
+  // A pin ticket: only Pin or No answers it. No reply box, no typed text, no suggestion.
+  if (isPin(f)) {
+    if (a.t === "pin" || a.t === "no") return { t: "answer", item: f, value: a.t };
+    return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
+  }
   switch (a.t) {
     case "approve":
       if (f.kind === "pr") return { t: "checkPr", item: f };
@@ -85,10 +90,15 @@ export function undeliveredText(i: QueueItem): string {
 
 // Runs an answer plan. A typed reply's draft is cleared only once the server took the answer:
 // a 409 (answered elsewhere), a 400 or a network error keeps the text (I2).
+// A pin ticket's Pin or No goes to `pin` (lib/useQueueRun: not optimistic); no other value is sent.
 export async function runAnswer(
   plan: Extract<ActionPlan, { t: "answer" }>,
-  d: { respond(item: QueueItem, value: string, text?: string, images?: string[]): Promise<boolean>; clearDraft(id: string): void },
+  d: {
+    respond(item: QueueItem, value: string, text?: string, images?: string[]): Promise<boolean>; clearDraft(id: string): void;
+    pin(item: QueueItem, value: "pin" | "no"): Promise<boolean>;
+  },
 ): Promise<boolean> {
+  if (isPin(plan.item)) return plan.value === "pin" || plan.value === "no" ? d.pin(plan.item, plan.value) : false;
   const ok = await d.respond(plan.item, plan.value, plan.text, plan.images);
   if (ok && plan.sent) d.clearDraft(plan.item.id);
   return ok;

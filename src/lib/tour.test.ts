@@ -106,6 +106,10 @@ describe("roomAt: the room of what the page shows", () => {
   it("nothing open, or Settings: no room", () => {
     expect(roomAt(null, false)).toBeNull();
   });
+
+  it("a pinned page: no room (its row shows only when a page exists)", () => {
+    expect(roomAt("page", false)).toBeNull();
+  });
 });
 
 describe("mergeTour: the answer of the server over the view of the page", () => {

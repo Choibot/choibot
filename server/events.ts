@@ -76,6 +76,13 @@ export type RemindersEvent = { type: "reminders" };
 // The page re-fetches GET /api/setup/tour on it.
 export type TourEvent = { type: "tour" };
 
+// The work list of a lead area changed: the page re-fetches GET /api/work/:area.
+export type WorkEvent = { type: "work"; area: string };
+
+// A lead was removed or brought back (chief/leads/remove.ts). The sidebar reads the leads again
+// (GET /api/leads).
+export type LeadsEvent = { type: "leads-changed" };
+
 export type ConsoleEvent =
   | AgentEvent
   | AgentPromptEvent
@@ -88,7 +95,9 @@ export type ConsoleEvent =
   | BrainEvent
   | QueueEvent
   | RemindersEvent
-  | TourEvent;
+  | TourEvent
+  | WorkEvent
+  | LeadsEvent;
 
 export class EventHub {
   private emitter = new EventEmitter();

@@ -1,0 +1,187 @@
+/* src/components/PageView.module.css — a pinned page at full size (PageView.tsx): the header like
+   an agent pane's header, then the widget's frame with a hairline border. Monochrome, on the
+   console tokens; the only color is the red dot of a failed update. */
+.page {
+  /* The room around the frame: top, sides, bottom (read by WidgetStrip.module.css .paged). The
+     bottom is also by itself: the confirm bar of a page reads it. */
+  --page-gap-bottom: 18px;
+  --page-gap: 12px 18px var(--page-gap-bottom);
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-0);
+  font-family: var(--font-sans);
+  color: var(--ink-0);
+}
+.phone { --page-gap: 8px; --page-gap-bottom: 8px; }
+.body { flex: 1; min-height: 0; display: flex; }
+
+.head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 52px;
+  padding: 0 12px 0 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+.tt { flex: 1 1 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); line-height: 1.3; }
+.title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.by {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.subText { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--err); }
+.icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--ink-1);
+  cursor: pointer;
+}
+@media (hover: hover) { .icon:hover { background: var(--bg-2); color: var(--ink-0); } }
+.icon:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+.icon[aria-expanded="true"] { background: var(--bg-2); color: var(--ink-0); }
+
+/* The title edited in place: the same font as the title (no jump). */
+.nameInput {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0 4px;
+  font: inherit;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  line-height: inherit;
+  color: var(--ink-0);
+  background: var(--bg-0);
+  border: none;
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+  outline: none;
+}
+.nameInputPhone { font-size: var(--text-phone); }
+
+.menuWrap { position: relative; flex: none; display: flex; }
+.menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow), var(--shadow-pop);
+}
+.menu button {
+  text-align: left;
+  padding: 6px 8px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--ink-1);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+@media (hover: hover) { .menu button:hover { background: var(--bg-2); color: var(--ink-0); } }
+.menu button:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+.phone .menu button { padding: 11px 12px; font-size: var(--text-phone-sm); }
+
+.phoneHead { flex: none; }
+/* One line: a rename or an unpin that did not go through. */
+.err {
+  flex: none;
+  margin: 12px 18px 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--ink-1);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone .err { margin: 8px 8px 0; font-size: var(--text-phone-sm); }
+.gone { margin: var(--page-gap); font-size: var(--text-sm); color: var(--ink-2); }
+.phone .gone { font-size: var(--text-phone-sm); }
+
+/* Unpin of a deleted agent's page: one bar in the centre of the page. */
+.scrim { position: absolute; inset: 0; z-index: 39; background: var(--scrim); }
+.ask {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 40;
+  transform: translate(-50%, -50%);
+  width: min(380px, calc(100% - 32px));
+  padding: 16px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow), var(--shadow-pop);
+}
+.askText { margin: 0 0 14px; font-size: var(--text-sm); color: var(--ink-0); line-height: 1.45; }
+.phone .askText { font-size: var(--text-phone-sm); }
+.askBtns { display: flex; justify-content: flex-end; gap: 8px; }
+.btn {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--ink-0);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.btn:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; }
+.btnPrimary { background: var(--ink-0); color: var(--bg-0); border-color: var(--ink-0); }
+.phone .btn { padding: 10px 16px; font-size: var(--text-phone-sm); }
+
+/* Pin in the header of a widget that is not pinned (All pages). */
+.pin {
+  flex: none; height: 26px; padding: 0 10px; margin-right: 2px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--bg-0); color: var(--ink-0);
+  font: inherit; font-size: var(--text-sm); cursor: pointer;
+}
+.pin:hover:not(:disabled) { background: var(--bg-2); }
+.pin:disabled { color: var(--ink-2); cursor: default; }
+.pin:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; }
+.pinPhone { height: 32px; padding: 0 12px; font-size: var(--text-phone-sm); }
+/* The line under the header when Pin is off (12 pages). */
+.note { padding: 6px var(--page-gap, 16px) 0; color: var(--ink-2); font-size: var(--text-sm); }
+.phone .note { font-size: var(--text-phone-sm); }

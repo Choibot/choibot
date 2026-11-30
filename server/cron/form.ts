@@ -5,6 +5,7 @@
 // path, a unit name or a timer line: the name is checked by a strict pattern, the repo is a
 // name of the server's own list, and the schedule is the plain-words model, written as a timer
 // line by one function (buildSchedule).
+import { isAgentModel, type AgentModel } from "../agents/models";
 import { buildSchedule, isZone, validSchedule, type Schedule } from "./schedule";
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/; // = bin/lib/cronspec.ts NAME_RE (a node module)
@@ -24,9 +25,25 @@ export type TaskForm = {
   // The zone of the times (the browser's). null: the server's own zone.
   zone: string | null;
   tell: Tell;
+  // undefined: keep the model that the task has (Change only: a model that is not in the list
+  // stays). null: the default model (Settings).
+  model?: AgentModel | null;
 };
-export type FormField = "name" | "repo" | "what" | "when" | "tell";
+export type FormField = "name" | "repo" | "what" | "when" | "tell" | "model";
 export type FormError = { field: FormField; error: string };
+
+export const MODEL_HINT = "A small model is enough for a simple check.";
+
+/** "opus" is "Opus". */
+export function modelName(m: string): string {
+  return m.charAt(0).toUpperCase() + m.slice(1);
+}
+
+/** The model of a task in words: no model follows the default model; a name that is not in the list is "Other". */
+export function modelWords(model: string | null | undefined, defaultModel: string | null): string {
+  if (!model) return defaultModel ? `Default (${modelName(defaultModel)})` : "Default";
+  return isAgentModel(model) ? modelName(model) : `Other (${model})`;
+}
 
 /** "Morning error digest!" is "morning-error-digest": the name of a task from its title. */
 export function nameOfTitle(title: string): string {
@@ -68,7 +85,13 @@ export function readForm(body: unknown, mode: "new" | "change", name?: string): 
   }
   if (b.zone !== null && b.zone !== undefined && !isZone(b.zone)) return no("when", "Your server does not know this time zone.");
   if (typeof b.tell !== "string" || !(TELLS as readonly string[]).includes(b.tell)) return no("tell", "Choose when the task tells you.");
-  return { ok: true, form: { name: taskName, repo: typeof b.repo === "string" ? b.repo : null, what, when, zone: typeof b.zone === "string" ? b.zone : null, tell: b.tell as Tell } };
+  let model: AgentModel | null | undefined = mode === "change" ? undefined : null;
+  if (b.model === null) model = null;
+  else if (b.model !== undefined) {
+    if (!isAgentModel(b.model)) return no("model", "Choose a model of the list.");
+    model = b.model;
+  }
+  return { ok: true, form: { name: taskName, repo: typeof b.repo === "string" ? b.repo : null, what, when, zone: typeof b.zone === "string" ? b.zone : null, tell: b.tell as Tell, model } };
 }
 
 /** The fields of a task definition that the engine has (bin/lib/cronspec.ts CronJobSpec). */
@@ -80,11 +103,13 @@ export type SpecFields = {
 /**
  * The task definition of a form. `workdir`: the folder of the form's repo, from the server's
  * own list (undefined: the work folder). `old`: the task as it is (a change): what the form
- * does not show stays (the model, the Claude login, the time limit, on or paused, when made).
+ * does not show stays (the effort, the Claude login, the time limit, on or paused, when made);
+ * a form with no model keeps the model of the task.
  */
 export function specOfForm(form: TaskForm, workdir: string | undefined, old?: SpecFields): SpecFields {
   return {
-    ...(old ? { model: old.model, effort: old.effort, ...(old.account ? { account: old.account } : {}), timeoutMinutes: old.timeoutMinutes, createdAt: old.createdAt } : {}),
+    ...(old ? { effort: old.effort, ...(old.account ? { account: old.account } : {}), timeoutMinutes: old.timeoutMinutes, createdAt: old.createdAt } : {}),
+    model: form.model === undefined ? old?.model ?? null : form.model,
     name: form.name,
     schedule: form.when ? buildSchedule(form.when, form.zone) : old?.schedule ?? "",
     prompt: form.what,

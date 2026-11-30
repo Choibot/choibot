@@ -47,6 +47,8 @@ export type AgentRecord = {
   // sessionId; only an explicit Reopen/Resume or a new prompt starts it again,
   // and the closed-agent purge (closed.ts) deletes it after CLOSED_TTL_MS.
   closedAt?: number;
+  // Set when the user removes a lead (Settings → Leads). A record with it never starts again.
+  removedAt?: number;
   // The CHIEF_PROMPT_REV (server/chief/paths.ts) the agent was last launched
   // with while chiefActive(). Absent = launched with the flag off; a flag-off
   // launch clears it (spec §5.2).

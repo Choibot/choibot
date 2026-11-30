@@ -10,7 +10,8 @@ import { deployUnit, ownUnit } from "../chief/deploy/config.js";
 import type { Env } from "../defaults.js";
 import type { LoginRead } from "../agents/agentlogin.js";
 import type { AppTokenState } from "../gh/applogin.js";
-import { boxProbes, consoleProbes, type ConsoleDeps } from "./probes.js";
+import { nextLine, type NextLine } from "./next.js";
+import { boxProbes, consoleProbes, pushRepos, type ConsoleDeps } from "./probes.js";
 import { CLAUDE_UNCHECKED, SIGNIN_UNCHECKED, runSteps, stepOf, stepsFor, type Probes, type StepId, type StepStatus } from "./steps.js";
 
 export const STEPS_TTL_MS = 5_000;
@@ -23,7 +24,7 @@ export const STEPS_TTL_MS = 5_000;
 // GitHub" and "Pick a repo" as one step (src/lib/setup.ts). The two checks stay two.
 // tour: this console has a tour (design C1): the steps are in the tour order (steps.ts
 // TOUR_STEPS), and the page draws them in that order. Absent: the list of every other console.
-export type StepsAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; githubApp?: true; tour?: true };
+export type StepsAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; githubApp?: true; tour?: true; next?: NextLine | null };
 
 const mergeOpen = (steps: StepStatus[]): boolean => steps.some((s) => s.id === "merge" && s.state !== "done");
 
@@ -105,13 +106,19 @@ export function registerSetupApi(app: FastifyInstance, d: {
         try { await d.onSteps(steps); } catch (e) { log(`[setup] the tour did not take the steps: ${e instanceof Error ? e.message : String(e)}`); }
       }
       const home = d.newInstall === true && (await mergeOpenOf(probes));
-      return { steps, tour, home };
+      let next: NextLine | null = null;
+      if (tour) {
+        try { next = nextLine(steps, await probes.tourFacts!()); } catch (e) {
+          log(`[setup] the next line did not run: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      return { steps, tour, home, next };
     })
-      .then(({ steps, tour, home }) => {
+      .then(({ steps, tour, home, next }) => {
         const answer: StepsAnswer = {
           steps, checkedAt: now(), home, protection: d.strong?.() === true ? "strong" : "basic",
           ...(d.githubApp ? { githubApp: true as const } : {}),
-          ...(tour ? { tour: true as const } : {}),
+          ...(tour ? { tour: true as const, next } : {}),
         };
         // An action came in while this run read the box: its answer is not kept. An answer with a
         // login that could not be read is given once: Check again on the page checks again.
@@ -154,17 +161,20 @@ export function consoleStepProbes(d: {
   // problem: why the server cannot make that sign-in (null: it can).
   persistent?: { status: (() => Promise<LoginRead>) | null; waits: () => string[]; problem: () => string | null };
 } & Omit<ConsoleDeps, "env">): Partial<Probes> {
+  // One read of the first repo for this set of probes (a set is made per run).
+  let firstRepos: Promise<{ onBox: number; names: string[] }> | undefined;
+  const firstRepo = () => (firstRepos ??= pushRepos(d.env, { first: true }));
   const settings = new Map(Object.entries(d.env).filter((e): e is [string, string] => typeof e[1] === "string"));
   return {
     ...boxProbes({
-      env: d.env, agentStatus: d.agentStatus, ...(d.githubApp ? { githubApp: d.githubApp } : {}),
+      env: d.env, firstRepos: firstRepo, agentStatus: d.agentStatus, ...(d.githubApp ? { githubApp: d.githubApp } : {}),
       box: async () => boxFactsOf(await runChecks(d.repoDir, { requiredOnly: true, env: settings }), {
         // This process is the console: it answers. It is the service when it runs in its unit.
         service: (await ownUnit(deployUnit(d.env))).ok ? "running" : "none",
         answers: true,
       }),
     }),
-    ...consoleProbes(d),
+    ...consoleProbes({ ...d, firstRepos: firstRepo }),
     persistentLogin: async () => {
       const s = d.persistent;
       if (!s) return { wanted: false, ready: false, loggedIn: false, waits: [] };

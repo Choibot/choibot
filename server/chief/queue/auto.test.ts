@@ -211,6 +211,16 @@ describe("AutoAnswer.apply: check 9 (the user answers a master's or a lead's ite
     expect(f.logs.some((l) => l.includes(id) && l.includes("the user answers this item"))).toBe(true);
   });
 
+  it("a worker's pin ticket (server/pages) → downgraded, nothing written: only the person pins", async () => {
+    const f = await setup();
+    const { id } = await f.store.add({ ...question(), pin: { widget: "sales" } });
+    const before = raw(f, id);
+    reset(f);
+    const r = await f.auto.apply(id, body(f, { value: "pin" }), MASTER);
+    expect(r).toMatchObject({ code: 200, downgraded: "the user answers this item" });
+    await nothingWritten(f, id, before);
+  });
+
   it("runs before the others: a fleet-master choice citing a tab-confirmed rule in weak mode → no recommend", async () => {
     const f = await setup();
     const tab = await addRule(f, "tab rule", "tab");

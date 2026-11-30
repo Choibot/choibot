@@ -19,12 +19,12 @@ import type { Deliverer } from "./deliver.js";
 import { answerMsgId, closedMerged, isMergedNotice, nextAnswerSeq, withdrawalMsgId } from "./lines.js";
 import { gateRefusal, type MergeState } from "./prgate.js";
 import { parseRecommend, validateUserAnswer } from "./schema.js";
-import { isAgentGone } from "./sections.js";
+import { isAgentGone, isPinKept } from "./sections.js";
 import type { QueueStore } from "./store.js";
 import { isAgentItem, isRuleSuggestion, type AgentItem, type Answer, type AnswerImage, type Delivery, type QueueItem } from "./types.js";
 import { pruneDrafts, saveDraft, takeDrafts, type TakeDeps } from "./answerImages.js";
 
-export type ActionResult = { code: 200; item: QueueItem } | { code: 400 | 403 | 404 | 409; body: Record<string, unknown> };
+export type ActionResult = { code: 200; item: QueueItem } | { code: 400 | 403 | 404 | 409 | 503; body: Record<string, unknown> };
 
 export type QueueActionsDeps = {
   store: QueueStore; rules: RuleStore; decisions: DecisionLog; agents: Pick<SessionStore, "load">;
@@ -36,6 +36,9 @@ export type QueueActionsDeps = {
   onRuleAnswered?: () => void;
   // How an answer's image goes to the agent (tests); default: the composer's upload (answerImages.ts).
   images?: TakeDeps;
+  // A pin ticket (server/pages/pin.ts pinAnswer): keeps the agent's widget as a page, before the
+  // person's Pin is committed. Absent: a Pin is refused (503).
+  pin?: (agentId: string, widgetId: string, device: string) => Promise<{ ok: true } | { ok: false; code: number; error: string }>;
   now?: () => number; log?: (s: string) => void;
 };
 
@@ -50,7 +53,7 @@ export const SNOOZE_MAX_MINUTES = 7 * 24 * 60;
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const done = (item: QueueItem): ActionResult => ({ code: 200, item });
-const refuse = (code: 400 | 403 | 404 | 409, error: string, item?: QueueItem): ActionResult =>
+const refuse = (code: 400 | 403 | 404 | 409 | 503, error: string, item?: QueueItem): ActionResult =>
   ({ code, body: item ? { error, item } : { error } });
 // A 409 carries the current item, which the tab applies (Review Focus 5).
 const alreadyAnswered = (item: QueueItem): ActionResult => refuse(409, "already answered", item);
@@ -58,6 +61,11 @@ const alreadyAnswered = (item: QueueItem): ActionResult => refuse(409, "already 
 const isOpen = (item: QueueItem): boolean => item.status === "open" || item.status === "snoozed";
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export const NO_ANSWER = "a deploy ticket takes no answer: use Deploy";
+// A pin ticket: only the console shows the live widget, so only an answer there counts.
+export const PIN_IN_CONSOLE = "Answer this ticket in the console.";
+export const PIN_OFF = "Pages are not available on this console.";
+export const PIN_NO_UNDO = "Unpin the page in the sidebar instead.";
+const pinCode = (c: number): 404 | 409 | 503 | 400 => (c === 404 || c === 409 || c === 503 ? c : 400);
 // The pr an item points at, as one string: the gate's read and its close must name the same one.
 const prKeyOf = (item: QueueItem): string => JSON.stringify(item.pr && ("url" in item.pr ? [item.pr.url] : [item.pr.local.repo, item.pr.local.branch]));
 
@@ -119,6 +127,8 @@ export function withAnswer(item: QueueItem, a: Answer, slot: Omit<Delivery, "msg
 export async function userAnswersOnly(item: QueueItem, agents: Pick<SessionStore, "load">): Promise<boolean> {
   // The console's own deploy ticket (spec §5.7): never a recommendation, never an auto answer.
   if (!isAgentItem(item)) return true;
+  // A pin ticket: only the person pins.
+  if (item.pin) return true;
   if (isPersistentAgentId(item.agentId)) return true;
   const by = item.createdBy;
   if ((by.kind === "lead" || by.kind === "fleet-master" || by.kind === "coordinator") && by.agentId === item.agentId) return true;
@@ -142,7 +152,8 @@ export class QueueActions {
   // under the lock: a `held` auto line never went out, so the user wins and
   // the auto answer goes to history; any later state may have reached the
   // agent, so the change goes through undo and its withdrawal (409).
-  async answerUser(id: string, body: unknown, via: Answer["via"]): Promise<ActionResult> {
+  // `device`: the label of the paired device that answered in the tab (the pin record names it).
+  async answerUser(id: string, body: unknown, via: Answer["via"], device?: string): Promise<ActionResult> {
     // Decision 60: an `approve` of a pr item goes to the merge gate, whatever the surface.
     // Decision 64: a `changes` goes there too. A merged PR has nothing left to change: the item
     // closes as merged and no change request reaches the agent.
@@ -161,11 +172,20 @@ export class QueueActions {
       const auto = item.status === "auto" && item.answer?.by === "master" ? item.answer : undefined;
       if (auto && item.delivery?.state !== "held") return refuse(409, "undo first", item);
       if (!auto && !isOpen(item)) return alreadyAnswered(item);
+      // A pin ticket: only the console shows the live widget, so only an answer there counts.
+      if (item.pin && via !== "tab") return refuse(400, PIN_IN_CONSOLE);
       const v = validateUserAnswer(item, body);
       if (!v.ok) return refuse(400, v.error);
       // Fail closed: the gate above takes every approve of a pr item. One that still gets here
       // (the item was not readable a moment ago) is never committed.
       if (item.kind === "pr" && v.value === "approve") return refuse(409, "approve needs the merge check; try again", item);
+      // A pin ticket: the page is kept first, and only then is the Pin committed. A refused pin
+      // (a full list, the agent or the widget gone) leaves the ticket open; a throw is no answer.
+      if (item.pin && v.value === "pin") {
+        if (!this.d.pin) return refuse(503, PIN_OFF);
+        const p = await this.d.pin(item.agentId, item.pin.widget, device ?? via);
+        if (!p.ok) return refuse(pinCode(p.code), p.error);
+      }
       // The images (answerImages.ts): copied to the agent and kept by the ticket before the write.
       let images: AnswerImage[] = [];
       let undoImages = async (): Promise<void> => {};
@@ -317,6 +337,8 @@ export class QueueActions {
       // An auto answer is `auto`, a user answer `answered`; anything else is a hand-edited file.
       if (!a || item.status !== (a.by === "master" ? "auto" : "answered")) return refuse(409, "nothing to undo", item);
       if (caller.level === "master" && a.by !== "master") return refuse(403, "the master undoes only its own auto answer");
+      // A Pin kept the page: an undo would reopen the ticket while the page stays (sections.ts).
+      if (isPinKept(item)) return refuse(409, PIN_NO_UNDO, item);
       if (opts.expectSeq !== undefined && opts.expectSeq !== item.answerSeq) return refuse(409, "stale undo", item);
       // The scanner closes an answer only once its window passed (§5.1).
       if (this.now() - a.at > this.d.undoMs || item.closedAt !== undefined) return refuse(409, "undo window passed", item);

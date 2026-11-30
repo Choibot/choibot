@@ -38,7 +38,13 @@ export function repoAgentPrompt(kind?: string): string {
 // Standing instruction for every non-master agent: how to put live widgets in
 // the strip above its terminal (spec 2026-10-22-agent-widgets-design.md). It
 // names the agent's own absolute widget folder, so it is built per agent.
-export function widgetsPrompt(dir: string): string {
+// The pin ticket (server/pages/pin.ts): an agent asks the person to keep one of its widgets as a
+// page in the sidebar; only the person answers. It needs the queue, so only a prompt with the chief
+// has it (opts.pin).
+export const PIN_TICKET_LINE =
+  'To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.';
+
+export function widgetsPrompt(dir: string, opts?: { pin?: boolean }): string {
   return [
     "Console widgets: you can show the user small live UIs in a strip above your terminal. Your widget folder is " +
       dir + "/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars; the same rule fits action names).",
@@ -53,6 +59,7 @@ export function widgetsPrompt(dir: string): string {
     'choibot.refresh(args?) resolves {mode, data?}. With no refresh script it resolves {mode:"agent"} with no data; the fresh data arrives later as a choibot:data event. choibot.ask(text) and an agent-mode choibot.refresh() first show the user a confirm bar; on Cancel the promise rejects with "cancelled". For agent-mode widgets prefer the console\'s ⟳ button over an in-widget refresh button.',
     "Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.",
     "Make a widget when the user asks to watch or track a number or a state over time.",
+    ...(opts?.pin ? [PIN_TICKET_LINE] : []),
   ].join("\n");
 }
 
@@ -89,7 +96,7 @@ export function agentPrompt(
   // specFirst(); absent or false, the prompt is today's, byte for byte.
   method?: boolean,
 ): string {
-  const widgets = widgetsPrompt(join(widgetsRoot, rec.id));
+  const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { pin: !!chief });
   const withMethod = method === true && !!rec.repo;
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;

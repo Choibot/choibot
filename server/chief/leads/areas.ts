@@ -10,7 +10,22 @@ import { roleById, type Role, type RoleId } from "./roles.js";
 // `avatar`: the user's "Change avatar" pick for the area's lead (lib/leadAvatar; absent = 0, the
 // name's own creature). `role`: the job of a lead that owns no code (roles.ts); such an area has
 // no repos (the mix is refused on write and dropped on read).
-export type Areas = Record<string, { repos: string[]; leadId?: string; avatar?: number; role?: RoleId }>;
+// `removedAt`: the time the user removed the lead (read() hides such an entry; it is kept for a
+// restore). `deleteFailedAt` and `deleteError`: the last failed purge of a removed entry.
+// `homeLeftAt`: the time the purge deleted the records and left the lead's home folder (an old
+// helper has no home-remove); such an entry is not brought back and its name stays blocked.
+export type Areas = Record<string, { repos: string[]; leadId?: string; avatar?: number; role?: RoleId; removedAt?: number; deleteFailedAt?: number; deleteError?: string; homeLeftAt?: number }>;
+
+// A removed area, as listed for a restore.
+export type RemovedArea = { area: string; repos: string[]; leadId?: string; avatar?: number; role?: RoleId; removedAt: number; deleteFailedAt?: number; homeLeftAt?: number };
+
+// How long a removed lead is kept before the purge.
+export const REMOVED_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+export const REMOVED_NAME_ERR = "A removed lead has this name. Bring it back, or pick another name.";
+export const LEFT_NAME_ERR = "A removed lead has this name. Pick another name.";
+export const LEAD_REMOVED_ERR = "This lead is removed. Bring it back in Settings → Leads.";
+// The same refusal when the purge left the home (homeLeftAt): no Bring back exists then.
+export const LEAD_LEFT_ERR = "This lead is removed.";
 
 export const ROLE_REPOS_ERR = "a role area has no repos";
 // An area never changes kind: a role is refused for an area that exists with none.
@@ -23,6 +38,7 @@ export function leadId(area: string): string {
   return `lead-${area}`;
 }
 
+const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 
 // The entry's avatar pick as a field to spread: nothing for 0 or a bad value.
@@ -38,15 +54,36 @@ const roleField = (e: unknown): { role?: RoleId } => {
   return r ? { role: r.id } : {};
 };
 
+// The refusal text of a write to a removed name, or null when the area is not removed.
+const goneError = (cur: Areas, area: string): string | null => {
+  if (!Object.hasOwn(cur, area) || !isTime(cur[area]?.removedAt)) return null;
+  return isTime(cur[area].homeLeftAt) ? LEFT_NAME_ERR : REMOVED_NAME_ERR;
+};
+
 export class AreaStore {
   constructor(private readonly file: string, private readonly deps: { exists: (agentId: string) => Promise<boolean> }) {}
 
-  // Only well-formed entries: an area name, a string array of repos and, when
+  // Every well-formed entry, removed ones too, with the removal fields kept. Used by the writers'
+  // checks and by removed(); read() filters it.
+  private async readRaw(): Promise<Areas> {
+    return this.parse(await readJson<unknown>(this.file));
+  }
+
+  // Only well-formed entries that are not removed: an area name, a string array of repos and, when
   // present, the area's own lead id. Anything else is dropped (its repos map to
   // themselves, its lead is not a lead). A bad avatar pick reads as none. A bad role
   // (unknown, not a string, or beside repos) reads as none: the entry stays a code area.
   async read(): Promise<Areas> {
-    const v = await readJson<unknown>(this.file);
+    const out: Areas = Object.create(null) as Areas;
+    for (const [area, e] of Object.entries(await this.readRaw())) {
+      if (e.removedAt !== undefined) continue;
+      const { deleteFailedAt: _f, deleteError: _e, homeLeftAt: _h, ...rest } = e;
+      out[area] = rest;
+    }
+    return out;
+  }
+
+  private parse(v: unknown): Areas {
     if (!v || typeof v !== "object" || Array.isArray(v)) return {};
     const out: Areas = Object.create(null) as Areas;
     for (const [area, e] of Object.entries(v as Record<string, unknown>)) {
@@ -54,9 +91,109 @@ export class AreaStore {
       const { repos, leadId: lead } = e as { repos?: unknown; leadId?: unknown };
       if (!isStringArray(repos)) continue;
       if (lead !== undefined && lead !== leadId(area)) continue;
-      out[area] = { repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(e), ...(repos.length ? {} : roleField(e)) };
+      const { removedAt, deleteFailedAt, deleteError, homeLeftAt } = e as { removedAt?: unknown; deleteFailedAt?: unknown; deleteError?: unknown; homeLeftAt?: unknown };
+      out[area] = {
+        repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(e), ...(repos.length ? {} : roleField(e)),
+        ...(isTime(removedAt) ? { removedAt } : {}), ...(isTime(deleteFailedAt) ? { deleteFailedAt } : {}),
+        ...(typeof deleteError === "string" ? { deleteError } : {}), ...(isTime(homeLeftAt) ? { homeLeftAt } : {}),
+      };
     }
     return out;
+  }
+
+  // The removed areas, oldest removal first.
+  async removed(): Promise<RemovedArea[]> {
+    const out: RemovedArea[] = [];
+    for (const [area, e] of Object.entries(await this.readRaw())) {
+      if (e.removedAt === undefined) continue;
+      const { deleteError: _e, ...rest } = e;
+      out.push({ area, ...rest, removedAt: e.removedAt });
+    }
+    return out.sort((a, b) => a.removedAt - b.removedAt);
+  }
+
+  async isRemoved(area: string): Promise<boolean> {
+    const all = await this.readRaw();
+    return Object.hasOwn(all, area) && all[area].removedAt !== undefined;
+  }
+
+  // The refusal text for a start of this area's lead: null when the area is not removed.
+  async startError(area: string): Promise<string | null> {
+    const gone = goneError(await this.readRaw(), area);
+    return gone === null ? null : gone === LEFT_NAME_ERR ? LEAD_LEFT_ERR : LEAD_REMOVED_ERR;
+  }
+
+  // The refusal text for a new lead with this name: null when no removed entry has it.
+  async nameError(area: string): Promise<string | null> {
+    return goneError(await this.readRaw(), area);
+  }
+
+  // Marks an area that exists as removed (false: no such area). An earlier mark stays.
+  async markRemoved(area: string, at: number): Promise<boolean> {
+    if (!AREA_RE.test(area)) return false;
+    let found = false;
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
+      if (!e || !isStringArray(e.repos)) return cur;
+      found = true;
+      if (isTime(e.removedAt)) return cur;
+      return { ...cur, [area]: { ...e, removedAt: at } };
+    });
+    return found;
+  }
+
+  // Brings a removed area back: drops the removal and failure marks (false: no such area, an
+  // area that is not removed, or the home was left: nothing changes).
+  async clearRemoved(area: string): Promise<boolean> {
+    if (!AREA_RE.test(area)) return false;
+    let found = false;
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
+      if (!e || !isStringArray(e.repos) || !isTime(e.removedAt)) return cur;
+      if (isTime(e.homeLeftAt)) return cur;
+      found = true;
+      const { removedAt: _r, deleteFailedAt: _f, deleteError: _e, ...rest } = e;
+      return { ...cur, [area]: rest };
+    });
+    return found;
+  }
+
+  // Records that the purge deleted the records and left the home (false: no removed entry). An
+  // earlier time stays. The failure marks go in the same write.
+  async markHomeLeft(area: string, at: number): Promise<boolean> {
+    if (!AREA_RE.test(area)) return false;
+    let found = false;
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
+      if (!e || !isTime(e.removedAt)) return cur;
+      found = true;
+      const { deleteFailedAt: _f, deleteError: _e, ...rest } = e;
+      return { ...cur, [area]: { ...rest, homeLeftAt: isTime(e.homeLeftAt) ? e.homeLeftAt : at } };
+    });
+    return found;
+  }
+
+  // Records a failed purge of a removed area (false: no removed entry; nothing changes).
+  async markDeleteFailed(area: string, at: number, error: string): Promise<boolean> {
+    if (!AREA_RE.test(area)) return false;
+    let found = false;
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
+      if (!e || !isTime(e.removedAt)) return cur;
+      found = true;
+      return { ...cur, [area]: { ...e, deleteFailedAt: at, deleteError: error } };
+    });
+    return found;
+  }
+
+  // Drops the entry of an area for good.
+  async deleteEntry(area: string): Promise<void> {
+    if (!AREA_RE.test(area)) return;
+    await updateJson<Areas>(this.file, {}, (cur) => {
+      if (!Object.hasOwn(cur, area)) return cur;
+      const { [area]: _gone, ...rest } = cur;
+      return rest;
+    });
   }
 
   // Keeps the area's avatar pick, and its role when v gives none (a role is never dropped by a
@@ -65,6 +202,8 @@ export class AreaStore {
   async set(area: string, v: { repos: string[]; leadId?: string; role?: RoleId }): Promise<void> {
     if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
     await updateJson<Areas>(this.file, {}, (cur) => {
+      const gone = goneError(cur, area);
+      if (gone) throw new Error(gone);
       const had = Object.hasOwn(cur, area) ? roleField(cur[area]) : null;
       if (v.role !== undefined && had && !had.role) throw new Error(AREA_KIND_ERR);
       const role = v.role !== undefined ? roleField(v) : (had ?? {});
@@ -80,6 +219,8 @@ export class AreaStore {
   async setRepos(area: string, repos: string[]): Promise<void> {
     if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
     await updateJson<Areas>(this.file, {}, (cur) => {
+      const gone = goneError(cur, area);
+      if (gone) throw new Error(gone);
       if (roleField(cur[area]).role) throw new Error(ROLE_REPOS_ERR);
       const lead = cur[area]?.leadId;
       return { ...cur, [area]: { repos, ...(lead === undefined ? {} : { leadId: lead }), ...avatarOf(cur[area]) } };
@@ -93,6 +234,8 @@ export class AreaStore {
     if (!AREA_RE.test(area)) throw new Error(`bad area name: ${area}`);
     if (!roleById(role)) throw new Error(`unknown role: ${String(role)}`);
     await updateJson<Areas>(this.file, {}, (cur) => {
+      const gone = goneError(cur, area);
+      if (gone) throw new Error(gone);
       const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
       if (e && !roleField(e).role) throw new Error(AREA_KIND_ERR);
       const lead = e?.leadId;
@@ -106,7 +249,7 @@ export class AreaStore {
     let found = false;
     await updateJson<Areas>(this.file, {}, (cur) => {
       const e = Object.hasOwn(cur, area) ? cur[area] : undefined;
-      if (!e || !isStringArray(e.repos)) return cur;
+      if (!e || !isStringArray(e.repos) || isTime(e.removedAt)) return cur;
       found = true;
       const { avatar: _old, ...rest } = e;
       return { ...cur, [area]: { ...rest, ...avatarOf({ avatar: variant }) } };

@@ -8,6 +8,7 @@ import { sortOpen } from "../../server/chief/queue/priority";
 import { answer, type QueueResult } from "./queue";
 import { bindPrAutoCheck, prAutoCheck, type CheckSource } from "./prAutoCheck";
 import type { UseQueue } from "./useQueue";
+import { reloadPages } from "./usePages";
 
 export type QueueRun = {
   // One POST for one item. Resolves true when the server took it.
@@ -25,6 +26,11 @@ export type QueueRun = {
   // covers a stream that is down), so the Queue view pauses its keys as for every change the
   // user did not make.
   checkPr(item: QueueItem, o?: { quiet?: boolean }): Promise<boolean>;
+  // The person's Pin or No on a pin ticket (lib/queueDetail isPin). Not optimistic: the server can
+  // refuse a Pin (a full list, the agent or the widget gone) and the ticket then stays open. One
+  // answer per ticket at a time. A refusal shows at the ticket's buttons (usePinAnswer), not as the
+  // queue's error line. After a Pin the pages list reloads. Resolves true when the server took it.
+  pin(item: QueueItem, value: "pin" | "no"): Promise<boolean>;
 };
 
 // The pr tickets with a check in flight that the user started: their button says so.
@@ -41,11 +47,32 @@ export function usePrChecking(id: string): boolean {
   return useSyncExternalStore(watch, () => pressed.has(id), () => false);
 }
 
+// The pin tickets with an answer in flight, and the text of the last refusal of each.
+const pinBusy = new Set<string>();
+const pinErrors = new Map<string, string>();
+const setPin = (id: string, busy: boolean, error: string | null): void => {
+  if (busy) pinBusy.add(id); else pinBusy.delete(id);
+  if (error === null) pinErrors.delete(id); else pinErrors.set(id, error);
+  for (const f of watchers) f();
+};
+export type PinAnswerState = { busy: boolean; error: string | null };
+export function pinAnswerState(id: string): PinAnswerState {
+  return { busy: pinBusy.has(id), error: pinErrors.get(id) ?? null };
+}
+// The buttons of a pin ticket: busy while its answer runs, and the text of a refusal.
+export function usePinAnswer(id: string): PinAnswerState {
+  const busy = useSyncExternalStore(watch, () => pinBusy.has(id), () => false);
+  const error = useSyncExternalStore(watch, () => pinErrors.get(id) ?? null, () => null);
+  return { busy, error };
+}
+
 type Live = { current: Pick<UseQueue, "dispatch" | "now" | "refresh"> };
-type RunDeps = { answer: typeof answer; stamp(id: string): void };
+// `reload`: the pages list after a Pin (default: lib/usePages reloadPages, the same read as usePages().reload).
+type RunDeps = { answer: typeof answer; stamp(id: string): void; reload?: () => void };
 
 // The path itself, with no React (the hook below keeps one per view).
 export function makeQueueRun(live: Live, d: RunDeps = { answer, stamp: (id) => prAutoCheck.stamp(id) }): QueueRun {
+  const reload = d.reload ?? (() => { void reloadPages(); });
   const settle = (id: string, r: QueueResult): boolean => {
     const { dispatch, now: clock } = live.current;
     if (r.ok) dispatch({ t: "confirmed", item: r.item, now: clock() });
@@ -87,7 +114,29 @@ export function makeQueueRun(live: Live, d: RunDeps = { answer, stamp: (id) => p
       if (!quiet) setPressed(id, false);
     }
   };
-  return { run, respond, checkPr };
+  const pin: QueueRun["pin"] = async (item, value) => {
+    const id = item.id;
+    if (pinBusy.has(id)) return false;
+    setPin(id, true, null);
+    let r: QueueResult;
+    try {
+      r = await d.answer(id, { value });
+    } catch (e) {
+      r = { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+    }
+    const { dispatch, now: clock } = live.current;
+    if (r.ok) {
+      dispatch({ t: "confirmed", item: r.item, now: clock() });
+      setPin(id, false, null);
+      if (value === "pin") reload();
+      return true;
+    }
+    // A 409 carries the current item (answered elsewhere): the list takes it.
+    if (r.item) dispatch({ t: "confirmed", item: r.item, now: clock() });
+    setPin(id, false, r.error ?? `HTTP ${r.status}`);
+    return false;
+  };
+  return { run, respond, checkPr, pin };
 }
 
 // What lib/prAutoCheck asks of a view: its selected pr ticket, and a quiet check of a ticket.

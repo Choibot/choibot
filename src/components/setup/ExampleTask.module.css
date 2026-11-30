@@ -1,0 +1,24 @@
+/* src/components/setup/ExampleTask.module.css — the first-task card: a raised card like the
+   prompt card, the example in full (the last sentence stays visible). Motion: 200 ms fade,
+   none under prefers-reduced-motion. */
+.card {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  color: var(--ink-0);
+  animation: exampleIn 200ms ease;
+}
+.title { margin: 0; font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.text { margin: 0; color: var(--ink-1); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.error { margin: 0; color: var(--warn); }
+.acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+@keyframes exampleIn { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+/* Phone: the prompt area of a terminal pane has 8 px at the sides; the card gets 16 px. */
+@media (max-width: 768px) { .card { margin: 0 8px; } }

@@ -91,6 +91,8 @@ function runnerEnv(port: number, extraEnv: Record<string, string> = {}): NodeJS.
   delete env.CLAUDE_CONFIG_DIR;
   delete env.CLAUDE_DEFAULT_ACCOUNT;
   delete env.CLAUDE_ACCOUNTS_DIR;
+  // …and no model setting: a task with no model runs on the default.
+  delete env.AGENT_MODEL;
   Object.assign(env, {
     CRON_DATA_DIR: dir,
     PORT: String(port),
@@ -650,6 +652,16 @@ describe("cron-runner", () => {
       expect(a[a.indexOf("--append-system-prompt") + 1]).toBe(NO_MERGE_RULE);
     }, TEST_TIMEOUT);
 
+    it("a task with no model runs on the model of Settings", async () => {
+      const port = await startNotifyServer();
+      await writeJob();
+      await writeCaptureStub();
+      await runRunner("j1", port, { AGENT_MODEL: "haiku" });
+      const a = await argv();
+      expect(a.filter((x) => x === "--model")).toHaveLength(1);
+      expect(a[a.indexOf("--model") + 1]).toBe("haiku");
+    }, TEST_TIMEOUT);
+
     // Ruling 2c-8-a (b): a hardened deployment's job never loads the cwd's
     // project settings, hooks or MCP servers (an agent may write them).
     const HARDENED = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001" };
@@ -724,7 +736,7 @@ describe("cron-runner", () => {
         const d = await cfg(0o770, 0o666);
         const r = await runRunner("j1", port, { ...HARDENED, CHIEF_AGENT_UID: "", CLAUDE_CONFIG_DIR: d });
         expect(r.stderr).toBe("");
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--append-system-prompt", NO_MERGE_RULE]);
+        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", "--append-system-prompt", NO_MERGE_RULE]);
       }, TEST_TIMEOUT);
     });
 
@@ -776,7 +788,7 @@ describe("cron-runner", () => {
         { ...HARDENED, CHIEF_AGENT_UID: "" }, { ...HARDENED, CHIEF_AGENT_UID: "0" }, { ...HARDENED, CHIEF_CONSOLE_URL: "" },
       ]) {
         await runRunner("j1", port, env);
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--append-system-prompt", NO_MERGE_RULE]);
+        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", "--append-system-prompt", NO_MERGE_RULE]);
       }
     }, TEST_TIMEOUT);
 
@@ -797,10 +809,10 @@ describe("cron-runner", () => {
       await writeJob();
       await writeCaptureStub();
       await runRunner("j1", port, { CHIEF_ENABLED: "0" });
-      expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions"]);
+      expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus"]);
       // A uid alone (flag off) is not a hardened deployment either.
       await runRunner("j1", port, { CHIEF_AGENT_UID: "1001" });
-      expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions"]);
+      expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus"]);
       expect((await envLines()).some((l) => l.startsWith("CHOIBOT_AGENT_ID"))).toBe(false);
     }, TEST_TIMEOUT);
   });

@@ -15,6 +15,7 @@ import {
 } from "./relaunch.js";
 import { AreaStore } from "./leads/areas.js";
 import { holdOnRelaunch, LeadRuntimes } from "./leads/lead.js";
+import { withAreaLock } from "./leads/arealock.js";
 
 const NOW = 1_000_000;
 
@@ -447,6 +448,72 @@ describe("relaunchForChief", () => {
     const { ctx, log } = await setup();
     expect(await relaunchForChief("nope", ctx)).toEqual({ outcome: "gone" });
     expect(log).toEqual([]);
+  });
+
+  // A lead removed during the kill (chief/leads/remove.ts patches removedAt): no session starts.
+  const lead = () => worker({
+    id: "lead-app-shop", label: "Lead · app-shop", kind: "lead", area: "app-shop", repo: "", worktree: "/l/agent", cwd: "/l/agent",
+    branch: "", baseBranch: "",
+  });
+
+  it("a lead removed during the kill is gone: no resume (relaunch and restart)", async () => {
+    const { ctx, log, store } = await setup([lead()]);
+    ctx.waitGone = async (id) => {
+      log.push(`waitGone:${id}`);
+      await store.patch(id, { removedAt: 5, closedAt: 5 });
+      return true;
+    };
+    expect(await relaunchForChief("lead-app-shop", ctx)).toEqual({ outcome: "gone" });
+    expect(log.some((l) => l.startsWith("resume:"))).toBe(false);
+    await store.patch("lead-app-shop", { removedAt: undefined, closedAt: undefined });
+    log.length = 0;
+    expect(await restartSession("lead-app-shop", ctx)).toEqual({ outcome: "gone" });
+    expect(log).toEqual(["onRelaunch:lead-app-shop", "kill:lead-app-shop:true", "waitGone:lead-app-shop"]);
+  });
+
+  it("a Remove and a Bring back during the kill: the lead starts with the record read after the kill (relaunch and restart)", async () => {
+    const runs = [(c: ChiefRelaunchCtx) => relaunchForChief("lead-app-shop", c, { force: true }), (c: ChiefRelaunchCtx) => restartSession("lead-app-shop", c)];
+    for (const go of runs) {
+      const { ctx, log, store } = await setup([lead()]);
+      const started: AgentRecord[] = [];
+      ctx.resume = async (rec) => { started.push(rec); };
+      ctx.waitGone = async (id) => {
+        log.push(`waitGone:${id}`);
+        // The remove gives a new hook token; the Bring back clears the marks and keeps that token.
+        await store.patch(id, { removedAt: 5, closedAt: 5, status: "done", hookToken: "tok-new" });
+        await store.patch(id, { removedAt: undefined, closedAt: undefined, status: "idle" });
+        return true;
+      };
+      expect(await go(ctx)).toEqual({ outcome: "relaunched" });
+      expect(started).toHaveLength(1);
+      expect(started[0].hookToken).toBe("tok-new");
+    }
+  });
+
+  it("the read and the resume of a lead wait for a holder of its area lock", async () => {
+    const { ctx, log, store } = await setup([lead()]);
+    const entered = deferred(), gate = deferred();
+    // A removal that holds the area lock while the relaunch kills the session.
+    const removal = withAreaLock("app-shop", async () => {
+      entered.resolve();
+      await gate.promise;
+      await store.patch("lead-app-shop", { removedAt: 5, closedAt: 5 });
+    });
+    await entered.promise;
+    const killed = deferred();
+    ctx.waitGone = async (id) => { log.push(`waitGone:${id}`); killed.resolve(); return true; };
+    const loads = vi.spyOn(store, "load");
+    const run = relaunchForChief("lead-app-shop", ctx);
+    await killed.promise;
+    // No I/O between the end of the wait and the read: these turns are enough for it to start.
+    for (let i = 0; i < 20; i++) await new Promise<void>((r) => { setImmediate(r); });
+    // The relaunch read the record once (its first read) and now waits for the lock.
+    expect(loads).toHaveBeenCalledTimes(1);
+    expect(log).toEqual(["onRelaunch:lead-app-shop", "kill:lead-app-shop:true", "waitGone:lead-app-shop"]);
+    gate.resolve();
+    await removal;
+    expect(await run).toEqual({ outcome: "gone" });
+    expect(log.some((l) => l.startsWith("resume:"))).toBe(false);
   });
 
   it("gives gone with no kill for a record deleted between the list and its turn", async () => {

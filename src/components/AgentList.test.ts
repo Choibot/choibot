@@ -7,9 +7,23 @@ import { createElement } from "react";
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ALL_OPEN, HINTS, type TourView } from "../../server/setup/rooms";
+import type { PageView } from "../lib/pages";
+import type { WidgetInfo } from "../lib/widgets";
 import { AgentList, type RoomsProp } from "./AgentList";
 
 vi.mock("../app/fonts", () => ({ geistSans: { style: { fontFamily: "a" }, variable: "" }, geistMono: { style: { fontFamily: "b" }, variable: "" } }));
+// The lead rows come from the server (an effect): a test gives its leads through groupAgents.
+const fake = vi.hoisted(() => ({ leads: [] as { id: string; area: string; status: string }[] }));
+vi.mock("../lib/agentGroups", async (orig) => {
+  const real = await orig<typeof import("../lib/agentGroups")>();
+  return {
+    ...real,
+    groupAgents: (sessions: Parameters<typeof real.groupAgents>[0], leads: Parameters<typeof real.groupAgents>[1]) => {
+      const g = real.groupAgents(sessions, leads);
+      return fake.leads.length ? { ...g, leads: fake.leads.map((lead) => ({ lead, workers: [] })) } : g;
+    },
+  };
+});
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 (globalThis as { React?: unknown }).React = React;
 
@@ -69,5 +83,87 @@ describe("the sidebar rows and the rooms of the tour", () => {
     const grow = (html: string) => /class="[^"]*grow[^"]*" data-github-row/.test(html);
     expect(grow(draw(at(view, ["github"])))).toBe(true);
     expect(grow(draw(at(view)))).toBe(false);
+  });
+});
+
+describe("the Pages group", () => {
+  const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
+    id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+    hasRefresh: true, htmlMtime: 1, dataMtime: 2, status: null, ...over,
+  });
+  const page = (over: Partial<PageView> = {}): PageView => ({
+    id: "p123456789", agentId: "a1", widgetId: "sales", title: "Sales today", agentTitle: "Shop numbers",
+    pinnedAt: 1, device: "laptop", order: 0, agentGone: false, widget: widget(), ...over,
+  });
+  const two = [page(), page({ id: "p987654321", widgetId: "deploy", title: "Deploy state", order: 1 })];
+  const drawPages = (list: PageView[], phone = false, all?: number) => {
+    fake.leads = [{ id: "lead-shop", area: "shop", status: "idle" }];
+    try {
+      return renderToStaticMarkup(createElement(AgentList, {
+        selected: null, onSelect: () => {}, phone,
+        master: row, recurring: { ...row, needs: null }, server: { ...row, level: null },
+        leads: { selected: null, onSelect: () => {} },
+        pages: { list, selected: null, onSelect: () => {}, ...(all === undefined ? {} : { all: { count: all, selected: false, onSelect: () => {} } }) },
+      }));
+    } finally { fake.leads = []; }
+  };
+
+  it("no Pages group with no page", () => {
+    const html = drawPages([]);
+    expect(html).toContain(">Leads<");
+    expect(html).not.toContain(">Pages<");
+    expect(html).not.toContain("data-page-row");
+  });
+
+  it("the Pages group shows above Leads with one row per page", () => {
+    const html = drawPages(two);
+    expect(html).toContain(">Pages<");
+    expect(html.indexOf(">Pages<")).toBeLessThan(html.indexOf(">Leads<"));
+    expect(html.indexOf("data-server-row")).toBeLessThan(html.indexOf(">Pages<"));
+    expect(html.match(/data-page-row="/g)).toHaveLength(2);
+    expect(html).toMatch(/data-page-row="p123456789"[\s\S]*>Sales today</);
+    expect(html).toMatch(/data-page-row="p987654321"[\s\S]*>Deploy state</);
+    expect(html).not.toContain("The last update failed");
+  });
+
+  it("All pages: the last row of the group, with the count", () => {
+    const html = drawPages(two, false, 5);
+    expect(html).toMatch(/data-all-pages=""[\s\S]*>All pages · 5</);
+    expect(html.lastIndexOf("data-page-row")).toBeLessThan(html.indexOf("data-all-pages"));
+    expect(html.indexOf("data-all-pages")).toBeLessThan(html.indexOf(">Leads<"));
+  });
+
+  it("no pin but a widget: the group shows only the All pages row; no widget: no group", () => {
+    const one = drawPages([], false, 1);
+    expect(one).toContain(">Pages<");
+    expect(one).not.toContain("data-page-row");
+    expect(one).toContain(">All pages · 1<");
+    const none = drawPages([], false, 0);
+    expect(none).not.toContain(">Pages<");
+    expect(none).not.toContain("data-all-pages");
+  });
+
+  it("a failed page has the red dot", () => {
+    const failed = page({ id: "p987654321", title: "Deploy state", widget: widget({ status: { at: 1, ok: false, mode: "script", error: "exit 1" } }) });
+    const html = drawPages([page(), failed]);
+    expect(html.match(/aria-label="The last update failed"/g)).toHaveLength(1);
+    expect(html).toMatch(/data-page-row="p987654321"[\s\S]*data-level="error"[^>]*aria-label="The last update failed"/);
+  });
+
+  it("the phone's home list shows the group too", () => {
+    const html = drawPages(two, true);
+    expect(html).toContain("data-phone");
+    expect(html.indexOf(">Pages<")).toBeLessThan(html.indexOf(">Leads<"));
+    expect(html.match(/data-page-row="/g)).toHaveLength(2);
+  });
+
+  it("a desktop row can be dragged to a new place; a phone row cannot", () => {
+    const rows = (html: string) => [...html.matchAll(/<div [^>]*data-page-row="[^"]*"[^>]*>/g)].map((m) => m[0]);
+    const desk = rows(drawPages(two));
+    expect(desk).toHaveLength(2);
+    for (const r of desk) expect(r).toContain('draggable="true"');
+    const phone = rows(drawPages(two, true));
+    expect(phone).toHaveLength(2);
+    for (const r of phone) expect(r).not.toContain("draggable");
   });
 });

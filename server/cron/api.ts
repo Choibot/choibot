@@ -18,6 +18,7 @@ import { resolveWorkspaceDir } from "../defaults.js";
 import { runView, type RunView, type TicketLookup } from "./result.js";
 import { SpoolSeen, applySpool, effectiveCwd, listSpool, onceLog, refusedCwd, removeSpool, takeSpool, type SpoolEntry } from "./spool.js";
 import { DRAFT_TEXT_MAX, readForm, specOfForm } from "./form.js";
+import { settingModel } from "../agents/models.js";
 import { draftTask } from "./draft.js";
 // The runner's mark of a run in progress (running.ts, also read by the sign-out of a login).
 import { runsNow } from "./running.js";
@@ -86,6 +87,8 @@ export function registerCronApi(
     repos?: () => Promise<{ name: string; path: string }[]>;
     // "Fill in": the console's no-tool model (server/guide/model.ts). Absent: no such route.
     draft?: GuideModel;
+    // The env that holds the model setting (default: process.env). Read at each request, as Settings changes it in place.
+    env?: Record<string, string | undefined>;
     // Hardened deployment only (spoolRoutes in ./spool.ts); absent, no spool
     // route exists. ctx: the cron ctx an apply runs with (test seam).
     spool?: { gate: ChiefGate; dir: string | null; ctx?: () => CronCtx };
@@ -149,6 +152,7 @@ export function registerCronApi(
         prompt: typeof spec.prompt === "string" ? spec.prompt.slice(0, PROMPT_MAX) : "",
         repo: repoName(typeof spec.workdir === "string" ? spec.workdir : undefined, workspaceDir),
         createdAt: Number.isFinite(spec.createdAt) ? spec.createdAt : null,
+        model: typeof spec.model === "string" && spec.model !== "" ? spec.model : null,
         running: await runsNow(join(paths.runsDir, spec.name, "running.json"), spec.timeoutMinutes),
         lastRun: lastValid ? {
           finishedAt: lastValid.finishedAt, ok: lastValid.ok, summary: lastValid.outputTail.slice(-300),
@@ -158,7 +162,7 @@ export function registerCronApi(
     }))).filter((j) => j !== null);
     jobs.sort((a, b) => a!.name.localeCompare(b!.name));
     // timeZone: a timer line with no zone name runs in the server's own zone; the page says it.
-    return { jobs, timeZone: (deps.timeZone ?? serverTimeZone)() };
+    return { jobs, timeZone: (deps.timeZone ?? serverTimeZone)(), defaultModel: settingModel(deps.env ?? process.env).model };
   });
 
   // Full run history for one job (the ring, newest first) — feeds the Cron
@@ -314,7 +318,7 @@ export function registerCronApi(
   // What the form needs to start: the repos to choose from (names only), and if "Fill in" is there.
   app.get("/api/cron/form", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!(await userOnly(req, reply))) return reply;
-    return { repos: (await repoList()).map((r) => r.name).sort(), fillIn: deps.draft !== undefined };
+    return { repos: (await repoList()).map((r) => r.name).sort(), fillIn: deps.draft !== undefined, defaultModel: settingModel(deps.env ?? process.env).model };
   });
 
   // "Fill in": the user's sentence becomes the fields of the form. One model call with no

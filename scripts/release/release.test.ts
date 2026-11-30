@@ -66,11 +66,13 @@ describe("the release tree", () => {
     dirs("data");
     file("app/.env", "CONSOLE_COOKIE_SECRET=x");
     dirs("app/.agent-data");
+    dirs("app/.pages-data");
     dirs("app/.next/cache");
     const p = checkTree(stage);
     expect(p).toContain("the top folders are app, data, gh, node, not app, node, gh");
     expect(p).toContain("app/.env: it must not be in a release");
     expect(p).toContain("app/.agent-data: it must not be in a release");
+    expect(p).toContain("app/.pages-data: it must not be in a release");
     expect(p).toContain("app/.next/cache: it must not be in a release");
   });
 

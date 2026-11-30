@@ -219,6 +219,8 @@ export class ReminderDeliverer {
       if (!heir) return this.note(r.id, this.d.orphansTo ? "no-coordinator" : "no-master");
       return this.toInbox(r, heir);
     }
+    // A removed lead gets nothing: the reminder stays open.
+    if (rec.removedAt !== undefined) return;
     if (isPersistentKind(rec.kind)) return this.toInbox(r, rec);
     if (rec.closedAt !== undefined) return this.toClosedWorker(r, rec);
     return this.toWorker(r, rec);

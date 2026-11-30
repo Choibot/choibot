@@ -2,8 +2,8 @@
 // (The checks of readForm field by field are in api.test.ts, through the routes.)
 import { describe, expect, it } from "vitest";
 import { NAME_RE as ENGINE_NAME_RE, RESERVED_NAMES as ENGINE_RESERVED, validateSpec } from "../../bin/lib/cronspec.js";
-import { readDraft } from "./draft.js";
-import { NAME_RE, RESERVED_NAMES, nameOfTitle, nameProblem, readForm, specOfForm, type TaskForm } from "./form.js";
+import { DRAFT_SYSTEM, readDraft } from "./draft.js";
+import { NAME_RE, RESERVED_NAMES, nameOfTitle, modelWords, nameProblem, readForm, specOfForm, type TaskForm } from "./form.js";
 
 describe("the name of a task", () => {
   it("has the same rule as the engine", () => {
@@ -29,7 +29,7 @@ describe("specOfForm", () => {
   const form: TaskForm = { name: "digest", repo: "shop-api", what: "Read the errors.", when: { kind: "days", days: [0], times: ["09:00"] }, zone: "Europe/Paris", tell: "needs" };
   it("makes a definition that the engine takes", () => {
     const spec = specOfForm(form, "/srv/work/shop-api");
-    expect(spec).toEqual({ name: "digest", schedule: "Mon *-*-* 09:00 Europe/Paris", prompt: "Read the errors.", workdir: "/srv/work/shop-api", notify: "on-failure", enabled: true });
+    expect(spec).toEqual({ model: null, name: "digest", schedule: "Mon *-*-* 09:00 Europe/Paris", prompt: "Read the errors.", workdir: "/srv/work/shop-api", notify: "on-failure", enabled: true });
     expect(validateSpec(spec, { workdirExists: () => true, now: 1 }).ok).toBe(true);
   });
   it("a form that the reader took always gives a definition that the engine takes", () => {
@@ -41,11 +41,57 @@ describe("specOfForm", () => {
   });
 });
 
+describe("the model of a task", () => {
+  const form: TaskForm = { name: "digest", repo: null, what: "Read the errors.", when: { kind: "days", days: [0], times: ["09:00"] }, zone: "Europe/Paris", tell: "needs" };
+  const old = { name: "digest", schedule: "Mon *-*-* 09:00 Europe/Paris", prompt: "x", model: "sonnet", effort: "high", account: "work", timeoutMinutes: 45, notify: "on-failure" as const, enabled: true, createdAt: 9 };
+  const ok = (spec: ReturnType<typeof specOfForm>) => validateSpec(spec, { workdirExists: () => true, now: 1 }).ok;
+  it("a model of the form is the model; the other fields of the old task stay", () => {
+    const spec = specOfForm({ ...form, model: "haiku" }, undefined, old);
+    expect([spec.model, spec.effort, spec.account, spec.timeoutMinutes]).toEqual(["haiku", "high", "work", 45]);
+    expect(ok(spec)).toBe(true);
+  });
+  it("no model in the form keeps the model of the task (also one that is not in the list)", () => {
+    const spec = specOfForm({ ...form, model: undefined }, undefined, { ...old, model: "claude-sonnet-4-5" });
+    expect(spec.model).toBe("claude-sonnet-4-5");
+    expect(ok(spec)).toBe(true);
+  });
+  it("null is the default model", () => {
+    const spec = specOfForm({ ...form, model: null }, undefined, old);
+    expect(spec.model).toBeNull();
+    expect(ok(spec)).toBe(true);
+  });
+  it("reads the model field", () => {
+    const read = (b: object, mode: "new" | "change") => readForm({ name: "digest", what: "Do it.", when: { kind: "hours", every: 6, minute: 0 }, tell: "needs", ...b }, mode, "digest");
+    const model = (r: ReturnType<typeof readForm>) => (r.ok ? r.form.model : r);
+    expect(model(read({}, "new"))).toBeNull();
+    expect(model(read({}, "change"))).toBeUndefined();
+    expect(model(read({ model: null }, "change"))).toBeNull();
+    expect(model(read({ model: "haiku" }, "new"))).toBe("haiku");
+    expect(model(read({ model: "Haiku" }, "new"))).toEqual({ ok: false, field: "model", error: "Choose a model of the list." });
+  });
+  it("says the model in words", () => {
+    expect(modelWords(null, "opus")).toBe("Default (Opus)");
+    expect(modelWords(undefined, null)).toBe("Default");
+    expect(modelWords("haiku", "opus")).toBe("Haiku");
+    expect(modelWords("claude-sonnet-4-5", "opus")).toBe("Other (claude-sonnet-4-5)");
+  });
+});
+
 describe("readDraft", () => {
   it("reads the form of a model's answer, each field checked", () => {
     expect(readDraft('{"title":"# Costs\\u202e report","what":"Line one.\\nLine\\u0000 two.","when":{"kind":"month","day":1,"time":"09:00"},"repo":"web","tell":"always"}', ["web"])).toEqual({
-      title: "Costs report", name: "costs-report", what: "Line one.\nLine two.", when: { kind: "month", day: 1, time: "09:00" }, repo: "web", tell: "always",
+      title: "Costs report", name: "costs-report", what: "Line one.\nLine two.", when: { kind: "month", day: 1, time: "09:00" }, repo: "web", tell: "always", model: null,
     });
+  });
+  it("reads the model of the answer when it is an alias of the list", () => {
+    expect(readDraft('{"title":"Disk check","what":"Check the disk.","model":"haiku"}', [])!.model).toBe("haiku");
+    expect(readDraft('{"title":"Disk check","what":"Check the disk.","model":"sonnet"}', [])!.model).toBe("sonnet");
+  });
+  it.each(["gpt-4", "--x", "HAIKU", 5])("%j is no model: the model is null", (model) => {
+    expect(readDraft(JSON.stringify({ title: "Disk check", what: "Check the disk.", model }), [])!.model).toBeNull();
+  });
+  it("the system prompt tells the model to propose haiku for a simple check", () => {
+    expect(DRAFT_SYSTEM).toContain('"model": "haiku"');
   });
   it("an instruction text cannot start with a dash; a title has a length limit", () => {
     const d = readDraft(`{"title":"${"T".repeat(200)}","what":"--model x do it"}`, [])!;

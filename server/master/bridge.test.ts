@@ -200,7 +200,7 @@ describe("MasterBridge while the master waits for the second sign-in", () => {
     expect(Date.now() - t0).toBeLessThan(2_000);
     expect(s.pushed).toEqual(["first", "second"]);
     expect(s.bot.sent().map((b) => b.text)).toEqual([WAITS_TEXT]);
-    expect(WAITS_TEXT).toMatch(/waits for its sign-in\. Your message is kept: it gets it when it starts/);
+    expect(WAITS_TEXT).toMatch(/waits for its sign-in\. Your message is kept\. In the console, open the fleet master and press Approve\./);
     // It started (live), then waits again: one new line.
     waits = false;
     const live = setup({ live: true });

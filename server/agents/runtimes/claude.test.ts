@@ -119,7 +119,7 @@ describe("hookSettingsJson: the project sources of the second account", () => {
     CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4343",
   };
   const before = (r: AgentRecord) => JSON.stringify({
-    ...buildHookSettings({ agentId: r.id, token: r.hookToken, port: 3999 }),
+    ...buildHookSettings({ agentId: r.id, token: r.hookToken, port: 3999, lead: r.kind === "lead" }),
     ...compactSettings(r.kind),
     skipDangerousModePermissionPrompt: true,
   });

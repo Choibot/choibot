@@ -168,7 +168,7 @@ describe("the list of a console with a tour", () => {
     const rows = setupRows({ ...answer(steps), tour: true });
     expect(rows.map((r) => r.id)).toEqual(TOUR_STEPS.map((s) => s.id));
     expect(rows.find((r) => r.id === "lead")).toMatchObject({ title: "Make your lead", optional: false, state: "turn" });
-    expect(rows.find((r) => r.id === "agent")).toMatchObject({ title: "Your lead starts a helper" });
+    expect(rows.find((r) => r.id === "agent")).toMatchObject({ title: "Give your lead a first task" });
     expect(progress(rows).total).toBe(9);
     // No tour (every console before it, and an older server): the old list, as it was.
     const old = setupRows(answer(steps));
@@ -188,5 +188,14 @@ describe("the list of a console with a tour", () => {
     expect((await read({ ...HALF, tour: true })).tour).toBe(true);
     expect(await read({ ...HALF, tour: 1 })).not.toHaveProperty("tour");
     expect(await read(HALF)).not.toHaveProperty("tour");
+  });
+
+  it("keeps the next line of the tour; anything that is not an object gives null; no key for an old server", async () => {
+    const line = { step: "lead", phase: "make", text: "Make your lead", target: { kind: "stage", step: "lead" }, repo: "shop" };
+    const of = async (extra: object) => fetchSetup({ fetch: (async () => json(200, { steps: [], checkedAt: 1, home: true, ...extra })) as never });
+    expect((await of({ tour: true, next: line })).next).toEqual(line);
+    expect((await of({ tour: true, next: null })).next).toBeNull();
+    expect((await of({ tour: true, next: "junk" })).next).toBeNull();
+    expect("next" in (await of({}))).toBe(false);
   });
 });

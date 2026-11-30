@@ -10,6 +10,7 @@
 // A leaf module (brand.ts only): bin/ and the browser bundle import it (src/lib/setup.ts). So the
 // import below has no ".js": the bundler of the browser does not map ".js" to a ".ts" file.
 import { CLI_NAME, DISPLAY_NAME, USER_CLI } from "../brand";
+import type { TourFacts } from "./next";
 
 export const NODE_MIN = 22;
 
@@ -17,6 +18,8 @@ export const NODE_MIN = 22;
 // a new device needs the private address, and the tunnel works on one computer only.
 export const ACCESS_READY = "The private address is ready";
 export const ACCESS_TUNNEL = "Open through the SSH tunnel";
+// A hosted console: the web address of the service is the way in. No private address is needed.
+export const ACCESS_HOSTED = "Opens at your web address";
 
 // A probe that this reader does not have (the CLI has no probe of the running console).
 export class NotChecked extends Error {}
@@ -63,7 +66,8 @@ export type Probes = {
   box(): Promise<BoxFacts>;
   // unknown: the read of the login failed (a helper that did not answer): not "logged out".
   claude(): Promise<{ installed: boolean; loggedIn: boolean; unknown?: boolean }>;
-  access(): Promise<{ state: "ready" | "no-address" | "signed-out" | "none" }>;
+  // hosted: the console runs behind the web address of the hosted service (probes.ts isHosted).
+  access(): Promise<{ state: "ready" | "no-address" | "signed-out" | "none"; hosted?: boolean }>;
   // With the GitHub app switch on: app-none (the app is not connected), app-refused (GitHub
   // refused its refresh), app-ended (its key ran out); unsaved: a new key lives in memory only.
   github(): Promise<{
@@ -81,6 +85,8 @@ export type Probes = {
   // waiting: helpers that wait for a Claude login (no session yet: agents/store.ts waitsLogin).
   leadAgents(): Promise<{ started: number; running: number; waiting: number; pullRequests: number }>;
   merged(): Promise<{ count: number }>;
+  // Pull request tickets of a lead or of a lead's helper that the user answered (or that closed as merged).
+  answered(): Promise<{ count: number }>;
   // account: a Telegram account is connected. tested: a test message went out to it. name: how
   // Telegram names the account. tickets: the ticket cards have a chat (the fleet master chat, or
   // the user's chat with the bot). master: that chat is the fleet master chat.
@@ -89,6 +95,8 @@ export type Probes = {
   // The second sign-in (server/chief/chiefaccount.ts): asked for here, ready (its settings and
   // its helper work), signed in, and the persistent agents that wait for it (their ids).
   // unknown: the read of that sign-in failed: not "signed out".
+  // The facts the tour's next line reads (next.ts). A part that cannot be read is null or false.
+  tourFacts(): Promise<TourFacts>;
   persistentLogin(): Promise<{ wanted: boolean; ready: boolean; loggedIn: boolean; waits: string[]; unknown?: boolean }>;
 };
 
@@ -184,6 +192,7 @@ export const STEPS: Step[] = [
     // thing that "Add your phone" asks for (ACCESS_READY tells the two apart).
     async check(p) {
       const a = await p.access();
+      if (a.hosted === true) return ok(ACCESS_HOSTED);
       if (a.state === "ready") return ok(ACCESS_READY);
       // A reader with no device list (the CLI with the console stopped) has only the facts above.
       let paired = false;
@@ -382,13 +391,13 @@ export const stepOf = (id: StepId): Step => STEPS.find((s) => s.id === id)!;
 // the lead waits for it (chief/chiefwait.ts), so the step is done only when the lead can work.
 // The list has no row "persistent".
 export const LEAD_NONE = "No lead yet.";
-export const LEAD_NEEDS_CLAUDE = "Your lead needs Claude too: approve once.";
+export const LEAD_NEEDS_CLAUDE = "Your lead needs one more approval. Same plan.";
 export const HELPER_NONE = "Your lead has not started a helper yet.";
 export const HELPER_WAITS = "Your lead's helper waits for a Claude login.";
 export const HELPER_STOPPED = "Your lead's helper stopped with no pull request.";
 // Done with no helper at work: a pull request of a helper, or of the lead itself, is on record (the
 // lead's prompt does not say who does the work: a lead may do a small task alone). Lead review N2 of #186.
-export const HELPER_PR = "The work is in a pull request.";
+export const HELPER_PR = "The helper sent its change.";
 
 const TOUR_LEAD: Step = {
   id: "lead",
@@ -414,8 +423,8 @@ const TOUR_LEAD: Step = {
 
 const TOUR_AGENT: Step = {
   id: "agent",
-  title: "Your lead starts a helper",
-  why: "Your lead gives one small task to a helper. The helper opens a pull request.",
+  title: "Give your lead a first task",
+  why: "Your lead gives the task to a helper. You see the helper start.",
   needs: ["lead"],
   on: "console",
   completes: { kind: "action", name: "lead-helper", built: false },
@@ -432,12 +441,33 @@ const TOUR_AGENT: Step = {
   },
 };
 
+// The tour's own copies of two shared steps: the old list keeps its titles and texts.
+const TOUR_CLAUDE: Step = { ...stepOf("claude"), why: "Your lead and your helpers work with your Claude plan." };
+
+export const MERGE_WAITS = "Your first ticket waits for your answer.";
+const TOUR_MERGE: Step = {
+  id: "merge",
+  title: "Answer your first ticket",
+  why: "Your helper's change waits in the Queue. Merge it, or ask for changes.",
+  needs: ["agent"],
+  on: "console",
+  completes: { kind: "action", name: "merge", built: true },
+  async check(p) {
+    const a = await p.answered();
+    if (a.count < 1) return no(MERGE_WAITS);
+    return ok("Answered");
+  },
+};
+
 const same = (ids: StepId[]): Step[] => ids.map(stepOf);
 export const TOUR_STEPS: Step[] = [
-  ...same(["install", "claude", "access", "pair", "github", "repo"]),
+  ...same(["install"]),
+  TOUR_CLAUDE,
+  ...same(["access", "pair", "github", "repo"]),
   TOUR_LEAD,
   TOUR_AGENT,
-  ...same(["merge", "phone", "telegram"]),
+  TOUR_MERGE,
+  ...same(["phone", "telegram"]),
 ];
 
 // The list of a console: the tour order, or the list of every other console.

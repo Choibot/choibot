@@ -34,6 +34,7 @@ import type { LoginHold } from "./loginhold.js";
 import { hostOf } from "./host.js";
 import { chiefCurrent, sessionAccount } from "../chief/chiefaccount.js";
 import { headless } from "./headless/wiring.js";
+import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 
 // The Claude transcript helpers moved into the Claude runtime adapter;
 // re-exported here so existing imports keep working.
@@ -154,6 +155,8 @@ async function resumeAgentNow(
   ctx: RecoveryCtx,
   opts: { prompt?: string },
 ): Promise<"resumed" | "cold" | "alive" | "waits"> {
+  // A removed lead never starts. This check is first, before the alive return.
+  if (rec.removedAt !== undefined) throw new Error(LEAD_REMOVED_ERR);
   // Strong protection: a lead with a role and a worker in a work folder do not run on this
   // version. The check comes before the alive return, so a session from before the move stops.
   if (hardenedDeployment() && (await isRoleAgent(rec, ctx.workspaceDir))) await refuseRoleAgent(rec.id, ctx);

@@ -14,7 +14,8 @@ import { COORDINATOR_ID } from "../coordinator/paths.js";
 import { FLEET_MASTER_ID } from "./paths.js";
 import { BLOCKED_ALERT_MS, masterMayAnswer, type QuietPolicy } from "./quiet.js";
 
-export type LeadEventKind = "lead-report" | "lead-errored";
+// `lead-removed` and `lead-back`: the user removed a lead or brought it back (chief/leads/remove.ts).
+export type LeadEventKind = "lead-report" | "lead-errored" | "lead-removed" | "lead-back";
 // `service-crashed`: only with the quiet policy; agentId carries the service id.
 // `cron-*`: the master's queue only (`cron` dep); agentId carries the name of the recurring task.
 // The kind is the state of the run (cronEventKind): cron-all-clear, cron-needs-you, cron-failed
@@ -74,8 +75,8 @@ export function repoNameOf(rec: Pick<AgentRecord, "repo">): string {
 }
 
 export function digestLine(e: FleetEvent): string {
-  // A lead line is `lead-report <area>` or `lead-errored <area>`; repo carries the area.
-  if (e.kind === "lead-report" || e.kind === "lead-errored") return `${e.kind} ${e.repo}`;
+  // A lead line is `<kind> <area>` (lead-report, lead-errored, lead-removed, lead-back); repo carries the area.
+  if (e.kind === "lead-report" || e.kind === "lead-errored" || e.kind === "lead-removed" || e.kind === "lead-back") return `${e.kind} ${e.repo}`;
   if (e.kind === "service-crashed") return `service ${e.agentId} crashed`;
   if (e.kind === "cron-all-clear") return `cron ${e.agentId} all-clear`;
   if (e.kind === "cron-needs-you") return `cron ${e.agentId} needs-you`;
@@ -301,7 +302,7 @@ export class EventQueue {
     }
   }
 
-  // `lead-report <area>` or `lead-errored <area>`; an area that is not an area name adds nothing.
+  // `<kind> <area>` (LeadEventKind); an area that is not an area name adds nothing.
   addLead(kind: LeadEventKind, area: string, leadId: string): void {
     if (!AREA_RE.test(area)) return;
     this.add({ agentId: leadId, repo: area, kind });

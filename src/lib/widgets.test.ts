@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import vm from "node:vm";
 import {
   acceptFrameMessage, autoRefreshSeconds, bootstrapScript, formatUpdated, handleFrameCall,
-  injectBootstrap, mergeHistory, newNonce, onFrameLoad, readCollapsed, stripVisible, writeCollapsed,
+  injectBootstrap, mergeHistory, newNonce, onFrameLoad, PAGE_POLICY, readCollapsed, stripVisible, writeCollapsed,
   WidgetApiError, type RefreshReply, type WidgetApi, type WidgetInfo,
 } from "./widgets";
 
@@ -41,6 +41,103 @@ describe("injectBootstrap without a head", () => {
   });
   it("still prepends for plain markup", () => {
     expect(injectBootstrap("<p>x</p>", js)).toBe("<script>window.x=1</script><p>x</p>");
+  });
+});
+
+describe("PAGE_POLICY", () => {
+  const directives = () => new Map(PAGE_POLICY.split(";").map((d) => {
+    const [name, ...values] = d.trim().split(/\s+/);
+    return [name, values.join(" ")] as const;
+  }));
+  it("holds each directive of a page's frame, and nothing more", () => {
+    const cdn = "https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com";
+    expect(Object.fromEntries(directives())).toEqual({
+      "default-src": "'none'",
+      "script-src": `'unsafe-inline' ${cdn}`,
+      "style-src": `'unsafe-inline' ${cdn} https://fonts.googleapis.com`,
+      "font-src": `data: https://fonts.gstatic.com ${cdn}`,
+      "img-src": "data: blob:",
+      "media-src": "data: blob:",
+      "connect-src": "'none'",
+      "frame-src": "'none'",
+      "form-action": "'none'",
+      "base-uri": "'none'",
+    });
+  });
+  it("does not let a page evaluate strings as code", () => {
+    expect(PAGE_POLICY).not.toContain("unsafe-eval");
+  });
+});
+
+describe("injectBootstrap with a policy", () => {
+  const js = "window.x=1";
+  const P = "default-src 'none'; img-src data:";
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${P}">`;
+  const tag = `<script>${js}</script>`;
+  it("goes after a doctype, before every element; the bootstrap keeps its place after it", () => {
+    expect(injectBootstrap("<!doctype html><html><head><title>t</title></head><body></body></html>", js, P))
+      .toBe(`<!doctype html>${meta}<html><head>${tag}<title>t</title></head><body></body></html>`);
+    expect(injectBootstrap("<!doctype html><p>x</p>", js, P)).toBe(`<!doctype html>${meta}${tag}<p>x</p>`);
+  });
+  it("lets whitespace, a byte order mark and comments come before the doctype", () => {
+    expect(injectBootstrap("﻿ \n<!-- a note -->\n<!DOCTYPE html><p>x</p>", js, P))
+      .toBe(`﻿ \n<!-- a note -->\n<!DOCTYPE html>${meta}${tag}<p>x</p>`);
+    expect(injectBootstrap("<!----><!-- a -- b --!><!doctype html><p>x</p>", js, P))
+      .toBe(`<!----><!-- a -- b --!><!doctype html>${meta}${tag}<p>x</p>`);
+  });
+  it("goes at the start when the page has no doctype, and adds none", () => {
+    expect(injectBootstrap("<p>x</p>", js, P)).toBe(`${meta}${tag}<p>x</p>`);
+    expect(injectBootstrap("<!-- a note --><p>x</p>", js, P)).toBe(`${meta}${tag}<!-- a note --><p>x</p>`);
+  });
+  it("comes before an element that is before an explicit <head>", () => {
+    expect(injectBootstrap('<html lang="en"><link rel="stylesheet" href="a.css"><head><title>t</title></head>', js, P))
+      .toBe(`${meta}<html lang="en"><link rel="stylesheet" href="a.css"><head>${tag}<title>t</title></head>`);
+  });
+  it("does not take <header> for a head", () => {
+    expect(injectBootstrap("<header>h</header><p>x</p>", js, P)).toBe(`${meta}${tag}<header>h</header><p>x</p>`);
+  });
+  it("goes at the start when the text before a doctype is not only whitespace and comments", () => {
+    // Each of these starts the page's body before the doctype (the parser then ignores the doctype).
+    for (const lead of [" ", " ﻿", "<p>x</p>", "<!--><p>x</p><!-- -->", "<!---><p>x</p><!-- -->", "<!-- a --><p>x</p><!-- b -->"]) {
+      expect(injectBootstrap(`${lead}<!doctype html><p>y</p>`, js, P).startsWith(meta), JSON.stringify(lead)).toBe(true);
+    }
+  });
+  it("goes at the start after an XML declaration", () => {
+    // The parser reads "<?xml …?>" as a bogus comment and keeps the doctype. The pattern takes only
+    // "<!--" comments, so the meta goes at the start; in a srcdoc frame the head takes it there too.
+    expect(injectBootstrap('<?xml version="1.0"?><!doctype html><p>y</p>', js, P)).toBe(`${meta}${tag}<?xml version="1.0"?><!doctype html><p>y</p>`);
+  });
+  it("escapes the policy for the attribute value", () => {
+    expect(injectBootstrap("<p>x</p>", js, 'a "b" & c'))
+      .toBe(`<meta http-equiv="Content-Security-Policy" content="a &quot;b&quot; &amp; c">${tag}<p>x</p>`);
+  });
+});
+
+// The function as it was before the policy: with no policy the output stays the same, byte for byte.
+function injectBefore(html: string, js: string): string {
+  const tag = `<script>${js}</script>`;
+  const m = /<head(\s[^>]*)?>/i.exec(html);
+  let at: number;
+  if (m) at = m.index + m[0].length;
+  else {
+    at = 0;
+    const d = /^[\s﻿]*<!doctype[^>]*>/i.exec(html);
+    if (d) at = d[0].length;
+    const h = /^\s*<html(\s[^>]*)?>/i.exec(html.slice(at));
+    if (h) at += h[0].length;
+  }
+  return html.slice(0, at) + tag + html.slice(at);
+}
+
+describe("injectBootstrap with no policy", () => {
+  it("gives the same output as before", () => {
+    const pages = [
+      "", "<p>x</p>", "<!doctype html><p>x</p>", "﻿  <!DOCTYPE html><p>x</p>", "<!-- c --><!doctype html><p>x</p>",
+      "<html><head><title>t</title></head><body></body></html>", '<HEAD lang="en"><meta></HEAD>', "<header>h</header><p>x</p>",
+      '<!DOCTYPE html><html lang="en"><body>x', '<html lang="en"><link rel="stylesheet" href="a.css"><head><title>t</title></head>',
+      " <!doctype html><p>x</p>", "<!--><p>x</p><!-- --><!doctype html><p>y</p>",
+    ];
+    for (const html of pages) expect(injectBootstrap(html, "window.x=1"), JSON.stringify(html)).toBe(injectBefore(html, "window.x=1"));
   });
 });
 

@@ -20,7 +20,7 @@ import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { isTypingTarget, useQueueKeys, type QueueAction } from "../lib/useQueueKeys";
-import { detailActions, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isPin, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { deliverySlot, optimisticDelivery, planAction, runAnswer, undeliveredText } from "../lib/queueActions";
 import {
   HOLD_QUIET_MS, enterGuardBlocks, holdBlocks, holdOnKey, holdOnLeave, holdOnReturn, isHeld, mayTakeFocus, pageAway, replyBlurEnds,
@@ -34,6 +34,7 @@ import { BackIcon, CheckIcon, ChevronIcon, DiamondIcon, ExternalIcon, Mark } fro
 import { PrDiffPanel } from "./PrDiffPanel";
 import { DeployPanel } from "./DeployPanel";
 import { QueueDoc } from "./QueueDoc";
+import { PinPreview } from "./PinPreview";
 import { LimitPanel } from "./LimitPanel";
 import { askMerge, MergeButton, MergeHooksContext, MergeLine, MoreMenu, useMergeOff, type MoreItem } from "./QueueMerge";
 import { recentDeployed } from "../lib/deploy";
@@ -353,7 +354,7 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   // One POST for one item: optimistic update, then confirmed or failed (lib/useQueueRun; the
   // ticket cards in an agent's thread use the same path). The selected ticket, while it is a pr
   // ticket, is also checked when the user comes back to this tab (lib/prAutoCheck).
-  const { run, respond, checkPr } = useQueueRun(q, () => live.current.state.focusId);
+  const { run, respond, checkPr, pin } = useQueueRun(q, () => live.current.state.focusId);
 
   // [Resend] / [Mark delivered]: the same optimistic -> POST -> settle path; one POST per item at a time.
   const deliver = (i: QueueItem, action: "resend" | "mark-delivered") => {
@@ -424,7 +425,8 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       const u = pk !== null
         ? (shownNow && ticketCanUndo(shownNow, cur.now(), undoMs, cur.state.readOnly) ? shownNow : null)
         : latestUndoable(cur.state.items, cur.now(), undoMs);
-      if (u && !cur.state.readOnly) void undoItem(u);
+      // A Pin has no undo (canUndo): `u` then does nothing, and never undoes an older answer.
+      if (u && ticketCanUndo(u, cur.now(), undoMs, cur.state.readOnly)) void undoItem(u);
       return;
     }
     // Everything below acts on the focused Open row only (routing lives in lib/queueActions).
@@ -439,9 +441,15 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
     const fromDetail = from === "detail" || focusInDetail();
     switch (plan.t) {
       case "answer":
+        // A pin ticket: not optimistic (lib/useQueueRun pin). It stays on screen until the server
+        // took the Pin or No, and a refusal shows at its buttons; focus moves only after a commit.
+        if (isPin(plan.item)) {
+          void runAnswer(plan, { respond, clearDraft, pin }).then((ok) => { if (ok && fromDetail) afterDetailCommit(); });
+          return;
+        }
         if (plan.sent) leaveReply(); // focus leaves the box before the item leaves Open (no hold)
         if (plan.sent || fromDetail) afterDetailCommit();
-        void runAnswer(plan, { respond, clearDraft }); // the draft goes only once the answer landed (I2)
+        void runAnswer(plan, { respond, clearDraft, pin }); // the draft goes only once the answer landed (I2)
         return;
       // "I merged it" pressed in the pane: when the ticket closes, its button goes with it (F3).
       case "checkPr": if (fromDetail) afterDetailCommit(); void checkPr(plan.item); return;
@@ -811,7 +819,7 @@ type DetailProps = PaneProps & {
   replyRef: RefObject<HTMLTextAreaElement | null>; onReplyFocus(el: HTMLTextAreaElement): void; onReplyBlur(el: HTMLTextAreaElement): void;
   onZoom(name: string, n: number): void;
   // The file of the open diff ("": the first changed file), null while the diff is closed.
-  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: "accept" | "approve" | "changes" | "reply" | "snooze" | "withdraw"): void;
+  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: "accept" | "approve" | "changes" | "reply" | "pin" | "no" | "snooze" | "withdraw"): void;
   onSend(): void;
 };
 
@@ -839,6 +847,9 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   const askWithdraw = () => { refocus.current = "no"; setConfirmWithdraw(true); };
   const backOut = () => { refocus.current = "withdraw"; setConfirmWithdraw(false); };
   const hasReply = actions.some((a) => a.id === "changes" || a.id === "reply");
+  // A pin ticket: its buttons sit under the widget (PinPreview), so it has no foot.
+  const pinAsk = isPin(i);
+  const pinCls = { b: s.b, pri: s.pri, key: s.key, err: s.why, acts: s.footActs };
   // An open pr item (decision 60): its state in place of Approve, and the one action that takes
   // the user to where the merge is made. Shown read-only too: it answers nothing.
   const wait = prWait(i);
@@ -946,8 +957,17 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
       <div className={s.in}>
         {onBack && <div className={s.top}>{bar.info}{!isConsoleTicket(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
         {!isConsoleTicket(i) && <SharePanel item={i} readOnly={readOnly} />}
-        <h2 className={s.title}><Linked text={i.title} /></h2>
-        {i.body && <Md text={i.body} />}
+        {/* A pin ticket: the ask, the live widget, the agent's text, then Pin · No (PinPreview). */}
+        {pinAsk ? (
+          <PinPreview item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })}>
+            {i.body && <Md text={i.body} />}
+          </PinPreview>
+        ) : (
+          <>
+            <h2 className={s.title}><Linked text={i.title} /></h2>
+            {i.body && <Md text={i.body} />}
+          </>
+        )}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
         {/* The console's own deploy ticket: its state and its one button. Shown read-only too
@@ -1011,7 +1031,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
         )}
         {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
       </div>
-      {isConsoleTicket(i) ? null : readOnly ? (
+      {isConsoleTicket(i) || (pinAsk && !readOnly) ? null : readOnly ? (
         <div className={s.foot} data-closed="">
           <span className={`${s.why} ${s.grow}`}>Read-only. Pair this device to answer.</span>
           {wait && <div className={s.footActs}>{waitLink(s.b)}{pr && <MergeButton item={i} readOnly userAuth={userAuth} phone={!!onBack} />}</div>}

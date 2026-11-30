@@ -4,6 +4,7 @@ import { z } from "zod";
 import { validBranchName } from "../../agents/worktree.js";
 import { PR_URL_RE } from "../../master/events.js";
 import { oneLine } from "../../text.js";
+import { isWidgetId } from "../../widgets/paths.js";
 import type { QueueKind } from "../kinds.js";
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN } from "./rich.js";
 import type { QueueItem } from "./types.js";
@@ -43,6 +44,7 @@ export type AddInputValue = {
   preview?: { images: string[]; url?: string };
   html?: { file: string; height?: number };
   doc?: { file: string };
+  pin?: { widget: string };
 };
 
 const option = z.object({
@@ -69,6 +71,8 @@ const htmlBody = z.object({
 }).strict();
 // The document of a doc item: one Markdown file of the agent's folder (doc.ts reads it).
 const docBody = z.object({ file: z.string().min(1).max(IMAGE_MAX) }).strict();
+// A pin ticket: one widget of the agent's own (add.ts checks that it is there and not a page yet).
+const pinBody = z.object({ widget: z.unknown().refine(isWidgetId, "pin.widget must be a widget id") }).strict();
 const addBody = z.object({
   kind: z.enum(KINDS),
   // One line: control characters and whitespace runs collapse before the length check.
@@ -80,6 +84,7 @@ const addBody = z.object({
   preview: previewBody.optional(),
   html: htmlBody.optional(),
   doc: docBody.optional(),
+  pin: pinBody.optional(),
 }).superRefine((b, ctx) => {
   // One main form per ticket. With a page, the page carries the content and the body is its short
   // summary: Telegram, the master and a search read only the body, so it is required, and a long
@@ -119,6 +124,11 @@ const addBody = z.object({
     }
   };
   need("options", "choice"); need("pr", "pr"); need("preview", "preview"); need("doc", "doc");
+  // A pin ticket shows the live widget itself: no page of its own.
+  if (b.pin !== undefined) {
+    if (b.kind !== "question") ctx.addIssue({ code: "custom", path: ["pin"], message: "pin is only for question items" });
+    if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for pin tickets" });
+  }
   b.options?.forEach((o, i) => {
     if (o.key !== KEYS[i]) ctx.addIssue({ code: "custom", path: ["options", i, "key"], message: `must be ${KEYS[i]} (keys run A.. in order)` });
   });
@@ -138,6 +148,7 @@ export function parseAddInput(body: unknown, o: { previewEnabled: boolean }): Re
   if (d.preview) v.preview = d.preview.url === undefined ? { images: d.preview.images } : { images: d.preview.images, url: d.preview.url };
   if (d.html) v.html = d.html.height === undefined ? { file: d.html.file } : { file: d.html.file, height: d.html.height };
   if (d.doc) v.doc = { file: d.doc.file };
+  if (d.pin) v.pin = { widget: d.pin.widget as string };
   return { ok: true, value: v };
 }
 
@@ -185,6 +196,8 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
       if (item.choice?.options.some((x) => x.key === value)) return done(false);
       return fail("value must be an option key or reply");
     case "question":
+      // A pin ticket: only Pin or No, with no text and no image.
+      if (item.pin) return value === "pin" || value === "no" ? done(false) : fail("value must be pin or no");
       if (value === "reply") return done(true, true);
       return fail("value must be reply");
     // The console's own ticket (spec §5.7): no value is an answer. Deploy has its own route.
@@ -210,6 +223,8 @@ export function parseRecommend(item: QueueItem, body: unknown): Res<{ value: str
   if (!r.success) return zfail(r.error);
   const { value, why } = r.data;
   const ruleIds = [...new Set(r.data.ruleIds)];
+  // Only the person answers a pin ticket, so nothing suggests an answer to it.
+  if (item.pin) return fail("a pin item takes no recommend");
   if (item.kind === "choice") {
     if (!item.choice?.options.some((x) => x.key === value)) return fail("value must be an option key");
   } else if (item.kind === "question") {

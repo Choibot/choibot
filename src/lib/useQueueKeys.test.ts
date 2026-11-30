@@ -315,3 +315,20 @@ describe("the m key", () => {
     expect(act("m", { focused: pr }, { metaKey: true })).toBeNull();
   });
 });
+
+describe("a pin ticket: p and n", () => {
+  const pin = item({ kind: "question", choice: undefined, pin: { widget: "rate-x" } });
+  it("p pins, n says no; r and Enter do nothing", () => {
+    expect(act("p", { focused: pin })).toEqual({ t: "pin" });
+    expect(act("n", { focused: pin })).toEqual({ t: "no" });
+    expect(act("r", { focused: pin })).toBeNull();
+    expect(act("Enter", { focused: { ...pin, recommend: rec } as QueueItem })).toBeNull();
+  });
+  it("p and n do nothing on any other item", () => {
+    for (const f of [item({}), item({ kind: "question", choice: undefined }), item({ kind: "pr" })]) {
+      expect(act("p", { focused: f })).toBeNull();
+      expect(act("n", { focused: f })).toBeNull();
+    }
+    expect(act("p", { focused: undefined })).toBeNull();
+  });
+});

@@ -6,6 +6,7 @@
 import { createConsoleClient, msg, defaultIo, readStdinJson, type CliEnv } from "./client.js";
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
+import type { WorkView } from "../../server/chief/work/types.js";
 
 const HELP = `${CLI_NAME} fleet — the state of the fleet, short (read-only)
 
@@ -13,7 +14,8 @@ const HELP = `${CLI_NAME} fleet — the state of the fleet, short (read-only)
   fleet queue      every open ticket, one line each
   fleet agents     every agent that is not closed, one line each
   fleet leads      every lead with the time of its last report
-  fleet cron       every recurring task with the state of its last run and its next run`;
+  fleet cron       every recurring task with the state of its last run and its next run
+  fleet work       every open item of every lead's work list, one line each`;
 
 const COORD_HELP = `${CLI_NAME} coordinator — the Coordinator (the background agent that reads the events)
 
@@ -108,7 +110,29 @@ export function coordinatorLine(c: FleetCoordinator, now: number): string {
   return `Coordinator: ${state} · ${c.lastActivityAt ? `last activity ${ago(now - c.lastActivityAt)} ago` : "no activity yet"}${c.queuedEvents ? ` · ${c.queuedEvents} event${c.queuedEvents === 1 ? "" : "s"} wait` : ""}`;
 }
 
-const SECTIONS = ["queue", "agents", "leads", "cron"] as const;
+// The leads' work lists. Only ids, the title of an item (the lead's or the user's own words) and
+// the console's facts: never a line (it may name a ticket title), a ticket title or a worker label.
+const count = (n: number, word: string): string[] => (n > 0 ? [`${n} ${word}`] : []);
+export function workSummaryLines(areas: WorkView[]): string[] {
+  const out: string[] = [];
+  for (const v of areas) {
+    const late = [...v.waits, ...v.work, ...v.next].filter((r) => r.lateDays > 0).length + v.sort.filter((r) => r.lateDays > 0).length;
+    const parts = [...count(v.waits.length, "waits for you"), ...count(v.work.length, "in work"), ...count(v.next.length, "next"), ...count(v.sort.length, "to sort"), ...count(late, "late")];
+    if (parts.length > 0) out.push(`work  ${v.area}: ${parts.join(", ")}`);
+  }
+  return out;
+}
+
+export function workLines(areas: WorkView[], cap: number | null): string[] {
+  const lines: string[] = [];
+  for (const v of areas) {
+    for (const r of [...v.waits, ...v.work, ...v.next]) lines.push(`  ${v.area} ${r.id} ${clip(flat(r.title), TITLE_MAX)}${r.facts ? ` · ${flat(r.facts)}` : ""}`);
+    for (const r of v.sort) lines.push(`  ${v.area} ${r.ticket} to sort`);
+  }
+  return [`Work: ${lines.length} open`, ...capped(lines, cap, `${CLI_NAME} fleet work`)];
+}
+
+const SECTIONS = ["queue", "agents", "leads", "cron", "work"] as const;
 type Section = (typeof SECTIONS)[number];
 
 export async function runFleet(sub: string | undefined, _rest: string[], overrides?: Partial<FleetDeps>): Promise<number> {
@@ -132,6 +156,10 @@ export async function runFleet(sub: string | undefined, _rest: string[], overrid
     part("Agents", want("agents"), async () => agentLines(((await client.call("GET", "/api/agents")) as { sessions?: FleetAgent[] }).sessions ?? [], cap)),
     part("Leads", want("leads"), async () => leadLines((await client.call("GET", "/api/leads")) as FleetLead[], now)),
     part("Cron", want("cron"), async () => cronLines(((await client.call("GET", "/api/cron/jobs")) as { jobs?: FleetJob[] }).jobs ?? [], now)),
+    part("Work", want("work"), async () => {
+      const areas = ((await client.call("GET", "/api/work")) as { areas?: WorkView[] }).areas ?? [];
+      return only === undefined ? workSummaryLines(areas) : workLines(areas, null);
+    }),
     part("Coordinator", only === undefined, async () => [coordinatorLine((await client.call("GET", "/api/coordinator")) as FleetCoordinator, now)]),
   ]);
   d.out(parts.flat().join("\n"));

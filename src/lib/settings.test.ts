@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { accountsStatus, actionError, areaNameError, areaNameFrom, AREA_RE, newLeadStart, leadsStatus, leadWord, reposStatus, sameRepos, toggleRepo } from "./settings";
-import { AREA_RE as SERVER_AREA_RE } from "../../server/chief/leads/areas";
+import { accountsStatus, actionError, areaNameError, areaNameFrom, AREA_RE, LEFT_NAME_ERR, REMOVED_NAME_ERR, newLeadStart, leadsStatus, leadWord, reposStatus, sameRepos, toggleRepo } from "./settings";
+import { AREA_RE as SERVER_AREA_RE, LEFT_NAME_ERR as SERVER_LEFT_NAME_ERR, REMOVED_NAME_ERR as SERVER_REMOVED_NAME_ERR } from "../../server/chief/leads/areas";
 import { daysAgo, githubStatusLine, rateLine, targetIds, targetState, targetWhere, telegramStatus, usedFrom, type TelegramView } from "./settings";
 import { telegramConfig } from "../../server/settings/telegram";
 
@@ -94,6 +94,11 @@ describe("the New lead form is filled in", () => {
     expect(newLeadStart(["hello"], [{ area: "app", repos: ["hello"] }])).toEqual({ name: "", repos: [] });
     expect(newLeadStart([], [])).toEqual({ name: "", repos: [] });
   });
+  it("newLeadStart: a removed lead's repos are free", () => {
+    // Removed leads are not in `leads`: their repos are not taken.
+    expect(newLeadStart(["hello", "shop"], [{ area: "app", repos: ["shop"] }])).toEqual({ name: "hello", repos: ["hello"] });
+    expect(newLeadStart(["hello"], [])).toEqual({ name: "hello", repos: ["hello"] });
+  });
 });
 
 describe("areaNameError", () => {
@@ -107,6 +112,16 @@ describe("areaNameError", () => {
     expect(areaNameError("a".repeat(33), [])).toMatch(/lowercase/);
     expect(areaNameError("app", ["app"])).toMatch(/exists/);
     expect(areaNameError("app-2", ["app"])).toBeNull();
+  });
+  it("keeps the texts of the server", () => {
+    expect(REMOVED_NAME_ERR).toBe(SERVER_REMOVED_NAME_ERR);
+    expect(LEFT_NAME_ERR).toBe(SERVER_LEFT_NAME_ERR);
+  });
+  it("areaNameError refuses a removed name", () => {
+    const removed = [{ area: "old", folderLeft: false }, { area: "gone", folderLeft: true }];
+    expect(areaNameError("old", [], removed)).toBe(REMOVED_NAME_ERR);
+    expect(areaNameError("gone", [], removed)).toBe(LEFT_NAME_ERR);
+    expect(areaNameError("fresh", [], removed)).toBeNull();
   });
 });
 

@@ -18,8 +18,9 @@ export function recurringNames(): string[] {
   return sortTasks(seen.get(KEY)?.jobs ?? []).map((j) => j.name);
 }
 
-// jobs null: not read yet. timeZone: the server's zone (null: not known).
-export type Recurring = { jobs: CronJob[] | null; timeZone: string | null; refresh: () => Promise<void> };
+// jobs null: not read yet. timeZone: the server's zone (null: not known). defaultModel: the model
+// that "Default" follows (null: not known).
+export type Recurring = { jobs: CronJob[] | null; timeZone: string | null; defaultModel: string | null; refresh: () => Promise<void> };
 
 export function useRecurring(open: boolean): Recurring {
   const [data, setData] = useRemembered<CronJobs | null>(seen, KEY, null);
@@ -35,5 +36,5 @@ export function useRecurring(open: boolean): Recurring {
     const tick = setInterval(() => { if (shown()) void refresh(); }, open ? RECURRING_OPEN_MS : RECURRING_IDLE_MS);
     return () => { document.removeEventListener("visibilitychange", onShow); clearInterval(tick); };
   }, [open, refresh]);
-  return { jobs: data?.jobs ?? null, timeZone: data?.timeZone ?? null, refresh };
+  return { jobs: data?.jobs ?? null, timeZone: data?.timeZone ?? null, defaultModel: data?.defaultModel ?? null, refresh };
 }

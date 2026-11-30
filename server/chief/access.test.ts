@@ -89,8 +89,8 @@ describe("the route walk: every registered route, for each caller level (strong 
     }
   });
 
-  it("none (no credential): ONLY the front proxy's pairing routes and the two routes with their own token", async () => {
-    expect([...NONE_ROUTES].sort()).toEqual([...PAIRING_ROUTES, "POST /api/agents/:id/hook", "POST /api/cron/notify"].sort());
+  it("none (no credential): ONLY the front proxy's pairing routes and the three routes with their own token", async () => {
+    expect([...NONE_ROUTES].sort()).toEqual([...PAIRING_ROUTES, "POST /api/agents/:id/hook", "POST /api/agents/:id/work-context", "POST /api/cron/notify"].sort());
     expect(await allowedFor("none")).toEqual([...NONE_ROUTES].sort());
     // Not the pairing start of log mode: its link would make any process the user.
     expect(await allowedFor("none")).not.toContain("POST /api/chief/pair/start");
@@ -150,6 +150,22 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(coordinator).not.toContain("POST /api/setup/tour/open-all");
     expect(coordinator).not.toContain("POST /api/setup/tour/seen");
     expect(await allowedFor("user")).toEqual(expect.arrayContaining(TOUR));
+  });
+
+  it("remove and restore a lead (leads/remove.ts): the user alone; no list names them; the Coordinator's read stops at the route's own gateUser", async () => {
+    const REMOVAL = ["GET /api/leads/:area/removal", "GET /api/removed-leads", "POST /api/leads/:area/remove", "POST /api/leads/:area/restore"];
+    for (const k of REMOVAL) expect(API, k).toContain(k);
+    const listed = [...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(WORKER_RULES), ...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(CONSOLE_RULES), ...COORDINATOR_WRITES];
+    for (const k of REMOVAL) expect(listed, k).not.toContain(k);
+    for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
+      const got = await allowedFor(level);
+      for (const k of REMOVAL) expect(got, `${level} ${k}`).not.toContain(k);
+    }
+    const coordinator = await allowedFor("coordinator");
+    expect(coordinator).toEqual(expect.arrayContaining(["GET /api/leads/:area/removal", "GET /api/removed-leads"]));
+    expect(coordinator).not.toContain("POST /api/leads/:area/remove");
+    expect(coordinator).not.toContain("POST /api/leads/:area/restore");
+    expect(await allowedFor("user")).toEqual(expect.arrayContaining(REMOVAL));
   });
 
   it("fails closed: a route that no list names is refused for every level but the user", async () => {
@@ -474,7 +490,15 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "cron list": { routes: ["GET /api/cron/jobs"], levels: ["agent", "lead", "master", "coordinator"] },
   "cron show": { routes: ["GET /api/cron/jobs/:name/runs"], levels: ["agent", "lead", "master", "coordinator"] },
   "cron note": { routes: ["POST /api/cron/jobs/:name/note"], levels: ["master", "coordinator"] },
-  "fleet": { routes: ["GET /api/queue", "GET /api/agents", "GET /api/leads", "GET /api/cron/jobs", "GET /api/coordinator"], levels: ["master"] },
+  "fleet": { routes: ["GET /api/queue", "GET /api/agents", "GET /api/leads", "GET /api/cron/jobs", "GET /api/coordinator", "GET /api/work"], levels: ["master"] },
+  "work list": { routes: ["GET /api/lead-work"], levels: ["lead"] },
+  "work list --area": { routes: ["GET /api/work/:area"], levels: ["master"] },
+  "work add": { routes: ["POST /api/lead-work/items"], levels: ["lead"] },
+  "work set": { routes: ["POST /api/lead-work/items/:id"], levels: ["lead"] },
+  "work link": { routes: ["POST /api/lead-work/items/:id/link"], levels: ["lead"] },
+  "work done": { routes: ["POST /api/lead-work/items/:id/done"], levels: ["lead"] },
+  "work drop": { routes: ["POST /api/lead-work/items/:id/drop"], levels: ["lead"] },
+  "work dismiss": { routes: ["POST /api/lead-work/dismiss/:ticket"], levels: ["lead"] },
   "coordinator": { routes: ["GET /api/coordinator"], levels: ["master"] },
   "coordinator tell": { routes: ["POST /api/coordinator/task"], levels: ["master"] },
   "remind add": { routes: ["POST /api/reminders"], levels: ["agent", "lead", "master"] },

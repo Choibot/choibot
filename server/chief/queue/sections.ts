@@ -6,6 +6,10 @@ import type { Delivery, QueueItem } from "./types.js";
 export const AUTO_RECENT_MS = 10 * 60_000;
 export const GONE_MS = 24 * 60 * 60_000;
 
+// A pin ticket answered Pin: the page is kept. An undo of the answer would reopen the ticket while
+// the page stays in the sidebar, so it has no undo (the user unpins the page there). A No has one.
+export const isPinKept = (i: Pick<QueueItem, "pin" | "answer">): boolean => !!i.pin && i.answer?.value === "pin";
+
 export const isStuck = (s: Delivery | undefined): boolean => s?.state === "failed" || s?.state === "unknown";
 // Withdrawn because its agent record is gone (decision 37): no line goes out for it again.
 export const isAgentGone = (i: QueueItem): boolean => i.status === "withdrawn" && i.lastError === "agent-gone";

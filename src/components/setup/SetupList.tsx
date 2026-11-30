@@ -23,6 +23,10 @@ import { TelegramSetupForm } from "../settings/TelegramSetupForm";
 import { TelegramConnect } from "../settings/TelegramConnect";
 import { DISPLAY_NAME, USER_CLI } from "../../../server/brand";
 import type { StepId } from "../../../server/setup/steps";
+import { areaFromRepo } from "../../lib/areaFromRepo";
+import { saveLead } from "../../lib/settings";
+import { ExampleTask } from "./ExampleTask";
+import { useNextStep } from "./NextStepLine";
 import { FirstAgentStep } from "./FirstAgentStep";
 import { FirstPrStep } from "./FirstPrStep";
 import { Fold, More } from "./Fold";
@@ -92,7 +96,56 @@ function TourHelperStep({ row, stage, onDone }: { row: SetupRow; stage: boolean;
       </>
     );
   }
-  return <Today>{stage && row.text === HELPER_STOPPED ? TELL_LEAD_AGAIN : TELL_LEAD}</Today>;
+  return <TellLead stage={stage} stopped={row.text === HELPER_STOPPED} />;
+}
+
+// The lead is there and has no helper: on the stage, the example task to send (or to replace with
+// the user's own words, in the lead's view); else the line that says what to do.
+function TellLead({ stage, stopped }: { stage: boolean; stopped: boolean }) {
+  const { line, go } = useNextStep();
+  const toLead = () => { if (line) go(line.target); };
+  if (!stage || stopped || line?.phase !== "first-task") return <Today>{stage && stopped ? TELL_LEAD_AGAIN : TELL_LEAD}</Today>;
+  return <ExampleTask onWriteOwn={toLead} onSent={toLead} />;
+}
+
+// The lead card: one press makes the lead of the repo of the set-up, named after the repo (it can
+// change later in Settings). No trip to Settings, no form. An error: one line and "Try again".
+// The step text already says what a lead does: this line names only the repo.
+export const MAKE_LEAD_LINE = (repo: string) => `Its repo: ${repo}.`;
+export const NO_REPO_LINE = "Could not find your repo.";
+// The press: no repo found, no post (a lead with no repos is not the lead of the set-up).
+export async function makeLeadFor(repo: string | null, save: typeof saveLead): Promise<{ ok: boolean; error?: string } | null> {
+  if (!repo) return null;
+  return save(areaFromRepo(repo), [repo]);
+}
+export function MakeLeadView({ repo, busy, error, onMake, onRetry }: { repo: string | null; busy: boolean; error: string | null; onMake: () => void; onRetry: () => void }) {
+  return (
+    <>
+      {repo && <Today>{MAKE_LEAD_LINE(repo)}</Today>}
+      {!repo && <p className={c.why}>{NO_REPO_LINE}</p>}
+      {error && <p className={c.error} role="alert">{error}</p>}
+      <div className={c.acts}>
+        <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy || !repo} onClick={onMake}>
+          {busy ? "Making your lead…" : error ? "Try again" : "Make my lead"}
+        </button>
+        {!repo && <button type="button" className={k.btn} onClick={onRetry}>Try again</button>}
+      </div>
+    </>
+  );
+}
+function MakeLead({ onDone }: { onDone: () => Promise<void> }) {
+  const next = useNextStep();
+  const repo = next.line?.repo ?? null;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const make = async () => {
+    setBusy(true); setError(null);
+    const r = await makeLeadFor(repo, saveLead);
+    if (r?.ok) await onDone().catch(() => {});
+    else if (r) setError(r.error ?? "Could not make your lead.");
+    setBusy(false);
+  };
+  return <MakeLeadView repo={repo} busy={busy} error={error} onMake={() => void make()} onRetry={next.refresh} />;
 }
 
 const PERSISTENT_FIX = `Run \`${PERSISTENT_FIX_COMMAND}\` on your server. It ends with "Strong protection is set up". Then press Check again.`;
@@ -106,7 +159,7 @@ function ClaudeLogins() {
   const [rows, setRows] = useState<AccountInfo[] | null>(null);
   useEffect(() => {
     let live = true;
-    // The second sign-in has its own row ("Sign in for your assistant"), not this one.
+    // The second sign-in has its own row (the persistent row), not this one.
     void fetchAccountsState().then((s) => { if (live) setRows(s.accounts.filter((a) => !a.persistent)); }).catch(() => { if (live) setRows([]); });
     return () => { live = false; };
   }, []);
@@ -238,12 +291,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       }
       if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
       if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
-      return (
-        <>
-          <Today>Make a lead in Leads: give it a name and pick its repos. It starts at once.</Today>
-          <div className={c.acts}><Open onClick={settings("leads")}>Open Leads</Open></div>
-        </>
-      );
+      return <MakeLead onDone={onDone} />;
   }
 }
 

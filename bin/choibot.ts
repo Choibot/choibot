@@ -4,6 +4,7 @@ import { runCron } from "./lib/cron.js";
 import { runAgents } from "./lib/agents.js";
 import { runBrain } from "./lib/brain.js";
 import { runLeads } from "./lib/leads.js";
+import { runWork } from "./lib/work.js";
 import { runCoordinator, runFleet } from "./lib/fleet.js";
 import { runQueue } from "./lib/queue.js";
 import { runRemind } from "./lib/remind.js";
@@ -45,7 +46,8 @@ Usage: pnpm ${CLI_NAME} <command>     (short: pnpm ${CLI_SHORT_NAME})
   queue <sub>       decision queue: add, show, list, withdraw, recommend
   remind <sub>      reminders an agent sets for itself: add, list, cancel
   leads <sub>       area leads: start, report, show, list
-  fleet [part]      the state of the fleet in short lines (read-only): queue, agents, leads, cron
+  work <sub>        the lead's work list: list, add, set, link, done, drop, dismiss
+  fleet [part]      the state of the fleet in short lines (read-only): queue, agents, leads, cron, work
   coordinator       the Coordinator's state; \`coordinator tell\` gives it a task (the fleet master or the user)
   names             the technical names of this install (unit, data dir, env prefix, folders) and why
   strong-setup      (root, a new server) strong protection: agents under their own account
@@ -92,6 +94,7 @@ const commands: Record<string, Handler> = {
   queue: (target, rest, flags) => runQueue(target, rest, { flags }),
   remind: (target, rest, flags) => runRemind(target, rest, { flags }),
   leads: (target, rest, flags) => runLeads(target, rest, { flags }),
+  work: (target, rest, flags) => runWork(target, rest, { flags }),
   fleet: (target, rest, flags) => runFleet(target, rest, { flags }),
   coordinator: (target, rest, flags) => runCoordinator(target, rest, { flags }),
   // An install made before the rename keeps its old names (server/names.mjs).

@@ -64,6 +64,8 @@
 .rowMeta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: var(--text-xs); }
 .mono { font-family: var(--font-mono); font-size: var(--text-xs); }
 .tag { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 10px; background: var(--bg-2); color: var(--ink-1); font-size: var(--text-xs); white-space: nowrap; }
+.tagBtn { border: 0; font-family: inherit; cursor: pointer; }
+.tagBtn:hover { color: var(--ink-0); }
 .empty { padding: 8px 12px; color: var(--ink-2); }
 /* A two-line row: the name line, and its help or what is missing under it. */
 .rowTall { align-items: flex-start; padding-top: 7px; padding-bottom: 7px; }
@@ -110,6 +112,8 @@
 .primary { border-color: var(--inv); background: var(--inv); color: var(--inv-ink); }
 @media (hover: hover) { .primary:hover:not(:disabled) { background: var(--inv-hover); border-color: var(--inv-hover); } }
 .quiet { border-color: transparent; color: var(--ink-1); }
+.danger { border-color: color-mix(in srgb, var(--err) 40%, transparent); color: var(--err); }
+@media (hover: hover) { .danger:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 10%, transparent); } }
 .link { height: auto; padding: 0; border: 0; background: none; color: var(--ink-1); text-decoration: underline; text-underline-offset: 2px; }
 @media (hover: hover) { .link:hover:not(:disabled) { background: none; color: var(--ink-0); } }
 
@@ -118,7 +122,7 @@
 .label { color: var(--ink-1); font-size: var(--text-xs); }
 .input {
   height: 28px; padding: 0 9px; border: 1px solid var(--line-2); border-radius: var(--radius-sm);
-  background: var(--bg-1); color: var(--ink-0); font: var(--weight-regular) var(--text-sm) var(--font-sans); outline: none;
+  background-color: var(--bg-1); color: var(--ink-0); font: var(--weight-regular) var(--text-sm) var(--font-sans); outline: none;
 }
 .input:focus { border-color: var(--ink-2); }
 .input::placeholder { color: var(--ink-2); }
@@ -130,6 +134,17 @@
 .textarea:focus { border-color: var(--ink-2); }
 .textarea::placeholder { color: var(--ink-2); }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* Leads: the actions of a lead row (its repos or its work, and Remove). */
+.leadActs { flex: none; display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+.leadActs:empty { display: none; }
+/* Leads: the Remove panel. The question and the lines stand close together; the question wraps and
+   shows the whole name. A quiet first button (Cancel alone) has its text on the text's left edge. */
+.panelLines { display: grid; gap: 4px; }
+.panelLines .note { margin: 0; }
+.panelTitle { margin: 0; color: var(--ink-0); overflow-wrap: anywhere; }
+.panelActs > .quiet:first-child { margin-left: -11px; }
+/* Leads: a removed lead. Its lines wrap and are never cut. */
+.removedRow .rowMeta { white-space: normal; overflow-wrap: anywhere; }
 /* A closed fold inside a form (the ids by hand of the Telegram form). */
 .foldHead { color: var(--ink-1); font-size: var(--text-xs); cursor: pointer; user-select: none; }
 .foldHead:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 4px; }
@@ -197,10 +212,16 @@
 .phoneBody .switch[aria-checked="true"]::after { transform: translateX(16px); }
 .phoneBody .rowMeta, .phoneBody .note, .phoneBody .err, .phoneBody .help, .phoneBody .missing { font-size: var(--text-phone-sm); }
 .phoneBody .rowTall { flex-wrap: wrap; }
-/* A lead with a role (Leads): its role's name shows whole; the action goes to a second line. */
-.phoneBody .roleRow { flex-wrap: wrap; row-gap: 2px; }
+/* A lead (Leads): the avatar, the name, its repos or role and the state keep the first line; the
+   actions have a line of their own at the right. The row never gets wider than the card. A lead
+   with a role shows its role's name whole. */
+.phoneBody .leadRow { flex-wrap: wrap; row-gap: 2px; padding-top: 6px; padding-bottom: 6px; }
+.phoneBody .leadRow [data-part="acts"] { order: 3; flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .phoneBody .roleRow .rowMeta { flex: 1 1 auto; }
-.phoneBody .roleRow > .btn { margin-left: auto; }
+/* A removed lead on the phone: the name and "Bring back" on the first line, the lines under them. */
+.phoneBody .removedRow { flex-wrap: wrap; row-gap: 2px; padding-top: 6px; padding-bottom: 8px; }
+.phoneBody .removedRow .rowName { flex: 1; max-width: none; white-space: normal; overflow-wrap: anywhere; }
+.phoneBody .removedRow .rowMeta { order: 3; flex: 1 0 100%; }
 /* Leads: the Coordinator's block comes after the notes of the list. On the phone its state has a line of its own. */
 .afterNotes { margin-top: 22px; }
 .phoneBody .coordRow { flex-wrap: wrap; row-gap: 0; padding-top: 6px; padding-bottom: 8px; }

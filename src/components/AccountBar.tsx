@@ -9,10 +9,11 @@
 // a RUNNING agent would be lost, so the control is disabled until the agent is
 // idle — the rest of the rail already tells you when that is.
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { fetchAgent } from "../lib/agents";
 import { agentMemory, useRemembered, viewMemory } from "../lib/viewCache";
 import { fetchAccounts, fetchAccountsState, switchAgentAccount, accountShort, DEFAULT_ACCOUNT, type AccountInfo } from "../lib/accounts";
+import { accountLineView } from "../lib/accountLine";
 import { useUsageFold, useUsageWorst } from "../lib/useUsageFoot";
 import { Dropdown } from "./Dropdown";
 import { ChevronIcon } from "./SideIcons";
@@ -87,45 +88,54 @@ export function AccountBar({ agentId, status }: { agentId: string; status: strin
   );
 }
 
-// The sidebar footer's account line (desktop shell): the Claude login new agents start on, and how
-// many logins the box has. An agent's own login is switched in its rail (AccountBar). It is also
-// the header of the usage lines under it (UsageMeter): a press folds them, and the folded header
-// shows a dot in the colour of the worst line.
-export function AccountLine() {
+// The sidebar footer's account line (desktop shell): the Claude login new agents start on and
+// whether it is signed in (lib/accountLine). An agent's own login is switched in its rail
+// (AccountBar). Not signed in: a press opens the sign-in (onSignIn). Could not check: a press
+// checks again. Otherwise it is the header of the usage lines under it (UsageMeter): a press folds
+// them, and the folded header shows a dot in the colour of the worst line.
+export function AccountLine({ onSignIn }: { onSignIn?: () => void }) {
   const [st, setSt] = useRemembered(stateSeen, "state", null);
+  const [failed, setFailed] = useState(false);
   const worst = useUsageWorst();
   const [folded, toggleFold] = useUsageFold();
-  useEffect(() => {
+  const load = useCallback(() => {
     let live = true;
-    void fetchAccountsState().then((v) => { if (live) setSt(v); }).catch(() => {});
+    void fetchAccountsState().then((v) => { if (live) { setSt(v); setFailed(false); } }).catch(() => { if (live) setFailed(true); });
     return () => { live = false; };
   }, [setSt]);
-  const a = st?.accounts.find((x) => x.id === st.preferred);
-  const name = !st ? "" : a ? (a.id === DEFAULT_ACCOUNT && !a.email ? "Main account" : accountShort(a)) : st.preferred;
-  const n = st?.accounts.length ?? 0;
-  const sub = n > 1 ? `Claude · ${n} logins` : "Claude";
-  const starts = a?.email ? `New agents start on ${a.email}` : "";
+  useEffect(() => load(), [load]);
+  const v = accountLineView(st, failed);
+  const press = v.action === "sign-in" ? onSignIn : v.action === "retry" ? () => { load(); } : undefined;
   const who = (
     <>
       <span className={s.avatar} aria-hidden />
       <span className={s.who}>
-        <span className={s.whoName}>{name || "\u00A0"}</span>
+        <span className={s.whoName}>{v.name || "\u00A0"}</span>
         <span className={s.whoSub}>
-          <span className={s.whoText}>{st ? sub : "\u00A0"}</span>
+          {v.warn && <span className={`${s.dot} ${s.close}`} aria-hidden />}
+          <span className={s.whoText}>{v.sub || "\u00A0"}</span>
           {/* One mark: open, the chevron; folded, a dot in the colour of the worst line. */}
-          {worst !== null && (folded
+          {worst !== null && !press && (folded
             ? <span className={`${s.dot} ${s[worst] ?? ""}`} aria-hidden />
             : <span className={s.fold} aria-hidden><ChevronIcon open size={10} /></span>)}
         </span>
       </span>
     </>
   );
+  if (press) {
+    return (
+      <button type="button" className={`${s.line} ${s.lineBtn}`} onClick={press}
+        title={v.action === "sign-in" ? "Sign in to Claude" : "Check again"}>
+        {who}
+      </button>
+    );
+  }
   // No usage lines (no answer yet, or usage is not available): nothing to fold.
-  if (worst === null) return <div className={s.line} title={starts || undefined}>{who}</div>;
+  if (worst === null) return <div className={s.line}>{who}</div>;
   const state = worst === "limit" ? "A login is at its limit. " : worst === "close" ? "A login is close to its limit. " : "";
   return (
     <button type="button" className={`${s.line} ${s.lineBtn}`} onClick={toggleFold} aria-expanded={!folded} aria-controls="usage-lines"
-      title={[starts, `${folded ? state : ""}${folded ? "Show" : "Hide"} the usage of ${n > 1 ? "each login" : "the login"}`].filter(Boolean).join("\n")}>
+      title={`${folded ? state : ""}${folded ? "Show" : "Hide"} the usage`}>
       {who}
     </button>
   );

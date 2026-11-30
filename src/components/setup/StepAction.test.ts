@@ -60,9 +60,12 @@ describe("the lead card of the tour (two sign-ins)", () => {
     expect(html).not.toContain("Check again");
   });
 
-  it("a server not ready for the sign-in gets the fix; no lead yet keeps the way to Leads", () => {
+  it("a server not ready for the sign-in gets the fix; no lead yet gets the one press", () => {
     expect(draw(row("lead", PERSISTENT_NOT_READY, true))).toContain("Strong protection is set up");
-    expect(draw(row("lead", LEAD_NONE, true))).toContain("Open Leads");
+    const html = draw(row("lead", LEAD_NONE, true));
+    expect(html).toContain("Make my lead");
+    expect(html).not.toContain("starts helpers");
+    expect(html).not.toContain("Open Leads");
   });
 
   it("the lead is made: one line that names the room (no link to its thread)", () => {
@@ -106,7 +109,7 @@ describe("the tour's helper card: the lead starts the helper, the page does not"
   });
 
   it("done with a pull request and no helper at work (also a lead that did the task alone): no word of a helper at work", () => {
-    expect(HELPER_PR).toBe("The work is in a pull request.");
+    expect(HELPER_PR).toBe("The helper sent its change.");
     for (const stage of [true, false]) {
       const html = helper(HELPER_PR, stage, "done");
       expect(html).toContain(HELPER_PR);

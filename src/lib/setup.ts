@@ -3,6 +3,7 @@
 // imports too: the rows are on screen at once, and the answer of the server fills in each state.
 // Only a machine check on the server marks a step done; nothing here can.
 import { stepsFor, type StepId, type StepStatus } from "../../server/setup/steps";
+import type { NextLine } from "../../server/setup/next";
 import { USER_CLI } from "../../server/brand";
 import { chiefFetch } from "./chief";
 
@@ -10,7 +11,7 @@ import { chiefFetch } from "./chief";
 // githubApp: the ChoiBot GitHub app switch is on: "Connect GitHub" and "Pick a repo" are one row.
 // tour: the console has a tour (a new console): the list of the tour, the lead before the first
 // helper. Every other console keeps the old list.
-export type SetupAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean };
+export type SetupAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean; next?: NextLine | null };
 
 // done: its check passes. turn: open, and nothing is in its way. waits: a step before it is
 // open. optional: open, and the set-up is done without it. checking: no answer yet.
@@ -116,6 +117,8 @@ export async function fetchSetup(deps: { fetch?: typeof chiefFetch } = {}): Prom
     protection: body.protection === "strong" ? "strong" : "basic",
     ...(body.githubApp === true ? { githubApp: true } : {}),
     ...(body.tour === true ? { tour: true } : {}),
+    // The next line of the tour: an object, or null (no line, or anything else).
+    ...("next" in body ? { next: body.next && typeof body.next === "object" ? body.next : null } : {}),
   };
 }
 

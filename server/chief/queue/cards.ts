@@ -57,6 +57,13 @@ function docNote(item: QueueItem, consoleUrl: string | undefined): string {
   return isHttps(consoleUrl) ? `${DOC_NOTE} — ${consoleUrl.replace(/\/+$/, "")}` : DOC_NOTE;
 }
 
+// A pin ticket (server/pages): the person sees the live widget before the pin, and only the console
+// shows it. The card has no answer button and says where to answer, while the ticket is open.
+export const PIN_NOTE = "Answer in the console.";
+function pinNote(item: QueueItem): string {
+  return item.pin && (item.status === "open" || item.status === "snoozed") ? PIN_NOTE : "";
+}
+
 // An open pr item has no Approve (overview decision 60): the card says what closes it.
 export const PR_WAIT_NOTE = "Not merged yet — merge the PR, then this closes.";
 export const PR_WAIT_NOTE_LOCAL = "Not merged yet — merge the branch, then this closes.";
@@ -108,7 +115,7 @@ function parts(item: QueueItem, o: TextOpts): Parts {
       ? `★ ${by} suggests ${flat(rec.value)} — rule ${ids.join(", ")}${text !== undefined ? `: "${flat(text)}"` : ""}`
       : `★ ${by} suggests ${flat(rec.value)} — ${flat(rec.why)}`;
   }
-  const note = [[waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl)].filter(Boolean).join("\n");
+  const note = [[waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl), pinNote(item)].filter(Boolean).join("\n");
   return { head, body: unmark(item.body), note, star };
 }
 
@@ -132,6 +139,7 @@ function hhmm(at: number, tz?: string, zone = false): string {
 // below for the review kinds and the free-text replies.
 function valueWord(item: QueueItem, value: string): string {
   if (value === "reply") return "replied";
+  if (item.pin) return value === "pin" ? "pinned" : value;
   if (item.kind === "pr") return value === "approve" ? "approved" : value === "changes" ? "changes" : value;
   if (item.kind === "preview" || item.kind === "doc") return value === "approve" ? "looks good" : value === "changes" ? "changes" : value;
   return value;
@@ -195,7 +203,8 @@ export function queueCardKeyboard(item: QueueItem, consoleUrl: string): InlineKe
       rows.push(row);
       break;
     }
-    case "question": rows.push([cb("Reply…", `q:r:${id}`)]); break;
+    // A pin ticket: no answer button (only the console answers it).
+    case "question": if (!item.pin) rows.push([cb("Reply…", `q:r:${id}`)]); break;
     case "doc": rows.push([cb("Looks good", `q:a:${id}`), cb("Changes…", `q:c:${id}`)]); break;
     case "deploy":
       // A run that goes shows no button: a second press does nothing (spec §5.7).

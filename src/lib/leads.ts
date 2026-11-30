@@ -1,7 +1,8 @@
 // src/lib/leads.ts — Master pane: the area leads (GET /api/leads).
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { chiefFetch } from "./chief";
 import { avatarVariant } from "./leadAvatar";
+import { actionError, type ActionResult } from "./settings";
 
 // `avatar`: the user's "Change avatar" pick for the area (0 or absent = the name's own creature).
 export type LeadRow = {
@@ -68,4 +69,67 @@ export function reportAge(at: number | null | undefined, now = Date.now()): stri
   if (!at) return "no report";
   const s = Math.max(0, Math.round((now - at) / 1000));
   return `${s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`} ago`;
+}
+
+// A lead in the Removed group (GET /api/removed-leads). deleteAt: when the console deletes it.
+// folderLeft: the records are gone but the folder stays until the next server image.
+export type RemovedLeadRow = {
+  area: string; repos: string[]; avatar?: number; role?: { id: string; name: string };
+  removedAt: number; deleteAt: number; deleteFailed: boolean; folderLeft: boolean;
+};
+
+export async function fetchRemovedLeads(deps?: FetchDeps): Promise<RemovedLeadRow[]> {
+  const res = await chiefFetch("/api/removed-leads", undefined, deps);
+  if (res.status === 404) return [];
+  if (!res.ok) throw new Error(`removed leads: ${res.status}`);
+  return (await res.json()) as RemovedLeadRow[];
+}
+
+// What a removal would do: the idle workers that close, the open Queue items, and the refusal
+// line (null: the removal is allowed). GET /api/leads/:area/removal (USER only).
+export type RemovalInfo = { idle: number; running: number; openItems: number; refusal: string | null };
+
+export async function fetchRemoval(area: string, deps?: FetchDeps): Promise<RemovalInfo> {
+  const res = await chiefFetch(`/api/leads/${encodeURIComponent(area)}/removal`, undefined, deps);
+  if (!res.ok) throw new Error(`removal: ${res.status}`);
+  return (await res.json()) as RemovalInfo;
+}
+
+// `refused`: the server said no (409); `error` is then its refusal line. `left` (remove only): the
+// workers that did not close with the lead.
+export type LeadActionResult = (Extract<ActionResult, { ok: true }> & { left?: string[] }) | (Extract<ActionResult, { ok: false }> & { refused?: boolean });
+
+async function okBody(res: Response): Promise<LeadActionResult> {
+  const body: unknown = await res.json().catch(() => null);
+  const left = body && typeof body === "object" ? (body as { left?: unknown }).left : undefined;
+  const ids = Array.isArray(left) ? left.filter((x): x is string => typeof x === "string") : [];
+  return ids.length > 0 ? { ok: true, left: ids } : { ok: true };
+}
+
+async function leadAction(area: string, verb: "remove" | "restore", action: string, deps?: FetchDeps): Promise<LeadActionResult> {
+  try {
+    const res = await chiefFetch(`/api/leads/${encodeURIComponent(area)}/${verb}`, { method: "POST" }, deps);
+    if (res.ok) return okBody(res);
+    const error = await actionError(res, action);
+    return res.status === 409 ? { ok: false, error, refused: true } : { ok: false, error };
+  } catch {
+    return { ok: false, error: "The console did not answer" };
+  }
+}
+
+// POST /api/leads/:area/remove (USER only). A 409 carries the refusal line.
+export const removeLead = (area: string, deps?: FetchDeps): Promise<LeadActionResult> => leadAction(area, "remove", "Removing a lead", deps);
+// POST /api/leads/:area/restore (USER only): "Bring back".
+export const restoreLead = (area: string, deps?: FetchDeps): Promise<LeadActionResult> => leadAction(area, "restore", "Bringing back a lead", deps);
+
+// True when the leads feature is on: the leads room is open and GET /api/leads is not 404. Only a 404 turns it off.
+// Until the first read answers, it is false, so a press on "+" opens the agent form at once.
+export function useLeadsOn(roomOpen: boolean): boolean {
+  const [off, setOff] = useState<boolean | null>(null);
+  useEffect(() => {
+    let live = true;
+    void fetchLeadsState().then(({ missing }) => { if (live) setOff(missing); }, () => { if (live) setOff(false); });
+    return () => { live = false; };
+  }, []);
+  return roomOpen && off === false;
 }

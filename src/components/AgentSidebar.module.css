@@ -453,6 +453,22 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
 .sub .grip { left: 14px; }
 .rowDrag { background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-2); }
 .rowDrag .grip { cursor: grabbing; color: var(--ink-0); }
+/* A page row under a dragged page (desktop): a quiet line where the page goes, above or below it. */
+.row[data-drop]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--ink-2);
+}
+.row[data-drop="before"]::after { top: 0; }
+.row[data-drop="after"]::after { bottom: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .row[data-drop]::after { animation: dropIn 120ms ease-out; }
+}
+@keyframes dropIn { from { opacity: 0; } }
 
 /* Pointer devices: hover shows the row actions and the grip. Touch devices get
    no :hover rules on the row, so one tap selects (no "tap twice" bug). */

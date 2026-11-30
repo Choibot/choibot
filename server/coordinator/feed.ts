@@ -57,6 +57,8 @@ export async function catchUp(d: {
   // (no session id): the mark in the file is then not true (nothing was read), and the
   // catch-up looks back from the record.
   neverStartedSince?: number;
+  // Areas of removed leads: their reports add no line.
+  removedAreas?: ReadonlySet<string>;
   now?: () => number; log?: (s: string) => void;
 }): Promise<{ since: number; cron: string[]; reports: string[] }> {
   const now = (d.now ?? Date.now)();
@@ -76,7 +78,7 @@ export async function catchUp(d: {
   }
   // A report file holds no `needs`: when the console cannot tell, the line passes (quiet.ts).
   for (const area of (await readdir(d.leadsDir).catch(() => [] as string[])).sort()) {
-    if (!AREA_RE.test(area)) continue;
+    if (!AREA_RE.test(area) || d.removedAreas?.has(area)) continue;
     const at = await stat(join(d.leadsDir, area, "report.md")).then((s) => s.mtimeMs, () => null);
     if (at === null || at <= since) continue;
     d.events.addLead("lead-report", area, leadId(area));

@@ -24,15 +24,15 @@ const job = (name: string, over: Partial<CronJob> = {}): CronJob => ({
   prompt: "Read the errors of the last day.", repo: "shop-api", createdAt: Date.UTC(2026, 10, 12),
   lastRun: { finishedAt: NOW - 120_000, ok: true, summary: "", sentence: "No new error." }, ...over,
 });
-const data = (jobs: CronJob[] | null): Recurring => ({ jobs, timeZone: "UTC", refresh: async () => {} });
+const data = (jobs: CronJob[] | null, defaultModel: string | null = null): Recurring => ({ jobs, timeZone: "UTC", defaultModel, refresh: async () => {} });
 const spool = (requests: CronSpoolRequest[] | null = null): CronSpoolState => ({
   view: requests ? { state: "on", requests } : { state: "off" },
   track: new Map((requests ?? []).map((r) => [r.id, { sha256: r.sha256, since: NOW - 60_000 }])),
   now: NOW, load: async () => ({ state: "off" }),
 });
-const page = (p: { jobs: CronJob[] | null; requests?: CronSpoolRequest[]; task?: string | null; phone?: boolean }): string =>
+const page = (p: { jobs: CronJob[] | null; requests?: CronSpoolRequest[]; task?: string | null; phone?: boolean; defaultModel?: string | null }): string =>
   renderToStaticMarkup(createElement(RecurringPage, {
-    data: data(p.jobs), spool: spool(p.requests ?? null), task: p.task ?? null, onTask: () => {}, ...(p.phone ? { onBack: () => {} } : {}),
+    data: data(p.jobs, p.defaultModel ?? null), spool: spool(p.requests ?? null), task: p.task ?? null, onTask: () => {}, ...(p.phone ? { onBack: () => {} } : {}),
   }));
 const text = (html: string): string => html.replace(/<[^>]+>/g, "|");
 
@@ -246,7 +246,7 @@ describe("the actions of a task", () => {
 });
 
 describe("the form of a task", () => {
-  const form = (task: CronJob | null, start = { repos: ["shop-api", "web"], fillIn: true }, phone = false): string =>
+  const form = (task: CronJob | null, start: { repos: string[]; fillIn: boolean; defaultModel?: string | null } = { repos: ["shop-api", "web"], fillIn: true }, phone = false): string =>
     renderToStaticMarkup(createElement(RecurringForm, { task, serverZone: "UTC", viewerZone: "Europe/Paris", onSaved: () => {}, onCancel: () => {}, phone, start }));
   const pressed = (html: string) => [...html.matchAll(/<button[^>]*aria-pressed="true"[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
 
@@ -285,9 +285,63 @@ describe("the form of a task", () => {
     expect(text(html)).toContain("The schedule of the task stays as it is.");
     expect(pressed(form(job("a")))).not.toContain("Keep as it is");
   });
+  const MODEL_START = { repos: [], fillIn: true, defaultModel: "opus" };
+  const modelOptions = (html: string) => {
+    const sel = html.match(/<select[^>]*aria-label="Model"[^>]*>([\s\S]*?)<\/select>/)?.[1] ?? "";
+    return { all: [...sel.matchAll(/<option([^>]*)>([^<]*)<\/option>/g)].map((m) => m[2]), chosen: [...sel.matchAll(/<option([^>]*selected[^>]*)>([^<]*)<\/option>/g)].map((m) => m[2]) };
+  };
+  it("the Model row is after What to do and before When; Default names the model of Settings", () => {
+    const html = form(null, MODEL_START);
+    const t = text(html);
+    expect(t.indexOf("What to do")).toBeLessThan(t.indexOf("Model"));
+    expect(t.indexOf("Model")).toBeLessThan(t.indexOf("When"));
+    expect(t).toContain("A small model is enough for a simple check.");
+    expect(modelOptions(html).all).toEqual(["Default (Opus)", "Haiku", "Sonnet", "Opus", "Fable"]);
+    expect(modelOptions(html).chosen).toEqual(["Default (Opus)"]);
+  });
+  it("with no read yet, the default model of the page names the Default option", () => {
+    const html = renderToStaticMarkup(createElement(RecurringForm, { task: null, serverZone: "UTC", viewerZone: "Europe/Paris", onSaved: () => {}, onCancel: () => {}, defaultModel: "opus" }));
+    expect(modelOptions(html).chosen).toEqual(["Default (Opus)"]);
+  });
+  it("with no default model in the start, the first option is Default", () => {
+    expect(modelOptions(form(null, { repos: [], fillIn: true })).all[0]).toBe("Default");
+  });
+  it("Change selects the model of the task; a name not in the list is Other and stays selected", () => {
+    expect(modelOptions(form(job("x", { model: "haiku" }), MODEL_START)).chosen).toEqual(["Haiku"]);
+    const other = modelOptions(form(job("x", { model: "claude-sonnet-4-5" }), MODEL_START));
+    expect(other.chosen).toEqual(["Other (claude-sonnet-4-5)"]);
+    expect(other.all).toEqual(["Default (Opus)", "Other (claude-sonnet-4-5)", "Haiku", "Sonnet", "Opus", "Fable"]);
+    expect(modelOptions(form(job("x", { model: "opus" }), MODEL_START)).all).not.toContain("Other (opus)");
+    expect(modelOptions(form(job("x", { model: "opus" }), MODEL_START)).all).toHaveLength(5);
+    expect(modelOptions(form(job("x", { model: null }), MODEL_START)).chosen).toEqual(["Default (Opus)"]);
+  });
   it("the list has New task, and the phone form has its own header", () => {
     expect(text(page({ jobs: [job("a")] }))).toContain("New task");
     expect(page({ jobs: [job("a")], phone: true })).toContain('aria-label="New task"');
     expect(text(form(null, undefined, true))).toContain("New recurring task");
+  });
+});
+
+describe("the model of a task", () => {
+  const tags = (html: string, name: string): string[] => {
+    const row = html.split("<button").find((r) => r.includes(`data-task="${name}"`)) ?? "";
+    return [...row.matchAll(/<span[^>]*data-model-tag=""[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]);
+  };
+  it("shows one tag on each row: the model of the task, else the default, none for an older server", () => {
+    const html = page({ jobs: [job("a", { model: "haiku" }), job("b"), job("c", { model: "claude-sonnet-4-5" })], defaultModel: "sonnet" });
+    expect(tags(html, "a")).toEqual(["haiku"]);
+    expect(tags(html, "b")).toEqual(["sonnet"]);
+    expect(tags(html, "c")).toEqual(["sonnet-4-5"]);
+    expect(html).toContain('title="Model: claude-sonnet-4-5"');
+    const none = page({ jobs: [job("d")], defaultModel: null });
+    expect(none).not.toContain("data-model-tag");
+  });
+
+  it("says the model on the task page", () => {
+    const a = renderToStaticMarkup(createElement(About, { j: job("x"), zone: "UTC", viewerZone: "UTC", now: NOW, defaultModel: "opus" }));
+    expect(a).toContain("<dt>Model</dt>");
+    expect(a).toContain("Default (Opus)");
+    const b = renderToStaticMarkup(createElement(About, { j: job("y", { model: "haiku" }), zone: "UTC", viewerZone: "UTC", now: NOW, defaultModel: "opus" }));
+    expect(b).toContain("<dd>Haiku</dd>");
   });
 });

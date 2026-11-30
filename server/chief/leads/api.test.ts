@@ -7,11 +7,14 @@ import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../../agents/store.js";
+import { registerStrongAccess } from "../access.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../auth.js";
 import { makeGate } from "../gate.js";
-import { AreaStore } from "./areas.js";
+import { AreaStore, LEFT_NAME_ERR, REMOVED_KEEP_MS, REMOVED_NAME_ERR } from "./areas.js";
 import { registerLeadsApi } from "./api.js";
+import type { RemoveDeps } from "./remove.js";
 import { ABOUT_MAX } from "./charter.js";
+import { roleById } from "./roles.js";
 
 const rec = (id: string, o: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "/ws/app-shop", worktree: `/ws/wt-${id}`, cwd: `/ws/wt-${id}`, branch: `agent/${id}`, baseBranch: "main",
@@ -20,7 +23,11 @@ const rec = (id: string, o: Partial<AgentRecord> = {}): AgentRecord => ({
 const RECORDS: Record<string, AgentRecord> = {
   "lead-app-shop": rec("lead-app-shop", { kind: "lead", area: "app-shop", sessionId: "sess-1", cwd: "/home/lead", status: "running" }),
   w1: rec("w1"),
+  "fleet-master": rec("fleet-master", { kind: "fleet-master" }),
+  coordinator: rec("coordinator", { kind: "coordinator" }),
 };
+// The records as they are at the start of each test (a removal changes them).
+const BASE = structuredClone(RECORDS);
 const hdr = (id: string) => ({ [AGENT_HEADER]: id, [AGENT_TOKEN_HEADER]: `tok-${id}` });
 
 let dir: string;
@@ -33,25 +40,56 @@ let ensureLead: ReturnType<typeof vi.fn>;
 const report = () => join(dir, "leads", "app-shop", "report.md");
 
 let waiting = new Set<string>();
-async function build(misconfigured: string | null = null, o: { strong?: boolean } = {}) {
+// Seams of the removal: a step at the stop of the lead's runtime, and ids whose patch fails.
+let onStop: (() => void) | null = null;
+const failPatch = new Set<string>();
+// HARD: an env that turns strong access on (access.ts registerStrongAccess).
+const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001" };
+async function build(misconfigured: string | null = null, o: { strong?: boolean; access?: boolean } = {}) {
   dir = mkdtempSync(join(tmpdir(), "chief-leads-api-"));
   const devices = new DeviceStore(join(dir, "user-devices.json"));
   user = { [USER_HEADER]: await devices.add("laptop") };
   areas = new AreaStore(join(dir, "areas.json"), { exists: async () => true });
-  const agents = { load: async (id: string) => RECORDS[id] ?? null };
+  // One record map for the gate and the routes: a removal that changes a token shows in the gate.
+  const agents = { load: async (id: string) => (Object.hasOwn(RECORDS, id) ? structuredClone(RECORDS[id]) : null) };
   addLead = vi.fn();
   ensureRt = vi.fn();
   ensureLead = vi.fn(async (a: string) => `lead-${a}`);
+  const removal: RemoveDeps = {
+    areas,
+    store: {
+      load: agents.load,
+      list: async () => Object.values(RECORDS).map((r) => structuredClone(r)),
+      patch: async (id, fields) => {
+        if (failPatch.has(id)) throw new Error("disk full");
+        if (Object.hasOwn(RECORDS, id)) RECORDS[id] = JSON.parse(JSON.stringify({ ...RECORDS[id], ...fields })) as AgentRecord;
+      },
+    },
+    queue: { list: async () => [] },
+    reminders: { mutateAll: async (fn) => { fn([]); } },
+    runtimes: { stop: vi.fn(() => { onStop?.(); }), ensure: ensureRt },
+    terminals: { has: () => false, kill: vi.fn() },
+    quiet: new Set(), emit: vi.fn(), events: { addLead }, ensureLead,
+  };
+  const gate = makeGate({ misconfigured, userAuth: "log", strong: o.strong, deps: { devices, agents } });
   app = Fastify();
+  if (o.access) expect(registerStrongAccess(app, { gate, agents, queue: { get: async () => null }, pageRoute: "/*", env: HARD })).toBe(true);
   registerLeadsApi(app, {
-    gate: makeGate({ misconfigured, userAuth: "log", strong: o.strong, deps: { devices, agents } }),
-    areas, agents, leadsDir: join(dir, "leads"), events: { addLead },
+    gate, areas, agents, leadsDir: join(dir, "leads"), events: { addLead },
     runtimes: { ensure: ensureRt }, ensureLead,
     waits: (id) => waiting.has(id),
+    removal,
   });
 }
 beforeEach(async () => { await build(); });
-afterEach(async () => { await app.close(); rmSync(dir, { recursive: true, force: true }); });
+afterEach(async () => {
+  await app.close();
+  rmSync(dir, { recursive: true, force: true });
+  for (const k of Object.keys(RECORDS)) delete RECORDS[k];
+  Object.assign(RECORDS, structuredClone(BASE));
+  onStop = null;
+  failPatch.clear();
+});
 
 const post = (url: string, headers: Record<string, string>, payload?: unknown) =>
   app.inject({ method: "POST", url, headers, ...(payload === undefined ? {} : { payload: payload as object }) });
@@ -230,7 +268,7 @@ describe("GET /api/leads/:area", () => {
 });
 
 describe("misconfigured with throwing deps (as index.ts registers them)", () => {
-  it("answers 503 on all five routes without touching a dep", async () => {
+  it("answers 503 on all nine routes without touching a dep", async () => {
     await app.close(); rmSync(dir, { recursive: true, force: true });
     dir = mkdtempSync(join(tmpdir(), "chief-leads-api-"));
     const devices = new DeviceStore(join(dir, "user-devices.json"));
@@ -239,9 +277,12 @@ describe("misconfigured with throwing deps (as index.ts registers them)", () => 
     registerLeadsApi(app, {
       gate: makeGate({ misconfigured: "x", userAuth: "log", deps: { devices, agents: { load: boom as never } } }),
       agents: { load: boom as never }, leadsDir: join(dir, "leads"), events: { addLead: boom },
-      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom }, runtimes: { ensure: boom }, ensureLead: boom,
+      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom, nameError: boom }, runtimes: { ensure: boom }, ensureLead: boom,
     });
-    for (const [method, url] of [["GET", "/api/leads"], ["GET", "/api/leads/app-shop"], ["POST", "/api/leads"], ["POST", "/api/leads/report"], ["POST", "/api/leads/app-shop/avatar"]] as const) {
+    for (const [method, url] of [
+      ["GET", "/api/leads"], ["GET", "/api/leads/app-shop"], ["POST", "/api/leads"], ["POST", "/api/leads/report"], ["POST", "/api/leads/app-shop/avatar"],
+      ["GET", "/api/leads/app-shop/removal"], ["POST", "/api/leads/app-shop/remove"], ["POST", "/api/leads/app-shop/restore"], ["GET", "/api/removed-leads"],
+    ] as const) {
       const r = await app.inject({ method, url, payload: {} });
       expect([method, url, r.statusCode]).toEqual([method, url, 503]);
       expect(r.json()).toEqual({ error: "chief-misconfigured" });
@@ -387,11 +428,173 @@ describe("leads with a role", () => {
     registerLeadsApi(app, {
       gate: makeGate({ misconfigured: "x", userAuth: "log", deps: { devices, agents: { load: boom as never } } }),
       agents: { load: boom as never }, leadsDir: join(dir, "leads"), events: { addLead: boom },
-      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom }, runtimes: { ensure: boom }, ensureLead: boom,
+      areas: { read: boom, setRole: boom, setRepos: boom, setAvatar: boom, nameError: boom }, runtimes: { ensure: boom }, ensureLead: boom,
     });
     for (const method of ["GET", "PUT"] as const) {
       const r = await app.inject({ method, url: "/api/leads/research/about", payload: {} });
       expect([method, r.statusCode, r.json()]).toEqual([method, 503, { error: "chief-misconfigured" }]);
+    }
+  });
+});
+
+// Remove a lead and bring it back (remove.ts): four routes for the user alone.
+describe("remove and restore a lead", () => {
+  const get = (url: string, headers: Record<string, string>) => app.inject({ method: "GET", url, headers });
+  const ROUTES = [
+    ["GET", "/api/leads/app-shop/removal"], ["POST", "/api/leads/app-shop/remove"],
+    ["POST", "/api/leads/app-shop/restore"], ["GET", "/api/removed-leads"],
+  ] as const;
+  beforeEach(async () => { await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" }); });
+
+  it("GET removal gives the counts and the refusal; 404 for a name that is not a live lead", async () => {
+    RECORDS.w2 = rec("w2", { spawnedBy: "lead-app-shop", status: "running" });
+    const r = await get("/api/leads/app-shop/removal", user);
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toEqual({ idle: 0, running: 1, openItems: 0, refusal: "Not now. 1 worker runs. Stop the worker first." });
+    for (const n of ["nope", "__proto__", "constructor"]) expect((await get(`/api/leads/${n}/removal`, user)).statusCode).toBe(404);
+  });
+
+  it("POST remove: 409 with the line while a worker runs; 200 when it is free; 404 for an unknown name", async () => {
+    RECORDS.w2 = rec("w2", { spawnedBy: "lead-app-shop", status: "running" });
+    const refused = await post("/api/leads/app-shop/remove", user);
+    expect([refused.statusCode, refused.json()]).toEqual([409, { error: "Not now. 1 worker runs. Stop the worker first." }]);
+    expect(await areas.isRemoved("app-shop")).toBe(false);
+    RECORDS.w2 = { ...RECORDS.w2, status: "idle" };
+    const ok = await post("/api/leads/app-shop/remove", user);
+    expect([ok.statusCode, ok.json()]).toEqual([200, { ok: true }]);
+    expect(await areas.isRemoved("app-shop")).toBe(true);
+    expect(RECORDS.w2.closedAt).toEqual(expect.any(Number));
+    expect(addLead).toHaveBeenCalledWith("lead-removed", "app-shop", "lead-app-shop");
+    expect((await post("/api/leads/nope/remove", user)).statusCode).toBe(404);
+  });
+
+  it("POST remove names a worker that started after the count and did not close", async () => {
+    onStop = () => { RECORDS.w9 = rec("w9", { spawnedBy: "lead-app-shop", status: "running" }); };
+    failPatch.add("w9");
+    const r = await post("/api/leads/app-shop/remove", user);
+    expect([r.statusCode, r.json()]).toEqual([200, { ok: true, left: ["w9"] }]);
+    expect(await areas.isRemoved("app-shop")).toBe(true);
+  });
+
+  it("the old token of a removed lead is refused", async () => {
+    expect((await post("/api/leads/app-shop/remove", user)).statusCode).toBe(200);
+    expect(RECORDS["lead-app-shop"].hookToken).not.toBe("tok-lead-app-shop");
+    const r = await post("/api/leads/report", hdr("lead-app-shop"), { text: "still here" });
+    expect(r.statusCode).toBe(403);
+    expect(existsSync(report())).toBe(false);
+    expect(addLead).not.toHaveBeenCalledWith("lead-report", expect.anything(), expect.anything());
+  });
+
+  it("POST restore: 200 with the id; 404 when the lead is not removed", async () => {
+    expect((await post("/api/leads/app-shop/restore", user)).statusCode).toBe(404);
+    await post("/api/leads/app-shop/remove", user);
+    const r = await post("/api/leads/app-shop/restore", user);
+    expect([r.statusCode, r.json()]).toEqual([200, { id: "lead-app-shop" }]);
+    expect(await areas.isRemoved("app-shop")).toBe(false);
+    expect(RECORDS["lead-app-shop"].removedAt).toBeUndefined();
+    expect(ensureLead).toHaveBeenCalledWith("app-shop");
+    expect(addLead).toHaveBeenCalledWith("lead-back", "app-shop", "lead-app-shop");
+    expect((await post("/api/leads/nope/restore", user)).statusCode).toBe(404);
+  });
+
+  it("POST /api/leads with a left name says pick another name", async () => {
+    await post("/api/leads/app-shop/remove", user);
+    await areas.markHomeLeft("app-shop", 9);
+    ensureRt.mockClear();
+    const r = await post("/api/leads", user, { area: "app-shop", repos: ["x"] });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: LEFT_NAME_ERR }]);
+    const role = await post("/api/leads", user, { area: "app-shop", repos: [], role: "research" });
+    expect([role.statusCode, role.json()]).toEqual([409, { error: LEFT_NAME_ERR }]);
+    expect(ensureRt).not.toHaveBeenCalled();
+  });
+  it("a name that becomes left after the check is 409, not 500 (repos and role)", async () => {
+    await post("/api/leads/app-shop/remove", user);
+    await areas.markHomeLeft("app-shop", 9);
+    vi.spyOn(areas, "nameError").mockResolvedValue(null);
+    const r = await post("/api/leads", user, { area: "app-shop", repos: ["x"] });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: LEFT_NAME_ERR }]);
+    const role = await post("/api/leads", user, { area: "app-shop", repos: [], role: "research" });
+    expect([role.statusCode, role.json()]).toEqual([409, { error: LEFT_NAME_ERR }]);
+  });
+  it("POST /api/leads with a removed name is 409", async () => {
+    await post("/api/leads/app-shop/remove", user);
+    ensureRt.mockClear();
+    const r = await post("/api/leads", user, { area: "app-shop", repos: ["x"] });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: REMOVED_NAME_ERR }]);
+    const role = await post("/api/leads", user, { area: "app-shop", repos: [], role: "research" });
+    expect([role.statusCode, role.json()]).toEqual([409, { error: REMOVED_NAME_ERR }]);
+    expect(ensureRt).not.toHaveBeenCalled();
+    expect(ensureLead).not.toHaveBeenCalled();
+    expect((await areas.removed()).map((a) => a.repos)).toEqual([["app-shop"]]);
+  });
+
+  it("GET /api/removed-leads gives deleteAt and deleteFailed", async () => {
+    await areas.set("infra", { repos: [], role: "research" });
+    await areas.setAvatar("infra", 4);
+    await areas.markRemoved("app-shop", 1000);
+    await areas.markRemoved("infra", 2000);
+    await areas.markDeleteFailed("infra", 3000, "disk full");
+    const r = await get("/api/removed-leads", user);
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toEqual([
+      { area: "app-shop", repos: ["app-shop"], removedAt: 1000, deleteAt: 1000 + REMOVED_KEEP_MS, deleteFailed: false, folderLeft: false },
+      { area: "infra", repos: [], avatar: 4, role: { id: "research", name: roleById("research")!.name }, removedAt: 2000, deleteAt: 2000 + REMOVED_KEEP_MS, deleteFailed: true, folderLeft: false },
+    ]);
+  });
+
+  it("GET /api/removed-leads gives folderLeft for an entry with homeLeftAt", async () => {
+    await areas.markRemoved("app-shop", 1000);
+    await areas.markHomeLeft("app-shop", 2000);
+    const r = await get("/api/removed-leads", user);
+    expect(r.json()).toEqual([
+      { area: "app-shop", repos: ["app-shop"], removedAt: 1000, deleteAt: 1000 + REMOVED_KEEP_MS, deleteFailed: false, folderLeft: true },
+    ]);
+  });
+
+  it("basic mode: an agent of any level and a caller with no device are refused; nothing changes", async () => {
+    for (const h of [hdr("w1"), hdr("lead-app-shop"), hdr("fleet-master"), hdr("coordinator"), {}]) {
+      for (const [method, url] of ROUTES) {
+        const r = await app.inject({ method, url, headers: h, payload: {} });
+        expect([method, url, r.statusCode]).toEqual([method, url, 403]);
+      }
+    }
+    expect(await areas.isRemoved("app-shop")).toBe(false);
+    expect(RECORDS["lead-app-shop"].hookToken).toBe("tok-lead-app-shop");
+  });
+
+  it("strong mode: a worker, a lead, the fleet master, the Coordinator and no device are refused; the user is let in", async () => {
+    await app.close(); rmSync(dir, { recursive: true, force: true });
+    await build(null, { strong: true, access: true });
+    await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+    for (const [h, code] of [[hdr("w1"), 403], [hdr("lead-app-shop"), 403], [hdr("fleet-master"), 403], [hdr("coordinator"), 403], [{}, 401]] as const) {
+      for (const [method, url] of ROUTES) {
+        const r = await app.inject({ method, url, headers: h, payload: {} });
+        const who = (h as Record<string, string>)[AGENT_HEADER] ?? "none";
+        expect([who, method, url, r.statusCode]).toEqual([who, method, url, code]);
+      }
+    }
+    expect(await areas.isRemoved("app-shop")).toBe(false);
+    expect((await get("/api/leads/app-shop/removal", user)).statusCode).toBe(200);
+    expect((await post("/api/leads/app-shop/remove", user)).statusCode).toBe(200);
+    expect((await get("/api/removed-leads", user)).json()).toHaveLength(1);
+    expect((await post("/api/leads/app-shop/restore", user)).statusCode).toBe(200);
+  });
+
+  it("with no removal deps the four routes answer 503", async () => {
+    await app.close(); rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), "chief-leads-api-"));
+    const devices = new DeviceStore(join(dir, "user-devices.json"));
+    user = { [USER_HEADER]: await devices.add("laptop") };
+    const agents = { load: async (id: string) => RECORDS[id] ?? null };
+    app = Fastify();
+    registerLeadsApi(app, {
+      gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices, agents } }),
+      areas: new AreaStore(join(dir, "areas.json"), { exists: async () => true }), agents, leadsDir: join(dir, "leads"),
+      events: { addLead }, runtimes: { ensure: ensureRt }, ensureLead,
+    });
+    for (const [method, url] of ROUTES) {
+      const r = await app.inject({ method, url, headers: user, payload: {} });
+      expect([method, url, r.statusCode, r.json()]).toEqual([method, url, 503, { error: "chief-misconfigured" }]);
     }
   });
 });

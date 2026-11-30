@@ -39,14 +39,16 @@ import type { QueueItem } from "./queue/types.js";
 // "<METHOD> <route pattern>" as Fastify registers it (HEAD is read as GET).
 export type RouteKey = string;
 
-// The two routes that check a token of their own (the route does it): an agent's hook (?token)
-// and the Recurring runner (x-cron-token). For loopback only: the front proxy never takes them.
+// The three routes that check a token of their own (the route does it): an agent's hook (?token),
+// the hook's read of a lead's work list (?token, the lead's own) and the Recurring runner
+// (x-cron-token). For loopback only: the front proxy never takes them.
 export const OWN_TOKEN_ROUTES: ReadonlySet<RouteKey> = new Set([
   "POST /api/agents/:id/hook",
+  "POST /api/agents/:id/work-context",
   "POST /api/cron/notify",
 ]);
 // What a caller with no credential reaches on loopback: the front proxy's one allow-list and the
-// two routes above. NOT POST /api/chief/pair/start (log mode): it mints a pairing link and answers
+// routes above. NOT POST /api/chief/pair/start (log mode): it mints a pairing link and answers
 // it, so any process that sent it with no agent header could claim that link and become the user.
 // It is a write of the console's own account (`brain pair`, a person at the server's shell).
 export const NONE_ROUTES: ReadonlySet<RouteKey> = new Set([...PAIRING_ROUTES, ...OWN_TOKEN_ROUTES]);
@@ -119,6 +121,15 @@ export const LEAD_RULES: readonly Rule[] = [
   { route: "GET /api/leads" },
   { route: "GET /api/leads/:area" },
   { route: "POST /api/leads/report" },
+  // The work list of the lead's own area (work/api.ts leadArea: the record's area, never a name
+  // in the request). No target: the `:id` of an item is not an agent.
+  { route: "GET /api/lead-work" },
+  { route: "POST /api/lead-work/items" },
+  { route: "POST /api/lead-work/items/:id" },
+  { route: "POST /api/lead-work/items/:id/link" },
+  { route: "POST /api/lead-work/items/:id/done" },
+  { route: "POST /api/lead-work/items/:id/drop" },
+  { route: "POST /api/lead-work/dismiss/:ticket" },
 ];
 
 // The fleet master (the user's assistant): its CLI (agents.ts, queue.ts, brain.ts, leads.ts,
@@ -167,6 +178,9 @@ export const MASTER_RULES: readonly Rule[] = [
   { route: "POST /api/cron/jobs/:name/note" },
   { route: "GET /api/leads" },
   { route: "GET /api/leads/:area" },
+  // The page's reads of the work lists (the writes are the user's alone).
+  { route: "GET /api/work" },
+  { route: "GET /api/work/:area" },
   { route: "GET /api/cron/jobs" },
   { route: "GET /api/cron/jobs/:name/runs" },
 ];

@@ -3,7 +3,7 @@
 // their own Claude folder, their hook settings 0640, the proof of their transcripts by that
 // account's uid, and git's own wall between two accounts.
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -92,6 +92,39 @@ describe("the persistent homes", () => {
     for (const [k, v] of Object.entries({ ...ON, AGENT_HOME_ROOT: root })) vi.stubEnv(k, v);
     await expect(prepareHome(join(root, "chief"), persistentHome("fleet-master", { legacy }), join(root, "x"), async () => {})).rejects.toThrow(/\[chief\] .*\/chief/);
     expect(() => statSync(join(root, "chief"))).toThrow();
+  });
+
+  // The folder that holds the lead homes (<root>/leads) must be the console's own: an agent that
+  // made it could rename or swap the homes in it.
+  it("prepareHome makes a missing leads folder 2750 and the lead home in it", async () => {
+    const root = tmp("lead-homes-");
+    for (const [k, v] of Object.entries({ ...OFF, AGENT_HOME_ROOT: root })) vi.stubEnv(k, v);
+    await prepareHome(root, persistentHome("lead", { area: "app", legacy }), join(root, "no-legacy"), async () => {});
+    expect(statSync(join(root, "leads")).mode & 0o7777).toBe(0o2750);
+    expect(statSync(join(root, "leads", "app", "agent")).isDirectory()).toBe(true);
+  });
+
+  it("prepareHome refuses a leads folder of another owner with a clear line, and makes no home in it", async () => {
+    const root = tmp("lead-homes-");
+    mkdirSync(join(root, "leads"));
+    for (const [k, v] of Object.entries({ ...OFF, AGENT_HOME_ROOT: root })) vi.stubEnv(k, v);
+    const uid = vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(SELF + 7);
+    try {
+      await expect(prepareHome(root, persistentHome("lead", { area: "app", legacy }), join(root, "no-legacy"), async () => {}))
+        .rejects.toThrow(`[chief] ${join(root, "leads")} is owned by uid ${SELF}, not the console; move it away and the console makes it again`);
+    } finally {
+      uid.mockRestore();
+    }
+    expect(() => statSync(join(root, "leads", "app"))).toThrow();
+  });
+
+  it("prepareHome refuses a leads folder that is a link, and writes nothing through it", async () => {
+    const root = tmp("lead-homes-");
+    mkdirSync(join(root, "elsewhere"));
+    symlinkSync(join(root, "elsewhere"), join(root, "leads"));
+    for (const [k, v] of Object.entries({ ...OFF, AGENT_HOME_ROOT: root })) vi.stubEnv(k, v);
+    await expect(prepareHome(root, persistentHome("lead", { area: "app", legacy }), join(root, "no-legacy"), async () => {})).rejects.toThrow(/refused/);
+    expect(() => statSync(join(root, "elsewhere", "app"))).toThrow();
   });
 });
 

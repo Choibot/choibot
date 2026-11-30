@@ -8,6 +8,10 @@
 //   GET  /api/leads/:area   any session: repos, lead id and the last report
 //   GET  /api/leads/:area/about  USER: the "About your work" text of a lead with a role
 //   PUT  /api/leads/:area/about  USER: write that text (it holds from the lead's next start)
+//   GET  /api/leads/:area/removal  USER: what a removal of the lead meets (remove.ts)
+//   POST /api/leads/:area/remove   USER: remove the lead (409: a worker runs or a ticket is open)
+//   POST /api/leads/:area/restore  USER: bring a removed lead back and start it
+//   GET  /api/removed-leads        USER: the removed leads, with the time of their deletion
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -17,15 +21,16 @@ import type { EventQueue } from "../../master/events.js";
 import { LEAD_REPORT_NEEDS, leadReportIsAlert } from "../../master/quiet.js";
 import { atomicWrite, onChain, readText } from "../files.js";
 import { AVATAR_VARIANTS } from "../../../src/lib/leadAvatar.js";
-import { gateRoute, gateUser, type ChiefGate } from "../gate.js";
-import { AREA_KIND_ERR, AREA_RE, leadId, ROLE_REPOS_ERR, type AreaStore } from "./areas.js";
+import { CHIEF_ERR, gateRoute, gateUser, type ChiefGate } from "../gate.js";
+import { AREA_KIND_ERR, AREA_RE, leadId, LEFT_NAME_ERR, REMOVED_KEEP_MS, REMOVED_NAME_ERR, ROLE_REPOS_ERR, type AreaStore } from "./areas.js";
 import { aboutError, readAbout, writeAbout } from "./charter.js";
 import type { LeadRuntimes } from "./lead.js";
+import { removalCounts, refusalLine, removeLead, restoreLead, type RemoveDeps } from "./remove.js";
 import { ROLE_STRONG_ERR, roleById, ROLES, type RoleId } from "./roles.js";
 
 export type LeadsApiDeps = {
   gate: ChiefGate;
-  areas: Pick<AreaStore, "read" | "setRole" | "setRepos" | "setAvatar">;
+  areas: Pick<AreaStore, "read" | "setRole" | "setRepos" | "setAvatar" | "nameError">;
   agents: Pick<SessionStore, "load">;
   // <chiefDir>/leads: <area>/report.md lives here, console-side.
   leadsDir: string;
@@ -37,6 +42,8 @@ export type LeadsApiDeps = {
   waits?: (leadId: string) => boolean;
   // That wait is for a Claude login that was signed out on the page (agents/loginhold.ts).
   waitsLogin?: (leadId: string) => boolean;
+  // Remove and restore (remove.ts). Absent: those four routes answer 503.
+  removal?: RemoveDeps;
 };
 
 // `role` and `about`: a lead with a role (roles.ts, charter.ts); `about` only with a role.
@@ -79,6 +86,9 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
     const b = startBody.safeParse(req.body ?? {});
     if (!b.success) return reply.code(400).send({ error: "invalid body" });
     const { area, repos, role, about } = b.data;
+    // A removed lead keeps its name until it is deleted: the user brings it back instead.
+    const taken = await d.areas.nameError(area);
+    if (taken) return reply.code(409).send({ error: taken });
     if (role) {
       if (repos.length) return reply.code(400).send({ error: ROLE_REPOS_ERR });
       const bad = about === undefined ? null : aboutError(about);
@@ -88,6 +98,7 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
         await d.areas.setRole(area, role);
       } catch (e) {
         if (errText(e) === AREA_KIND_ERR) return reply.code(409).send({ error: AREA_KIND_ERR });
+        if (errText(e) === REMOVED_NAME_ERR || errText(e) === LEFT_NAME_ERR) return reply.code(409).send({ error: errText(e) });
         throw e;
       }
       // No about text: the one the lead has stays.
@@ -98,6 +109,7 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
         await d.areas.setRepos(area, repos);
       } catch (e) {
         if (errText(e) === ROLE_REPOS_ERR) return reply.code(400).send({ error: ROLE_REPOS_ERR });
+        if (errText(e) === REMOVED_NAME_ERR || errText(e) === LEFT_NAME_ERR) return reply.code(409).send({ error: errText(e) });
         throw e;
       }
     }
@@ -142,6 +154,55 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
     if (bad) return reply.code(400).send({ error: bad });
     await writeAbout(join(d.leadsDir, area), b.data.about);
     return { about: b.data.about };
+  }));
+
+  // Remove and restore (remove.ts): the user alone. No list of access.ts names these routes.
+  const removal = async (req: FastifyRequest, reply: FastifyReply): Promise<RemoveDeps | null> => {
+    if (!(await gateUser(gate, req, reply))) return null;
+    if (!d.removal) { reply.code(503).send({ error: CHIEF_ERR.misconfigured }); return null; }
+    return d.removal;
+  };
+  const areaParam = (req: FastifyRequest): string => (req.params as { area: string }).area;
+
+  app.get("/api/leads/:area/removal", guard(async (req, reply) => {
+    const r = await removal(req, reply);
+    if (!r) return reply;
+    const c = await removalCounts(r, areaParam(req));
+    if (!c) return reply.code(404).send({ error: "unknown area" });
+    return { ...c, refusal: refusalLine(c) };
+  }));
+
+  app.post("/api/leads/:area/remove", guard(async (req, reply) => {
+    const r = await removal(req, reply);
+    if (!r) return reply;
+    const out = await removeLead(r, areaParam(req));
+    if (!out.ok) return reply.code(out.code).send({ error: out.error });
+    // left: the workers that a lead in a turn started meanwhile and that did not close.
+    return out.left.length > 0 ? { ok: true, left: out.left } : { ok: true };
+  }));
+
+  app.post("/api/leads/:area/restore", guard(async (req, reply) => {
+    const r = await removal(req, reply);
+    if (!r) return reply;
+    const out = await restoreLead(r, areaParam(req));
+    if (!out.ok) return reply.code(out.code).send({ error: out.error });
+    return { id: out.id };
+  }));
+
+  app.get("/api/removed-leads", guard(async (req, reply) => {
+    const r = await removal(req, reply);
+    if (!r) return reply;
+    // The role as GET /api/leads gives it (its id and name).
+    return (await r.areas.removed()).map((a) => {
+      const role = roleById(a.role);
+      return {
+        area: a.area, repos: a.repos,
+        ...(a.avatar !== undefined ? { avatar: a.avatar } : {}),
+        ...(role ? { role: { id: role.id, name: role.name } } : {}),
+        removedAt: a.removedAt, deleteAt: a.removedAt + REMOVED_KEEP_MS, deleteFailed: a.deleteFailedAt !== undefined,
+        folderLeft: a.homeLeftAt !== undefined,
+      };
+    });
   }));
 
   app.post("/api/leads/report", guard(async (req, reply) => {

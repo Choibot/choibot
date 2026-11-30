@@ -209,3 +209,17 @@ describe("formatWithdrawalLine", () => {
     expect(formatWithdrawalLine(mk(), ans({}))).toBe("[queue q7k2m9x1a] the earlier answer (B) is withdrawn; wait for the user");
   });
 });
+
+// A pin ticket (server/pages): its agent learns whether the widget is a page now.
+describe("formatAnswerLine: a pin ticket", () => {
+  const pin = mk({ kind: "question", choice: undefined, pin: { widget: "sales" } });
+  it("Pin and No each give one line", () => {
+    expect(formatAnswerLine(pin, ans({ value: "pin" }))).toBe("[queue q7k2m9x1a] pin: pinned — the widget is a page in the sidebar now");
+    expect(formatAnswerLine(pin, ans({ value: "no" }))).toBe("[queue q7k2m9x1a] pin: no");
+  });
+  it("any other value, or an answer that is not the person's, gives no line", () => {
+    expect(() => formatAnswerLine(pin, ans({ value: "reply", text: "pin it" }))).toThrow();
+    expect(() => formatAnswerLine(pin, ans({ value: "A" }))).toThrow();
+    expect(() => formatAnswerLine(pin, ans({ value: "pin", by: "master", ruleIds: ["r_abc12"] }))).toThrow();
+  });
+});

@@ -5,8 +5,15 @@
 // ⋯ menu and the confirm bar. Message checks, call handling and the confirm
 // flow are pure functions in src/lib/widgets.ts (unit-tested); this file only
 // wires them to React and the DOM.
+//
+// `pin` (a paired device): the ⋯ menu's "Pin to the sidebar" or "Pinned · Unpin" (spec item 2).
+// `head`: a pinned page (PageView) draws its own header in place of the frame's; it gets the
+// frame's refresh, the age of the last update and the failed state.
+// `policy`: the Content-Security-Policy of the frame's document (a page and the pin preview pass
+// PAGE_POLICY). None: the widget's HTML as it is (the strip).
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { AGENT_GONE, FULL_ERR, UNPIN_FIRST, agoText, type PinState } from "../lib/pages";
 import { agentKey, agentMemory } from "../lib/viewCache";
 import { useTheme } from "../lib/theme";
 import {
@@ -30,8 +37,32 @@ const CONFIRM_ARM_MS = 600;
 // One mount = one srcdoc load with its own nonce and load counter.
 type Mount = { key: string; nonce: string; loads: number; navigated: boolean };
 
+// onPin gives the error text, or null when the widget is pinned.
+export type PinProp = { state: PinState; onPin: () => Promise<string | null>; onUnpin: () => Promise<void> };
+// updated: "2 min ago" (null: no update yet). asked: the frame asked the agent and waits for new data.
+export type HeadContext = { refresh: () => void; updated: string | null; failed: boolean; asked: boolean };
+
+// The Pin item of the ⋯ menu. "full" still offers Pin: the press shows why not.
+export function PinItem({ state, onPin, onUnpin }: { state: PinState; onPin: () => void; onUnpin: () => void }) {
+  return state === "pinned"
+    ? <button type="button" role="menuitem" onClick={onUnpin}>Pinned · Unpin</button>
+    : <button type="button" role="menuitem" onClick={onPin}>Pin to the sidebar</button>;
+}
+// What a press on Pin shows at once: at 12 pages the refusal, else nothing (the server answers).
+export const pinRefusal = (state: PinState): string | null => (state === "full" ? FULL_ERR : null);
+// What a press on Remove shows at once: for a pinned widget the refusal, with no confirm before it
+// (the server refuses it too, 409); else nothing (the confirm comes).
+export const removeRefusal = (state: PinState | undefined): string | null => (state === "pinned" ? UNPIN_FIRST : null);
+// The line that a frame call's reply puts under the header: the refusal of a deleted agent, else nothing.
+export const replyNotice = (reply: { ok: boolean; error?: string }): string | null =>
+  (!reply.ok && reply.error === AGENT_GONE ? AGENT_GONE : null);
+// The one-line notice under the header (it goes after 8 s).
+export function FrameNotice({ text }: { text: string }) {
+  return <div className={s.notice} title={text}>{text}</div>;
+}
+
 export function WidgetFrame({
-  agentId, info, size, autoActive, onChanged, onOpenLarge, onClose,
+  agentId, info, size, autoActive, onChanged, onOpenLarge, onClose, pin, head, policy,
 }: {
   agentId: string;
   info: WidgetInfo;
@@ -40,6 +71,9 @@ export function WidgetFrame({
   onChanged: () => void;
   onOpenLarge?: () => void;
   onClose?: () => void;
+  pin?: PinProp;
+  head?: (c: HeadContext) => ReactNode;
+  policy?: string;
 }) {
   const { theme } = useTheme();
   const themeRef = useRef(theme);
@@ -197,7 +231,13 @@ export function WidgetFrame({
         return;
       }
       void handleFrameCall(msg, { agentId, widgetId: info.id, confirm: askConfirm, onRefreshed, onUiChanged: () => onChangedRef.current() })
-        .then((reply) => { if (mountRef.current === m && !m.navigated) post(reply); });
+        .then((reply) => {
+          // A page whose agent is deleted: its ask and its agent refresh are refused. The line
+          // shows under the header too, not only in the widget.
+          const n = replyNotice(reply);
+          if (n) setNotice(n);
+          if (mountRef.current === m && !m.navigated) post(reply);
+        });
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -255,6 +295,8 @@ export function WidgetFrame({
 
   const remove = async () => {
     setMenuOpen(false);
+    const no = removeRefusal(pin?.state);
+    if (no) { setNotice(no); return; }
     if (!window.confirm(`Remove widget "${info.title}"? This deletes its folder.`)) return;
     try {
       await deleteWidget(agentId, info.id);
@@ -263,6 +305,20 @@ export function WidgetFrame({
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
     }
+  };
+
+  // At 12 pages the press answers at once; else the server pins, or says why not.
+  const pinIt = async () => {
+    setMenuOpen(false);
+    if (!pin) return;
+    const no = pinRefusal(pin.state);
+    if (no) { setNotice(no); return; }
+    const err = await pin.onPin();
+    if (err) setNotice(err);
+  };
+  const unpinIt = async () => {
+    setMenuOpen(false);
+    try { await pin?.onUnpin(); } catch (e) { setNotice(e instanceof Error ? e.message : String(e)); }
   };
 
   const menu = (
@@ -275,21 +331,28 @@ export function WidgetFrame({
           {size === "box"
             ? <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onOpenLarge?.(); }}>Open large</button>
             : <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onClose?.(); }}>Close large</button>}
+          {pin && <PinItem state={pin.state} onPin={() => void pinIt()} onUnpin={() => void unpinIt()} />}
           <button type="button" role="menuitem" onClick={() => void remove()}>Remove</button>
         </div>
       )}
     </div>
   );
 
-  const updated = formatUpdated(info.status?.at ?? info.dataMtime);
+  const lastAt = info.status?.at ?? info.dataMtime;
+  const updated = formatUpdated(lastAt);
   const boxStyle = size === "box"
     ? { width: info.width === "wide" ? "100%" : `${info.width}px`, height: `${info.height}px` }
     : undefined;
-  const srcDoc = loaded ? injectBootstrap(loaded.html, bootstrapScript(mount.nonce)) : undefined;
+  const srcDoc = loaded ? injectBootstrap(loaded.html, bootstrapScript(mount.nonce), policy) : undefined;
 
   return (
-    <div className={`${s.box} ${size === "large" ? s.large : ""}`} style={boxStyle}>
-      {info.chrome ? (
+    <div className={`${s.box} ${size === "large" ? s.large : ""} ${head ? s.paged : ""}`} style={boxStyle}>
+      {head ? head({
+        refresh: () => void consoleRefresh(),
+        updated: typeof lastAt === "number" && Number.isFinite(lastAt) ? agoText(lastAt, Date.now()) : null,
+        failed: !!info.status && !info.status.ok,
+        asked: askedAt !== null,
+      }) : info.chrome ? (
         <header className={s.boxHead}>
           {info.status && !info.status.ok && (
             <span className={s.dot} title={info.status.error ?? "last refresh failed"} aria-label="last refresh failed" />
@@ -302,7 +365,7 @@ export function WidgetFrame({
       ) : (
         <div className={s.cornerMenu}>{menu}</div>
       )}
-      {notice && <div className={s.notice} title={notice}>{notice}</div>}
+      {notice && <FrameNotice text={notice} />}
       <div className={s.frameWrap}>
         {loadError ? (
           <div className={s.empty}>{loadError}</div>

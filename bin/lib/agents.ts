@@ -14,8 +14,9 @@ import { checkTitle } from "../../server/agents/title.js";
 const HELP = `${CLI_NAME} agents — console agents (local console API)
 
   list                       console agents as JSON
-  spawn                      start an agent; JSON on stdin: {"repo":"<name>","title":"<2-5 words>"?,"prompt":"…","base":"<branch>"?,"account":"<login id>"?,"model":"fable|opus|sonnet|haiku"?}
+  spawn                      start an agent; JSON on stdin: {"repo":"<name>","title":"<2-5 words>"?,"prompt":"…","base":"<branch>"?,"account":"<login id>"?,"model":"fable|opus|sonnet|haiku"?,"item":"w3"?}
                              "title": the short name of the task in the agent list (one line, at most 40 characters)
+                             a lead names the item of its work list in "item" (e.g. "w3"); for a worker that already runs: \`${CLI_NAME} work link <item> <agent id>\`
   rename <id> "<title>"      a new title for an agent (a lead: only a worker it spawned)
   stop <id>                  stop an agent
   resume <id>                resume an agent
@@ -111,7 +112,7 @@ export async function runAgents(sub: string | undefined, rest: string[], overrid
         return 0;
       }
       case "spawn": {
-        let spec: { repo?: unknown; prompt?: unknown; base?: unknown; account?: unknown; model?: unknown; title?: unknown };
+        let spec: { repo?: unknown; prompt?: unknown; base?: unknown; account?: unknown; model?: unknown; title?: unknown; item?: unknown };
         if (d.stdinIsTTY) throw new CliError("spawn reads JSON on stdin");
         try { spec = JSON.parse(await d.readStdin()); }
         catch (e) { throw new CliError(`invalid JSON on stdin: ${msg(e)}`); }
@@ -128,6 +129,8 @@ export async function runAgents(sub: string | undefined, rest: string[], overrid
         if (spec.account !== undefined && (typeof spec.account !== "string" || !spec.account.trim())) throw new CliError("spawn: \"account\" must be the id of a Claude login");
         // The model of the new agent; none = its login's default. The console checks the name.
         if (spec.model !== undefined && (typeof spec.model !== "string" || !spec.model.trim())) throw new CliError("spawn: \"model\" must be fable, opus, sonnet or haiku");
+        // The work-list item the worker serves. The console checks its shape and its owner.
+        if (spec.item !== undefined && typeof spec.item !== "string") throw new CliError("spawn: \"item\" must look like w3");
         // The agent's name in the list (title.ts); none: the start of the prompt, as before.
         let title: string | undefined;
         if (spec.title !== undefined) {
@@ -146,6 +149,7 @@ export async function runAgents(sub: string | undefined, rest: string[], overrid
           ...(where.repo ? { repo: where.repo } : {}), prompt: spec.prompt, ...(title ? { title } : {}), ...(where.baseBranch ? { baseBranch: where.baseBranch } : {}),
           ...(typeof spec.account === "string" ? { account: spec.account.trim() } : {}),
           ...(typeof spec.model === "string" ? { model: spec.model.trim() } : {}),
+          ...(typeof spec.item === "string" ? { item: spec.item } : {}),
         }));
         return 0;
       }

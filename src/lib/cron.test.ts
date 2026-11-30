@@ -218,9 +218,13 @@ describe("fetchCronJobs", () => {
     const real = globalThis.fetch;
     try {
       globalThis.fetch = (async () => json(200, { jobs: [], timeZone: "UTC" })) as unknown as typeof fetch;
-      expect(await fetchCronJobs()).toEqual({ jobs: [], timeZone: "UTC" });
+      expect(await fetchCronJobs()).toEqual({ jobs: [], timeZone: "UTC", defaultModel: null });
+      globalThis.fetch = (async () => json(200, { jobs: [], defaultModel: "opus" })) as unknown as typeof fetch;
+      expect((await fetchCronJobs()).defaultModel).toBe("opus");
+      globalThis.fetch = (async () => json(200, { jobs: [], defaultModel: "gpt" })) as unknown as typeof fetch;
+      expect((await fetchCronJobs()).defaultModel).toBeNull();
       globalThis.fetch = (async () => json(200, { jobs: [] })) as unknown as typeof fetch;
-      expect(await fetchCronJobs()).toEqual({ jobs: [], timeZone: null });
+      expect(await fetchCronJobs()).toEqual({ jobs: [], timeZone: null, defaultModel: null });
     } finally { globalThis.fetch = real; }
   });
 });
@@ -318,6 +322,20 @@ describe("the form's calls", () => {
     await saveTask(FORM, "digest", { fetch: change as never });
     expect(change.mock.calls[0][0]).toBe("/api/cron/tasks/digest");
   });
+  it("saveTask sends the model key as given, and no key when it is absent", async () => {
+    for (const model of [null, "haiku"] as const) {
+      const c = f(200, { ok: true, name: "digest" });
+      await saveTask({ ...FORM, model }, "digest", { fetch: c as never });
+      expect(JSON.parse(String(c.mock.calls[0][1]?.body))).toEqual({ ...FORM, model });
+    }
+    const c = f(200, { ok: true, name: "digest" });
+    await saveTask(FORM, "digest", { fetch: c as never });
+    expect("model" in JSON.parse(String(c.mock.calls[0][1]?.body))).toBe(false);
+  });
+  it("saveTask gives the field model of a refusal", async () => {
+    expect(await saveTask(FORM, null, { fetch: f(400, { field: "model", error: "Choose a model of the list." }) as never }))
+      .toEqual({ ok: false, field: "model", error: "Choose a model of the list." });
+  });
   it("saveTask gives the server's sentence with its field, the pairing sentence, or one plain sentence", async () => {
     expect(await saveTask(FORM, null, { fetch: f(409, { field: "name", error: "A task with this name exists. Choose another name." }) as never }))
       .toEqual({ ok: false, field: "name", error: "A task with this name exists. Choose another name." });
@@ -327,7 +345,9 @@ describe("the form's calls", () => {
     expect(await saveTask(FORM, null, { fetch: (async () => { throw new Error("net"); }) as never })).toEqual({ ok: false, error: "Your server did not answer. Try again." });
   });
   it("fetchTaskForm gives the repo names and if Fill in is there; null when refused", async () => {
-    expect(await fetchTaskForm({ fetch: f(200, { repos: ["a", 7, "b"], fillIn: true }) as never })).toEqual({ repos: ["a", "b"], fillIn: true });
+    expect(await fetchTaskForm({ fetch: f(200, { repos: ["a", 7, "b"], fillIn: true }) as never })).toEqual({ repos: ["a", "b"], fillIn: true, defaultModel: null });
+    expect((await fetchTaskForm({ fetch: f(200, { repos: [], fillIn: true, defaultModel: "haiku" }) as never }))?.defaultModel).toBe("haiku");
+    expect((await fetchTaskForm({ fetch: f(200, { repos: [], fillIn: true, defaultModel: "x" }) as never }))?.defaultModel).toBeNull();
     expect(await fetchTaskForm({ fetch: f(403, { error: "pair-required" }) as never })).toBeNull();
   });
   it("draftTask gives the draft, or one line that says why and that the form works by hand", async () => {

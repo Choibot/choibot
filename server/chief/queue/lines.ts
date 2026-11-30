@@ -58,6 +58,15 @@ function reviewBody(kind: "pr" | "preview" | "doc", a: Answer, text: string | un
 const imageCount = (n: number): string => `(${n} ${n === 1 ? "image" : "images"})`;
 const imageLines = (a: Answer): string => (a.by === "user" ? (a.images ?? []).map((x) => `\n  ${flat(x.path)}`).join("") : "");
 
+// A pin ticket (server/pages): only the person's Pin or No has a line. Fail closed: any other
+// answer never reaches the agent as if the widget were a page.
+function pinBody(a: Answer): string {
+  if (a.by !== "user") throw new Error("a pin ticket takes only the user's answer");
+  if (a.value === "pin") return "pin: pinned — the widget is a page in the sidebar now";
+  if (a.value === "no") return "pin: no";
+  throw new Error("a pin ticket takes only pin or no");
+}
+
 export function formatAnswerLine(item: QueueItem, a: Answer): string {
   // Fail closed: only a `by: "user"` answer keeps its lines; any other author is flattened.
   const said = a.text === undefined ? undefined : a.by === "user" ? userText(a.text) : flat(a.text);
@@ -75,7 +84,7 @@ export function formatAnswerLine(item: QueueItem, a: Answer): string {
       }
       break;
     }
-    case "question": body = `question: ${text ?? ""}`; break;
+    case "question": body = item.pin ? pinBody(a) : `question: ${text ?? ""}`; break;
     case "pr": case "preview": case "doc": body = reviewBody(kind, a, text); break;
     // The console's own ticket has no agent and no answer: no line ever goes out for it.
     case "deploy": throw new Error("a deploy ticket has no answer line");

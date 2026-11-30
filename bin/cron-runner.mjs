@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { chiefCronArgs, chiefCronEnv, hardenedCronArgs, hardenedRunRefusal, strongTask, strongTaskCall } from "./lib/chief-cron.mjs";
 import { agentEnv } from "./lib/agent-env.mjs";
 import { runFailure } from "./lib/cron-failure.mjs";
+import { runModel } from "./lib/cron-model.mjs";
 import { MAIN_LOGIN, consoleDefaultLogin, isLoginId, readLogins } from "./lib/cron-login.mjs";
 import { WHY_WORDS, readResultLine, runMessageHtml, taskPageUrl, withResultInstruction } from "./lib/cron-result.mjs";
 
@@ -39,7 +40,8 @@ const claudeBin = process.env.CLAUDE_CODE_EXECUTABLE || "claude";
 // The task's instructions end with the fixed result paragraph (lib/cron-result.mjs): the
 // answer then ends with one line that says if a person must look at it.
 const args = ["-p", withResultInstruction(spec.prompt), "--dangerously-skip-permissions"];
-if (spec.model) args.push("--model", spec.model);
+// A task with no model of its own runs on Settings → Model (lib/cron-model.mjs).
+args.push("--model", runModel(spec, process.env));
 if (spec.effort) args.push("--effort", spec.effort);
 args.push(...chiefCronArgs(process.env));
 // Hardened deployment only (ruling 2c-8-a): no project settings, hooks or MCP

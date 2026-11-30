@@ -4,10 +4,17 @@
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
 
-export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "snooze" | "withdraw"; label: string; key?: string };
+export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "no" | "snooze" | "withdraw"; label: string; key?: string };
+
+// A pin ticket (an agent asks to keep one of its widgets as a page): only the person answers, with
+// Pin or No. It has no reply box and no accept.
+export const isPin = (i: Pick<QueueItem, "kind" | "pin">): boolean => i.kind === "question" && !!i.pin;
+export const PIN_LABEL = "Pin";
+export const NO_LABEL = "No";
 
 // Decision 39: a persistent agent's item gets no accept and no "Master suggests" line.
-export const canAccept = (i: QueueItem): boolean => !!i.recommend && !isPersistentAgentId(i.agentId) && (i.kind === "choice" || i.kind === "question");
+// A pin ticket has no accept: only the person's Pin or No answers it.
+export const canAccept = (i: QueueItem): boolean => !!i.recommend && !isPersistentAgentId(i.agentId) && (i.kind === "choice" || i.kind === "question") && !isPin(i);
 
 // The kinds the user reviews: their answer is approve or changes (a pr: changes only).
 export const isReview = (i: Pick<QueueItem, "kind">): boolean => i.kind === "pr" || i.kind === "preview" || i.kind === "doc";
@@ -24,7 +31,9 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
   // The usage-limit ticket: its rows' buttons are its own (LimitPanel); it has no snooze (the
   // agents wait now). Withdraw dismisses it until a new block comes.
   if (i.kind === "limit") return [{ id: "withdraw", label: "Withdraw" }];
-  if (isReview(i)) {
+  if (isPin(i)) {
+    out.push({ id: "pin", label: PIN_LABEL, key: "p" }, { id: "no", label: NO_LABEL, key: "n" });
+  } else if (isReview(i)) {
     if (i.kind !== "pr") out.push({ id: "approve", label: "Looks good", key: "a" });
     out.push({ id: "changes", label: "Request changes", key: "c" });
   } else {

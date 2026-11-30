@@ -275,3 +275,47 @@ describe("parseAddInput title is one line", () => {
     expect(parseAddInput({ kind: "question", title: "\n\t", body: "b" }, noPreview).ok).toBe(false);
   });
 });
+
+// A pin ticket (server/pages): an agent asks the person to keep one of its widgets as a page.
+// Only the person answers it, with Pin or No.
+describe("the pin ticket", () => {
+  const pinQ = { kind: "question", title: "Keep the sales widget?", body: "It shows the day's numbers." };
+  const pinItem: QueueItem = { ...item("question"), pin: { widget: "sales" } };
+
+  it("parses a question with a widget id", () => {
+    expect(parseAddInput({ ...pinQ, pin: { widget: "sales" } }, noPreview)).toEqual({
+      ok: true, value: { kind: "question", title: "Keep the sales widget?", body: "It shows the day's numbers.", pin: { widget: "sales" } },
+    });
+  });
+  it("pin is only for question items", () => {
+    expect(parseAddInput({ kind: "choice", title: "t", body: "b", options: opts, pin: { widget: "sales" } }, noPreview))
+      .toEqual({ ok: false, error: "pin: pin is only for question items" });
+    expect(err(parseAddInput({ kind: "pr", title: "t", body: "b", pr: { url: "https://github.com/o/r/pull/3" }, pin: { widget: "sales" } }, noPreview)))
+      .toBe("pin: pin is only for question items");
+  });
+  it("pin.widget must be a widget id", () => {
+    for (const widget of ["", "Sales", "../x", "a b", "-x", "x".repeat(49), 1, null]) {
+      expect(err(parseAddInput({ ...pinQ, pin: { widget } }, noPreview))).toBe("pin.widget: pin.widget must be a widget id");
+    }
+  });
+  it("refuses other keys in pin, and a pin that is not an object", () => {
+    expect(parseAddInput({ ...pinQ, pin: { widget: "sales", page: "p1" } }, noPreview).ok).toBe(false);
+    for (const pin of ["sales", ["sales"], null, {}]) expect(parseAddInput({ ...pinQ, pin }, noPreview).ok).toBe(false);
+  });
+  it("a pin ticket has no page: the live widget is what the person sees", () => {
+    expect(err(parseAddInput({ ...pinQ, pin: { widget: "sales" }, html: { file: "a.html" } }, noPreview))).toBe("html: is not for pin tickets");
+  });
+  it("the person answers pin or no, with no text and no image", () => {
+    expect(validateUserAnswer(pinItem, { value: "pin" })).toEqual({ ok: true, value: "pin" });
+    expect(validateUserAnswer(pinItem, { value: "no" })).toEqual({ ok: true, value: "no" });
+    expect(validateUserAnswer(pinItem, { value: "reply", text: "yes, pin it" })).toEqual({ ok: false, error: "value must be pin or no" });
+    expect(validateUserAnswer(pinItem, { value: "approve" })).toEqual({ ok: false, error: "value must be pin or no" });
+    expect(validateUserAnswer(pinItem, { value: "pin", images: ["d-0123456789abcdef.png"] }).ok).toBe(false);
+    // A question with no pin keeps its own answer.
+    expect(validateUserAnswer(item("question"), { value: "pin" })).toEqual({ ok: false, error: "value must be reply" });
+  });
+  it("a pin item takes no recommend", () => {
+    expect(err(parseRecommend(pinItem, { value: "pin", why: "w", ruleIds: ["r_abc12"] }))).toBe("a pin item takes no recommend");
+    expect(err(parseRecommend(pinItem, { value: "Pin it.", why: "w", ruleIds: ["r_abc12"] }))).toBe("a pin item takes no recommend");
+  });
+});

@@ -178,7 +178,7 @@ export const NO_AGENTS_MD = { "cc-plugin-agents-md@builtin": { options: { instru
 // first (Enter = "No, exit"). pluginConfigs: only when noProjectSources.
 export function hookSettingsJson(rec: Pick<AgentRecord, "id" | "hookToken" | "kind">, port: number, env: Record<string, string | undefined> = process.env): string {
   return JSON.stringify({
-    ...buildHookSettings({ agentId: rec.id, token: rec.hookToken, port }), ...compactSettings(rec.kind, env),
+    ...buildHookSettings({ agentId: rec.id, token: rec.hookToken, port, lead: rec.kind === "lead" }), ...compactSettings(rec.kind, env),
     skipDangerousModePermissionPrompt: true,
     ...(noProjectSources(rec, env) ? { pluginConfigs: NO_AGENTS_MD } : {}),
   });

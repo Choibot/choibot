@@ -379,3 +379,50 @@ describe("the commit name of the agents' account", () => {
     expect(await agentGitIdentity(a, "Ada", "a@b.c", no)).toBe(false);
   });
 });
+
+describe("the delete of a lead home", () => {
+  it("is the sudo call of home-remove with the area, a time limit of 60 s or more, and only the env_keep keys", async () => {
+    const { leadHomeRemoveVia, HOME_REMOVE_MS } = await import("./agentlogin.js");
+    const seen: { bin: string; args: string[]; o: { env: Record<string, string>; timeout: number } }[] = [];
+    const ok = ((bin: string, args: string[], o: { env: Record<string, string>; timeout: number }, cb: (e: Error | null, out: string, err: string) => void) => {
+      seen.push({ bin, args, o });
+      cb(null, "", "");
+    }) as never;
+    await leadHomeRemoveVia(X, ok)("app");
+    expect([seen[0].bin, ...seen[0].args]).toEqual(["/usr/bin/sudo", "-n", "-u", "#1001", "/usr/local/bin/choibot-agent-exec", "home-remove", "app"]);
+    expect(HOME_REMOVE_MS).toBeGreaterThanOrEqual(60_000);
+    expect(seen[0].o.timeout).toBe(HOME_REMOVE_MS);
+    const allowed = new Set(["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", ...SUDO_ENV_KEEP]);
+    expect(Object.keys(seen[0].o.env).filter((k) => !allowed.has(k))).toEqual([]);
+  });
+
+  it("a failure rejects with one line of at most 300 characters", async () => {
+    const { leadHomeRemoveVia, HOME_REMOVE_MS } = await import("./agentlogin.js");
+    const failing = (err: Error, stderr: string) =>
+      ((_b: string, _a: string[], _o: unknown, cb: (e: Error | null, out: string, err: string) => void) => cb(err, "", stderr)) as never;
+    // The helper's last line.
+    await expect(leadHomeRemoveVia(X, failing(new Error("Command failed"), "find: x\nchoibot-agent-exec: home-remove: agent is a link: app\n"))("app"))
+      .rejects.toThrow(/^choibot-agent-exec: home-remove: agent is a link: app$/);
+    // A long line is cut, and a control character in it is not kept.
+    const long = await leadHomeRemoveVia(X, failing(new Error("Command failed"), `a\r${"x".repeat(400)}\n`))("app").catch((e: Error) => e.message);
+    expect(long).toHaveLength(300);
+    expect(long).not.toMatch(/[\r\n]/);
+    // No line from the helper: the first line of the error, cut too.
+    const none = await leadHomeRemoveVia(X, failing(new Error(`spawn ${"s".repeat(400)} ENOENT\nmore`), ""))("app").catch((e: Error) => e.message);
+    expect(none).toHaveLength(300);
+    expect(none).not.toMatch(/\n/);
+    // The time limit: one line that says so.
+    const killed = Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM" });
+    await expect(leadHomeRemoveVia(X, failing(killed, ""))("app")).rejects.toThrow(`home-remove: time limit (${HOME_REMOVE_MS / 1000} s)`);
+  });
+
+  it("home-remove of an old helper rejects with its unknown verb line", async () => {
+    const { leadHomeRemoveVia } = await import("./agentlogin.js");
+    const { OLD_HELPER_RE } = await import("../chief/leads/purge.js");
+    const old = ((_b: string, _a: string[], _o: unknown, cb: (e: Error | null, out: string, err: string) => void) =>
+      cb(Object.assign(new Error("Command failed"), { code: 2 }), "", "choibot-agent-exec: unknown verb: home-remove\n")) as never;
+    const msg = String(await leadHomeRemoveVia(X, old)("app").catch((e: Error) => e.message));
+    expect(msg).toBe("choibot-agent-exec: unknown verb: home-remove");
+    expect(OLD_HELPER_RE.test(msg)).toBe(true);
+  });
+});

@@ -200,4 +200,10 @@ describe("closedAt and canUndo", () => {
     expect(canUndo(t, min(5), 10 * 60_000, true)).toBe(false);
     expect(canUndo(ticket("q1", T0, { status: "withdrawn" }), min(5), 10 * 60_000, false)).toBe(false);
   });
+  it("a pin ticket answered Pin has no undo (the page stays); one answered No has", () => {
+    const pinned = answered("q1", T0, min(4), { pin: { widget: "sales" }, answer: { value: "pin", by: "user", via: "tab", at: min(4) } });
+    const no = answered("q2", T0, min(4), { pin: { widget: "sales" }, answer: { value: "no", by: "user", via: "tab", at: min(4) } });
+    expect(canUndo(pinned, min(5), 10 * 60_000, false)).toBe(false);
+    expect(canUndo(no, min(5), 10 * 60_000, false)).toBe(true);
+  });
 });

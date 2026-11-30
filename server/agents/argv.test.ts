@@ -104,9 +104,34 @@ describe("widgetsPrompt", () => {
   });
 });
 
+// A pin ticket (server/pages): the agent asks the person to keep a widget as a page. The queue is
+// there only with the chief, so only a prompt with the chief names it.
+describe("the pin ticket sentence", () => {
+  const PIN = 'To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.';
+  it("the chief prompt names the pin ticket", () => {
+    expect(widgetsPrompt("/w/a1", { pin: true })).toBe(`${widgetsPrompt("/w/a1")}\n${PIN}`);
+    for (const rec of [{ id: "a1", repo: "/r" }, { id: "w1", repo: "" }, { id: "i1", repo: "/r", kind: "issue" }]) {
+      const p = agentPrompt(rec, "/w", { brain: "", cli: "C" });
+      expect(p.split("\n").filter((l) => l === PIN)).toHaveLength(1);
+      expect(p.indexOf(PIN)).toBeLessThan(p.indexOf(TOKEN_RULES));
+    }
+    expect(agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, roleById("research")!)).toContain(PIN);
+  });
+  it("the prompt with no chief has no pin sentence", () => {
+    expect(widgetsPrompt("/w/a1")).not.toContain("pin ticket");
+    expect(widgetsPrompt("/w/a1", { pin: false })).toBe(widgetsPrompt("/w/a1"));
+    for (const rec of [{ id: "a1", repo: "/r" }, { id: "w1", repo: "" }, { id: "i1", repo: "/r", kind: "issue" }]) {
+      expect(agentPrompt(rec, "/w")).not.toContain("pin ticket");
+      expect(agentPrompt(rec, "/w", undefined, undefined, true)).not.toContain("pin ticket");
+    }
+  });
+});
+
 describe("agentPrompt", () => {
   const root = "/data/widgets";
   const tail = (id: string) => widgetsPrompt(`/data/widgets/${id}`);
+  // With the chief the widgets text ends with the pin ticket sentence.
+  const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { pin: true });
   it("repo agent: docs prompt, then the widgets prompt for its own folder", () => {
     expect(agentPrompt({ id: "a1", repo: "/r" }, root)).toBe(`${SHARED_DOCS_PROMPT}\n\n${tail("a1")}`);
   });
@@ -120,7 +145,7 @@ describe("agentPrompt", () => {
   it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, then the queue paragraph, for worker, issue and workspace", () => {
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "i1", repo: "/r", kind: "issue" }, { id: "w1", repo: "" }]) {
       const withChief = agentPrompt(rec, root, { brain: "", cli: "C" });
-      expect(withChief).toBe(`${tail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}`);
+      expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}`);
       expect(withChief).not.toContain(ISSUE_AGENT_PROMPT);
       expect(withChief).not.toContain(SHARED_DOCS_PROMPT);
       expect(withChief.indexOf("queue withdraw")).toBeGreaterThan(withChief.indexOf(NO_MERGE_RULE));
@@ -138,7 +163,7 @@ describe("agentPrompt", () => {
   it("with a brain: brainPrompt follows NO_MERGE_RULE", () => {
     const rec = { id: "a1", repo: "/r" };
     const out = agentPrompt(rec, root, { brain: "## Always\n- x [r_1]", cli: "C" });
-    expect(out).toBe(`${tail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
+    expect(out).toBe(`${chiefTail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
   });
 });
 
@@ -240,7 +265,7 @@ describe("agentPrompt of a role lead's worker", () => {
 
   it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, the brain", () => {
     expect(p).toBe([
-      widgetsPrompt("/w/a1"), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
+      widgetsPrompt("/w/a1", { pin: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
       queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), brainPrompt(chief.brain),
     ].join("\n\n"));
   });

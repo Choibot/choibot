@@ -4,11 +4,12 @@ import Fastify from "fastify";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeAgent, purgeClosedAgents, reopenIfClosed, resumeClosedWithPrompt, CLOSED_TTL_MS, WAIT_PROMPT_MAX_BYTES } from "./closed.js";
+import { closeAgent, purgeClosedAgents, reopenIfClosed, resumeClosedWithPrompt, startClosedPurge, CLOSED_TTL_MS, WAIT_PROMPT_MAX_BYTES } from "./closed.js";
 import { registerAgentApi } from "./api.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import { EventHub } from "../events.js";
 import { claudeTranscriptPath } from "./runtimes/claude.js";
+import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 
 const rec = (id: string, extra: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "", worktree: "/tmp/none", branch: "", baseBranch: "",
@@ -74,6 +75,47 @@ describe("purgeClosedAgents with reminders (chief on: the reminderHolds dep)", (
       reminderHolds: async () => { throw new Error("reminders.json is not JSON"); },
     })).rejects.toThrow(/not JSON/);
     expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+describe("startClosedPurge", () => {
+  it("the extra job runs in the tick and its throw is logged", async () => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const order: string[] = [];
+    const list = vi.fn(async () => { order.push("closed"); return [rec("old", { closedAt: 0 })]; });
+    const remove = vi.fn(async (id: string) => { order.push(`remove ${id}`); });
+    const extra = vi.fn(async () => { order.push("extra"); throw new Error("leads pass broke"); });
+    const stop = startClosedPurge({ store: { list }, remove, extra, now: () => 2 * CLOSED_TTL_MS, intervalMs: 1000 });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(order).toEqual(["closed", "remove old", "extra"]);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("[closed]"), expect.objectContaining({ message: "leads pass broke" }));
+      // The throw does not end the timer: the next tick runs both jobs again.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(extra).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failed closed pass does not stop the extra job", async () => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const extra = vi.fn(async () => {});
+    const stop = startClosedPurge({ store: { list: async () => { throw new Error("no list"); } }, remove: async () => {}, extra, intervalMs: 1000 });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(extra).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledWith("[closed] pass failed:", expect.objectContaining({ message: "no list" }));
+    } finally {
+      stop();
+      error.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -221,6 +263,19 @@ describe("close / reopen / order routes", () => {
     for (const name of ["SessionStart", "Stop", "Notification"]) await hook(app, "q", name);
     await hook(app, "o", "UserPromptSubmit");
     expect((await store.load("q"))?.closedAt).toBe(5);
+    expect(events.some((e) => e.type === "agent-reopened")).toBe(false);
+  });
+
+  it("resume of a removed lead is 409 with the refusal line: no start, no reopen", async () => {
+    const { store, app, events, spawned } = await setup();
+    await store.save(rec("lead-x", { kind: "lead", area: "x", status: "done", closedAt: 5, removedAt: 5 }));
+    for (const verb of ["resume", "reopen"]) {
+      const res = await app.inject({ method: "POST", url: `/api/agents/lead-x/${verb}` });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({ error: LEAD_REMOVED_ERR });
+    }
+    expect(spawned).toEqual([]);
+    expect((await store.load("lead-x"))?.closedAt).toBe(5);
     expect(events.some((e) => e.type === "agent-reopened")).toBe(false);
   });
 

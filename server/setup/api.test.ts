@@ -20,8 +20,10 @@ function probes(over: Partial<Probes> = {}): Probes {
     agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }),
     leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
     merged: async () => ({ count: 0 }),
+    answered: async () => ({ count: 0 }),
     telegram: async () => ({ bot: "none", account: false, tested: false, name: null, tickets: false, master: false }),
     leads: async () => ({ on: true, live: 0 }),
+    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null, readme: false }),
     persistentLogin: async () => ({ wanted: false, ready: false, loggedIn: false, waits: [] }),
     ...over,
   };
@@ -62,6 +64,18 @@ describe("GET /api/setup/steps", () => {
     expect(ids(on)).toEqual(TOUR_STEPS.map((x) => x.id));
     expect(on.steps.find((x: { id: string }) => x.id === "lead")).toMatchObject({ title: "Make your lead", optional: false, state: "todo", text: "No lead yet." });
     expect(on.steps.find((x: { id: string }) => x.id === "agent")).toMatchObject({ state: "blocked", text: "First: Make your lead." });
+  });
+
+  it("a tour answer has the next line; a console with no tour has none; a facts failure gives null and a log line", async () => {
+    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null, readme: false };
+    const on = (await app({ tour: () => true, make: () => probes({ tourFacts: async () => facts, leads: async () => ({ on: true, live: 1 }) }) }).get()).json();
+    expect(on.next).toMatchObject({ phase: "approve", repo: "shop" });
+    expect((await app().get()).json()).not.toHaveProperty("next");
+    const log = vi.fn();
+    const bad = (await app({ log, tour: () => true, make: () => probes({ tourFacts: async () => { throw new Error("boom"); } }) }).get()).json();
+    expect(bad.next).toBeNull();
+    expect(bad.steps.length).toBeGreaterThan(0);
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/next line did not run: boom/));
   });
 
   it("a tour store that does not answer gives the list as it was, and a line in the log", async () => {

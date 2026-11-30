@@ -5,12 +5,16 @@
 // with the title of each widget; a click opens it (the choice is kept per
 // agent in localStorage) and the widgets show as boxes in a row. "Open large"
 // shows one widget over the pane. Auto-refresh runs only while the strip is
-// open and the browser tab is visible.
+// open and the browser tab is visible. The ⋯ menu of a box and of the large view
+// pins the widget to the sidebar as a page (only while the console has pages).
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { latestRequest } from "../lib/latest-request";
+import { pageOf, pinPage, pinStateOf, unpinPage } from "../lib/pages";
+import { useDocVisible } from "../lib/useDocVisible";
+import { usePages } from "../lib/usePages";
 import { listWidgets, readCollapsed, stripVisible, writeCollapsed, type WidgetInfo } from "../lib/widgets";
-import { WidgetFrame } from "./WidgetFrame";
+import { WidgetFrame, type PinProp } from "./WidgetFrame";
 import s from "./WidgetStrip.module.css";
 
 const POLL_MS = 3000;
@@ -43,7 +47,8 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
   // Read before the first paint: a strip the user opened must not open one frame late.
   const [collapsed, setCollapsed] = useState(() => (typeof window === "undefined" ? true : readCollapsed(storage(), agentId)));
   const [large, setLarge] = useState<string | null>(null);
-  const [visible, setVisible] = useState(true);
+  const visible = useDocVisible();
+  const pages = usePages();
 
   useEffect(() => { setCollapsed(readCollapsed(storage(), agentId)); }, [agentId]);
 
@@ -63,13 +68,6 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
   }, [reload]);
 
   useEffect(() => {
-    const on = () => setVisible(document.visibilityState === "visible");
-    on();
-    document.addEventListener("visibilitychange", on);
-    return () => document.removeEventListener("visibilitychange", on);
-  }, []);
-
-  useEffect(() => {
     if (!large) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setLarge(null); };
     document.addEventListener("keydown", onKey);
@@ -79,6 +77,23 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
   if (!stripVisible(widgets)) return null;
   const list = widgets ?? [];
   const largeInfo = large ? list.find((w) => w.id === large) : undefined;
+  // No pages (no paired device, or the chief off): no Pin action.
+  const pinOf = (wid: string): PinProp | undefined => {
+    if (!pages.on) return undefined;
+    const page = pageOf(pages.list, agentId, wid);
+    return {
+      state: pinStateOf(pages.list, agentId, wid),
+      onPin: async () => {
+        try { await pinPage(agentId, wid); } catch (e) { return e instanceof Error ? e.message : String(e); }
+        await pages.reload();
+        return null;
+      },
+      onUnpin: async () => {
+        if (page) await unpinPage(page.id);
+        await pages.reload();
+      },
+    };
+  };
   const toggle = () => {
     const next = !collapsed;
     setCollapsed(next);
@@ -108,6 +123,7 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
             autoActive={!collapsed && visible}
             onChanged={reload}
             onOpenLarge={() => setLarge(w.id)}
+            pin={pinOf(w.id)}
           />
         ))}
       </div>
@@ -123,6 +139,7 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
               autoActive={false}
               onChanged={reload}
               onClose={() => setLarge(null)}
+              pin={pinOf(largeInfo.id)}
             />
           </div>
         </>

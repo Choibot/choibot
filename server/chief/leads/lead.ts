@@ -19,7 +19,8 @@ import { EventQueue } from "../../master/events.js";
 import { MasterInbox } from "../../master/inbox.js";
 import { homeRecordPatch, persistentHome, persistentHomeRoot, prepareHome, warnLegacyHome } from "../homes.js";
 import type { Env } from "../paths.js";
-import { AREA_RE, leadId, type AreaStore } from "./areas.js";
+import { withAreaLock } from "./arealock.js";
+import { AREA_RE, LEAD_REMOVED_ERR, leadId, type AreaStore } from "./areas.js";
 import { leadLegacyHome } from "./prompt.js";
 import { ROLE_STRONG_ERR, roleById } from "./roles.js";
 import { hardenedDeployment } from "../hardened.js";
@@ -47,12 +48,14 @@ export type LeadDeps = {
 type Outcome = Awaited<ReturnType<typeof resumeAgent>>;
 
 // Per area: concurrent callers ride one in-flight run, cleared on settle so a failure retries.
+// The run holds the area's lock (arealock.ts): a removal, a restore or a purge of the area runs
+// before it or after it, never between its steps.
 const inflight = new Map<string, Promise<Outcome>>();
 
 function runEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   const cur = inflight.get(area);
   if (cur) return cur;
-  const p: Promise<Outcome> = doEnsure(d, area).finally(() => { if (inflight.get(area) === p) inflight.delete(area); });
+  const p: Promise<Outcome> = withAreaLock(area, () => doEnsure(d, area)).finally(() => { if (inflight.get(area) === p) inflight.delete(area); });
   inflight.set(area, p);
   return p;
 }
@@ -113,6 +116,10 @@ export async function bootLeads(d: LeadDeps & { runtimes: Pick<LeadRuntimes, "en
 
 async function doEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   if (!AREA_RE.test(area)) throw new Error(`bad area name: ${JSON.stringify(area)}`);
+  // A removed lead does not start: no home, no record, no resume. The text says "Bring it back"
+  // only when a Bring back exists (no homeLeftAt).
+  const gone = await d.areas.startError(area);
+  if (gone !== null) throw new Error(gone);
   // d.env decides the home, the record patch and the warning; resumeAgent and
   // runGit read process.env (production passes no env, so they agree).
   const env = d.env ?? process.env;
@@ -149,7 +156,10 @@ async function doEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   const repos = entry?.repos ?? [];
   // A role lead has no charter.md: its charter is made at each launch (charter.ts).
   if (!roleById(entry?.role)) await writeCharter(join(consoleDir, "charter.md"), area, repos);
+  // Read inside the lock: a removal that stopped after its record patch (the area is still
+  // live) does not start the lead either.
   let rec: AgentRecord | null = await d.store.load(id);
+  if (rec?.removedAt !== undefined) throw new Error(LEAD_REMOVED_ERR);
   if (!rec) {
     // Never spawnedBy: the master would then drop the lead's own lead-errored line.
     rec = {
@@ -306,6 +316,12 @@ export class LeadRuntimes {
 
   onWebInput(agentId: string, data: string): void {
     this.runtimes.get(agentId)?.inbox.onWebInput(agentId, data);
+  }
+
+  // Stops one runtime and forgets it. An unknown id does nothing.
+  stop(leadId: string): void {
+    this.runtimes.get(leadId)?.stop();
+    this.runtimes.delete(leadId);
   }
 
   stopAll(): void {

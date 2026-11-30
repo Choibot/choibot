@@ -1,6 +1,6 @@
 // server/setup/probes.test.ts — the probes of the step list give plain facts: each one against
 // a fake tool (the exec seam is mocked: nothing is spawned) or fake console state.
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,8 @@ import type { QueueItem } from "../chief/queue/types.js";
 import { gh, GhError } from "../gh/exec.js";
 import { listRepos } from "../gh/repos.js";
 import type { AppTokenState } from "../gh/applogin.js";
-import { boxProbes, consoleProbes, pushRepos, type ConsoleDeps } from "./probes.js";
+import { consoleStepProbes } from "./api.js";
+import { boxProbes, consoleProbes, isHosted, pushRepos, type ConsoleDeps } from "./probes.js";
 import type { BoxFacts } from "./steps.js";
 
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
@@ -76,6 +77,19 @@ describe("access", () => {
     vi.mocked(run).mockResolvedValue(ok("https://box.example.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:3100\n"));
     expect(await box().access()).toEqual({ state: "ready" });
     expect(await box({ PORT: "3101" }).access()).toEqual({ state: "no-address" });
+  });
+});
+
+describe("access, hosted", () => {
+  it("is hosted when the proxy settings are all set and valid; else the Tailscale read decides", async () => {
+    const hosted = { CONSOLE_PROXY_FROM: "10.0.0.2", CONSOLE_PROXY_NETWORK: "10.0.0.0/24", CONSOLE_PROXY_PORT: "8443", CONSOLE_PROXY_TOKEN_SHA256: "a".repeat(64), CONSOLE_PROXY_TLS_DIR: "/etc/tls" };
+    expect(isHosted(hosted)).toBe(true);
+    expect(await box(hosted).access()).toEqual({ state: "none", hosted: true });
+    expect(isHosted({})).toBe(false);
+    expect(isHosted({ ...hosted, CONSOLE_PROXY_PORT: "x" })).toBe(false);
+    expect(isHosted({ CONSOLE_PROXY_PORT: "8443" })).toBe(false);
+    vi.mocked(which).mockResolvedValue(null);
+    expect(await box({}).access()).toEqual({ state: "none" });
   });
 });
 
@@ -199,7 +213,7 @@ describe("the probes of the running console", () => {
     ({ id, kind: "pr", status: "open", ...over }) as QueueItem;
 
   function deps(o: { records?: AgentRecord[]; items?: QueueItem[]; devices?: number; problem?: string | null; chief?: boolean;
-    areas?: Record<string, { repos: string[]; leadId?: string }> | null; env?: Record<string, string>; botOk?: boolean; link?: ConsoleDeps["link"] } = {}) {
+    areas?: Record<string, { repos: string[]; leadId?: string }> | null; env?: Record<string, string>; botOk?: boolean; link?: ConsoleDeps["link"]; leadWaits?: ConsoleDeps["leadWaits"] } = {}) {
     const records = o.records ?? [];
     const list = vi.fn(async () => o.items ?? []);
     const bot = vi.fn(async () => (o.botOk === false ? { ok: false as const, error: "Unauthorized" } : { ok: true as const, username: "b", name: "B" }));
@@ -214,6 +228,7 @@ describe("the probes of the running console", () => {
       ...(o.areas === null ? {} : { areas: { read: async () => o.areas ?? {} } }),
       bot,
       ...(o.link ? { link: o.link } : {}),
+      ...(o.leadWaits ? { leadWaits: o.leadWaits } : {}),
     };
     return { probes: consoleProbes(d), list, bot };
   }
@@ -277,6 +292,53 @@ describe("the probes of the running console", () => {
     expect(await deps({ chief: false }).probes.merged()).toEqual({ count: 0 });
   });
 
+  it("answered counts the tickets of a lead or a lead's helper that have an answer, status answered, or merged; not a worker ticket", async () => {
+    const records = [rec("h1", { spawnedBy: "lead-shop" }), rec("mine", { status: "running" })];
+    const items = [
+      item("a1", { agentId: "h1", answer: { value: "merge" } as QueueItem["answer"] }),
+      item("a2", { agentId: "lead-shop", status: "answered" }),
+      item("a3", { agentId: "h1", status: "withdrawn", lastError: "merged" }),
+      item("a4", { agentId: "h1" }),
+      item("a5", { agentId: "h1", status: "withdrawn", lastError: "closed" }),
+      item("a6", { agentId: "mine", status: "answered" }),
+      item("a7", { agentId: "h1", kind: "choice", status: "answered" }),
+    ];
+    expect(await deps({ records, items }).probes.answered()).toEqual({ count: 3 });
+    expect(await deps({ chief: false }).probes.answered()).toEqual({ count: 0 });
+  });
+
+  it("tourFacts reads the repo, the lead and its wait, the newest running helper, the first open ticket and the readme", async () => {
+    mkdirSync(join(dir, "shop"));
+    writeFileSync(join(dir, "shop", "README.md"), "x");
+    vi.mocked(listRepos).mockResolvedValue([{ name: "shop", slug: "me/shop", path: join(dir, "shop") }]);
+    vi.mocked(gh).mockResolvedValue("true");
+    const records = [
+      rec("lead-shop", { kind: "lead" }),
+      rec("h1", { spawnedBy: "lead-shop", status: "running", createdAt: 5, label: "Old one" }),
+      rec("h2", { spawnedBy: "lead-shop", status: "running", createdAt: 9, label: "New one" }),
+      rec("h3", { spawnedBy: "lead-shop", status: "running", createdAt: 12, closedAt: 13 }),
+      rec("mine", { status: "running", createdAt: 20 }),
+    ];
+    const items = [item("t0", { agentId: "mine" }), item("t1", { agentId: "h1", status: "answered" }), item("t2", { agentId: "h2" })];
+    const { probes } = deps({ records, items, env: { WORKSPACE_DIR: dir }, areas: { shop: { repos: ["shop"], leadId: "lead-shop" } }, leadWaits: (id) => id === "lead-shop" });
+    expect(await probes.tourFacts()).toEqual({
+      repo: "shop", lead: { area: "shop", waits: true }, helper: { id: "h2", title: "New one" }, ticket: { id: "t2" }, readme: true,
+    });
+  });
+
+  it("tourFacts: a lead that waits on the second sign-in (leadWaits true, the record has no login hold) gives waits true", async () => {
+    const { probes } = deps({ records: [rec("lead-shop", { kind: "lead" })], areas: { shop: { repos: [] } }, leadWaits: () => true });
+    expect((await probes.tourFacts()).lead).toEqual({ area: "shop", waits: true });
+  });
+
+  it("tourFacts gives null and false for every part that fails or is missing, and never throws", async () => {
+    vi.mocked(listRepos).mockRejectedValue(new Error("no folder"));
+    const bad = deps({ chief: false, areas: null, env: { WORKSPACE_DIR: dir } });
+    expect(await bad.probes.tourFacts()).toEqual({ repo: null, lead: null, helper: null, ticket: null, readme: false });
+    const broken = deps({ areas: { shop: { repos: ["shop"], leadId: "lead-shop" } }, records: [rec("lead-shop", { kind: "lead" })], env: { WORKSPACE_DIR: dir }, leadWaits: () => { throw new Error("x"); } });
+    expect(await broken.probes.tourFacts()).toEqual({ repo: null, lead: { area: "shop", waits: false }, helper: null, ticket: null, readme: false });
+  });
+
   it("says Telegram is not set up without a bot, and asks nobody", async () => {
     const { probes, bot } = deps();
     expect(await probes.telegram()).toEqual({ bot: "none", account: false, tested: false, name: null, tickets: false, master: false });
@@ -312,5 +374,23 @@ describe("the probes of the running console", () => {
     const areas = { app: { repos: ["shop"], leadId: "lead-app" }, api: { repos: ["api"], leadId: "lead-api" }, docs: { repos: ["docs"] } };
     expect(await deps({ areas, records: [rec("lead-app", { kind: "lead" })] }).probes.leads()).toEqual({ on: true, live: 1 });
     expect(await deps({ areas: null }).probes.leads()).toEqual({ on: false, live: 0 });
+  });
+});
+
+describe("one repo read for each run", () => {
+  it("the repos probe and the tour's facts share one read of the repos", async () => {
+    mkdirSync(join(dir, "shop"));
+    vi.mocked(listRepos).mockResolvedValue([{ name: "shop", slug: "me/shop", path: join(dir, "shop") }]);
+    vi.mocked(gh).mockResolvedValue("true");
+    const make = () => consoleStepProbes({
+      env: { WORKSPACE_DIR: dir }, repoDir: "/nowhere", agents: { list: async () => [], exists: async () => false }, bot: async () => ({ ok: false, error: "x" }),
+    });
+    const probes = make();
+    expect((await probes.repos!()).canPush).toBe("shop");
+    expect((await probes.tourFacts!()).repo).toBe("shop");
+    expect(vi.mocked(listRepos)).toHaveBeenCalledTimes(1);
+    // The next run (a new set of probes) reads again.
+    await make().tourFacts!();
+    expect(vi.mocked(listRepos)).toHaveBeenCalledTimes(2);
   });
 });

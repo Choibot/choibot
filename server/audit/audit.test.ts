@@ -10,7 +10,7 @@ import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER } from "../chief/auth.js";
 import { CHIEF_ERR, makeGate } from "../chief/gate.js";
-import { wideFor, type Wide } from "../files/wide.js";
+import { whyRefused, wideFor, type Wide } from "../files/wide.js";
 import type { GuideModel } from "../guide/model.js";
 import { AUDIT_SYSTEM, cleanText, mergeAnswer, tableFor } from "./ai.js";
 import { AUDIT_NO_PAIRING, auditGit, auditTmpDirs, liveUse, livePid, registerAuditApi, systemMarks, systemMeasure, systemMeasureChildren } from "./api.js";
@@ -747,6 +747,26 @@ describe("a removal", () => {
     const r = await removeCandidate({ id: "x", path: goes, where: "x", kind: "installed-parts", floor: "safe", bytes: 1, ageDays: 9, notes: [] }, d);
     expect(r).toMatchObject({ ok: true, bytes: 4096 });
     expect([existsSync(goes), existsSync(join(keepDir, "keep.txt")), existsSync(join(T, "real-rm", "ws", "app"))]).toEqual([false, true, true]);
+  });
+
+  it("a kept page folder is never offered for removal", async () => {
+    // The widgets folder is in the work folder here; a page of a deleted agent keeps its folder there.
+    const widgetsDir = dir("kept/ws/widgets");
+    const page = dir("kept/ws/widgets/a9/w1/node_modules");
+    file("kept/ws/widgets/a9/w1/package.json");
+    file("kept/ws/widgets/a9/w1/node_modules/lib/a.bin", 1000);
+    const app = dir("kept/ws/app/node_modules");
+    file("kept/ws/app/package.json");
+    dir("kept/home");
+    const w = wideFor({ env: { HOME: join(T, "kept", "home"), WIDGETS_DATA_DIR: widgetsDir }, checkout: join(T, "kept", "checkout"), passwd: "" });
+    const d = { ...deps(), wide: w, workDir: join(T, "kept", "ws"), checkout: join(T, "kept", "checkout"), agents: [], tmpDirs: [], inUse: () => [], now: NOW, mounts: ["/"], measure: async () => ({ bytes: 500 * MB, newest: NOW - 30 * DAY }) };
+    const found = (await scan(d)).candidates.map((c) => c.path);
+    expect(found).toContain(app);
+    expect(found.filter((p) => p.startsWith(widgetsDir))).toEqual([]);
+    expect(whyRefused(page, w)).toBe("console");
+    const r = await removeCandidate({ id: "x", path: page, where: "x", kind: "installed-parts", floor: "safe", bytes: 1, ageDays: 30, notes: [] }, d);
+    expect(r).toEqual({ ok: false, text: "This place holds a key, is private or is a part of ChoiBot's records: it is not removed." });
+    expect([d.rmd, existsSync(page)]).toEqual([[], true]);
   });
 });
 

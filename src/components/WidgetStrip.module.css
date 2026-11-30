@@ -79,6 +79,21 @@
   overflow: hidden;
 }
 .large { width: 100%; height: 100%; }
+/* A pinned page (PageView): the console's page header sits above the frame, and only the frame
+   has the border. The header's menu can open over the frame. --page-gap: PageView.module.css. */
+.paged { background: transparent; border: none; border-radius: 0; overflow: visible; }
+.paged .frameWrap { margin: var(--page-gap, 0); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-0); }
+.paged .notice { margin: var(--page-gap, 0); margin-bottom: 0; border: none; border-radius: var(--radius-sm); }
+/* The confirm bar of a page: in the same room as the frame (left, right, bottom), over the frame's
+   lower part, with the frame's border; at most up to the top of the box. */
+.paged .confirm {
+  inset: var(--page-gap, 0);
+  top: auto;
+  max-height: calc(100% - var(--page-gap-bottom, 0px));
+  border: 1px solid var(--line);
+  border-top-color: var(--line-2);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
 .boxHead {
   flex: none;
   display: flex;

@@ -167,6 +167,19 @@ export async function mkdirHome(dir: string, mode: number = DIR_MODE): Promise<v
   await (await openDirNoFollow(dir, homeDirs(mode))).close();
 }
 
+// The dir that holds the homes of the leads (<root>/leads), made 2750 when it is missing, no
+// symlink followed. A dir there of another uid throws: the lead does not start, and the line
+// says what to do.
+async function assertConsoleDir(dir: string): Promise<void> {
+  const fh = await openDirNoFollow(dir, homeDirs(HOME_MODE));
+  try {
+    const { uid } = await fh.stat();
+    if (uid !== consoleUid()) throw new Error(`[chief] ${dir} is owned by uid ${uid}, not the console; move it away and the console makes it again`);
+  } finally {
+    await fh.close();
+  }
+}
+
 // A home dir, before anything goes in it and after: console-owned 2750, and
 // each console-owned dir right in it 2770 (memory/, inbox/), agent/ 3770
 // (sticky, S1). Nothing
@@ -251,6 +264,12 @@ async function assertChiefHomes(fh: FileHandle, root: string): Promise<void> {
 let gitSafe: ((agentDir: string) => Promise<void>) | null = null;
 export function setChiefGitSafe(fn: ((agentDir: string) => Promise<void>) | null): void { gitSafe = fn; }
 
+// The helper's home-remove (deploy/choibot-agent-exec): it deletes the agent's own files in a lead
+// home, then the console deletes the rest (leads/purge.ts). index.ts sets it with the helper.
+let homeRemove: ((area: string) => Promise<void>) | null = null;
+export function setLeadHomeRemove(fn: ((area: string) => Promise<void>) | null): void { homeRemove = fn; }
+export function leadHomeRemove(): ((area: string) => Promise<void>) | null { return homeRemove; }
+
 // Makes a persistent agent's home (hardened): root (AGENT_HOME_ROOT) must
 // exist (checklist C3: root-owned, group choibot, 3770, made by the user), then the home dir
 // (refused when another uid owns it), its agent dir, the memory copied once,
@@ -267,6 +286,10 @@ export async function prepareHome(
     await r.close();
   }
   const homeDir = dirname(home.agentDir);
+  // A lead home is <root>/leads/<area>: that folder must be the console's (made here when it is
+  // missing), as for a home dir. One an agent made could rename or swap the homes in it.
+  const holder = dirname(homeDir);
+  if (holder !== root) await assertConsoleDir(holder);
   await mkdirHome(homeDir, HOME_MODE);
   await ensureHomeModes(homeDir);
   await mkdirHome(home.agentDir, AGENT_DIR_MODE);

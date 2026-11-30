@@ -13,8 +13,7 @@ const count = (re: RegExp) => (page.match(re) ?? []).length;
 describe("the page and the closed rooms of the tour", () => {
   it("F2: the \"+\" of a new agent shows only once the Agents room is open (a console with no tour: open from the first frame)", () => {
     expect(page).toContain(`const newAgentShown = rooms.ready && rooms.open("agents");`);
-    expect(count(/aria-label="New agent"/g)).toBe(2);
-    expect(count(/\{newAgentShown && \(\s*<button type="button" className=\{s\.(newBtn|round)\}/g)).toBe(2);
+    expect(count(/\{newAgentShown && \(\s*<MenuButton className=\{s\.(newBtn|round)\}/g)).toBe(2);
   });
 
   it("F2: the keys of the Queue (\"g q\") work only while its room is open", () => {
@@ -50,7 +49,7 @@ describe("T4: the whole-page stage on a desktop (design C7)", () => {
     expect(solo.length).toBeGreaterThan(0);
     expect(solo).toContain(`data-stage-full=""`);
     expect(solo).not.toMatch(/<aside|<AgentList|New agent|newBtn|openAllBtn/);
-    expect(solo).toMatch(/<AccountLine \/>/);
+    expect(solo).toMatch(/<AccountLine onSignIn=\{onSignIn\} \/>/);
     expect(solo).toMatch(/<SettingsGear /);
     expect(solo).toMatch(/<ThemeToggle \/>/);
   });
@@ -78,6 +77,15 @@ describe("T4: the whole-page stage on a desktop (design C7)", () => {
   it("G2: the lead's message box says the next act while the tour's helper step is open (not the Coordinator's)", () => {
     const coord = page.slice(page.indexOf("leadSel.id === COORDINATOR_ID"), page.indexOf(": leadSel.waits"));
     expect(coord).not.toContain("composerHint");
-    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)} />}`);
+    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)}`);
+  });
+
+  it("wave 2: the whole-page stage has the next-step context (the lead card reads the repo, the example task shows) and no second line", () => {
+    const full = page.slice(page.indexOf("if (full) {"), page.indexOf("const side = sideRow"));
+    expect(full).toContain("<NextStepContext.Provider value={nextValue}>");
+    expect(full).not.toContain("<NextStepLine");
+  });
+  it("wave 2: the lead wait card gets the back press of the lead pane", () => {
+    expect(page).toContain('<WaitsForSignIn who="Your lead" login={leadSel.waitsLogin === true} onBack={onBack} />');
   });
 });

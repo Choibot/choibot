@@ -5,12 +5,15 @@
 "use client";
 import type { ReactNode } from "react";
 import { BackIcon } from "./SideIcons";
+import { NextStepLine, useNextStep } from "./setup/NextStepLine";
 import s from "./PhoneHeader.module.css";
 
 export function PhoneHeader({ onBack, backLabel = "Back", icon, title, sub, right, extra }: {
   onBack: () => void; backLabel?: string; icon?: ReactNode; title: ReactNode; sub?: ReactNode; right?: ReactNode; extra?: ReactNode;
 }) {
+  const next = useNextStep();
   return (
+    <>
     <header className={s.head}>
       <div className={s.line}>
         <button type="button" className={s.back} onClick={onBack} aria-label={backLabel} title={backLabel}><BackIcon /></button>
@@ -23,6 +26,9 @@ export function PhoneHeader({ onBack, backLabel = "Back", icon, title, sub, righ
       </div>
       {extra && <div className={s.extra}>{extra}</div>}
     </header>
+    {/* The next-step line of the tour: under the header, in the page flow (phone only). */}
+    {next.phone && <NextStepLine />}
+    </>
   );
 }
 

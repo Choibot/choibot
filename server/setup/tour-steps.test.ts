@@ -3,7 +3,7 @@
 // every other console, as it was. Also the three states of a Claude login read (design B5).
 import { describe, expect, it } from "vitest";
 import {
-  CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, NOT_CHECKED, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, NOT_CHECKED, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
   STEPS, TOUR_STEPS, runSteps, stepOf, stepsFor,
   type BoxFacts, type Probes, type Step, type StepId, type StepStatus,
 } from "./steps.js";
@@ -25,8 +25,10 @@ function good(over: Partial<Probes> = {}): Probes {
     agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
     leadAgents: async () => ({ started: 1, running: 1, waiting: 0, pullRequests: 0 }),
     merged: async () => ({ count: 1 }),
+    answered: async () => ({ count: 1 }),
     telegram: async () => ({ bot: "ok", account: true, tested: true, name: null, tickets: true, master: true }),
     leads: async () => ({ on: true, live: 1 }),
+    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null, readme: false }),
     persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: true, waits: [] }),
     ...over,
   };
@@ -44,7 +46,7 @@ describe("the tour order", () => {
     expect(TOUR_STEPS.filter((s) => s.optional).map((s) => s.id)).toEqual(["phone", "telegram"]);
     expect(tourOf("lead")).toMatchObject({ title: "Make your lead", needs: ["repo", "claude"] });
     expect(tourOf("lead").optional).toBeUndefined();
-    expect(tourOf("agent")).toMatchObject({ title: "Your lead starts a helper", needs: ["lead"] });
+    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", needs: ["lead"] });
   });
 
   it("needs only steps that come earlier, in both lists", () => {
@@ -56,7 +58,7 @@ describe("the tour order", () => {
   });
 
   it("keeps each step that does not change as the same object, and every id once", () => {
-    for (const id of ["install", "claude", "access", "pair", "github", "repo", "merge", "phone", "telegram"] as StepId[]) {
+    for (const id of ["install", "access", "pair", "github", "repo", "phone", "telegram"] as StepId[]) {
       expect(tourOf(id), id).toBe(stepOf(id));
     }
     expect(new Set(TOUR_STEPS.map((s) => s.id)).size).toBe(TOUR_STEPS.length);
@@ -82,11 +84,11 @@ describe("the tour order", () => {
 
   it("a step that waits names the step of the tour to do first, with its tour title", async () => {
     const steps = await runSteps(good({
-      leads: async () => ({ on: true, live: 0 }), leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }), merged: async () => ({ count: 0 }),
+      leads: async () => ({ on: true, live: 0 }), leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }), merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }),
     }), { steps: TOUR_STEPS });
     expect(by(steps, "lead")).toMatchObject({ state: "todo", text: LEAD_NONE });
     expect(by(steps, "agent")).toMatchObject({ state: "blocked", text: "First: Make your lead.", blockedBy: "lead" });
-    expect(by(steps, "merge")).toMatchObject({ state: "blocked", text: "First: Your lead starts a helper.", blockedBy: "agent" });
+    expect(by(steps, "merge")).toMatchObject({ state: "blocked", text: "First: Give your lead a first task.", blockedBy: "agent" });
   });
 
   it("the lead waits for a repo and for Claude", async () => {
@@ -134,7 +136,7 @@ describe("the helper that the lead starts", () => {
   it("a lead that does the task alone and opens the pull request (no helper): the step is done and the merge is the turn (lead review N2 of #186)", async () => {
     const steps = await runSteps(good({
       leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 1 }),
-      merged: async () => ({ count: 0 }),
+      merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }),
     }), { steps: TOUR_STEPS });
     expect(by(steps, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
     expect(by(steps, "merge")).toMatchObject({ state: "todo" });
@@ -188,5 +190,34 @@ describe("a Claude login read that failed (three states)", () => {
 
   it("the row of the second sign-in: a failed read is not a sign-out", async () => {
     expect(await old("persistent", { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: [], unknown: true }) })).toMatchObject({ state: "todo", text: SIGNIN_UNCHECKED });
+  });
+});
+
+describe("tour copy and step 9 (round 3)", () => {
+  it("the tour has its own claude and merge steps; the old list keeps its words", () => {
+    expect(tourOf("claude").why).toBe("Your lead and your helpers work with your Claude plan.");
+    expect(tourOf("merge")).toMatchObject({ id: "merge", title: "Answer your first ticket", needs: ["agent"] });
+    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", why: "Your lead gives the task to a helper. You see the helper start." });
+    expect(stepOf("claude")).toMatchObject({ title: "Log in to Claude", why: "Your agents work with your Claude plan." });
+    expect(stepOf("merge")).toMatchObject({ title: "Merge the first PR", why: "Read what your agent did, then merge it here. Then the set-up is done." });
+    expect(stepOf("access").title).toMatch(/from your devices$/);
+  });
+
+  it("the merge step is done by an answer, not by a merge", async () => {
+    expect(await tour("merge", { answered: async () => ({ count: 0 }), merged: async () => ({ count: 3 }) }))
+      .toMatchObject({ state: "todo", text: "Your first ticket waits for your answer." });
+    expect(await tour("merge", { answered: async () => ({ count: 1 }) })).toMatchObject({ state: "done", text: "Answered" });
+  });
+
+  it("the texts of the lead and helper steps", () => {
+    expect(LEAD_NEEDS_CLAUDE).toBe("Your lead needs one more approval. Same plan.");
+    expect(HELPER_PR).toBe("The helper sent its change.");
+  });
+
+  it("access: hosted is done with its own text, never the tunnel text", async () => {
+    const r = await tour("access", { access: async () => ({ state: "none", hosted: true }), devices: async () => ({ pairing: true, count: 3 }) });
+    expect(r).toMatchObject({ state: "done", text: ACCESS_HOSTED });
+    expect(r.text).not.toBe(ACCESS_TUNNEL);
+    expect(ACCESS_HOSTED).toBe("Opens at your web address");
   });
 });

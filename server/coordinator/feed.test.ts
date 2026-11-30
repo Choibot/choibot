@@ -4,7 +4,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
 import { holdOnRelaunch } from "../chief/leads/lead.js";
 import { EventHub } from "../events.js";
@@ -314,6 +314,16 @@ describe("the feed file and the catch-up", () => {
     const again = queue();
     await catchUp({ file, cronDataDir: cron, leadsDir: leads, events: again, now: () => NOW + 3_600_000, log: () => {} });
     expect(again.size()).toBe(5);
+  });
+
+  it("catchUp skips a removed area", async () => {
+    const cron = join(dir, "cron"), leads = join(dir, "leads"), file = join(dir, "c", "feed.json");
+    report(leads, "app", NOW - 90_000);
+    const events = queue();
+    const addLead = vi.spyOn(events, "addLead");
+    const got = await catchUp({ file, cronDataDir: cron, leadsDir: leads, events, removedAreas: new Set(["app"]), now: () => NOW, log: () => {} });
+    expect(addLead).not.toHaveBeenCalled();
+    expect(got.reports).toEqual([]);
   });
 
   it("after a digest only what is newer than the mark comes back, and missing dirs add nothing", async () => {

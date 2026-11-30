@@ -59,6 +59,10 @@ export type AvatarSpec = {
 // one such set). A change here changes every avatar.
 const SEED = 253736;
 
+// The one seed rule of a worker's robot, for every place that shows it. A change here changes
+// every worker robot.
+export const WORKER_SEED = 0x5bd1e995;
+
 function fnv1a(text: string, seed: number): number {
   let h = (0x811c9dc5 ^ seed) >>> 0;
   for (let i = 0; i < text.length; i++) {
@@ -198,4 +202,9 @@ export function avatarPaths(spec: AvatarSpec): { fill: string; d: string }[] {
     }
   });
   return [...by].map(([fill, d]) => ({ fill, d }));
+}
+
+// A worker's robot: the same sprite kit as a lead, from the worker's id with its own seed.
+export function workerRobot(id: string): AvatarSpec {
+  return leadAvatar(id, 0, WORKER_SEED);
 }

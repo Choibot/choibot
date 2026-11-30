@@ -175,7 +175,7 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
     return out;
   }
 
-  it("the scan: only the exit handler and the sign-out route make an event with quiet; only the sign-out route adds an id, after the paired owner's gate; the set is made in index.ts and given only to those two", async () => {
+  it("the scan: only the exit handler and the sign-out route make an event with quiet; only the sign-out route and the removal of a lead add an id, after the paired owner's gate; the set is made in index.ts and given only to those three", async () => {
     const files = await sources(root);
     const withQuiet: string[] = [];
     const adds: string[] = [];
@@ -185,7 +185,7 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
       if (/quiet(Exits)?\??\.add\(/.test(text)) adds.push(f.slice(root.length));
     }
     expect(withQuiet.sort()).toEqual(["agents/api.ts", "agents/exit.ts"]);
-    expect(adds).toEqual(["agents/api.ts"]);
+    expect(adds.sort()).toEqual(["agents/api.ts", "chief/leads/remove.ts"]);
     // In api.ts: the one add is inside POST /api/accounts/:id/logout, after its gateUser.
     const api = await readFile(join(root, "agents/api.ts"), "utf8");
     const route = api.indexOf('app.post("/api/accounts/:id/logout"');
@@ -196,8 +196,32 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
     expect(api.indexOf("quietExits.add(", add + 1)).toBe(-1);
     expect(gate > route && gate < add && add < next).toBe(true);
     const index = await readFile(join(root, "index.ts"), "utf8");
-    expect(index.match(/quietExits/g)).toHaveLength(3); // made, given to agentExitHandler, given to the agents' API
+    // made, given to agentExitHandler, given to the agents' API, given to the removal of a lead
+    expect(index.match(/quietExits/g)).toHaveLength(4);
     expect(index).toMatch(/agentExitHandler\(\{[^}]*quiet: quietExits/);
+    expect(index).toMatch(/removal: \{[^}]*quiet: quietExits/);
+    // In remove.ts: the one add is in removeLead. Its one caller is POST /api/leads/:area/remove,
+    // after the route's removal(), which calls gateUser first.
+    const remove = await readFile(join(root, "chief/leads/remove.ts"), "utf8");
+    const fn = remove.indexOf("export async function removeLead(");
+    const qadd = remove.indexOf("d.quiet.add(");
+    expect(fn).toBeGreaterThan(0);
+    expect(remove.indexOf("d.quiet.add(", qadd + 1)).toBe(-1);
+    expect(qadd > fn && qadd < remove.indexOf("export async function restoreLead(")).toBe(true);
+    const callers = files.filter((f) => f !== join(root, "chief/leads/remove.ts")).map((f) => f.slice(root.length));
+    const calling: string[] = [];
+    for (const f of callers) if (/\bremoveLead\(/.test(await readFile(join(root, f), "utf8"))) calling.push(f);
+    expect(calling).toEqual(["chief/leads/api.ts"]);
+    const leads = await readFile(join(root, "chief/leads/api.ts"), "utf8");
+    expect(leads.match(/\bremoveLead\(/g)).toHaveLength(1);
+    const helper = leads.slice(leads.indexOf("const removal = async (req"), leads.indexOf("return d.removal;"));
+    expect(helper).toMatch(/^const removal = async \(req[^\n]*\n\s*if \(!\(await gateUser\(gate, req, reply\)\)\) return null;/);
+    const rroute = leads.indexOf('app.post("/api/leads/:area/remove"');
+    const rnext = leads.indexOf("app.", rroute + 10);
+    const rgate = leads.indexOf("await removal(req, reply)", rroute);
+    const rcall = leads.indexOf("removeLead(");
+    expect(rroute).toBeGreaterThan(0);
+    expect(rgate > rroute && rgate < rcall && rcall < rnext).toBe(true);
   });
 
   it("the first agent and the issue agents get the sign-in hold of the agents' API: one hold, one spawn deps", async () => {

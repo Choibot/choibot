@@ -140,12 +140,16 @@ export async function purgeClosedAgents(deps: PurgeDeps): Promise<string[]> {
 const INTERVAL_MS = 60 * 60 * 1000;
 
 // Run purgeClosedAgents now and then hourly. Returns a stop function.
-export function startClosedPurge(deps: PurgeDeps & { intervalMs?: number }): () => void {
+// `extra`: one more job of the same tick, after the closed pass (chief/leads/purge.ts). A throw of
+// either job is logged; the timer goes on.
+export function startClosedPurge(deps: PurgeDeps & { intervalMs?: number; extra?: () => Promise<unknown> }): () => void {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const tick = (): void => {
     void purgeClosedAgents(deps)
       .catch((e) => console.error("[closed] pass failed:", e))
+      .then(() => deps.extra?.())
+      .catch((e) => console.error("[closed] extra pass failed:", e))
       .finally(() => {
         if (stopped) return;
         timer = setTimeout(tick, deps.intervalMs ?? INTERVAL_MS);

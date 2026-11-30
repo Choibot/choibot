@@ -44,26 +44,29 @@ export function agentsCenter(s: { agentId: string | null; leadId: string | null;
   return "empty";
 }
 
-// The one sidebar row drawn as selected. GitHub (the cockpit), Recurring and Server are sidebar rows too; on any other
-// tab (Settings: the footer's gear shows it; the deprecated console, editor, services) no row is
-// selected.
-export type SideRow = "github" | "recurring" | "server" | Exclude<AgentsCenter, "empty"> | null;
+// The one sidebar row drawn as selected. GitHub (the cockpit), Recurring, Server and a pinned page
+// are sidebar rows too; on any other tab (Settings: the footer's gear shows it; the deprecated
+// console, editor, services) no row is selected.
+export type SideRow = "github" | "recurring" | "server" | "page" | Exclude<AgentsCenter, "empty"> | null;
 export function sideRow(tab: string, center: AgentsCenter): SideRow {
   if (tab === "cockpit") return "github";
   if (tab === "recurring") return "recurring";
   if (tab === "server") return "server";
+  if (tab === "page") return "page";
   if (tab !== "agents" || center === "empty") return null;
   return center;
 }
 
 // The phone shell's one screen (A · Inset): the home list (the sidebar's rows) while nothing is
-// open, else the screen of what is open. GitHub is the cockpit tab; Recurring, Server and Settings are tabs of their own; "tab" is
-// a deprecated tab (console, editor, services) that some code still opens.
-export type PhoneScreen = "home" | "github" | "recurring" | "server" | "settings" | "tab" | Exclude<AgentsCenter, "empty">;
+// open, else the screen of what is open. GitHub is the cockpit tab; Recurring, Server, Settings and a
+// pinned page are tabs of their own; "tab" is a deprecated tab (console, editor, services) that some
+// code still opens.
+export type PhoneScreen = "home" | "github" | "recurring" | "server" | "settings" | "page" | "tab" | Exclude<AgentsCenter, "empty">;
 export function phoneScreen(tab: string, center: AgentsCenter): PhoneScreen {
   if (tab === "cockpit") return "github";
   if (tab === "recurring") return "recurring";
   if (tab === "server") return "server";
+  if (tab === "page") return "page";
   if (tab === "settings") return "settings";
   if (tab !== "agents") return "tab";
   return center === "empty" ? "home" : center;

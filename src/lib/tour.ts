@@ -75,7 +75,8 @@ export function wantsSeen(v: TourView, room: RoomId | null): room is RoomId {
 
 // The room of what the page shows (lib/queueRow sideRow). An agent that is closed is in Closed.
 export function roomAt(side: SideRow, closedAgent: boolean): RoomId | null {
-  if (side === null) return null;
+  // A pinned page is no room: its row shows only when a page exists.
+  if (side === null || side === "page") return null;
   if (side === "lead") return "leads";
   if (side === "agent") return closedAgent ? "closed" : "agents";
   return side;

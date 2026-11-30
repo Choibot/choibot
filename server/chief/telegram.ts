@@ -27,7 +27,7 @@ import type { DeployService } from "./deploy/service.js";
 import type { LimitTicket } from "./limit/service.js";
 import { onChain } from "./files.js";
 import type { ChiefPaths } from "./paths.js";
-import type { ActionResult, QueueActions } from "./queue/actions.js";
+import { PIN_IN_CONSOLE, type ActionResult, type QueueActions } from "./queue/actions.js";
 import { parseItemCallback, QUEUE_GLYPH, type ItemCallback } from "./queue/cards.js";
 import { LIMIT_ALL } from "./limit/ticket.js";
 import { sortOpen } from "./queue/priority.js";
@@ -398,6 +398,8 @@ export class ChiefTelegram {
       const item = await q.store.get(id);
       if (!item) return { code: 404, body: { error: "not found" } };
       if (!isOpen(item) && !isHeldAuto(item)) return { code: 409, body: { error: "already answered" } };
+      // A pin ticket: only the console answers it (queue/actions.ts answerUser).
+      if (item.pin) return { code: 400, body: { error: PIN_IN_CONSOLE } };
       const awaiting: Awaiting | null = cb.action === "c"
         ? (item.kind === "pr" || item.kind === "preview" || item.kind === "doc" ? "changes" : null)
         : (item.kind === "choice" ? "other" : item.kind === "question" ? "reply" : null);
@@ -434,6 +436,8 @@ export class ChiefTelegram {
     const value = awaiting === "changes" ? "changes" : awaiting === "other" || awaiting === "reply" ? "reply" : null;
     const auto = item?.status === "auto";
     if (!item || (!isOpen(item) && !auto)) return this.outcome({ code: item ? 409 : 404, body: {} }, m.message_id);
+    // A pin ticket: only the console answers it; no photo is kept either.
+    if (item.pin) return this.outcome({ code: 400, body: { error: PIN_IN_CONSOLE } }, m.message_id);
     if (!value) {
       if (auto) return this.outcome({ code: 409, body: {} }, m.message_id);
       this.run("tapFirst", () => this.reply(m, CHIEF_TG_TEXT.tapFirst));

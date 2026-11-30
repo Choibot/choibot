@@ -1,14 +1,16 @@
 // server/widgets/api.test.ts — HTTP routes for agent widgets, driven with fastify inject.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerWidgetsApi } from "./api.js";
+import { AGENT_GONE, registerWidgetsApi, UNPIN_FIRST } from "./api.js";
 import { WidgetStore } from "./store.js";
 import { AgentTyper } from "./agent.js";
 import { SessionStore, type AgentRecord } from "../agents/store.js";
+import { PinStore } from "../pages/store.js";
+import { envKey } from "../names.mjs";
 
 let base: string;
 let app: FastifyInstance;
@@ -214,5 +216,158 @@ describe("DELETE", () => {
     expect((await app.inject({ method: "DELETE", url: `${W}/w1` })).json()).toEqual({ ok: true });
     expect(existsSync(dir)).toBe(false);
     expect((await app.inject({ method: "DELETE", url: `${W}/w1` })).statusCode).toBe(404);
+  });
+});
+
+// A widget pinned as a page outlives its agent: its routes answer with no agent record, a script
+// runs in the workspace folder, and nothing is typed to a deleted agent.
+describe("kept widgets (pinned as pages)", () => {
+  let kapp: FastifyInstance;
+  let pages: PinStore;
+  let ws: string;
+  const kinject = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: object) =>
+    kapp.inject({ method, url, ...(payload ? { payload } : {}) });
+  const pinIt = async (agentId: string, widgetId: string) => {
+    const r = await pages.pin({ agentId, widgetId, title: widgetId, agentTitle: agentId, device: "laptop" });
+    if (!r.ok) throw new Error(r.error);
+  };
+
+  beforeEach(async () => {
+    ws = join(base, "ws");
+    await mkdir(ws);
+    pages = new PinStore(join(base, "pages", "pages.json"));
+    const terminals = {
+      has: () => true, hasSession: async () => true, inputReady: () => true, reattach: async () => null,
+      write: (_id: string, d: string) => { writes.push(d); },
+    };
+    kapp = Fastify();
+    registerWidgetsApi(kapp, { agents, widgets, typer: new AgentTyper({ terminals, sleep: async () => {} }), workspaceDir: ws, pages, pagesOn: true });
+    await kapp.ready();
+    await agents.save(rec("a2"));
+  });
+  afterEach(async () => { await kapp.close(); });
+
+  it("with the pages off (no chief), a kept widget answers 404 as on main, runs no script, and its folder stays", async () => {
+    const ran = join(base, "ran");
+    const script = `#!/bin/sh\ntouch '${ran}'\necho '{}'\n`;
+    const dir = await widget("a2", "w1", { refresh: script, "actions/go": script }, ["refresh", "actions/go"]);
+    await pinIt("a2", "w1");
+    await agents.delete("a2");
+    const off = Fastify();
+    const terminals = {
+      has: () => true, hasSession: async () => true, inputReady: () => true, reattach: async () => null,
+      write: (_id: string, d: string) => { writes.push(d); },
+    };
+    registerWidgetsApi(off, { agents, widgets, typer: new AgentTyper({ terminals, sleep: async () => {} }), workspaceDir: ws, pages });
+    await off.ready();
+    const u = "/api/agents/a2/widgets/w1";
+    const send = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: object) => off.inject({ method, url, ...(payload ? { payload } : {}) });
+    const res = [
+      await send("GET", u), await send("POST", `${u}/refresh`, {}), await send("POST", `${u}/refresh`, { confirmed: true }),
+      await send("POST", `${u}/action`, { name: "go" }), await send("POST", `${u}/ask`, { text: "hi", confirmed: true }),
+      await send("PUT", `${u}/state`, { state: {} }), await send("PUT", `${u}/ui`, { width: "wide" }), await send("DELETE", u),
+    ];
+    expect(res.map((r) => r.statusCode)).toEqual([404, 404, 404, 404, 404, 404, 404, 404]);
+    expect((await send("GET", "/api/agents/a2/widgets")).statusCode).toBe(404);
+    expect(existsSync(ran)).toBe(false);
+    expect(writes).toEqual([]);
+    expect(existsSync(dir)).toBe(true);
+    // The same store with the pages on: the kept widget answers (the pin was not lost).
+    expect((await kinject("GET", u)).statusCode).toBe(200);
+    await off.close();
+  });
+
+  it("a kept widget answers when its agent record is gone", async () => {
+    await widget("a2", "w1", { "meta.json": JSON.stringify({ title: "Kept" }) });
+    await widget("a2", "w2");
+    await pinIt("a2", "w1");
+    await agents.delete("a2");
+    const one = await kinject("GET", "/api/agents/a2/widgets/w1");
+    expect(one.statusCode).toBe(200);
+    expect(one.json().html).toBe("<p>hi</p>");
+    const list = await kinject("GET", "/api/agents/a2/widgets");
+    expect(list.statusCode).toBe(200);
+    expect(list.json().widgets.map((w: { id: string }) => w.id)).toEqual(["w1"]);
+    expect((await kinject("PUT", "/api/agents/a2/widgets/w1/state", { state: { tab: 1 } })).statusCode).toBe(200);
+    expect((await kinject("PUT", "/api/agents/a2/widgets/w1/ui", { width: "wide" })).statusCode).toBe(200);
+  });
+
+  it("a widget of a gone agent that is not pinned is still 404", async () => {
+    await widget("a2", "w1", { refresh: "#!/bin/sh\necho '{}'\n", "actions/go": "#!/bin/sh\necho '{}'\n" }, ["refresh", "actions/go"]);
+    await widget("a2", "w2");
+    await pinIt("a2", "w2");
+    await agents.delete("a2");
+    // A lead's widget is never kept, even with a pin record.
+    await agents.save(rec("lead-x", { kind: "lead" }));
+    await widget("lead-x", "w1");
+    await pinIt("lead-x", "w1");
+    for (const a of ["a2", "lead-x", "nobody"]) {
+      const u = `/api/agents/${a}/widgets/w1`;
+      const res = [
+        await kinject("GET", u), await kinject("POST", `${u}/refresh`, { confirmed: true }), await kinject("POST", `${u}/action`, { name: "go" }),
+        await kinject("POST", `${u}/ask`, { text: "hi", confirmed: true }), await kinject("PUT", `${u}/state`, { state: {} }),
+        await kinject("PUT", `${u}/ui`, { width: "wide" }), await kinject("DELETE", u),
+      ];
+      expect(res.map((r) => r.statusCode), a).toEqual([404, 404, 404, 404, 404, 404, 404]);
+    }
+    expect((await kinject("GET", "/api/agents/nobody/widgets")).statusCode).toBe(404);
+    expect((await kinject("GET", "/api/agents/lead-x/widgets")).statusCode).toBe(404);
+    expect(writes).toEqual([]);
+  });
+
+  it("a pinned widget whose record file cannot be read is not kept: its routes answer 404, as for any widget of that record", async () => {
+    await widget("a2", "w1", { refresh: "#!/bin/sh\necho '{}'\n", "actions/go": "#!/bin/sh\necho '{}'\n" }, ["refresh", "actions/go"]);
+    await pinIt("a2", "w1");
+    await writeFile(join(base, "agents", "a2.json"), "{not json");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const u = "/api/agents/a2/widgets/w1";
+    const res = [
+      await kinject("GET", u), await kinject("POST", `${u}/refresh`, { confirmed: true }), await kinject("POST", `${u}/action`, { name: "go" }),
+      await kinject("POST", `${u}/ask`, { text: "hi", confirmed: true }), await kinject("PUT", `${u}/state`, { state: {} }),
+      await kinject("PUT", `${u}/ui`, { width: "wide" }), await kinject("DELETE", u),
+    ];
+    expect(res.map((r) => r.statusCode)).toEqual([404, 404, 404, 404, 404, 404, 404]);
+    expect((await kinject("GET", "/api/agents/a2/widgets")).statusCode).toBe(404);
+    expect(writes).toEqual([]);
+    warn.mockRestore();
+  });
+
+  it("a kept script runs in the workspace folder", async () => {
+    const script = `#!/bin/sh\nprintf '{"cwd":"%s","dir":"%s"}' "$(pwd)" "$${envKey("WIDGET_DIR")}"\n`;
+    const dir = await widget("a2", "w1", { refresh: script, "actions/where": script }, ["refresh", "actions/where"]);
+    await pinIt("a2", "w1");
+    await agents.delete("a2");
+    const res = await kinject("POST", "/api/agents/a2/widgets/w1/refresh", {});
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toEqual({ cwd: ws, dir });
+    expect((await kinject("POST", "/api/agents/a2/widgets/w1/action", { name: "where" })).json().result).toEqual({ cwd: ws, dir });
+  });
+
+  it("agent refresh and ask of a kept widget say the agent is deleted", async () => {
+    await widget("a2", "w1");
+    await pinIt("a2", "w1");
+    await agents.delete("a2");
+    for (const [url, body] of [["refresh", { confirmed: true }], ["refresh", {}], ["ask", { text: "hi", confirmed: true }], ["ask", { text: "hi" }]] as const) {
+      const res = await kinject("POST", `/api/agents/a2/widgets/w1/${url}`, body);
+      expect([res.statusCode, res.json()]).toEqual([409, { error: AGENT_GONE }]);
+    }
+    expect(AGENT_GONE).toBe("The agent of this page is deleted.");
+    expect(writes).toEqual([]);
+  });
+
+  it("the person cannot remove a pinned widget from the strip", async () => {
+    const kept = await widget("a2", "w1");
+    const plain = await widget("a2", "w2");
+    await pinIt("a2", "w1");
+    const res = await kinject("DELETE", "/api/agents/a2/widgets/w1");
+    expect([res.statusCode, res.json()]).toEqual([409, { error: UNPIN_FIRST }]);
+    expect(UNPIN_FIRST).toBe("Unpin this page first.");
+    expect(existsSync(kept)).toBe(true);
+    expect((await kinject("DELETE", "/api/agents/a2/widgets/w2")).statusCode).toBe(200);
+    expect(existsSync(plain)).toBe(false);
+    // The same for a kept widget whose agent is deleted.
+    await agents.delete("a2");
+    expect((await kinject("DELETE", "/api/agents/a2/widgets/w1")).statusCode).toBe(409);
+    expect(existsSync(kept)).toBe(true);
   });
 });

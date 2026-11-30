@@ -10,6 +10,7 @@ import {
   fullWhen, lastWords, nextWords, recurringHeadline, sortTasks, stateWord, taskSentence, taskState, taskTitle, type CronJob,
 } from "../../lib/cron";
 import type { Recurring } from "../../lib/useRecurring";
+import { modelWord } from "../../lib/agents";
 import { useScrollMemory } from "../../lib/viewCache";
 import { PhoneHeader } from "../PhoneHeader";
 import { BackIcon } from "../SideIcons";
@@ -38,7 +39,8 @@ function StateDot({ j }: { j: CronJob }) {
   return <i className={s.dot} data-state={state} role="img" aria-label={stateWord(state)} title={stateWord(state)} />;
 }
 
-function TaskRow({ j, zone, now, onOpen }: { j: CronJob; zone: string | null; now: number; onOpen: () => void }) {
+function TaskRow({ j, zone, now, defaultModel, onOpen }: { j: CronJob; zone: string | null; now: number; defaultModel: string | null; onOpen: () => void }) {
+  const full = j.model ?? defaultModel;
   const when = whenOf(j, zone);
   const next = j.enabled ? nextWords(j.nextRun, now) : null;
   return (
@@ -46,7 +48,7 @@ function TaskRow({ j, zone, now, onOpen }: { j: CronJob; zone: string | null; no
       onPointerDown={() => void prefetchCronRuns(j.name).catch(() => {})}>
       <span className={s.task}>
         <StateDot j={j} />
-        <span className={s.taskText}><b>{taskTitle(j.name)}</b><span>{taskSentence(j)}</span></span>
+        <span className={s.taskText}><span className={s.titleLine}><b>{taskTitle(j.name)}</b>{full ? <span className={s.tag} data-model-tag="" title={`Model: ${full}`}>{modelWord(full)}</span> : null}</span><span className={s.taskSentence}>{taskSentence(j)}</span></span>
       </span>
       <span className={s.when} title={when.title}>{when.words}</span>
       <span className={s.last} title={j.lastRun ? fullWhen(j.lastRun.finishedAt) : undefined}>{j.running ? "Runs now" : j.lastRun ? lastWords(j.lastRun.finishedAt, now) : "—"}</span>
@@ -68,13 +70,13 @@ export function RecurringPage({ data, spool, task, onTask, onBack, onOpenTicket 
   // The open form: a new task, or the change of the open task.
   const [form, setForm] = useState<"new" | "change" | null>(null);
   const now = Date.now();
-  const { jobs, timeZone } = data;
+  const { jobs, timeZone, defaultModel } = data;
   const phone = !!onBack;
 
   if (form === "new" || (form === "change" && task !== null && jobs?.some((x) => x.name === task))) {
     const changed = form === "change" ? jobs!.find((x) => x.name === task)! : null;
     return (
-      <RecurringForm key={changed?.name ?? ""} task={changed} serverZone={timeZone} viewerZone={viewerZone()} phone={phone}
+      <RecurringForm key={changed?.name ?? ""} task={changed} serverZone={timeZone} viewerZone={viewerZone()} phone={phone} defaultModel={defaultModel}
         onCancel={() => setForm(null)} onSaved={(name) => { setForm(null); void data.refresh(); onTask(name); }} />
     );
   }
@@ -86,7 +88,7 @@ export function RecurringPage({ data, spool, task, onTask, onBack, onOpenTicket 
     const nextLine = !j ? "" : !j.enabled ? "Paused" : next ? `Next run: ${next}` : "";
     const body = jobs !== null && !j
       ? <p className={s.lone} role="status">This task is not in the list now.</p>
-      : <RecurringTask key={task} name={task} j={j} zone={timeZone} viewerZone={viewerZone()} onOpenTicket={onOpenTicket} />;
+      : <RecurringTask key={task} name={task} j={j} zone={timeZone} viewerZone={viewerZone()} defaultModel={defaultModel} onOpenTicket={onOpenTicket} />;
     const actions = (onPhone: boolean) => j && <TaskActions key={task} j={j} phone={onPhone} onChanged={data.refresh} onDeleted={() => onTask(null)} onChange={() => setForm("change")} />;
     if (phone) {
       return (
@@ -116,7 +118,7 @@ export function RecurringPage({ data, spool, task, onTask, onBack, onOpenTicket 
     : (
       <div className={s.list}>
         <div className={s.cols} aria-hidden><span>Task</span><span>When</span><span>Last run</span><span>Next run</span></div>
-        {sortTasks(jobs).map((j) => <TaskRow key={j.name} j={j} zone={timeZone} now={now} onOpen={() => onTask(j.name)} />)}
+        {sortTasks(jobs).map((j) => <TaskRow key={j.name} j={j} zone={timeZone} now={now} defaultModel={defaultModel} onOpen={() => onTask(j.name)} />)}
       </div>
     );
   const headline = recurringHeadline(jobs);

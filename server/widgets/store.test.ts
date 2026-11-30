@@ -1,5 +1,5 @@
 // server/widgets/store.test.ts — WidgetStore list, read, state, ui and delete.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,5 +134,40 @@ describe("remove and removeAgent", () => {
     expect(existsSync(join(base, "keep.txt"))).toBe(true);
     await store.removeAgent("a1");
     expect(existsSync(join(root, "a1"))).toBe(false);
+  });
+
+  it("removeAgent keeps the pinned folders", async () => {
+    const asked: string[] = [];
+    const kept = new WidgetStore(root, { keep: async (id) => { asked.push(id); return new Set(["a"]); } });
+    const a = await widget("a1", "a", { "meta.json": "{}", "data.json": "{\"n\":1}", "sub/x.txt": "x" });
+    const b = await widget("a1", "b");
+    await writeFile(join(root, "a1", "stray.txt"), "s");
+    await kept.removeAgent("a1");
+    expect(asked).toEqual(["a1"]);
+    expect([existsSync(join(a, "widget.html")), existsSync(join(a, "meta.json")), existsSync(join(a, "data.json")), existsSync(join(a, "sub", "x.txt"))]).toEqual([true, true, true, true]);
+    expect(existsSync(b)).toBe(false);
+    expect(existsSync(join(root, "a1", "stray.txt"))).toBe(false);
+    expect(existsSync(join(root, "a1"))).toBe(true);
+  });
+
+  it("removeAgent removes the agent folder when nothing is kept", async () => {
+    const kept = new WidgetStore(root, { keep: async () => new Set(["other"]) });
+    await widget("a1", "a");
+    await widget("a1", "b");
+    await kept.removeAgent("a1");
+    expect(existsSync(join(root, "a1"))).toBe(false);
+  });
+
+  it("removeAgent keeps every folder when the keep lookup fails", async () => {
+    const kept = new WidgetStore(root, { keep: async () => { throw new Error("unreadable"); } });
+    const a = await widget("a1", "a");
+    const b = await widget("a1", "b");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await kept.removeAgent("a1");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain("a1");
+    } finally { warn.mockRestore(); }
+    expect([existsSync(a), existsSync(b)]).toEqual([true, true]);
   });
 });

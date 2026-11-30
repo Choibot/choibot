@@ -49,6 +49,9 @@ export type QueueItem = {
   limit?: LimitInfo;
   /** A rule suggestion only ("Make this a rule?", brain/suggest.ts): the candidate rule it asks about. */
   rule?: { id: string };
+  /** A pin ticket only (a question): the agent asks the person to keep this widget of its own as a
+   *  page in the sidebar (server/pages). Only the person answers it, with pin or no. */
+  pin?: { widget: string };
   recommend?: { value: string; why: string; ruleIds: string[]; by: string; at: number };
   answer?: Answer; history: Answer[];
   delivery?: Delivery;

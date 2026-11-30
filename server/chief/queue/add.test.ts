@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../../agents/store.js";
 import type { Caller } from "../auth.js";
 import { QueueStore } from "./store.js";
+import { ALREADY_PAGE } from "../../pages/store.js";
 import { addItem, createdByOf, QueueAddError, type AddDeps } from "./add.js";
 
 const URL1 = "https://github.com/example-org/app-shop/pull/7";
@@ -427,5 +428,49 @@ describe("addItem with a rich part (html)", () => {
     const again = await addItem(d, "a1", { kind: "pr", ...base, pr: { url: URL1 }, html: { file: "t.html" } }, cb);
     expect(again).toEqual({ id: first.id, created: false });
     expect(readdirSync(join(root, "queue", "media"))).toEqual([first.id]);
+  });
+});
+
+// A pin ticket (server/pages): the agent asks the person to keep one of its own widgets as a page.
+describe("addItem: a pin ticket", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const ask = { kind: "question" as const, ...base, pin: { widget: "sales" } };
+
+  it("stores the widget id when the check passes", async () => {
+    const pinCheck = vi.fn(async () => null);
+    const { d, store } = mk({ pinCheck });
+    const { id } = await addItem(d, "a1", ask, cb);
+    expect(pinCheck).toHaveBeenCalledWith("a1", "sales");
+    expect(await store.get(id)).toMatchObject({ kind: "question", pin: { widget: "sales" }, blocking: true, status: "open" });
+  });
+  it("a question with no pin does not ask the check", async () => {
+    const pinCheck = vi.fn(async () => null);
+    const { d, store } = mk({ pinCheck });
+    const { id } = await addItem(d, "a1", { kind: "question", ...base }, cb);
+    expect(pinCheck).not.toHaveBeenCalled();
+    expect((await store.get(id))!.pin).toBeUndefined();
+  });
+  it("a pin ticket needs a widget of the agent", async () => {
+    const { d, store } = mk({ pinCheck: async () => 'no widget "sales" in your widget folder' });
+    const e = await addItem(d, "a1", ask, cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e).toMatchObject({ status: 400, message: 'no widget "sales" in your widget folder' });
+    expect(await store.list()).toEqual([]);
+  });
+  it("a pinned widget cannot be asked again", async () => {
+    const { d, store } = mk({ pinCheck: async () => ALREADY_PAGE });
+    expect(ALREADY_PAGE).toBe("This widget is already a page.");
+    const e = await addItem(d, "a1", ask, cb).catch((x) => x);
+    expect(e).toMatchObject({ status: 409, message: ALREADY_PAGE });
+    expect(await store.list()).toEqual([]);
+  });
+  it("refuses when the check fails or is not there", async () => {
+    const thrown = mk({ pinCheck: async () => { throw new Error("pin list unreadable"); } });
+    await expect(addItem(thrown.d, "a1", ask, cb)).rejects.toThrow("pin list unreadable");
+    expect(await thrown.store.list()).toEqual([]);
+    const none = mk();
+    const e = await addItem(none.d, "a1", ask, cb).catch((x) => x);
+    expect(e).toMatchObject({ status: 503 });
+    expect(await none.store.list()).toEqual([]);
   });
 });

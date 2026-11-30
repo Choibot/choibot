@@ -1,5 +1,6 @@
 // src/lib/taskForm.ts — the "When" of the task form: what the user picks (a kind, days, a time)
 // and the plain-words model that the server takes (server/cron/schedule.ts Schedule). Pure.
+import { isAgentModel, type AgentModel } from "../../server/agents/models";
 import type { Schedule } from "../../server/cron/schedule";
 
 // keep: the task's own schedule stays (Change of a task with a custom schedule).
@@ -53,4 +54,26 @@ export function whenOf(s: Schedule | null): WhenState {
   if (s.kind === "month") return s.day <= 28 ? { ...NEW_WHEN, kind: "month", monthDay: s.day, time: s.time } : keep;
   if (s.kind === "hours") return s.minute === 0 && HOUR_STEPS.includes(s.every) ? { ...NEW_WHEN, kind: "hours", every: s.every } : keep;
   return keep;
+}
+
+// ---- the "Model" row -----------------------------------------------------------
+// The select value: "" is Default, a name of the list, or "other" (the task's own name that the
+// list does not have: kept as it is).
+export const OTHER_MODEL = "other";
+export function modelSelectOf(taskModel: string | null | undefined): string {
+  return taskModel ? (isAgentModel(taskModel) ? taskModel : OTHER_MODEL) : "";
+}
+// The "Other" option is there when the stored model of the task is not in the list, whatever is selected now.
+export function otherModelOf(taskModel: string | null | undefined): string | null {
+  return taskModel && !isAgentModel(taskModel) ? taskModel : null;
+}
+// The model part of the body to save: no key while "other" is selected (the server keeps the model).
+export function modelOfForm(value: string): { model?: AgentModel | null } {
+  if (value === OTHER_MODEL) return {};
+  return { model: isAgentModel(value) ? value : null };
+}
+// The select value after "Fill in": the draft's model if it has the key (null or unknown: Default), else unchanged.
+export function modelOfDraft(draft: { model?: unknown }, current: string): string {
+  if (!("model" in draft)) return current;
+  return isAgentModel(draft.model) ? draft.model : "";
 }

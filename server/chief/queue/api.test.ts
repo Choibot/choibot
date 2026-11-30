@@ -12,7 +12,8 @@ import { FLEET_MASTER_ID } from "../../master/paths.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../auth.js";
 import { DecisionLog, RuleStore } from "../brain/store.js";
 import { CHIEF_ERR, makeGate, USER_ALONE_ERR } from "../gate.js";
-import { QueueActions } from "./actions.js";
+import { QueueActions, type QueueActionsDeps } from "./actions.js";
+import { ALREADY_PAGE } from "../../pages/store.js";
 import { addItem, type AddDeps } from "./add.js";
 import { registerQueueApi, type QueueApiDeps } from "./api.js";
 import { prMergeState } from "./prgate.js";
@@ -58,7 +59,8 @@ let ancestor: boolean;
 type Opts = {
   strong?: boolean;
   misconfigured?: string | null; userAuth?: "telegram" | "log"; hardened?: boolean;
-  autoAnswer?: QueueApiDeps["autoAnswer"]; add?: QueueApiDeps["add"]; weekMetrics?: QueueApiDeps["weekMetrics"];
+  autoAnswer?: QueueApiDeps["autoAnswer"]; work?: QueueApiDeps["work"]; add?: QueueApiDeps["add"]; weekMetrics?: QueueApiDeps["weekMetrics"];
+  pin?: QueueActionsDeps["pin"]; pinCheck?: AddDeps["pinCheck"];
 };
 
 async function build(o: Opts = {}) {
@@ -85,10 +87,12 @@ async function build(o: Opts = {}) {
     store, rules, decisions, agents, deliverer: { kick: () => {} }, inbox: { cancel: () => "absent" },
     audit: { append: async () => {} }, undoMs: UNDO_MS, now: () => NOW, log: () => {},
     mergeState: (it) => prMergeState(gateDeps, it),
+    ...(o.pin ? { pin: o.pin } : {}),
   });
   const addDeps: AddDeps = {
     store, agents, workspaceDir: "/ws", agentRoots: [tmpdir()], listRepos: async () => [],
     prStatus: async () => { throw new Error("no gh in tests"); }, isAncestor: async () => false,
+    ...(o.pinCheck ? { pinCheck: o.pinCheck } : {}),
   };
   addQueue = vi.fn(async () => {});
   refreshSoon = vi.fn();
@@ -101,6 +105,7 @@ async function build(o: Opts = {}) {
     weekMetrics: o.weekMetrics ?? (async () => ({ decisions: 14, corrections: 3 })),
     hardened: () => o.hardened ?? false,
     prWatch: { refreshSoon }, previewEnabled: true, ...(o.autoAnswer ? { autoAnswer: o.autoAnswer } : {}),
+    ...(o.work ? { work: o.work } : {}),
     now: () => NOW, log: (s) => { logs.push(s); },
   });
 }
@@ -334,6 +339,44 @@ describe("the document ticket: POST /api/queue with doc and GET /api/queue/:id/d
     expect(res.json()).toEqual({ error: 'doc: "notes.txt": is not a .md file' });
     expect(await store.list()).toEqual([]);
     expect(addQueue).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/queue with item", () => {
+  const work = (checks: string[], links: string[][]): QueueApiDeps["work"] => ({
+    check: async (caller, it) => {
+      checks.push(`${caller}:${it}`);
+      return caller === "lead-app" ? (it === "w1" ? { area: "app-shop" } : { error: "no open item w9 in your list", code: 400 as const })
+        : { error: "item is for leads only", code: 400 as const };
+    },
+    link: async (lead, it, ref) => { links.push([lead, it, ref]); },
+  });
+  it("a lead's ticket joins the item; the body parser does not see item", async () => {
+    const checks: string[] = [], links: string[][] = [];
+    await rebuild({ work: work(checks, links) });
+    const res = await post("/api/queue", agentHdr("lead-app"), { ...Q, item: "w1" });
+    expect(res.statusCode).toBe(200);
+    const id = (res.json() as { id: string }).id;
+    expect(links).toEqual([["lead-app", "w1", id]]);
+  });
+  it("a worker: 400 item is for leads only, no ticket made", async () => {
+    const checks: string[] = [], links: string[][] = [];
+    await rebuild({ work: work(checks, links) });
+    const res = await post("/api/queue", A1, { ...Q, item: "w1" });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "item is for leads only" });
+    expect(await store.list()).toEqual([]);
+    expect(links).toEqual([]);
+  });
+  it("an unknown item: 400, no ticket made", async () => {
+    await rebuild({ work: work([], []) });
+    const res = await post("/api/queue", agentHdr("lead-app"), { ...Q, item: "w9" });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "no open item w9 in your list" });
+    expect(await store.list()).toEqual([]);
+  });
+  it("without the dep, item is ignored", async () => {
+    expect((await post("/api/queue", agentHdr("lead-app"), { ...Q, item: "w1" })).statusCode).toBe(200);
   });
 });
 
@@ -988,5 +1031,33 @@ describe("images in the user's answer: POST /api/queue/:id/answer-image and the 
     expect(it2.status).toBe("open");
     expect(it2.history.at(-1)!.images).toEqual([expect.objectContaining({ name: "a1-1.png" })]);
     expect((await get(`/api/queue/${id2}/media/a1-1.png`, userHdr)).statusCode).toBe(200);
+  });
+});
+
+// A pin ticket (server/pages): an agent asks, and only the paired person pins, in the console.
+describe("the pin ticket over HTTP", () => {
+  const ASK = { ...Q, pin: { widget: "sales" } };
+  it("an agent adds one; a widget that is a page already → 409; no check wired → 503", async () => {
+    const none = await post("/api/queue", A1, ASK);
+    expect(none.statusCode).toBe(503);
+    await rebuild({ pinCheck: async () => null });
+    const res = await post("/api/queue", A1, ASK);
+    expect(res.statusCode).toBe(200);
+    expect((await item(res.json().id)).pin).toEqual({ widget: "sales" });
+    await rebuild({ pinCheck: async () => ALREADY_PAGE });
+    const again = await post("/api/queue", A1, ASK);
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toEqual({ error: ALREADY_PAGE });
+  });
+  it("USER Pin → the pin record names the paired device; a worker or the master cannot answer", async () => {
+    const pin = vi.fn<NonNullable<QueueActionsDeps["pin"]>>(async () => ({ ok: true }));
+    await rebuild({ pin });
+    const { id } = await store.add({ ...question, pin: { widget: "sales" } });
+    for (const h of [A1, MASTER]) expect((await post(`/api/queue/${id}/answer`, h, { value: "pin" })).statusCode).toBe(403);
+    expect(pin).not.toHaveBeenCalled();
+    const res = await post(`/api/queue/${id}/answer`, userHdr, { value: "pin" });
+    expect(res.statusCode).toBe(200);
+    expect(pin).toHaveBeenCalledWith("a1", "sales", "laptop");
+    expect((res.json() as QueueItem).answer).toMatchObject({ value: "pin", by: "user", via: "tab" });
   });
 });

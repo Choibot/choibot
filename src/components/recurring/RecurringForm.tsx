@@ -1,15 +1,16 @@
 // src/components/recurring/RecurringForm.tsx — the form of a recurring task: "New task" and
-// "Change". Fields: Describe it (with "Fill in"), Name, Repo, What to do, When, Tell me.
+// "Change". Fields: Describe it (with "Fill in"), Name, Repo, What to do, Model, When, Tell me.
 // The form sends plain fields only: a name, a repo of the server's list by its name, the text,
 // the "When" as the plain-words model, a time zone name. The server makes the task of them.
 // "Fill in" asks the server's model one time, on the press, and puts its answer in the fields:
 // nothing is saved until the user presses Save. The form works with no "Fill in".
 "use client";
 import { useEffect, useState, type ReactNode } from "react";
-import { DRAFT_TEXT_MAX, WHAT_MAX, nameOfTitle, nameProblem } from "../../../server/cron/form";
+import { AGENT_MODELS } from "../../../server/agents/models";
+import { DRAFT_TEXT_MAX, MODEL_HINT, WHAT_MAX, modelName, modelWords, nameOfTitle, nameProblem } from "../../../server/cron/form";
 import { readSchedule, scheduleWords, zoneWords } from "../../../server/cron/schedule";
 import { draftTask, fetchTaskForm, saveTask, taskTitle, type CronJob, type FormField } from "../../lib/cron";
-import { DAY_LETTERS, DAY_NAMES, HOUR_STEPS, NEW_WHEN, WHEN_KINDS, whenModel, whenOf, whenReady, type WhenState } from "../../lib/taskForm";
+import { DAY_LETTERS, DAY_NAMES, HOUR_STEPS, NEW_WHEN, OTHER_MODEL, WHEN_KINDS, modelOfDraft, modelOfForm, modelSelectOf, otherModelOf, whenModel, whenOf, whenReady, type WhenState } from "../../lib/taskForm";
 import { PhoneHeader } from "../PhoneHeader";
 import { BackIcon } from "../SideIcons";
 import s from "./Recurring.module.css";
@@ -72,24 +73,28 @@ export function WhenField({ value, onChange, zone, viewerZone, custom }: {
   );
 }
 
-export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel, phone = false, start }: {
+export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel, phone = false, start, defaultModel: defaultModelProp }: {
   // The task to change; null: a new task.
   task: CronJob | null;
   serverZone: string | null; viewerZone: string | null;
   onSaved: (name: string) => void; onCancel: () => void; phone?: boolean;
   // Test seam: the repos and "Fill in" as the server gave them (no read).
-  start?: { repos: string[]; fillIn: boolean };
+  start?: { repos: string[]; fillIn: boolean; defaultModel?: string | null };
+  // The default model the page already has (shown before the form's own read answers).
+  defaultModel?: string | null;
 }) {
   const read = task ? readSchedule(task.schedule) : null;
   // A new task has its times in the zone of this browser. A change keeps the zone of the task.
   const zone = task ? read?.zone ?? serverZone ?? viewerZone : viewerZone;
-  const [meta, setMeta] = useState<{ repos: string[]; fillIn: boolean } | null>(start ?? null);
+  const [meta, setMeta] = useState<{ repos: string[]; fillIn: boolean; defaultModel?: string | null } | null>(start ?? null);
   const [describe, setDescribe] = useState("");
   const [title, setTitle] = useState(task ? taskTitle(task.name) : "");
   const [repo, setRepo] = useState<string | null>(task?.repo ?? null);
   const [what, setWhat] = useState(task?.prompt ?? "");
   const [when, setWhen] = useState<WhenState>(task ? whenOf(read?.schedule ?? null) : NEW_WHEN);
   const [tell, setTell] = useState<"needs" | "always">(task && task.notify === "always" ? "always" : "needs");
+  // "" is Default; a name of the list; "other" is a name that the list does not have (kept as it is).
+  const [model, setModel] = useState<string>(modelSelectOf(task?.model));
   const [busy, setBusy] = useState<"fill" | "save" | null>(null);
   const [fillNote, setFillNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [error, setError] = useState<{ field?: FormField; text: string } | null>(null);
@@ -107,6 +112,8 @@ export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel,
   // The repo of the task stays a choice when the server's list does not have it now.
   const repos = [...new Set([...(meta?.repos ?? []), ...(task?.repo ? [task.repo] : [])])].sort();
 
+  const defaultModel = meta?.defaultModel ?? defaultModelProp ?? null;
+  const other = otherModelOf(task?.model);
   const fill = async () => {
     setBusy("fill"); setFillNote(null);
     const r = await draftTask(describe.trim());
@@ -118,11 +125,13 @@ export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel,
     if (d.when) { const w = whenOf(d.when); if (w.kind !== "keep") setWhen(w); }
     if (d.repo && repos.includes(d.repo)) setRepo(d.repo);
     if (d.tell) setTell(d.tell);
+    setModel((m) => modelOfDraft(d, m));
     setFillNote({ ok: true, text: d.when ? "Filled in. Read each field, then save." : "Filled in, but not the time. Choose when it runs, then save." });
   };
   const save = async () => {
     setBusy("save"); setError(null);
-    const r = await saveTask({ name, repo, what: what.trim(), when: whenModel(when), zone: when.kind === "keep" ? null : zone, tell }, task ? task.name : null);
+    const r = await saveTask({ name, repo, what: what.trim(), when: whenModel(when), zone: when.kind === "keep" ? null : zone, tell,
+      ...modelOfForm(model) }, task ? task.name : null);
     setBusy(null);
     if (r.ok) onSaved(r.name); else setError({ field: r.field, text: r.error });
   };
@@ -155,6 +164,13 @@ export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel,
       </Field>
       <Field label="What to do" error={err("what") ?? (what.length > WHAT_MAX ? "The text is too long." : null)} hint="The instructions for the agent, at each run. Say what to check and what to report.">
         <textarea className={s.input} rows={6} value={what} placeholder="Read the errors of the last 24 hours. Report only the errors that are new or that grow fast." onChange={(e) => setWhat(e.target.value)} />
+      </Field>
+      <Field label="Model" error={err("model")} hint={MODEL_HINT}>
+        <select className={s.input} aria-label="Model" value={model} onChange={(e) => setModel(e.target.value)}>
+          <option value="">{modelWords(null, defaultModel)}</option>
+          {other && <option value={OTHER_MODEL}>{modelWords(other, defaultModel)}</option>}
+          {[...AGENT_MODELS].reverse().map((m) => <option key={m} value={m}>{modelName(m)}</option>)}
+        </select>
       </Field>
       <Field label="When" error={err("when")}>
         <WhenField value={when} onChange={setWhen} zone={zone} viewerZone={viewerZone} custom={custom} />

@@ -112,6 +112,15 @@ describe("choibot agents spawn with a Claude login", () => {
     expect(await runAgents("spawn", [], bad.deps)).toBe(1);
     expect(bad.calls).toEqual([]);
   });
+  it("passes \"item\" to the console; a value that is not text is refused before any call", async () => {
+    const w = world(routes(() => ({ status: 202, body: { id: "new-1" } })), JSON.stringify({ repo: "app-shop", prompt: "fix it", item: "w3" }));
+    expect(await runAgents("spawn", [], w.deps)).toBe(0);
+    expect(w.calls[1].body).toEqual({ repo: "/ws/app-shop", prompt: "fix it", item: "w3" });
+    const bad = world(routes(() => ({ status: 202, body: {} })), JSON.stringify({ repo: "app-shop", prompt: "fix it", item: 3 }));
+    expect(await runAgents("spawn", [], bad.deps)).toBe(1);
+    expect(bad.err.join("\n")).toContain('spawn: "item" must look like w3');
+    expect(bad.calls).toEqual([]);
+  });
   it("an id that is not a login is refused with the list of the ids; a value that is not text is refused before any call", async () => {
     const w = world(routes(() => ({ status: 400, body: { error: "unknown account: ghost. The logins are: default, login-2" } })), JSON.stringify({ repo: "app-shop", prompt: "fix it", account: "ghost" }));
     expect(await runAgents("spawn", [], w.deps)).toBe(1);

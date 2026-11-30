@@ -15,6 +15,8 @@
 //                                            rule can match the item
 //   lead-report                              a line unless the lead marked the
 //                                            report `needs: "none"`
+//   lead-removed, lead-back                  always pass (not alerts): the user
+//                                            removed a lead or brought it back
 // The user's own lines, `[queue <id>]` answers and `[reminder <id>]` lines do
 // not go through the EventQueue: nothing here can filter them.
 // A lead's queue has its own version of this policy: chief/leads/quiet.ts.

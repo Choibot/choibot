@@ -175,7 +175,7 @@ export const SUDO_ENV_KEEP: readonly string[] = [
 // strips them, so they never reach the helper or the agent.
 const USER_MANAGER_ENV = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
-export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "alive" | "env-check";
+export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "home-remove" | "alive" | "env-check";
 
 // The full argv (argv[0] is sudo) of one helper call as the agent uid. The keys of SUDO_ENV_KEEP
 // reach the helper through the sudoers line's env_keep (bin/lib/strong.ts), never through

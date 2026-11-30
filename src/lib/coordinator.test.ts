@@ -23,7 +23,7 @@ describe("the Coordinator's row", () => {
 describe("the Coordinator that waits for the second sign-in", () => {
   const v = (over: Partial<CoordinatorView>): CoordinatorView => ({ id: "coordinator", state: "waits-sign-in", lastActivityAt: null, queuedEvents: 0, model: "x", ...over });
   it("says where it starts, with a quiet dot (never Needs you)", () => {
-    expect(coordinatorLine(v({}))).toBe('Waits for its sign-in · it starts after "Sign in for your assistant" on the Set-up page');
+    expect(coordinatorLine(v({}))).toBe('Waits for its sign-in · it starts after you press Approve in its view');
     expect(coordinatorTone("waits-sign-in")).toBe("off");
   });
   it("a wait for a login that was signed out in Settings says so, not the second sign-in", () => {

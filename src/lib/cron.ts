@@ -1,4 +1,5 @@
 import { chiefFetch, refusalSentence } from "./chief";
+import { isAgentModel, type AgentModel } from "../../server/agents/models";
 import type { Schedule } from "../../server/cron/schedule";
 // src/lib/cron.ts — the client of the Recurring section: the tasks (the server and the command
 // line say "cron jobs"), their runs, and what the list says of each task.
@@ -9,7 +10,7 @@ export type CronJob = {
   notify: "always" | "on-failure";
   nextRun: string | null;
   // The task's instructions, the name of its repo and when it was made (an older server sends none).
-  prompt?: string; repo?: string | null; createdAt?: number | null;
+  prompt?: string; repo?: string | null; model?: string | null; createdAt?: number | null;
   // A run is in progress now (an older server sends none).
   running?: boolean;
   // state, sentence, links: what the server says of the run (an older server sends none).
@@ -23,13 +24,15 @@ export type RunLink =
   | { kind: "ticket"; id: string; title: string; open: boolean };
 export type RunSaid = { state?: RunState; sentence?: string | null; links?: RunLink[] };
 // timeZone: the server's zone, for a timer line with no zone name (null: an older server).
-export type CronJobs = { jobs: CronJob[]; timeZone: string | null };
+// defaultModel: the model of Settings that "Default" follows (null: an older server, or none).
+export type CronJobs = { jobs: CronJob[]; timeZone: string | null; defaultModel: string | null };
+const listedModel = (v: unknown): string | null => (isAgentModel(v) ? v : null);
 
 export async function fetchCronJobs(): Promise<CronJobs> {
   const res = await chiefFetch("/api/cron/jobs");
   if (!res.ok) throw new Error(`cron jobs: ${res.status}`);
-  const body = (await res.json()) as { jobs: CronJob[]; timeZone?: unknown };
-  return { jobs: body.jobs, timeZone: typeof body.timeZone === "string" && body.timeZone ? body.timeZone : null };
+  const body = (await res.json()) as { jobs: CronJob[]; timeZone?: unknown; defaultModel?: unknown };
+  return { jobs: body.jobs, timeZone: typeof body.timeZone === "string" && body.timeZone ? body.timeZone : null, defaultModel: listedModel(body.defaultModel) };
 }
 
 export type CronRun = {
@@ -78,16 +81,16 @@ const noPairing = (status: number, body: ErrBodyText | null): string | null =>
 
 // ---- the form: New task, Change, "Fill in" ------------------------------------
 // What the form sends (server/cron/form.ts readForm checks each field again).
-export type TaskFormBody = { name: string; repo: string | null; what: string; when: Schedule | null; zone: string | null; tell: "needs" | "always" };
-export type FormField = "name" | "repo" | "what" | "when" | "tell";
+export type TaskFormBody = { name: string; repo: string | null; what: string; when: Schedule | null; zone: string | null; tell: "needs" | "always"; model?: AgentModel | null };
+export type FormField = "name" | "repo" | "what" | "when" | "tell" | "model";
 
 // What the form needs to start: the names of the repos, and if "Fill in" is there.
-export async function fetchTaskForm(deps: { fetch?: typeof fetch } = {}): Promise<{ repos: string[]; fillIn: boolean } | null> {
+export async function fetchTaskForm(deps: { fetch?: typeof fetch } = {}): Promise<{ repos: string[]; fillIn: boolean; defaultModel: string | null } | null> {
   try {
     const res = await chiefFetch("/api/cron/form", undefined, deps);
     if (!res.ok) return null;
-    const b = (await res.json()) as { repos?: unknown; fillIn?: unknown };
-    return { repos: Array.isArray(b.repos) ? b.repos.filter((r): r is string => typeof r === "string") : [], fillIn: b.fillIn === true };
+    const b = (await res.json()) as { repos?: unknown; fillIn?: unknown; defaultModel?: unknown };
+    return { repos: Array.isArray(b.repos) ? b.repos.filter((r): r is string => typeof r === "string") : [], fillIn: b.fillIn === true, defaultModel: listedModel(b.defaultModel) };
   } catch { return null; }
 }
 
@@ -103,7 +106,7 @@ export async function saveTask(form: TaskFormBody, change: string | null, deps: 
     const refusal = refusalSentence(res.status, body, "Save") ?? noPairing(res.status, body);
     if (refusal) return { ok: false, error: refusal };
     const said = typeof body?.error === "string" && [400, 404, 409, 422].includes(res.status) ? body.error : "Your server could not save the task. Try again.";
-    const field = (["name", "repo", "what", "when", "tell"] as const).find((f) => f === body?.field);
+    const field = (["name", "repo", "what", "when", "tell", "model"] as const).find((f) => f === body?.field);
     return { ok: false, error: said, ...(field ? { field } : {}) };
   } catch {
     return { ok: false, error: "Your server did not answer. Try again." };
@@ -112,7 +115,7 @@ export async function saveTask(form: TaskFormBody, change: string | null, deps: 
 
 // "Fill in": the fields that the server's model made of the user's sentence (each one checked
 // by the server), or one line that says why there is none. Nothing is saved.
-export type TaskDraft = { title: string | null; name: string | null; what: string | null; when: Schedule | null; repo: string | null; tell: "needs" | "always" | null };
+export type TaskDraft = { title: string | null; name: string | null; what: string | null; when: Schedule | null; repo: string | null; tell: "needs" | "always" | null; model?: AgentModel | null };
 export async function draftTask(text: string, deps: { fetch?: typeof fetch; now?: () => number } = {}): Promise<{ ok: true; draft: TaskDraft } | { ok: false; error: string }> {
   const fill = "Fill in the form by hand.";
   try {

@@ -4,28 +4,11 @@
 // own starts on the console's setting (startModel below). The console never writes a login's own
 // settings: the --model flag of each start is the console's only means.
 import { isPersistentKind } from "./store.js";
+import { type AgentModel, settingModel } from "./models.js";
 
-export const AGENT_MODELS = ["fable", "opus", "sonnet", "haiku"] as const;
-export type AgentModel = (typeof AGENT_MODELS)[number];
-
-export const isAgentModel = (v: unknown): v is AgentModel =>
-  typeof v === "string" && (AGENT_MODELS as readonly string[]).includes(v);
-
-export const MODEL_REFUSAL = `model must be one of ${AGENT_MODELS.join(", ")}`;
-
-// The console's setting for the model of an agent that has none of its own (owner's answer on
-// 2026-11-26: "opus seems good, only fable if necessary for hard task. make it a setting
-// also"). In .env; Settings > Model changes it at once (server/settings/model.ts).
-export const MODEL_SETTING_KEY = "AGENT_MODEL";
-export const DEFAULT_AGENT_MODEL: AgentModel = "opus";
-
-// The setting's model, and the raw value when it is set but not an alias (the model is then the
-// default, and the boot log says so).
-export function settingModel(env: Record<string, string | undefined> = process.env): { model: AgentModel; wrong: string | null } {
-  const raw = (env[MODEL_SETTING_KEY] ?? "").trim();
-  if (isAgentModel(raw)) return { model: raw, wrong: null };
-  return { model: DEFAULT_AGENT_MODEL, wrong: raw === "" ? null : raw };
-}
+// The pure parts live in models.ts (no import, browser code uses it); re-exported here.
+export { AGENT_MODELS, DEFAULT_AGENT_MODEL, isAgentModel, MODEL_REFUSAL, MODEL_SETTING_KEY, settingModel } from "./models.js";
+export type { AgentModel } from "./models.js";
 
 // The --model of a Claude agent's start: its own model (from its spawn), else the setting. A lead
 // or the fleet master that resumes its session keeps the model the session was saved on (no

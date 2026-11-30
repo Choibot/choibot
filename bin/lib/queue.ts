@@ -13,7 +13,9 @@ const HELP = `${CLI_NAME} queue — the decision queue
   withdraw <id>     withdraw one of your items
   recommend <id>    set your recommendation; JSON on stdin
   answer <id>       master: answer an item by rule; JSON on stdin (a downgrade reason goes to stderr)
-  undo <id>         master: undo your own auto answer`;
+  undo <id>         master: undo your own auto answer
+
+  A lead keeps the work of an answered item in its work list: \`${CLI_NAME} work\`.`;
 
 // Same rule as the store: q + 8 base36. Keeps dot segments out of the URL path.
 const ITEM_ID_RE = /^q[0-9a-z]{8}$/;

@@ -7,13 +7,14 @@
 // With no session file to read (a Codex agent, a new agent with no session
 // yet) the terminal shows, whatever the choice is. A headless worker has no terminal: its
 // thread only (no switch), and its Interrupt goes to its host (no Esc key).
+// A lead's header has a button for the quick view of its work list (a panel beside the chat).
 // Two things the session file cannot tell come from elsewhere:
 //   - a terminal dialog the agent waits on: the prompt card above the composer
 //     (PromptCard, from the server's read of the agent's screen);
 //   - a running agent that wrote nothing for 10 minutes: the amber "no output"
 //     mark in the header and on the live line (quietMs in lib/thread.ts).
 "use client";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { XtermTerminal } from "./XtermTerminal";
 import { AgentComposer, type ComposerHandle } from "./Composer";
 import { ThreadView } from "./ThreadView";
@@ -21,6 +22,10 @@ import { useOutbox } from "../lib/useOutbox";
 import { PromptCard } from "./PromptCard";
 import { WidgetStrip, widgetsKnown } from "./WidgetStrip";
 import { PhoneHeader, PhoneIconButton, PhonePillButton } from "./PhoneHeader";
+import { WorkList, type WorkActions } from "./WorkList";
+import { useWork } from "../lib/useWork";
+import { WorkQuick, type QuickClose } from "./WorkQuick";
+import { quickControl, quickMode, quickPanel, readQuickOpen, writeQuickOpen } from "../lib/workQuick";
 import { LoginLimitLine } from "./LoginLimitLine";
 import { LoginList, LoginPick, loginButtonText, useAgentLogin } from "./LoginPick";
 import { CheckIcon, FileIcon, MoreIcon } from "./SideIcons";
@@ -96,6 +101,9 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // `headExtra`: a control of the pane's owner on a row of its own under the header line (the
 // fleet master's lead switch); `metaExtra`: more text on the status line (the master's status line).
 // `avatar`: a lead's avatar, before the title of the header.
+// `work`: a lead's Work tab (its area, and how a row opens a worker or a ticket): the header gets a
+// Chat | Work switch. On Work the Thread | Terminal switch, "Show activity" and the composer hide;
+// the thread and the terminal stay mounted, so Chat comes back at once. The tab is not stored.
 // `idleText`: what an idle agent waits for when it is not the user (the Coordinator: the next event).
 // `model`: the model the agent runs on (lib/agents agentModel), a quiet word on the status line.
 // Not given (undefined) for an agent that is not a worker: the pane reads its record once.
@@ -104,17 +112,75 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // `headless`: a worker with no terminal (its record's host): the thread only. null: its record is
 // not known yet, and no terminal mounts until it is (a headless worker's socket would only close).
 // `hostOff`: a headless worker that this console does not run (its flag is off here): no Interrupt.
-export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint }: {
+export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, aboveComposer, work }: {
   // `stateWord`: a limit is in the way of the agent ("stopped at a limit", "waits for a login").
   agentId: string; label?: string; branch?: string | null; status?: string; stateWord?: string | null; canStop?: boolean; queue?: UseQueue; activity?: { shown: boolean; toggle: () => void }; idleText?: string;
   filesOpen?: boolean; onToggleFiles?: () => void; onBack?: () => void; headExtra?: ReactNode; metaExtra?: string; avatar?: ReactNode;
   model?: string | null; account?: string | null; onRenamed?: (title: string) => void; headless?: boolean | null; hostOff?: boolean;
   // The message box's own line (Composer `hint`).
   composerHint?: string;
+  // A card above the message box (the lead's first task in the tour).
+  aboveComposer?: ReactNode;
+  work?: WorkActions;
 }) {
   // A worker (canStop): not a lead and not the master. Only a worker has a
   // Changes rail and widgets.
   const worker = canStop;
+  const [tab, setTab] = useState<"chat" | "work">("chat");
+  const workList = useWork(work?.area ?? null);
+  const onWork = work !== undefined && tab === "work";
+  const workCount = workList.view?.count ?? 0;
+  // The quick view of the work list (a lead on a wide screen): the stored choice, the width of the
+  // body for side or sheet, and the focus rules.
+  const quickCtl = quickControl({ work: work !== undefined, phone: onBack !== undefined });
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickAnimate, setQuickAnimate] = useState(false);
+  const [splitWidth, setSplitWidth] = useState<number | null>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const quickBtnRef = useRef<HTMLButtonElement>(null);
+  const focusPanel = useRef(false);
+  const quickStore = (): Storage | null => { try { return window.localStorage; } catch { return null; } };
+  useLayoutEffect(() => {
+    setQuickAnimate(false);
+    setQuickOpen(readQuickOpen(quickStore(), agentId));
+  }, [agentId]);
+  useLayoutEffect(() => {
+    const el = splitRef.current;
+    if (!el) return;
+    setSplitWidth(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((es) => { const w = es[0]?.contentRect.width; if (w !== undefined) setSplitWidth(w); });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [quickCtl]);
+  const quickShown = quickPanel({ work: work !== undefined, phone: onBack !== undefined, tab, open: quickOpen });
+  const toggleQuick = () => {
+    const next = !quickOpen;
+    setQuickAnimate(true);
+    setQuickOpen(next);
+    writeQuickOpen(quickStore(), agentId, next);
+    if (next) focusPanel.current = true;
+  };
+  const closeQuick = (how: QuickClose) => {
+    setQuickAnimate(true);
+    setQuickOpen(false);
+    writeQuickOpen(quickStore(), agentId, false);
+    quickBtnRef.current?.focus({ preventScroll: true });
+    void how;
+  };
+  useEffect(() => {
+    if (!quickShown || !focusPanel.current) return;
+    focusPanel.current = false;
+    const id = requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(id);
+  }, [quickShown]);
+  const tabSwitch = work && (
+    <div className={s.switch} role="group" aria-label="Pane tab" data-full={onBack ? "" : undefined}>
+      <button type="button" className={s.seg} aria-pressed={!onWork} onClick={() => setTab("chat")}>Chat</button>
+      <button type="button" className={s.seg} aria-pressed={onWork} onClick={() => setTab("work")}>Work{workCount > 0 && <span className={s.segN}>{workCount}</span>}</button>
+    </div>
+  );
   const [pref, setPref] = useState<PaneMode>(() => {
     // Reading the storage object itself throws when the browser blocks it.
     try { return typeof window === "undefined" ? "thread" : readPaneMode(window.localStorage); } catch { return "thread"; }
@@ -283,7 +349,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const composerRef = useRef<ComposerHandle>(null);
   const [dropping, setDropping] = useState(false);
   const [dropTicket, setDropTicket] = useState(false);
-  const dropZone = mode !== "terminal";
+  const dropZone = mode !== "terminal" && !onWork;
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDropping(false);
@@ -292,6 +358,28 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     if (ticket && hasImage(files)) answerImages.add(ticket, files);
     else composerRef.current?.attach(files);
   };
+  // The thread or the terminal, the prompt card and the composer (hidden, not unmounted, on Work).
+  const chatBody = (
+    <>
+      {mode === "terminal" ? (
+        <XtermTerminal wsPath={`/api/agents/${agentId}/terminal`} uploadPath={`/api/agents/${agentId}/upload`} keepKey={agentId} />
+      ) : (
+        <ThreadView
+          state={stripKnown ? thread.state : null} status={thread.status} skew={thread.skew}
+          loadingOlder={thread.loadingOlder} onLoadOlder={thread.loadOlder}
+          quiet={quiet}
+          agentId={agentId} queue={queue} hideActivity={activity ? !activity.shown : false} outbox={outbox}
+        />
+      )}
+      {card && showCard && (
+        <div className={s.prompt}>
+          <PromptCard prompt={card} who={label} busy={prompt.busy} note={prompt.note} onPress={(keys, rev) => void prompt.press(keys, rev)} />
+        </div>
+      )}
+      {aboveComposer && <div className={s.prompt}>{aboveComposer}</div>}
+      <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint} /></div>
+    </>
+  );
   return (
     <div
       className={s.pane} data-mode={mode} data-phone={onBack ? "" : undefined}
@@ -331,11 +419,11 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           </>}
           right={<>
             <PaneMenu items={[
-              ...(headless !== false ? [] : [
+              ...(headless !== false || onWork ? [] : [
                 { key: "thread", label: "Thread", checked: mode !== "terminal", disabled: noThread, onSelect: () => choose("thread") },
                 { key: "terminal", label: "Terminal", checked: mode === "terminal", onSelect: () => choose("terminal") },
               ]),
-              ...(activity ? [{ key: "activity", label: "Show activity", sep: true, checked: activity.shown, disabled: mode === "terminal", onSelect: activity.toggle }] : []),
+              ...(activity && !onWork ? [{ key: "activity", label: "Show activity", sep: true, checked: activity.shown, disabled: mode === "terminal", onSelect: activity.toggle }] : []),
               ...(phoneLogin ? [{ key: "login", label: `Claude login: ${loginButtonText(phoneLogin, 14)}`, sep: true, onSelect: () => { void phoneLogin.load(); setLoginOpen(true); } }] : []),
               ...(worker ? [{ key: "rename", label: "Rename", sep: true, onSelect: () => setNaming(true) }] : []),
               ...(showInterrupt ? [{ key: "interrupt", label: "Interrupt", sep: true, disabled: acting !== null || card !== null, onSelect: interrupt }] : []),
@@ -353,7 +441,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               </PhonePillButton>
             )}
           </>}
-          extra={headExtra}
+          extra={work ? <>{headExtra}{tabSwitch}</> : headExtra}
         />
       ) : (
         <header className={s.head} data-acts={(showInterrupt ? 1 : 0) + (showStop ? 1 : 0)} data-files={showFiles ? "" : undefined}>
@@ -376,7 +464,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               </small>
             </div>
             {!worker && <LoginPick agentId={agentId} status={status} className={s.login} />}
-            {headless === false && (
+            {headless === false && !onWork && (
               <div className={s.switch} role="group" aria-label="Agent view">
                 <button
                   type="button" className={s.seg} aria-pressed={mode !== "terminal"} disabled={noThread}
@@ -389,7 +477,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 >Terminal</button>
               </div>
             )}
-            {activity && mode !== "terminal" && (
+            {activity && mode !== "terminal" && !onWork && (
               <button
                 type="button" className={`${s.act} ${s.quietAct}`} aria-pressed={activity.shown} onClick={activity.toggle}
                 title={activity.shown ? "Hide the event lines of the console and the (quiet) replies" : "Show what the console typed into this chat and the (quiet) replies"}
@@ -410,6 +498,13 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 title="Stop the session (frees its memory)"
               >{flash?.what === "stop" && !flash.ok ? "Not stopped" : "Stop"}</button>
             )}
+            {tabSwitch}
+            {quickCtl && !onWork && (
+              <button
+                type="button" ref={quickBtnRef} className={s.files} aria-pressed={quickOpen} aria-label="Quick view of the work list"
+                onClick={toggleQuick} title={quickOpen ? "Hide the quick view of the work list" : "Show the quick view of the work list"}
+              ><FilesIcon /></button>
+            )}
             {showFiles && (onToggleFiles ? (
               <button type="button" className={s.files} aria-pressed={filesOpen} onClick={onToggleFiles} title={filesOpen ? "Hide the changed files" : "Show the changed files"}>
                 <FilesIcon />{filesShown}
@@ -425,22 +520,20 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
       <LoginLimitLine agentId={agentId} />
       {worker && <WidgetStrip agentId={agentId} onKnown={onStripKnown} />}
       <div className={`${s.body} composerCol`}>
-        {mode === "terminal" ? (
-          <XtermTerminal wsPath={`/api/agents/${agentId}/terminal`} uploadPath={`/api/agents/${agentId}/upload`} keepKey={agentId} />
-        ) : (
-          <ThreadView
-            state={stripKnown ? thread.state : null} status={thread.status} skew={thread.skew}
-            loadingOlder={thread.loadingOlder} onLoadOlder={thread.loadOlder}
-            quiet={quiet}
-            agentId={agentId} queue={queue} hideActivity={activity ? !activity.shown : false} outbox={outbox}
-          />
-        )}
-        {card && showCard && (
-          <div className={s.prompt}>
-            <PromptCard prompt={card} who={label} busy={prompt.busy} note={prompt.note} onPress={(keys, rev) => void prompt.press(keys, rev)} />
+        {work ? (
+          <div className={s.split} ref={splitRef}>
+            <div className={s.chat} hidden={onWork}>{chatBody}</div>
+            {onWork && <div className={s.workBody}><WorkList view={workList.view} refusal={workList.refusal} actions={work} /></div>}
+            {quickCtl && (
+              <WorkQuick
+                open={quickShown} mode={quickMode(splitWidth ?? Infinity)} count={workCount} animate={quickAnimate}
+                onClose={closeQuick} panelRef={panelRef}
+              >
+                <WorkList view={workList.view} refusal={workList.refusal} actions={work} quick={{ onOpenFull: () => setTab("work") }} />
+              </WorkQuick>
+            )}
           </div>
-        )}
-        <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint} /></div>
+        ) : chatBody}
       </div>
     </div>
   );

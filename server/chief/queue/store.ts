@@ -63,6 +63,7 @@ const storedItem = obj({
     quietAt: z.number().optional(),
   }).optional(),
   rule: obj({ id: z.string() }).optional(),
+  pin: obj({ widget: z.string() }).optional(),
   recommend: obj({ value: z.string(), why: z.string(), ruleIds: z.array(z.string()), by: z.string(), at: z.number() }).optional(),
   answer: answerShape.optional(), history: z.array(answerShape),
   delivery: deliveryShape.optional(), withdrawal: deliveryShape.optional(),

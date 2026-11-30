@@ -84,7 +84,7 @@ export const QUEUED_TEXT = {
 export const NOT_RUNNING_TEXT = "Master is not running";
 // The master WAITS for the second sign-in (chief/chiefwait.ts): one line for each wait, and the
 // message is kept for its start.
-export const WAITS_TEXT = "The fleet master waits for its sign-in. Your message is kept: it gets it when it starts. Sign in on the Set-up page: \"Sign in for your assistant\".";
+export const WAITS_TEXT = "The fleet master waits for its sign-in. Your message is kept. In the console, open the fleet master and press Approve.";
 export const REVIVE_TIMEOUT_MS = 20_000;
 
 export type BridgeDeps = {

@@ -313,6 +313,18 @@ describe("review fixes", () => {
   });
 });
 
+describe("a removed lead's reminder", () => {
+  it("a reminder of a removed lead waits: no inbox line, no resume, still open", async () => {
+    const t = setup({ records: [record("lead-app", { kind: "lead", area: "app", repo: "", removedAt: 5 })], live: new Set() });
+    await t.add({ agentId: "lead-app", agentLabel: "Lead · app", setBy: "lead-app" });
+    await t.deliverer.tick();
+    expect(t.pushes).toEqual([]);
+    expect(t.inputs).toEqual([]);
+    expect(t.resumed).toEqual([]);
+    expect((await t.store.get("r_00000001"))!.state).toBe("open");
+  });
+});
+
 describe("a closed worker's reminder (closing keeps reminders)", () => {
   const closedA1 = () => [record("a1", { closedAt: 5, status: "done" }), record(FLEET_MASTER_ID, { kind: "fleet-master" })];
 

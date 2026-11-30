@@ -17,6 +17,7 @@ import { ensureFleetMaster, fetchMasterStatus, masterStatusLine, type MasterStat
 import { fetchLeadsState, reportAge, type LeadRow } from "../lib/leads";
 import { statusDot } from "../lib/agentGroups";
 import type { UseQueue } from "../lib/useQueue";
+import { ExampleTask } from "./setup/ExampleTask";
 import s from "./MasterView.module.css";
 import { WaitsForSignIn } from "./WaitsForSignIn";
 
@@ -99,8 +100,8 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
         {!openLead && error && <div className={s.placeholder}>The fleet master did not start: {error}</div>}
         {!openLead && !error && !masterId && <div className={`${s.placeholder} late`}>Starting the fleet master…</div>}
         {/* It waits for the second sign-in: no session yet, so its card, not its pane. */}
-        {!openLead && status?.waits && <WaitsForSignIn who="The fleet master" onSetup={onSetup} keep login={status.waitsLogin === true} />}
-        {openLead && shownLead?.waits && <WaitsForSignIn who="This lead" onSetup={onSetup} login={shownLead.waitsLogin === true} />}
+        {!openLead && status?.waits && <WaitsForSignIn who="The fleet master" keep login={status.waitsLogin === true} />}
+        {openLead && shownLead?.waits && <WaitsForSignIn who="Your lead" login={shownLead.waitsLogin === true} />}
         {/* A master and a lead are persistent: the pane gets no Stop. */}
         {shownId && !(openLead ? shownLead?.waits : status?.waits) && (
           <div className={s.termHost}>
@@ -117,6 +118,7 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
               // Phone: the open lead's avatar is beside the title. Desktop: the switch's active segment has it.
               avatar={shownLead && onBack ? <LeadAvatar area={shownLead.area} size={36} /> : undefined}
               onBack={onBack}
+              aboveComposer={openLead && shownLead ? <ExampleTask area={shownLead.area} /> : undefined}
             />
           </div>
         )}

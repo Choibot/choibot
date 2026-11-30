@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { addItem, type AddDeps } from "../queue/add.js";
 import { ruleAutoEligible } from "../queue/eligibility.js";
 import { foldRules, type Rule, type RuleEvent, type RuleScope } from "../brain/store.js";
 import { chiefPaths } from "../paths.js";
-import { AREA_KIND_ERR, AreaStore, areaOfOrRepo, workerAreaOrNone, workerRoleFor } from "./areas.js";
+import { AREA_KIND_ERR, AreaStore, LEFT_NAME_ERR, REMOVED_NAME_ERR, areaOfOrRepo, workerAreaOrNone, workerRoleFor } from "./areas.js";
 
 let root: string;
 let file: string;
@@ -396,5 +396,151 @@ describe("workerRoleFor", () => {
     rmSync(chiefPaths(data).areas);
     mkdirSync(chiefPaths(data).areas); // EISDIR on read
     await expect(workerRoleFor(W, ON())).rejects.toThrow();
+  });
+});
+
+describe("removed areas", () => {
+  const seed = async (s: AreaStore) => {
+    await s.set("app", { repos: ["r1", "r2"], leadId: "lead-app" });
+    await s.setAvatar("app", 2);
+  };
+  it("read hides a removed area and removed() lists it", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"], leadId: "lead-app" });
+    expect(await s.markRemoved("app", 1000)).toBe(true);
+    expect(await s.read()).toEqual({});
+    expect(await s.isRemoved("app")).toBe(true);
+    expect(await s.removed()).toEqual([{ area: "app", repos: ["r1"], leadId: "lead-app", removedAt: 1000 }]);
+  });
+  it("removed() is sorted by time, oldest first", async () => {
+    const s = mk();
+    await s.set("a", { repos: [] });
+    await s.set("b", { repos: [] });
+    await s.markRemoved("a", 5);
+    await s.markRemoved("b", 2);
+    expect((await s.removed()).map((r) => r.area)).toEqual(["b", "a"]);
+  });
+  it("markRemoved keeps the first time", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    await s.markRemoved("app", 1000);
+    await s.markRemoved("app", 5000);
+    expect((await s.removed())[0].removedAt).toBe(1000);
+  });
+  it("markRemoved of a missing area is false", async () => {
+    const s = mk();
+    expect(await s.markRemoved("app", 1)).toBe(false);
+    expect(await s.isRemoved("app")).toBe(false);
+  });
+  it("a write of another area keeps the removed entry", async () => {
+    const s = mk();
+    await seed(s);
+    await s.markRemoved("app", 1000);
+    const before = await s.removed();
+    await s.set("web", { repos: ["r"] });
+    await s.setRepos("web", ["r", "q"]);
+    await s.setRole("ops", "research");
+    await s.setAvatar("web", 3);
+    expect(await s.removed()).toEqual(before);
+    expect(before[0]).toMatchObject({ area: "app", repos: ["r1", "r2"], leadId: "lead-app", avatar: 2, removedAt: 1000 });
+  });
+  it("writes of a removed area are refused", async () => {
+    const s = mk();
+    await seed(s);
+    await s.markRemoved("app", 1000);
+    await expect(s.set("app", { repos: ["x"] })).rejects.toThrow(REMOVED_NAME_ERR);
+    await expect(s.setRepos("app", ["x"])).rejects.toThrow(REMOVED_NAME_ERR);
+    await expect(s.setRole("app", "research")).rejects.toThrow(REMOVED_NAME_ERR);
+    expect(await s.setAvatar("app", 1)).toBe(false);
+    expect((await s.removed())[0]).toMatchObject({ repos: ["r1", "r2"], avatar: 2 });
+  });
+  it("clearRemoved brings the entry back with repos, avatar and role, and drops the failure mark", async () => {
+    const s = mk();
+    await s.setRole("ops", "research");
+    await s.setAvatar("ops", 4);
+    await s.markRemoved("ops", 1000);
+    await s.markDeleteFailed("ops", 2000, "boom");
+    expect(await s.clearRemoved("ops")).toBe(true);
+    expect((await s.read()).ops).toEqual({ repos: [], avatar: 4, role: "research" });
+    expect(await s.removed()).toEqual([]);
+    expect(await s.clearRemoved("nope")).toBe(false);
+  });
+  it("clearRemoved of a live entry is false and changes nothing", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"], leadId: "lead-app" });
+    const before = readFileSync(file, "utf8");
+    expect(await s.clearRemoved("app")).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+  it("markDeleteFailed of an entry with no removal mark is false and changes nothing", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    const before = readFileSync(file, "utf8");
+    expect(await s.markDeleteFailed("app", 2000, "boom")).toBe(false);
+    expect(await s.markDeleteFailed("nope", 2000, "boom")).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(before);
+    await s.markRemoved("app", 1000);
+    expect(await s.markDeleteFailed("app", 2000, "boom")).toBe(true);
+  });
+  it("markDeleteFailed and deleteEntry", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    await s.markRemoved("app", 1000);
+    await s.markDeleteFailed("app", 2000, "boom");
+    expect((await s.removed())[0].deleteFailedAt).toBe(2000);
+    await s.deleteEntry("app");
+    expect(await s.removed()).toEqual([]);
+    expect(await s.read()).toEqual({});
+  });
+  it("markHomeLeft sets the mark and drops the failure marks", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"], leadId: "lead-app" });
+    await s.set("web", { repos: ["w"] });
+    expect(await s.markHomeLeft("app", 1)).toBe(false);
+    expect(await s.markHomeLeft("nope", 1)).toBe(false);
+    await s.markRemoved("app", 1000);
+    await s.markDeleteFailed("app", 2000, "boom");
+    expect(await s.markHomeLeft("app", 3000)).toBe(true);
+    expect(await s.markHomeLeft("app", 4000)).toBe(true);
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, unknown>>;
+    expect(raw.app).toEqual({ repos: ["r1"], leadId: "lead-app", removedAt: 1000, homeLeftAt: 3000 });
+    expect(await s.markHomeLeft("web", 5)).toBe(false);
+  });
+  it("clearRemoved does not bring back an entry with homeLeftAt", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    await s.markRemoved("app", 1000);
+    await s.markHomeLeft("app", 3000);
+    expect(await s.clearRemoved("app")).toBe(false);
+    expect(await s.removed()).toEqual([{ area: "app", repos: ["r1"], removedAt: 1000, homeLeftAt: 3000 }]);
+  });
+  it("a name with homeLeftAt is refused with LEFT_NAME_ERR", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    await s.set("web", { repos: ["w1"] });
+    await s.markRemoved("app", 1000);
+    await s.markRemoved("web", 1000);
+    await s.markHomeLeft("app", 3000);
+    await expect(s.set("app", { repos: ["x"] })).rejects.toThrow(LEFT_NAME_ERR);
+    await expect(s.setRepos("app", ["x"])).rejects.toThrow(LEFT_NAME_ERR);
+    await expect(s.setRole("app", "research")).rejects.toThrow(LEFT_NAME_ERR);
+    await expect(s.set("web", { repos: ["x"] })).rejects.toThrow(REMOVED_NAME_ERR);
+  });
+  it("removed() lists homeLeftAt; read() hides the entry", async () => {
+    const s = mk();
+    await s.set("app", { repos: ["r1"] });
+    await s.markRemoved("app", 1000);
+    await s.markHomeLeft("app", 3000);
+    expect((await s.removed())[0]).toMatchObject({ area: "app", removedAt: 1000, homeLeftAt: 3000 });
+    expect(await s.read()).toEqual({});
+    // A bad time is dropped.
+    writeFileSync(file, JSON.stringify({ app: { repos: [], removedAt: 1, homeLeftAt: "x" } }));
+    expect((await s.removed())[0]).not.toHaveProperty("homeLeftAt");
+  });
+  it("read() of a file written by an older version is unchanged", async () => {
+    writeFileSync(file, JSON.stringify({ app: { repos: ["r1"], leadId: "lead-app", avatar: 2 } }));
+    const s = mk();
+    expect(await s.read()).toEqual({ app: { repos: ["r1"], leadId: "lead-app", avatar: 2 } });
+    expect(await s.removed()).toEqual([]);
   });
 });

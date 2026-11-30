@@ -39,10 +39,11 @@ import { CLONE_DIFF_TOO_LARGE, CLONE_NO_GIT, CLONE_NO_HELPER, agentClones, clone
 import { ACTOR_HEADER, FLEET_ACTOR } from "../master/acted.js";
 import { CHIEF_ERR, gateMerge, gateRoute, gateUser, type ChiefGate } from "../chief/gate.js";
 import { closeRefusal, LEAD_DELETE_REFUSAL, LEAD_RENAME_RULE, ownerRefusal } from "../chief/leads/close.js";
+import { withAreaLock } from "../chief/leads/arealock.js";
 import { checkTitle } from "./title.js";
 import { isAgentId } from "../widgets/paths.js";
 import { spawnAgent, makeSpawnDeps, resolveAccount, WORKSPACE_REPO } from "./spawn.js";
-import type { AreaStore } from "../chief/leads/areas.js";
+import { LEAD_REMOVED_ERR, type AreaStore } from "../chief/leads/areas.js";
 import { ROLE_WORKER_REPO_ERR, ROLE_WORKER_RUNTIME_ERR, ROLE_WORKER_STRONG_ERR, WORK_FOLDER_NO_GIT, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { readThreadAfter, readThreadBefore, sessionFileFor } from "./threadfile.js";
@@ -94,6 +95,8 @@ export function makeRecoveryCtx(deps: {
     ...(deps.refusedExits ? { refusedExits: deps.refusedExits } : {}),
   };
 }
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
 export function registerAgentApi(
   app: FastifyInstance,
@@ -189,6 +192,12 @@ export function registerAgentApi(
     // null (chief/leads/close.ts openItemOf), with an active chief only: a lead
     // does not close a worker that has one. Without it a lead closes nothing.
     openQueueItem?: (agentId: string) => Promise<string | null>;
+    // The work list (chief/work/watch.ts), with an active chief only: a lead may name an item of its
+    // own list in the body (`item`); the new worker joins it. Absent: `item` is ignored.
+    work?: {
+      check(callerId: string, item: string): Promise<{ area: string } | { error: string; code: 400 | 403 }>;
+      link(leadId: string, item: string, ref: string): Promise<void>;
+    };
   },
 ): { removeAgent: (id: string) => Promise<void>; checkWaiting: () => Promise<void>; limitOps: LimitAgents } {
   const { terminals, store, hub, accounts } = deps;
@@ -575,8 +584,18 @@ export function registerAgentApi(
         if (refused) return reply.code(403).send({ error: refused });
       }
     }
+    // An item of the lead's work list: only a lead names one, and it is open in its own list.
+    const workItem = deps.work && deps.chief && isPlainObject(req.body) && "item" in req.body ? (req.body as { item?: unknown }).item : undefined;
+    let linkTo: string | undefined;
+    if (workItem !== undefined) {
+      if (!spawnedBy) return reply.code(400).send({ error: "item is for leads only" });
+      const c = await deps.work!.check(spawnedBy, workItem as string);
+      if ("error" in c) return reply.code(c.code).send({ error: c.error });
+      linkTo = workItem as string;
+    }
     const r = await spawnAgent(spawnDeps, { prompt, repo: workDir ? "" : repo, baseBranch, createFrom, branch, runtime, account, model, ...(label ? { label } : {}), ...(spawnedBy ? { spawnedBy } : {}), ...(workDir ? { workDir } : {}) });
     if (!r.ok) return reply.code(r.code).send({ error: r.error });
+    if (linkTo && spawnedBy) await deps.work!.link(spawnedBy, linkTo, r.id);
     // waitsLogin: no Claude login has room, the agent starts later. startedOn: it started on
     // another login than the default one. The caller (a lead, the page) reads why.
     return reply.code(202).send({ id: r.id, ...(r.waitsLogin ? { waitsLogin: r.waitsLogin } : {}), ...(r.startedOn ? { startedOn: r.startedOn } : {}) });
@@ -648,15 +667,31 @@ export function registerAgentApi(
   // Resuming is using the agent: a closed one goes back to the open list. This
   // and Reopen (same handler) are the explicit actions that restart a closed,
   // stopped agent; nothing else does (see closed.ts).
+  // A removed lead does not start and is not reopened: 409 with the refusal line. A lead's
+  // start runs under its area's lock with the record read again (chief/leads/arealock.ts), so a
+  // removal comes before it or after it.
   async function resumeRoute(req: FastifyRequest, reply: FastifyReply) {
     const { id } = req.params as { id: string };
     if (!(await gatePersistent(req, reply, id))) return reply;
     markActed(req, id);
     const rec = await store.load(id);
     if (!rec) return reply.code(404).send({ error: "not found" });
+    if (rec.removedAt !== undefined) return reply.code(409).send({ error: LEAD_REMOVED_ERR });
     const reopen = () => reopenIfClosed({ store, emit: (e) => hub.emitEvent(e) }, id);
     if ((hostOf(id) ?? terminals).has(id)) { await reopen(); return reply.code(202).send({ id }); } // already live
-    const outcome = await resumeAgent(rec, recoveryCtx);
+    let outcome: Awaited<ReturnType<typeof resumeAgent>> | null;
+    try {
+      outcome = rec.kind === "lead" && rec.area !== undefined
+        ? await withAreaLock(rec.area, async () => {
+          const cur = await store.load(id);
+          return cur ? resumeAgent(cur, recoveryCtx) : null;
+        })
+        : await resumeAgent(rec, recoveryCtx);
+    } catch (e) {
+      if (e instanceof Error && e.message === LEAD_REMOVED_ERR) return reply.code(409).send({ error: LEAD_REMOVED_ERR });
+      throw e;
+    }
+    if (outcome === null) return reply.code(404).send({ error: "not found" });
     await reopen();
     // A relaunched agent comes up idle; a reattached live one keeps its status
     // (resumeAgent left the store untouched), so don't clobber it with idle. One that waits for a

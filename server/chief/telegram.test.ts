@@ -19,7 +19,7 @@ import { captureUserLine } from "./brain/capture.js";
 import { readProposal } from "./brain/distill.js";
 import type { QueueItem } from "./queue/types.js";
 import { QueueStore, type NewItem } from "./queue/store.js";
-import { QueueActions, withAnswer } from "./queue/actions.js";
+import { PIN_IN_CONSOLE, QueueActions, withAnswer } from "./queue/actions.js";
 import { AuditLog } from "./queue/auto.js";
 import { ok } from "./queue/actions.fixture.js";
 import { cardIdsOf } from "./queue/cards.js";
@@ -1588,6 +1588,25 @@ describe("item callbacks and awaited replies", () => {
     expect(await t.file(id)).toBe(before);
     expect(t.replies()).toEqual([CHIEF_TG_TEXT.replyChanges, CHIEF_TG_TEXT.tapFirst]);
     expect((await t.decisions.read()).map((l) => l.reason)).toEqual([undefined, "undo-own"]);
+  });
+
+  // A pin ticket (server/pages): only the console shows the live widget, so Telegram never answers it.
+  it("a pin ticket: a tap of Reply… or Approve, or a quoted reply, is refused and changes nothing", async () => {
+    const t = await itemSetup();
+    const { id, card } = await t.add({ ...QUESTION, title: "Keep Shop numbers?", pin: { widget: "sales" } });
+    const before = await t.file(id);
+    for (const u of [tap(`q:r:${id}`, card), tap(`q:a:${id}`, card), reply("pin", card), reply("yes", card)]) {
+      expect(t.chief.route(u)).toBe("handled");
+      await t.chief.idle();
+    }
+    expect(await t.file(id)).toBe(before);
+    expect((await t.get(id)).telegram?.awaiting).toBeUndefined();
+    expect(t.kicks).toEqual([]);
+    expect(await t.decisions.read()).toEqual([]);
+    expect(t.replies()).toEqual([
+      CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE), CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE),
+      CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE), CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE),
+    ]);
   });
 
   it("a quoted reply to an item card without awaiting answers Tap a button on the card first. and changes nothing", async () => {

@@ -1,5 +1,15 @@
 /* A persistent agent that waits for the second sign-in: a quiet card, never an alarm. */
+/* One root takes the slot of its parent; the Back press and the card keep their content size. */
+.root {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  min-height: 0;
+  max-height: 100%;
+}
 .wait {
+  flex: none;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -63,3 +73,22 @@
 }
 .btn:disabled { opacity: 0.6; cursor: default; }
 .said { margin: 0; color: var(--ink-1); font-size: var(--text-sm); }
+.back {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 44px;
+  margin: 8px 0 0 8px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--ink-0);
+  cursor: pointer;
+}
+.back:active { background: var(--bg-2); }
+.back:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+@media (max-width: 768px) {
+  .wait { width: auto; margin: 8px 16px 16px; max-width: none; }
+}

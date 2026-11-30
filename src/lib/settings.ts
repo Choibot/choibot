@@ -3,7 +3,7 @@
 // becomes a sentence. The page reads what the server already has (GET /api/leads, /api/accounts,
 // /api/repos); every action goes to a USER route (server/chief/gate.ts gateUser).
 import { chiefFetch, refusalSentence } from "./chief";
-import type { LeadRow } from "./leads";
+import type { LeadRow, RemovedLeadRow } from "./leads";
 import type { AccountInfo } from "./accounts";
 import type { RepoInfo } from "./agents";
 // Types only from the server modules (no node import reaches the browser).
@@ -88,11 +88,17 @@ export function reposStatus(r: Read<RepoInfo>): SectionStatus {
 // = server/chief/leads/areas.ts AREA_RE (a node module).
 export const AREA_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-// Why a new area name cannot be used, or null.
-export function areaNameError(name: string, existing: string[]): string | null {
+// = server/chief/leads/areas.ts REMOVED_NAME_ERR and LEFT_NAME_ERR (tests keep them equal).
+export const REMOVED_NAME_ERR = "A removed lead has this name. Bring it back, or pick another name.";
+export const LEFT_NAME_ERR = "A removed lead has this name. Pick another name.";
+
+// Why a new area name cannot be used, or null. `removed`: the leads in the Removed group.
+export function areaNameError(name: string, existing: string[], removed: Pick<RemovedLeadRow, "area" | "folderLeft">[] = []): string | null {
   if (!name) return "Type a name for the area";
   if (!AREA_RE.test(name)) return "Use lowercase letters, digits and -, max 32, starting with a letter or digit";
   if (existing.includes(name)) return "That area exists: edit its repos below";
+  const gone = removed.find((r) => r.area === name);
+  if (gone) return gone.folderLeft ? LEFT_NAME_ERR : REMOVED_NAME_ERR;
   return null;
 }
 
@@ -109,6 +115,7 @@ export function areaNameFrom(repo: string, existing: string[]): string {
   }
 }
 
+// (Removed leads are not in `leads`: their repos count as free.)
 // What the "New lead" form starts with, so the user can press "Start lead" at once: the first
 // repo that no lead has yet, and the name made from it. No free repo: an empty form.
 export function newLeadStart(allRepos: string[], leads: { area: string; repos: string[] }[]): { name: string; repos: string[] } {

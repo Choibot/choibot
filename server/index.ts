@@ -22,7 +22,10 @@ import { registerAgentApi, makeRecoveryCtx } from "./agents/api.js";
 import { WidgetStore } from "./widgets/store.js";
 import { AgentTyper } from "./widgets/agent.js";
 import { registerWidgetsApi } from "./widgets/api.js";
-import { resolveWidgetsDataDir } from "./widgets/paths.js";
+import { resolveWidgetsDataDir, widgetDir } from "./widgets/paths.js";
+import { PinStore } from "./pages/store.js";
+import { pinAnswer, pinAskCheck } from "./pages/pin.js";
+import { registerPagesApi } from "./pages/api.js";
 import { reconcileAgents, resumeAgent } from "./agents/recovery.js";
 import { startDeadAgentSweep } from "./agents/sweep.js";
 import { hostOf } from "./agents/host.js";
@@ -115,7 +118,7 @@ import { MasterBridge, QUEUED_TEXT, cardChatOf, makePhotoSaver, makeSetupLogger,
 import { moveCards } from "./chief/queue/cardmove.js";
 import { registerMasterApi } from "./master/api.js";
 import { ensureFleetMaster, ensureFleetMasterAtBoot, FLEET_MASTER_ID } from "./master/master.js";
-import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe, signinHold } from "./agents/agentlogin.js";
+import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe, leadHomeRemoveVia, signinHold } from "./agents/agentlogin.js";
 import { shareCommitName } from "./setup/commitname.js";
 import { isClone, setCloneExec } from "./agents/agentclone.js";
 import { setTranscriptReaders } from "./agents/sessionread.js";
@@ -131,10 +134,15 @@ import {
   agentRoots, captureDeps, deleteExpiredPairMessage, loadCardIndex, makeAutoAnswer, makeChiefCore, makeDistillRunner, queueAddDeps,
   relayQueueAdd, runAgentBoot, runChiefBoot, runChiefPreReconcile, startCardPoster, weekCounts,
 } from "./chief/boot.js";
-import { AreaStore } from "./chief/leads/areas.js";
+import { AreaStore, leadId } from "./chief/leads/areas.js";
 import { registerLeadsApi } from "./chief/leads/api.js";
+import { registerWorkApi } from "./chief/work/api.js";
+import { startWorkSweep } from "./chief/work/sweep.js";
+import { checkItemOfLead, linkOnCreate, startWorkWatch } from "./chief/work/watch.js";
+import { WorkStore } from "./chief/work/store.js";
 import { openItemOf } from "./chief/leads/close.js";
 import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, LeadRuntimes, masterAccept, type LeadDeps } from "./chief/leads/lead.js";
+import { purgeRemovedLeads } from "./chief/leads/purge.js";
 import { registerChiefApi } from "./chief/api.js";
 import { BoxCodes, firstRunOn, newInstall, registerFirstRun } from "./chief/firstrun.js";
 import { ClaimLinks } from "./chief/claimlink.js";
@@ -159,7 +167,7 @@ import { accountUnmanagedLine, chiefAccount, chiefFacts, chiefMisconfigured, chi
 import { ChiefWait, startWaited } from "./chief/chiefwait.js";
 import { filesGuard, registerCodeRouteGate } from "./chief/coderoutes.js";
 import { wsUserOk, armCodeRouteGate, echoFirstProtocol, terminalWsGate } from "./chief/wsgate.js";
-import { agentHomeRoot, homesLayoutNow, persistentHome, writeHomeFile, setChiefGitSafe } from "./chief/homes.js";
+import { agentHomeRoot, homesLayoutNow, leadHomeRemove, persistentHome, writeHomeFile, setChiefGitSafe, setLeadHomeRemove } from "./chief/homes.js";
 import { QueueActions } from "./chief/queue/actions.js";
 import { AuditLog } from "./chief/queue/auto.js";
 import { addItem } from "./chief/queue/add.js";
@@ -172,10 +180,10 @@ import { PrWatch } from "./chief/queue/prwatch.js";
 import { QueueMerge } from "./chief/queue/merge.js";
 import { QueueShare } from "./chief/queue/share.js";
 import { prMergeState } from "./chief/queue/prgate.js";
-import { DISPLAY_NAME } from "./brand.js";
+import { CLI_NAME, DISPLAY_NAME } from "./brand.js";
 import { namesDecision } from "./names.mjs";
 import { resolveAppDataDir, resolveClaudeBin, resolveWorkspaceDir } from "./defaults.js";
-import { agentDataDir, servicesDataDir, settingsFile } from "./layout.js";
+import { agentDataDir, pagesDataDir, servicesDataDir, settingsFile } from "./layout.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 // The catch-all that hands every address with no route of its own to the page server.
@@ -281,6 +289,8 @@ async function main() {
   setTranscriptReaders({ agent: agentExec ?? null, chief: chiefExec ?? null });
   // Each home of the second account named safe in that account's own git config (chief/homes.ts).
   setChiefGitSafe(chiefExec ? (dir) => agentGitSafe(chiefExec!, dir) : null);
+  // The delete of a removed lead's home (chief/leads/purge.ts): through the leads' own helper.
+  setLeadHomeRemove(chiefExec ?? agentExec ? leadHomeRemoveVia((chiefExec ?? agentExec)!) : null);
   // Strong protection with its helper ready: the one Claude login is the agents' own, made and
   // read from the page through the helper (agents/agentlogin.ts). Otherwise null: as before.
   const agentAuth = agentExec !== undefined ? agentAuthOf(process.env, agentExec) : null;
@@ -446,7 +456,9 @@ async function main() {
   // WIDGETS_DATA_DIR, made absolute once here. Deleting an agent removes its
   // widget folder. In a hardened deployment (agentExec set after its probe
   // passed) widget scripts run as the agent uid through the helper's `run`.
-  const widgets = new WidgetStore(resolveWidgetsDataDir(), { agentExec });
+  // The pin list of the pages (server/pages): a pinned widget folder stays when its agent is deleted.
+  const pages = new PinStore(join(pagesDataDir(process.env, process.cwd()), "pages.json"));
+  const widgets = new WidgetStore(resolveWidgetsDataDir(), { agentExec, keep: (id) => pages.pinnedOf(id) });
   // Lead areas (spec §13): areas.json, on an active core only. Flag off and
   // misconfigured have none, so an item's area is its repo. Flag off: no lead
   // check runs at all (no chief deps: no area spawn limit, no merge gate).
@@ -456,8 +468,20 @@ async function main() {
   const areas = chief?.active
     ? new AreaStore(chief.paths.areas, { exists: (id) => store.exists(id) })
     : undefined;
+  // The work lists of the leads: ONE store for the routes, the spawn and ticket checks, the watch and
+  // the sweep (they share its per-file write chain). A line to a lead that does not run is dropped
+  // (its next start reads the list). `leads` is made below: the line is sent only on a request.
+  const workStore = chief?.active
+    ? new WorkStore({ leadsDir: chief.paths.leadsDir, onChange: (area) => hub.emitEvent({ type: "work", area }) })
+    : undefined;
+  const notifyLead = (area: string, line: string): void => { void leads?.get(leadId(area))?.inbox.pushConsole(line, null).catch(() => {}); };
+  const workItems = workStore ? {
+    check: (callerId: string, item: string) => checkItemOfLead({ store: workStore, agents: store }, callerId, item),
+    link: (lead: string, item: string, ref: string) => linkOnCreate({ store: workStore, agents: store }, lead, item, ref),
+  } : undefined;
   const agentApi = registerAgentApi(app, {
     terminals, store, hub, acted, widgets,
+    ...(workItems ? { work: workItems } : {}),
     // The pane's Interrupt of a headless worker counts as the user's Esc (onWebInput is set below).
     onTyped: (id, data) => onWebInput(id, data),
     workspaceDir: resolveWorkspaceDir(),
@@ -500,8 +524,10 @@ async function main() {
   });
   registerWidgetsApi(app, {
     agents: store, widgets, typer: new AgentTyper({ terminals, checkReady: chief?.active }),
-    workspaceDir: resolveWorkspaceDir(),
+    workspaceDir: resolveWorkspaceDir(), pages, pagesOn: !!chief,
   });
+  // The pages of the sidebar: for the paired person only (with no gate, 403).
+  registerPagesApi(app, { gate: chief?.gate, pages, agents: store, widgets });
   // Assigned in the master block below; web input before that is ignored.
   let masterInbox: MasterInbox | undefined;
   // The leads' inboxes (spec §13): an active core only, assigned below.
@@ -601,6 +627,7 @@ async function main() {
       worktreeDir: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
       fixed: fixedPlaces({ env: process.env, checkout: process.cwd(), dataDirs: [resolveAppDataDir(), AGENT_DTACH_DIR_RESOLVED] }),
       homes: () => homesLayoutNow(),
+      pages: async () => (await pages.list()).map((p) => widgetDir(widgets.root, p.agentId, p.widgetId)),
     }),
   });
   registerServiceApi(app, { services, store: serviceStore, terminals, wsGate: termGate });
@@ -744,7 +771,7 @@ async function main() {
     ...(githubApp ? { githubApp: () => githubApp.tokenState() } : {}),
     ...(chiefWait ? { persistent: { status: chiefStatus ? () => chiefStatus.read() : null, waits: () => chiefWait.waits(), problem: chiefProblem } } : {}),
     chief: chief && { problem: chief.misconfigured, devices: chief.devices, queue: chief.queue },
-    areas, bot: (token) => setupBot.info(token),
+    areas, bot: (token) => setupBot.info(token), leadWaits: waitsForLogin,
     link: settings.link ? async () => (await settings.link!.view()).account : undefined,
   });
   // The tour of the rooms (setup/tour.ts, design C2–C5): a new install where leads run, once the
@@ -1018,6 +1045,8 @@ async function main() {
   let stopSuggester: (() => void) | undefined;
   let stopDeliverer: (() => void) | undefined;
   let stopPrWatch: (() => void) | undefined;
+  let stopWorkWatch: (() => void) | undefined;
+  let stopWorkSweep: (() => void) | undefined;
   let stopCardPoster: (() => void) | undefined;
   let stopReminders: (() => void) | undefined;
   // The console's own deploy ticket (spec §5.7): with the chief flag on only. A release or an
@@ -1040,13 +1069,17 @@ async function main() {
     const audit = new AuditLog(chief.paths.auditAuto);
     // One isAncestor helper and one set of gh calls serve addItem, PrWatch
     // and the merge gate of a pr item (queueAddDeps; overview decision 60).
-    const addDeps = queueAddDeps(chief, queueEnv);
+    // A pin ticket (server/pages/pin.ts): the agent's ask is checked here; the person's Pin keeps
+    // the widget as a page before the answer is committed.
+    const pinDeps = { agents: store, widgets, pages };
+    const addDeps = { ...queueAddDeps(chief, queueEnv), pinCheck: pinAskCheck(pinDeps) };
     // One QueueActions for the queue routes and the Telegram item taps.
     const queueActions = new QueueActions({
       store: chief.queue, rules: chief.rules, decisions: chief.decisions, agents: store,
       deliverer, inbox, audit, undoMs: chief.tunables.undoMs,
       mergeState: (item) => prMergeState(addDeps, item),
       onRuleAnswered: suggestNow,
+      pin: pinAnswer(pinDeps),
     });
     // The chief's Telegram routes (spec §8): the brain routes below take its
     // card posters, and the issue poller gets this same instance. The card
@@ -1185,7 +1218,7 @@ async function main() {
       add: (agentId, input, createdBy) => addItem(addDeps, agentId, input, createdBy),
       events: fleetEvents, agents: store,
       weekMetrics: () => weekCounts(chief), hardened: () => chief.hardened(), prWatch,
-      previewEnabled: true,
+      previewEnabled: true, ...(workItems ? { work: workItems } : {}),
     });
     // The lead routes (spec §13), whenever chief is set (as the queue's): a
     // misconfigured core answers 503 before any dep below is touched, so
@@ -1195,9 +1228,27 @@ async function main() {
       gate: chief.gate, agents: store, leadsDir: chief.paths.leadsDir, events: fleetEvents,
       waits: (id) => waitsForLogin(id),
       waitsLogin: (id) => waitsLogin(id),
-      areas: leadDeps?.areas ?? { read: unreachable, setRole: unreachable, setRepos: unreachable, setAvatar: unreachable },
+      areas: leadDeps?.areas ?? { read: unreachable, setRole: unreachable, setRepos: unreachable, setAvatar: unreachable, nameError: unreachable },
       runtimes: leads ?? { ensure: unreachable },
       ensureLead: (area) => (leadDeps ? ensureLead(leadDeps, area) : unreachable()),
+      // Remove and restore a lead (chief/leads/remove.ts); absent: those routes answer 503.
+      ...(leadDeps && leads ? {
+        removal: {
+          areas: leadDeps.areas, store, queue: chief.queue, reminders: chief.reminders, runtimes: leads, terminals,
+          quiet: quietExits, emit: (e) => hub.emitEvent(e), events: fleetEvents, ensureLead: (area) => ensureLead(leadDeps, area),
+        },
+      } : {}),
+    });
+    // The work lists of the leads: the lead's own routes, the page's, the hook's read. A line to a
+    // lead that does not run is dropped (its next start reads the list).
+    // The live lead areas: areas.ts read() hides a removed lead, so its list is not read or written
+    // and it gets no [work] line (work/api.ts liveArea).
+    const workAreas = async (): Promise<string[]> => (leadDeps ? Object.keys(await leadDeps.areas.read()) : []);
+    registerWorkApi(app, {
+      gate: chief.gate, agents: store, queue: chief.queue, cli: CLI_NAME,
+      store: workStore ?? new WorkStore({ leadsDir: chief.paths.leadsDir, onChange: (area) => hub.emitEvent({ type: "work", area }) }),
+      areas: workAreas,
+      notify: notifyLead,
     });
     if (chief.active) {
       // Before the boot relaunch below, which arms the ids that are busy at boot.
@@ -1210,6 +1261,11 @@ async function main() {
       });
       // Spec §5.1: the pr status refresh and the local merge check (60 s each).
       stopPrWatch = prWatch.start();
+      // The work lists: steps and the auto done from the hub's events, and the late line every 30 min.
+      if (workStore) {
+        stopWorkWatch = startWorkWatch({ hub, store: workStore, agents: store, queue: chief.queue, areas: workAreas, notify: notifyLead });
+        stopWorkSweep = startWorkSweep({ store: workStore, agents: store, queue: chief.queue, areas: workAreas, notify: notifyLead, cli: CLI_NAME, now: Date.now });
+      }
       onPrChange = () => prWatch.checkNow();
     }
   }
@@ -1313,10 +1369,13 @@ async function main() {
     if (coordRec?.sessionId) coordinatorFeed.markHello();
     const coordStarting = Boolean(coordRec) && !(await terminals.hasSession(COORDINATOR_ID));
     coordinatorFeed.inbox.start(coordStarting || coordRec?.status === "running" ? "busy" : "idle");
+    // A failed read does not stop the catch-up: no area is then skipped.
+    const removedAreas = new Set((await leadDeps?.areas.removed().catch(() => []) ?? []).map((r) => r.area));
     await catchUp({
       file: coordinatorPaths(coordinatorDataDir).feed, cronDataDir: resolveCronDataDir(),
       leadsDir: chief.paths.leadsDir, events: fleetEvents,
       ...(coordRec && !coordRec.sessionId ? { neverStartedSince: coordRec.createdAt } : {}),
+      removedAreas,
     }).catch((e) => console.warn("[coordinator] catch-up skipped:", e instanceof Error ? e.message : e));
     await coordinatorFeed.load();
     console.log("[coordinator] the Coordinator reads the event feed; the fleet master gets no digest");
@@ -1353,6 +1412,8 @@ async function main() {
     try { stopDeliverer?.(); } catch { /* best effort */ }
     try { stopReminders?.(); } catch { /* best effort */ }
     try { stopPrWatch?.(); } catch { /* best effort */ }
+    try { stopWorkWatch?.(); } catch { /* best effort */ }
+    try { stopWorkSweep?.(); } catch { /* best effort */ }
     try { stopDeployWatch?.(); } catch { /* best effort */ }
     try { stopLimit?.(); } catch { /* best effort */ }
     try { stopCardPoster?.(); } catch { /* best effort */ }
@@ -1597,6 +1658,12 @@ async function main() {
       store, remove: agentApi.removeAgent,
       reminderHolds: chief ? () => chief.reminders.purgeHolds() : undefined,
       onPurged: (rec) => console.log(`[closed] ${rec.id} (${rec.label}) closed 7+ days — deleted`),
+      // Leads removed 7+ days ago (chief/leads/purge.ts). The helper is read at each tick.
+      ...(chief && areas && leads ? {
+        extra: () => purgeRemovedLeads({
+          areas, chiefDir: chief.paths.root, reminders: chief.reminders, remove: agentApi.removeAgent, homeRemove: leadHomeRemove(),
+        }),
+      } : {}),
     });
     if (!Number.isFinite(sweepMs) || sweepMs <= 0) return;
     startDeadAgentSweep({

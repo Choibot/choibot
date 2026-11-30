@@ -1,6 +1,6 @@
 // src/components/AgentList.tsx
 "use client";
-import { Fragment, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { fetchAgents, resumeAgent, stopAgent, deleteAgent, closeAgent, reopenAgent, reorderAgents, CLOSED_TTL_MS, agentModel, loginOf, modelTag, modelWord, type AgentSession } from "../lib/agents";
 import { getChiefState, pairSentence } from "../lib/chief";
 import { limitTag, limitWord } from "../lib/accounts";
@@ -9,10 +9,12 @@ import { fetchLeadsState } from "../lib/leads";
 import { FLEET_MASTER_ID } from "../lib/queueRow";
 import { badgeLabel, badgeTitle, cancelReminder } from "../lib/reminders";
 import type { RemindersProp } from "../lib/useReminders";
+import { dragLeaveRow, dragOverRow, dropOnRow, dropSide, keepLine, pageFailed, type PageDrag, type PageView } from "../lib/pages";
+import { movePage } from "../lib/usePages";
 import { runtimeLabel } from "../lib/runtimes";
 import { useEvents } from "../lib/useEvents";
 import type { RoomId, TourView } from "../lib/tour";
-import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, RepeatIcon, ServerIcon } from "./SideIcons";
+import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { StatusDot } from "./StatusDot";
 import s from "./AgentSidebar.module.css";
@@ -26,8 +28,17 @@ import { startWarmUp } from "./warmPlan";
 // The chief queue's row and counts (spec §8b): present only while the queue is on (lib/queueRow).
 // `open` is null while the count is unknown (misconfigured); `byAgent` is each agent's own open tickets.
 // The Set-up row of a new install (the first row, until its first pull request is merged).
-export type SetupRowProps = { selected: boolean; done: number; total: number; onSelect: () => void };
+// next: the text of the next-step line (the phone's home list names the next step under the row).
+export type SetupRowProps = { selected: boolean; done: number; total: number; onSelect: () => void; next?: string };
 export type QueueRowProps = { open: number | null; byAgent: Record<string, number>; selected: boolean; onSelect: () => void };
+// The pinned pages (lib/usePages): one row each, in their order. `selected`: the id of the open page.
+// `all`: the last row, "All pages" with the count of the pinned pages and the other widgets.
+export type PagesRowProps = {
+  list: PageView[]; selected: string | null; onSelect: (id: string) => void;
+  all?: { count: number; selected: boolean; onSelect: () => void };
+};
+// The type of the data a dragged page row carries (its id).
+const PAGE_DRAG = "application/x-page-id";
 // The rooms of the tour (lib/useRooms): the rows of the closed rooms do not show, a new room has
 // its one-line hint under its row until the user goes in, and its row grows in (`fresh`).
 // `changed`: the server says the rooms changed (the "tour" event of this list's stream).
@@ -105,7 +116,7 @@ function RemindBadge({ r, id, armed, onCancel }: { r: RemindersProp | undefined;
   );
 }
 
-// The sidebar, top to bottom: Queue, Fleet master, GitHub, Recurring, Server, Leads, Agents, Closed.
+// The sidebar, top to bottom: Queue, Fleet master, GitHub, Recurring, Server, Pages, Leads, Agents, Closed.
 // `queue` pins the Queue row on top and adds the per-agent counts.
 // `master` pins the fleet master under it: one row that opens its terminal in the main pane (it
 // is not a worker, so it has no changes rail).
@@ -114,13 +125,17 @@ function RemindBadge({ r, id, armed, onCancel }: { r: RemindersProp | undefined;
 // number: a dot only while a task did not finish (red) or a change waits for the user (amber).
 // `server`: the row that opens the Server page. No number: a dot in the warning or the error
 // colour only while something on the server needs the user.
+// `pages`: the group of the pinned pages, then the row "All pages". It shows only while a page or a
+// widget exists. A red dot: the last update of that page failed. On a desktop a page row drags to a
+// new place (not on the phone).
 // `leads` (chief on): one section per lead (GET /api/leads) with the workers it spawned, then
 // "Other agents". With no lead (or flag off: no `leads`, no request) the list is the one "Agents" section.
 // `reminders` (chief on): each row's reminder badge; flag off it is undefined and no row has one.
 // `phone`: the phone's home list (A · Inset): rows at touch size, and the row actions (Stop,
 // Resume, Close, Reopen, Delete, the drag grip) behind the Agents heading's Edit button.
+// `fresh`: the id of the tour's new helper: its row grows in with a quiet "New" until it is opened.
 // `settled` false: the page does not know yet whether the chief queue is on (its row may come).
-export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, github, recurring, server, leads, reminders, setup, rooms, phone = false, settled = true }: { setup?: SetupRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
+export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, github, recurring, server, pages, leads, reminders, setup, rooms, phone = false, settled = true, fresh = null }: { fresh?: string | null; setup?: SetupRowProps; pages?: PagesRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
   const [sessions, setSessions] = useRemembered(sessionsSeen, LIST, NO_SESSIONS);
   const [unread, setUnread] = useRemembered(unreadSeen, LIST, NO_UNREAD);
   // Inline double-confirm for delete: first click arms (id), second deletes.
@@ -144,6 +159,11 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
   const agentsOn = isOpen("agents");
   const loadLeads = () => { void fetchLeadsState().then(({ rows }) => setLeadRows(leadsOf(rows))).catch(() => {}); };
   const refresh = () => { void fetchAgents().then((r) => setSessions(r.sessions)); if (leadsOn) loadLeads(); };
+  // While Delete asks "Sure?": one line when the agent has pinned pages (they stay and still update).
+  const keepOf = (id: string): ReactNode => {
+    const text = pages ? keepLine(pages.list, id) : null;
+    return text ? <div className={s.none} role="status" data-keep={id}>{text}</div> : null;
+  };
   const onDelete = (id: string) => {
     if (armed === id) {
       setArmed(null);
@@ -195,6 +215,8 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     // Closed from elsewhere (its lead's `agents close`, another tab): the row moves to Closed.
     if (ev.type === "agent-closed" && ev.agentId) setSessions((s) => markClosed(s, ev.agentId!, Date.now()));
     if (ev.type === "tour") rooms?.changed();
+    // A lead was removed or brought back (here or in another tab): read the lead rows again.
+    if (ev.type === "leads-changed" && leadsOn) loadLeads();
     if (ev.type === "agent-notify" && ev.agentId && ev.agentId !== selected) {
       setUnread((u) => ({ ...u, [ev.agentId!]: (u[ev.agentId!] ?? 0) + 1 }));
     }
@@ -293,6 +315,38 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     };
   }, [dragId]);
 
+  // Desktop: drag a page row to a new place (HTML5 drag and drop; the decisions are in lib/pages).
+  // On the drop the dragged page takes the place of the row under the pointer (lib/usePages
+  // movePage); a line above or below that row shows where the page goes.
+  const [pageDrag, setPageDrag] = useState<PageDrag>(null);
+  const pageDragProps = (id: string, i: number) => ({
+    draggable: true,
+    onDragStart: (e: DragEvent) => {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(PAGE_DRAG, id);
+      setPageDrag({ id, over: null });
+    },
+    onDragOver: (e: DragEvent) => {
+      const r = dragOverRow(pageDrag, i);
+      if (!r.take) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (r.next !== pageDrag) setPageDrag(r.next);
+    },
+    onDragLeave: (e: DragEvent) => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+      setPageDrag((d) => dragLeaveRow(d, i));
+    },
+    onDrop: (e: DragEvent) => {
+      const m = dropOnRow(pageDrag, i);
+      if (!m) return;
+      e.preventDefault();
+      setPageDrag(null);
+      void movePage(m.id, m.index);
+    },
+    onDragEnd: () => setPageDrag(null),
+  });
+
   const { other: open, closed } = groups;
   const [closedOpen, setClosedOpen] = useState(false);
   // Phone: the row actions show only in edit mode (touch has no hover to reveal them).
@@ -319,7 +373,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
     const isNew = !!unread[a.id];
     return (
       <Fragment key={a.id}>
-      <div data-open-agent={a.id} className={`${s.row} ${nested ? s.sub : ""} ${a.id === selected ? s.rowSel : ""} ${a.id === dragId ? s.rowDrag : ""} ${first ? grow("agents") : ""}`}>
+      <div data-open-agent={a.id} className={`${s.row} ${nested ? s.sub : ""} ${a.id === selected ? s.rowSel : ""} ${a.id === dragId ? s.rowDrag : ""} ${first ? grow("agents") : ""} ${a.id === fresh ? s.grow : ""}`}>
         <span
           className={s.grip}
           title="Drag to reorder"
@@ -331,6 +385,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           <StatusDot status={agentDot(a)} />
           {/* The model only ("opus"); the login is in the hover text and the pane's header. */}
           <NameTag name={a.label} isNew={isNew} model={agentModel(a)} account={a.account} />
+          {a.id === fresh && <span className={s.tag} data-helper-new="">New</span>}
           {/* Only non-Claude agents are badged with their runtime. */}
           {a.runtime && a.runtime !== "claude" && <span className={s.tag} title={`runtime: ${runtimeLabel(a.runtime)}`}>{runtimeLabel(a.runtime)}</span>}
           {limitTag(a) && <span className={s.tag} data-limit="" title={limitWord(a) ?? undefined}>{limitTag(a)}</span>}
@@ -397,6 +452,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           </button>
         </div>
       )}
+      {setup?.next && phone && <div className={s.roomHint} data-next-hint="">Next · {setup.next}</div>}
       {queue && isOpen("queue") && (
         <div className={`${s.row} ${queue.selected ? s.rowSel : ""} ${grow("queue")}`} data-queue-row="">
           <button onClick={queue.onSelect} className={s.pick} aria-current={queue.selected || undefined} title="Decisions waiting on you">
@@ -450,6 +506,31 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
             )}
           </button>
         </div>
+      )}
+      {pages && (pages.list.length > 0 || (pages.all?.count ?? 0) > 0) && (
+        <>
+          <h3 className={s.sec}>Pages</h3>
+          {pages.list.map((p, i) => (
+            <div key={p.id} className={`${s.row} ${pages.selected === p.id ? s.rowSel : ""} ${pageDrag?.id === p.id ? s.rowDrag : ""}`}
+              data-page-row={p.id} data-drop={dropSide(pages.list, pageDrag, i)} {...(phone ? {} : pageDragProps(p.id, i))}>
+              <button onClick={() => pages.onSelect(p.id)} className={s.pick} aria-current={pages.selected === p.id || undefined} title={p.title}>
+                <span className={s.dotw}><PageIcon /></span>
+                <span className={s.nm}>{p.title}</span>
+                {pageFailed(p) && (
+                  <i className={s.needs} data-level="error" role="img" aria-label="The last update failed" title="The last update failed" />
+                )}
+              </button>
+            </div>
+          ))}
+          {pages.all && (
+            <div className={`${s.row} ${pages.all.selected ? s.rowSel : ""}`} data-all-pages="">
+              <button onClick={pages.all.onSelect} className={s.pick} aria-current={pages.all.selected || undefined}>
+                <span className={s.dotw}><PagesIcon /></span>
+                <span className={s.nm}>All pages · {pages.all.count}</span>
+              </button>
+            </div>
+          )}
+        </>
       )}
       {grouped && (
         <>
@@ -517,6 +598,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
                 >{armed === a.id ? "Sure?" : "Delete"}</button>
               </span>
             </div>
+            {armed === a.id && keepOf(a.id)}
             {refused?.id === a.id && <div className={s.none} role="alert">{refused.text}</div>}
             </Fragment>
             );

@@ -4,8 +4,15 @@
 // (server/origin.ts) no frame or foreign page can reach them. Agent-mode
 // text is typed only with `confirmed: true`, which only the console's own
 // buttons and confirm bar send.
+//
+// A widget pinned as a page (server/pages) outlives its agent: with no agent record file its routes
+// still answer ("kept"), a script runs in the workspace folder, and nothing is typed (409). A record
+// file that is there but cannot be read is not a deleted agent: its widgets are not kept, and their
+// routes answer 404, as for an unknown agent. A pinned widget is not removed from the strip: the
+// person unpins the page first (409).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../agents/store.js";
+import type { PinStore } from "../pages/store.js";
 import { askMessage, refreshMessage, type AgentTyper } from "./agent.js";
 import { WidgetError } from "./errors.js";
 import { uiFromObject } from "./meta.js";
@@ -13,13 +20,19 @@ import { isAgentId, isWidgetId } from "./paths.js";
 import type { WidgetInfo, WidgetStore } from "./store.js";
 
 export type WidgetsApiDeps = {
-  agents: Pick<SessionStore, "load">;
+  agents: Pick<SessionStore, "load" | "exists">;
   widgets: WidgetStore;
   typer: AgentTyper;
   workspaceDir: string;
+  pages?: Pick<PinStore, "isPinned">;
+  // The pages are on (the console has the chief). Off: the widgets of a deleted agent answer 404
+  // and run no script, as for any widget of a deleted agent; the pin list still keeps their folders.
+  pagesOn?: boolean;
 };
 
 const NOT_FOUND = { error: "not found" };
+export const AGENT_GONE = "The agent of this page is deleted.";
+export const UNPIN_FIRST = "Unpin this page first.";
 type Params = { id: string; wid?: string };
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
@@ -45,37 +58,62 @@ const guard = (fn: Handler): Handler => async (req, reply) => {
 export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): void {
   const { agents, widgets, typer } = deps;
   const json = { preHandler: requireJson };
-  // Same rule as recovery.ts: the record's spawn dir, else worktree/workspace.
-  const cwdOf = (rec: AgentRecord): string => rec.cwd ?? (rec.repo ? rec.worktree : deps.workspaceDir);
+  // Same rule as recovery.ts: the record's spawn dir, else worktree/workspace. A kept widget
+  // (no record) runs in the workspace folder: its agent's own folder may be gone.
+  const cwdOf = (rec: AgentRecord | null): string => (rec ? rec.cwd ?? (rec.repo ? rec.worktree : deps.workspaceDir) : deps.workspaceDir);
+  const pinned = (id: string, wid: string): Promise<boolean> => deps.pages?.isPinned(id, wid) ?? Promise.resolve(false);
 
-  async function agentOf(req: FastifyRequest): Promise<AgentRecord | null> {
-    const { id } = req.params as Params;
+  // A worker's live record; "persistent" for a lead, the fleet master or the Coordinator; null for
+  // an unknown id, a deleted record or a record that cannot be read.
+  async function liveAgent(id: string): Promise<AgentRecord | null | "persistent"> {
     if (!isAgentId(id)) return null;
     const rec = await agents.load(id);
-    return rec && !isPersistentKind(rec.kind) ? rec : null;
+    if (!rec) return null;
+    return isPersistentKind(rec.kind) ? "persistent" : rec;
   }
 
-  async function widgetOf(req: FastifyRequest): Promise<{ rec: AgentRecord; wid: string; info: WidgetInfo } | null> {
-    const rec = await agentOf(req);
-    const { wid } = req.params as Params;
-    if (!rec || !isWidgetId(wid)) return null;
-    const info = await widgets.info(rec.id, wid);
-    return info ? { rec, wid, info } : null;
+  // Deleted: no record file. A record that cannot be read has its file (SessionStore.exists).
+  // With the pages off, no agent counts as deleted here: no kept widget answers.
+  const deleted = async (id: string): Promise<boolean> => deps.pagesOn === true && !(await agents.exists(id));
+
+  // The widget a route acts on: the agent's own (rec), or a kept one (rec null) when the record
+  // is deleted and the widget is pinned as a page.
+  async function placeOf(req: FastifyRequest): Promise<{ id: string; rec: AgentRecord | null; wid: string } | null> {
+    const { id, wid } = req.params as Params;
+    if (!isAgentId(id) || !isWidgetId(wid)) return null;
+    const rec = await liveAgent(id);
+    if (rec === "persistent") return null;
+    if (rec) return { id, rec, wid };
+    return (await pinned(id, wid)) && (await deleted(id)) ? { id, rec: null, wid } : null;
+  }
+
+  async function widgetOf(req: FastifyRequest): Promise<{ id: string; rec: AgentRecord | null; wid: string; info: WidgetInfo } | null> {
+    const p = await placeOf(req);
+    if (!p) return null;
+    const info = await widgets.info(p.id, p.wid);
+    return info ? { ...p, info } : null;
   }
 
   app.get("/api/agents/:id/widgets", guard(async (req, reply) => {
-    const rec = await agentOf(req);
-    if (!rec) return reply.code(404).send(NOT_FOUND);
-    return { widgets: await widgets.list(rec.id) };
+    const { id } = req.params as Params;
+    const rec = await liveAgent(id);
+    if (rec === "persistent") return reply.code(404).send(NOT_FOUND);
+    if (rec) return { widgets: await widgets.list(rec.id) };
+    // A deleted agent: only its kept widgets, and 404 when none is kept.
+    if (!isAgentId(id) || !deps.pages || !(await deleted(id))) return reply.code(404).send(NOT_FOUND);
+    const all = await widgets.list(id);
+    const kept: WidgetInfo[] = [];
+    for (const w of all) if (await pinned(id, w.id)) kept.push(w);
+    if (kept.length === 0) return reply.code(404).send(NOT_FOUND);
+    return { widgets: kept };
   }));
 
   app.get("/api/agents/:id/widgets/:wid", guard(async (req, reply) => {
-    const rec = await agentOf(req);
-    const { wid } = req.params as Params;
-    if (!rec || !isWidgetId(wid)) return reply.code(404).send(NOT_FOUND);
+    const p = await placeOf(req);
+    if (!p) return reply.code(404).send(NOT_FOUND);
     const raw = (req.query as { since?: string }).since;
     const since = raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : undefined;
-    const payload = await widgets.get(rec.id, wid, since);
+    const payload = await widgets.get(p.id, p.wid, since);
     if (!payload) return reply.code(404).send(NOT_FOUND);
     return payload;
   }));
@@ -85,10 +123,11 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     if (!w) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
     if (w.info.hasRefresh) {
-      const r = await widgets.refreshScript(w.rec.id, w.wid, cwdOf(w.rec), body.args);
+      const r = await widgets.refreshScript(w.id, w.wid, cwdOf(w.rec), body.args);
       return { mode: "script", data: r.data, status: r.status };
     }
-    const text = refreshMessage(w.wid, widgets.dir(w.rec.id, w.wid), body.args);
+    if (!w.rec) return reply.code(409).send({ error: AGENT_GONE });
+    const text = refreshMessage(w.wid, widgets.dir(w.id, w.wid), body.args);
     typer.check(w.rec, w.wid);
     if (body.confirmed !== true) return reply.code(428).send({ needsConfirm: true, text });
     await typer.type(w.rec, w.wid, text);
@@ -100,13 +139,14 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     if (!w) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
     if (!isWidgetId(body.name)) return reply.code(400).send({ error: "bad action name" });
-    return { result: await widgets.action(w.rec.id, w.wid, body.name, cwdOf(w.rec), body.args) };
+    return { result: await widgets.action(w.id, w.wid, body.name, cwdOf(w.rec), body.args) };
   }));
 
   app.post("/api/agents/:id/widgets/:wid/ask", json, guard(async (req, reply) => {
     const w = await widgetOf(req);
     if (!w) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
+    if (!w.rec) return reply.code(409).send({ error: AGENT_GONE });
     if (typeof body.text !== "string" || !body.text.trim()) return reply.code(400).send({ error: "text required" });
     const text = askMessage(w.wid, body.text);
     typer.check(w.rec, w.wid);
@@ -116,28 +156,26 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
   }));
 
   app.put("/api/agents/:id/widgets/:wid/state", json, guard(async (req, reply) => {
-    const rec = await agentOf(req);
-    const { wid } = req.params as Params;
-    if (!rec || !isWidgetId(wid)) return reply.code(404).send(NOT_FOUND);
+    const p = await placeOf(req);
+    if (!p) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
     if (!("state" in body)) return reply.code(400).send({ error: "state required" });
-    if (!(await widgets.setState(rec.id, wid, body.state))) return reply.code(404).send(NOT_FOUND);
+    if (!(await widgets.setState(p.id, p.wid, body.state))) return reply.code(404).send(NOT_FOUND);
     return { ok: true };
   }));
 
   app.put("/api/agents/:id/widgets/:wid/ui", json, guard(async (req, reply) => {
-    const rec = await agentOf(req);
-    const { wid } = req.params as Params;
-    if (!rec || !isWidgetId(wid)) return reply.code(404).send(NOT_FOUND);
-    if (!(await widgets.setUi(rec.id, wid, uiFromObject(req.body)))) return reply.code(404).send(NOT_FOUND);
+    const p = await placeOf(req);
+    if (!p) return reply.code(404).send(NOT_FOUND);
+    if (!(await widgets.setUi(p.id, p.wid, uiFromObject(req.body)))) return reply.code(404).send(NOT_FOUND);
     return { ok: true };
   }));
 
   app.delete("/api/agents/:id/widgets/:wid", guard(async (req, reply) => {
-    const rec = await agentOf(req);
-    const { wid } = req.params as Params;
-    if (!rec || !isWidgetId(wid)) return reply.code(404).send(NOT_FOUND);
-    if (!(await widgets.remove(rec.id, wid))) return reply.code(404).send(NOT_FOUND);
+    const p = await placeOf(req);
+    if (!p) return reply.code(404).send(NOT_FOUND);
+    if (await pinned(p.id, p.wid)) return reply.code(409).send({ error: UNPIN_FIRST });
+    if (!(await widgets.remove(p.id, p.wid))) return reply.code(404).send(NOT_FOUND);
     return { ok: true };
   }));
 }

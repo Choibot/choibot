@@ -26,7 +26,9 @@ export type WidgetInfo = {
 export type WidgetPayload = { html?: string; data: unknown; history: HistoryEntry[]; state: unknown };
 // agentExec: set only in a hardened deployment after the helper probe passed
 // (the TerminalManager's); scripts then run as the agent uid (runner.ts).
-export type StoreOpts = { timeoutMs?: number; drainMs?: number; agentExec?: AgentExec };
+// keep: the widget ids of an agent that the person pinned as pages (server/pages): removeAgent
+// leaves their folders.
+export type StoreOpts = { timeoutMs?: number; drainMs?: number; agentExec?: AgentExec; keep?: (agentId: string) => Promise<ReadonlySet<string>> };
 export type ScriptRefresh = { data: unknown; status: WidgetStatus };
 // Spec "Script contract": at most 2 actions run at once per widget.
 export const MAX_ACTIONS = 2;
@@ -117,16 +119,36 @@ export class WidgetStore {
     return this.write(agentId, wid, (dir) => removeTree(dir));
   }
 
-  // Agent deleted → its whole widget folder goes (best effort, by the caller).
+  // Agent deleted → its widget folder goes (best effort, by the caller), but for the widgets
+  // pinned as pages: those stay with all their files. When the list of pinned widgets cannot be
+  // read, every folder stays (a page must never lose its widget).
   async removeAgent(agentId: string): Promise<void> {
     if (!isAgentId(agentId)) return;
+    let keep: ReadonlySet<string> = new Set();
+    if (this.opts.keep) {
+      try {
+        keep = await this.opts.keep(agentId);
+      } catch (e) {
+        console.warn(`[widgets] the pinned pages of agent ${agentId} could not be read; its widget folders stay: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+    }
     const agentDir = agentWidgetsDir(this.root, agentId);
     // Take each widget's lock first, so a running refresh or ingest ends before its folder goes.
     const names = await listNames(agentDir);
-    for (const wid of names.filter(isWidgetId)) {
-      await this.locks.run(this.key(agentId, wid), () => removeTree(this.dir(agentId, wid)));
+    const kept = names.filter((n) => isWidgetId(n) && keep.has(n));
+    if (kept.length === 0) {
+      for (const wid of names.filter(isWidgetId)) {
+        await this.locks.run(this.key(agentId, wid), () => removeTree(this.dir(agentId, wid)));
+      }
+      await removeTree(agentDir);
+      return;
     }
-    await removeTree(agentDir);
+    for (const name of names) {
+      if (kept.includes(name)) continue;
+      if (isWidgetId(name)) await this.locks.run(this.key(agentId, name), () => removeTree(this.dir(agentId, name)));
+      else await removeTree(join(agentDir, name));
+    }
   }
 
   private flights = new Map<string, Promise<ScriptRefresh>>();

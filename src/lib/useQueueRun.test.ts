@@ -3,7 +3,7 @@ import type { QueueItem } from "../../server/chief/queue/types";
 import type { QueueResult } from "./queue";
 import type { TabEvent, TabState } from "./queueState";
 import type { UseQueue } from "./useQueue";
-import { makeQueueRun, prCheckSource } from "./useQueueRun";
+import { makeQueueRun, pinAnswerState, prCheckSource } from "./useQueueRun";
 
 const NOW = 5_000_000;
 const item = (o: Partial<QueueItem> = {}): QueueItem => ({
@@ -19,13 +19,15 @@ function setup(results: QueueResult[]) {
   const posts: { id: string; body: unknown }[] = [];
   const stamps: string[] = [];
   let refreshes = 0;
+  let reloads = 0;
   let gate: Promise<void> = Promise.resolve();
   const live = { current: { dispatch: (e: TabEvent) => { events.push(e); }, now: () => NOW, refresh: () => { refreshes++; } } };
   const run = makeQueueRun(live, {
     answer: async (id, body) => { posts.push({ id, body }); await gate; return results.shift()!; },
     stamp: (id) => { stamps.push(id); },
+    reload: () => { reloads++; },
   });
-  return { run, events, posts, stamps, refreshes: () => refreshes, hold: () => { let open!: () => void; gate = new Promise((r) => { open = r; }); return open; } };
+  return { run, events, posts, stamps, refreshes: () => refreshes, reloads: () => reloads, hold: () => { let open!: () => void; gate = new Promise((r) => { open = r; }); return open; } };
 }
 
 describe("checkPr: the press (\"I merged it\", the `a` key)", () => {
@@ -146,5 +148,74 @@ describe("prCheckSource: what a view gives to the automatic check", () => {
     const src = prCheckSource(q(state([item()])), a);
     expect(src.selected?.()).toBeNull();
     expect(src.check("q1")).toBe(true);
+  });
+});
+
+describe("pin: the person's answer to a pin ticket", () => {
+  const pinItem = (o: Partial<QueueItem> = {}): QueueItem => item({ kind: "question", title: "Keep Shop numbers?", pr: undefined, pin: { widget: "w1" }, ...o });
+  const answered = (i: QueueItem, value: string): QueueItem => ({ ...i, status: "answered", answer: { value, by: "user", via: "tab", at: NOW }, updatedAt: NOW });
+
+  it("Pin: one POST {value: pin}, no optimistic change, the answered item, then the pages list reloads", async () => {
+    const i = pinItem({ id: "p1" });
+    const f = setup([{ ok: true, item: answered(i, "pin") }]);
+    expect(await f.run.pin(i, "pin")).toBe(true);
+    expect(f.posts).toEqual([{ id: "p1", body: { value: "pin" } }]);
+    expect(f.events).toEqual([{ t: "confirmed", item: answered(i, "pin"), now: NOW }]);
+    expect(f.reloads()).toBe(1);
+    expect(pinAnswerState("p1")).toEqual({ busy: false, error: null });
+  });
+  it("No: one POST {value: no}; the pages list does not change", async () => {
+    const i = pinItem({ id: "p2" });
+    const f = setup([{ ok: true, item: answered(i, "no") }]);
+    expect(await f.run.pin(i, "no")).toBe(true);
+    expect(f.posts).toEqual([{ id: "p2", body: { value: "no" } }]);
+    expect(f.reloads()).toBe(0);
+  });
+  it("a refusal (a full list): the text shows at the buttons, the ticket stays open, no queue error line", async () => {
+    const i = pinItem({ id: "p3" });
+    const f = setup([{ ok: false, status: 409, error: "You have 12 pages. Unpin one first." }]);
+    expect(await f.run.pin(i, "pin")).toBe(false);
+    expect(f.events).toEqual([]);
+    expect(f.reloads()).toBe(0);
+    expect(pinAnswerState("p3")).toEqual({ busy: false, error: "You have 12 pages. Unpin one first." });
+  });
+  it("a refusal with no text gives the HTTP status; the next press clears the old text", async () => {
+    const i = pinItem({ id: "p4" });
+    const f = setup([{ ok: false, status: 500 }, { ok: true, item: answered(i, "no") }]);
+    expect(await f.run.pin(i, "pin")).toBe(false);
+    expect(pinAnswerState("p4").error).toBe("HTTP 500");
+    expect(await f.run.pin(i, "no")).toBe(true);
+    expect(pinAnswerState("p4").error).toBeNull();
+  });
+  it("a 409 with the current item (answered elsewhere): that item is applied", async () => {
+    const i = pinItem({ id: "p5" });
+    const cur = answered(i, "no");
+    const f = setup([{ ok: false, status: 409, item: cur, error: "already answered" }]);
+    expect(await f.run.pin(i, "pin")).toBe(false);
+    expect(f.events).toEqual([{ t: "confirmed", item: cur, now: NOW }]);
+    expect(f.reloads()).toBe(0);
+  });
+  it("a second press while the first answer runs makes no second POST; busy shows meanwhile", async () => {
+    const i = pinItem({ id: "p6" });
+    const f = setup([{ ok: true, item: answered(i, "pin") }]);
+    const open = f.hold();
+    const a = f.run.pin(i, "pin");
+    expect(pinAnswerState("p6").busy).toBe(true);
+    expect(await f.run.pin(i, "no")).toBe(false);
+    open();
+    expect(await a).toBe(true);
+    expect(f.posts).toHaveLength(1);
+    expect(pinAnswerState("p6").busy).toBe(false);
+  });
+  it("a network error (a throw) is a refusal, never a pin", async () => {
+    const i = pinItem({ id: "p7" });
+    const events: TabEvent[] = [];
+    let reloads = 0;
+    const live = { current: { dispatch: (e: TabEvent) => { events.push(e); }, now: () => NOW, refresh: () => {} } };
+    const run = makeQueueRun(live, { answer: async () => { throw new Error("offline"); }, stamp: () => {}, reload: () => { reloads++; } });
+    expect(await run.pin(i, "pin")).toBe(false);
+    expect(events).toEqual([]);
+    expect(reloads).toBe(0);
+    expect(pinAnswerState("p7")).toEqual({ busy: false, error: "offline" });
   });
 });

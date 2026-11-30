@@ -219,7 +219,17 @@ button.files:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1p
   flex-direction: column;
   gap: 6px;
 }
-.body > :first-child { flex: 1; min-height: 0; }
+.body > :first-child, .chat > :first-child { flex: 1; min-height: 0; }
+/* A lead's Work tab: the chat stack stays mounted under it (hidden), the list scrolls. */
+.chat { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.chat[hidden] { display: none; }
+.workBody { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; background: var(--bg-2); }
+/* A lead's body: the chat or the Work tab, and the quick view panel on the right. */
+.split { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
+.segN { margin-left: 6px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.switch[data-full] { width: 100%; }
+.switch[data-full] .seg { flex: 1; padding: 6px 0; font-size: var(--text-base); }
+.pane:not([data-mode="terminal"]) .chat { gap: 0; }
 .composer { flex: none; min-width: 0; }
 /* The prompt card: at the end of the thread column, above the composer. */
 .prompt {
@@ -232,6 +242,7 @@ button.files:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1p
   padding: 4px 24px 0;
 }
 .prompt > * { max-width: 680px; margin: 0 auto; }
+.prompt:empty { display: none; }
 /* Under the terminal (no session file yet) the column has its own gaps. */
 .pane[data-mode="terminal"] .prompt { padding: 0 12px; }
 .pane[data-mode="terminal"] .prompt > * { max-width: none; }
@@ -323,7 +334,7 @@ button.files:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1p
 @media (prefers-reduced-motion: reduce) { .menu { animation: none; } }
 
 @media (max-width: 768px) {
-  .body { gap: 0; }
+  .body, .chat { gap: 0; }
   .prompt { padding: 8px 16px 0; }
   .pane[data-mode="terminal"] .prompt { padding: 6px 8px 0; }
   /* The composer brings its own bar on a phone (Composer.module.css). */

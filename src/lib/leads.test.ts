@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { fetchLeads, fetchLeadsState, leadLooks, reportAge } from "./leads";
+import { fetchLeads, fetchLeadsState, leadLooks, removeLead, reportAge, restoreLead } from "./leads";
 
 const deps = (res: Response) => ({ fetch: vi.fn(async () => res) as unknown as typeof fetch, storage: null });
 
@@ -49,5 +49,23 @@ describe("leadLooks", () => {
     expect(leadLooks()).toBe(before);
     await fetchLeadsState(deps(new Response("", { status: 404 })));
     expect(leadLooks().size).toBe(0);
+  });
+});
+
+describe("removeLead and restoreLead", () => {
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  it("a 409 is a refusal with the server's line; other failures are not", async () => {
+    const line = "Not now. 1 worker runs. Stop the worker first.";
+    expect(await removeLead("app", deps(json(409, { error: line })))).toEqual({ ok: false, error: line, refused: true });
+    expect(await removeLead("app", deps(json(500, { error: "internal error" })))).toEqual({ ok: false, error: "internal error" });
+    expect(await restoreLead("app", deps(json(404, { error: "no removed lead has this name" }))))
+      .toEqual({ ok: false, error: "no removed lead has this name" });
+    expect(await removeLead("app", deps(json(200, { ok: true })))).toEqual({ ok: true });
+  });
+  it("a remove gives the workers that did not close; a body of another form gives none", async () => {
+    expect(await removeLead("app", deps(json(200, { ok: true, left: ["w9", "w10"] })))).toEqual({ ok: true, left: ["w9", "w10"] });
+    expect(await removeLead("app", deps(json(200, { ok: true, left: "w9" })))).toEqual({ ok: true });
+    expect(await removeLead("app", deps(json(200, { ok: true, left: [] })))).toEqual({ ok: true });
+    expect(await removeLead("app", deps(new Response("not json", { status: 200 })))).toEqual({ ok: true });
   });
 });

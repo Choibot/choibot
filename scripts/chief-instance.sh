@@ -238,6 +238,7 @@ render_env() {
     put CRON_DATA_DIR "$ROOT/cron"
     put CHIEF_DATA_DIR "$ROOT/chief"
     put WIDGETS_DATA_DIR "$ROOT/widgets"
+    put PAGES_DATA_DIR "$ROOT/pages"
     put SERVICES_DATA_DIR "$ROOT/services"
     put BOT_DATA_DIR "$ROOT/bot"
     # Unit mode: agents in their own scopes, as on the live console, so a restart of the unit
@@ -577,7 +578,7 @@ cmd_up() {
   # 0700: <root>/log holds the fake's .env files (CHOIBOT_AGENT_PASS), and run
   # sources <root>/cli.env.
   chmod 700 "$ROOT"
-  mkdir -p "$ROOT"/{home,data,ws,agents,master,issues,cron,chief,widgets,services,bot,wt,bin,log,homes}
+  mkdir -p "$ROOT"/{home,data,ws,agents,master,issues,cron,chief,widgets,pages,services,bot,wt,bin,log,homes}
   chmod 700 "$ROOT/chief"
   # The marker of an install with the old names (server/names.mjs).
   if [ "${CHIEF_INSTANCE_OLD_NAMES:-}" = 1 ]; then mkdir -p "$ROOT/home/.local/share/choibot"; fi
@@ -666,7 +667,7 @@ cmd_run() {
   for v in "${!CHOIBOT_@}" "${!CHOIBOT_@}"; do unset "$v"; done
   unset PORT HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
     XDG_DATA_HOME DBUS_SESSION_BUS_ADDRESS CRON_DATA_DIR AGENT_DATA_DIR MASTER_DATA_DIR \
-    ISSUES_DATA_DIR CHIEF_DATA_DIR WIDGETS_DATA_DIR SERVICES_DATA_DIR BOT_DATA_DIR \
+    ISSUES_DATA_DIR CHIEF_DATA_DIR WIDGETS_DATA_DIR PAGES_DATA_DIR SERVICES_DATA_DIR BOT_DATA_DIR \
     AGENT_WORKTREE_ROOT WORKSPACE_DIR
   set -a
   # shellcheck source=/dev/null

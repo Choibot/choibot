@@ -17,6 +17,7 @@ import { withTypingLock } from "../issues/reply.js";
 import { FLEET_MASTER_ID } from "../master/paths.js";
 import { isAgentId } from "../widgets/paths.js";
 import { gateUser, type ChiefGate } from "./gate.js";
+import { withAreaLock } from "./leads/arealock.js";
 import { chiefCurrent, sessionAccount, type ChiefAs } from "./chiefaccount.js";
 
 export const INPUT_QUIET_MS = 5_000, OUTPUT_QUIET_MS = 10_000;
@@ -113,13 +114,15 @@ export async function relaunchForChief(
       const gone = await (ctx.waitGone ? ctx.waitGone(id) : waitUntilGone(t, id));
       if (!gone) return { outcome: "failed", error: "the running session did not end" };
       // removeAgent takes no typing lock: a delete during the kill must not
-      // start a session that has no record.
-      if (!(await ctx.store.load(id))) return { outcome: "gone" };
-      // The master comes back through the single-flight ensureFleet, so a
-      // Telegram revive racing this rides the same run.
-      if (rec.id === FLEET_MASTER_ID) await ctx.ensureFleet();
-      else await (ctx.resume ? ctx.resume(rec) : resumeAgent(rec, ctx));
-      return { outcome: "relaunched" };
+      // start a session that has no record, nor a removal a session of a removed lead.
+      // cur: the record read again after the kill. A Remove and a Bring back inside the kill wait
+      // give it a new hook token; the record read before the kill has the old one.
+      return await resumeChecked(rec, ctx, async (cur) => {
+        // The master comes back through the single-flight ensureFleet, so a
+        // Telegram revive racing this rides the same run.
+        if (cur.id === FLEET_MASTER_ID) await ctx.ensureFleet();
+        else await (ctx.resume ? ctx.resume(cur) : resumeAgent(cur, ctx));
+      });
     } finally {
       ctx.relaunching.delete(id);
     }
@@ -147,15 +150,31 @@ export function restartSession(id: string, ctx: ChiefRelaunchCtx): Promise<Relau
       t.kill(id);
       const gone = await (ctx.waitGone ? ctx.waitGone(id) : waitUntilGone(t, id));
       if (!gone) return { outcome: "failed", error: "the running session did not end" };
-      const cur = await ctx.store.load(id);
-      if (!cur) return { outcome: "gone" };
-      if (cur.id === FLEET_MASTER_ID) await ctx.ensureFleet();
-      else await (ctx.resume ? ctx.resume(cur) : resumeAgent(cur, ctx));
-      return { outcome: "relaunched" };
+      return await resumeChecked(rec, ctx, async (cur) => {
+        if (cur.id === FLEET_MASTER_ID) await ctx.ensureFleet();
+        else await (ctx.resume ? ctx.resume(cur) : resumeAgent(cur, ctx));
+      });
     } finally {
       ctx.relaunching.delete(id);
     }
   }).catch((e: unknown): RelaunchResult => ({ outcome: "failed", error: errText(e) }));
+}
+
+// The last step of a relaunch: read the record again and start it. A record that is gone, or a
+// lead's record with removedAt (a removal during the kill), does not start ("gone"). For a lead
+// the read and the start run under its area's lock (leads/arealock.ts), so a removal comes
+// before both or after both. Lock order: the typing lock, then the area lock; no holder of an
+// area lock takes a typing lock.
+async function resumeChecked(
+  rec: AgentRecord, ctx: ChiefRelaunchCtx, start: (cur: AgentRecord) => Promise<void>,
+): Promise<RelaunchResult> {
+  const again = async (): Promise<RelaunchResult> => {
+    const cur = await ctx.store.load(rec.id);
+    if (!cur || cur.removedAt !== undefined) return { outcome: "gone" };
+    await start(cur);
+    return { outcome: "relaunched" };
+  };
+  return rec.kind === "lead" && rec.area !== undefined ? withAreaLock(rec.area, again) : again();
 }
 
 export const RETRY_MS = 60_000;

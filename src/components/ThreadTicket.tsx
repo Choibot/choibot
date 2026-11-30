@@ -1,8 +1,9 @@
 // src/components/ThreadTicket.tsx — a queue ticket inside its agent's thread (direction A, 3b).
 // Open: a card with the Queue view's own actions (looks good, one button per option, a reply, the
 // master's suggestion; a pr ticket has no approve: it shows "Not merged yet" and the link to where
-// the user merges, overview decision 60). Closed: a small card with the answer; a click shows the
-// question again. Colour only at dot size. Every item string is a React text node.
+// the user merges, overview decision 60). A pin ticket: Pin · No, no reply box and no frame (the
+// Queue shows the live widget). Closed: a small card with the answer; a click shows the question
+// again. Colour only at dot size. Every item string is a React text node.
 "use client";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
@@ -11,10 +12,10 @@ import { linkParts } from "../lib/linkify";
 import { openLink, previewSrc } from "../lib/queue";
 import { undeliveredText } from "../lib/queueActions";
 import { measureCard, type CardPlace } from "../lib/queueGuard";
-import { detailActions, isReview, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isPin, isReview, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { useOnScreen, usePrCi } from "../lib/prCi";
-import { usePrChecking } from "../lib/useQueueRun";
+import { usePinAnswer, usePrChecking } from "../lib/useQueueRun";
 import { fmtClock, fmtDay } from "../lib/thread";
 import { canUndo, closedAt, closedMark, closedText, kindWord, type TicketRow } from "../lib/threadTickets";
 import type { ThreadTickets } from "../lib/useThreadTickets";
@@ -126,6 +127,9 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
   // user is back in this tab (lib/prAutoCheck).
   const wentToPr = openAttrs?.target ? () => prAutoCheck.opened(i.id) : undefined;
   const checking = usePrChecking(i.id);
+  // A pin ticket's answer is not optimistic: its buttons wait, and a refusal shows at them.
+  const pinAnswer = usePinAnswer(i.id);
+  const pinAsk = isPin(i);
   const previewUrl = i.preview?.url;
 
   useLayoutEffect(() => {
@@ -215,6 +219,9 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
           if (a.id === "approve" || a.id === "accept") {
             return <button key={a.id} type="button" className={`${s.b} ${s.pri}`} onClick={click({ t: a.id })}>{a.label}</button>;
           }
+          if (a.id === "pin" || a.id === "no") {
+            return <button key={a.id} type="button" className={a.id === "pin" ? `${s.b} ${s.pri}` : s.b} disabled={pinAnswer.busy} onClick={click({ t: a.id })}>{a.label}</button>;
+          }
           if (i.kind === "question") return null; // its reply box is open
           return <button key={a.id} type="button" className={s.b} aria-expanded={showReply} onClick={click({ t: a.id } as QueueAction)}>{a.label}</button>;
         })}
@@ -247,6 +254,7 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
         </div>
       )}
       {note && <div className={s.note} role="status">The thread moved. Press again.</div>}
+      {pinAsk && pinAnswer.error && <div className={s.error} role="alert"><span>{pinAnswer.error}</span></div>}
       {error && (
         <div className={s.error} role="alert">
           <span>{error}</span>

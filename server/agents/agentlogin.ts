@@ -206,3 +206,23 @@ export function agentGitSafe(x: AgentExec, dir: string, run: typeof execFile = e
     });
   });
 }
+
+// The longest wait for the helper's home-remove: the purge of a removed lead waits for it, and
+// the closed-agent sweep waits with the purge.
+export const HOME_REMOVE_MS = 120_000;
+
+// The delete of a removed lead's home (chief/leads/purge.ts): the files that the leads' account
+// made there, deleted through that account's helper (home-remove). Rejects with one line of at
+// most 300 characters: it goes into a log line and into areas.json.
+export function leadHomeRemoveVia(x: AgentExec, run: typeof execFile = execFile): (area: string) => Promise<void> {
+  return (area) => new Promise((done, fail) => {
+    const argv = helperArgv(x, "home-remove", [area]);
+    run(argv[0], argv.slice(1), { env: helperEnv(process.env) as unknown as NodeJS.ProcessEnv, timeout: HOME_REMOVE_MS }, (err, _out, stderr) => {
+      if (!err) return done();
+      const line = err.killed
+        ? `home-remove: time limit (${HOME_REMOVE_MS / 1000} s)`
+        : String(stderr ?? "").trim().split("\n").pop() || err.message.split("\n")[0];
+      fail(new Error(line.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 300)));
+    });
+  });
+}

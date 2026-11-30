@@ -6,6 +6,7 @@
 // this console or a GitHub pull request address. This file shows all of it as plain text.
 "use client";
 import { useEffect, useState } from "react";
+import { modelWords } from "../../../server/cron/form";
 import { describeSchedule } from "../../../server/cron/schedule";
 import {
   fetchCronRuns, fullWhen, nextWords, runState, runWhen, runsLine, stateWord, taskTitle, tellWords, tookWords,
@@ -102,7 +103,7 @@ export function RunList({ runs, open, full, onToggle, onFull, now, onOpenTicket 
 }
 
 // What the task is. Every value is plain text; the repo is a name, never a path.
-export function About({ j, zone, viewerZone, now }: { j: CronJob; zone: string | null; viewerZone: string | null; now: number }) {
+export function About({ j, zone, viewerZone, now, defaultModel = null }: { j: CronJob; zone: string | null; viewerZone: string | null; now: number; defaultModel?: string | null }) {
   const when = describeSchedule(j.schedule, zone, viewerZone);
   const next = j.enabled ? nextWords(j.nextRun, now) : null;
   return (
@@ -115,6 +116,8 @@ export function About({ j, zone, viewerZone, now }: { j: CronJob; zone: string |
       </dd>
       <dt>Repo</dt>
       <dd>{j.repo ?? "The work folder"}</dd>
+      <dt>Model</dt>
+      <dd>{modelWords(j.model, defaultModel)}</dd>
       <dt>Tell me</dt>
       <dd>{tellWords(j.notify)}<small>On Telegram, when it is connected</small></dd>
       {j.createdAt ? (<><dt>Made</dt><dd title={fullWhen(j.createdAt)}>{new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" }).format(j.createdAt)}</dd></>) : null}
@@ -122,10 +125,12 @@ export function About({ j, zone, viewerZone, now }: { j: CronJob; zone: string |
   );
 }
 
-export function RecurringTask({ name, j, zone, viewerZone, onOpenTicket }: {
+export function RecurringTask({ name, j, zone, viewerZone, defaultModel = null, onOpenTicket }: {
   name: string;
   // The task in the list (undefined: the list is not read yet).
   j: CronJob | undefined; zone: string | null; viewerZone: string | null;
+  // The model that "Default" follows (null: not known).
+  defaultModel?: string | null;
   // A ticket link of a run: open the Queue (absent: the console has no queue).
   onOpenTicket?: (id: string) => void;
 }) {
@@ -166,7 +171,7 @@ export function RecurringTask({ name, j, zone, viewerZone, onOpenTicket }: {
             onToggle={(at) => setOpen((prev) => flip(prev, at))} onFull={(at) => setFull((prev) => flip(prev, at))} />
         )}
       </div>
-      {j && <aside className={s.rail} aria-label="About this task"><About j={j} zone={zone} viewerZone={viewerZone} now={now} /></aside>}
+      {j && <aside className={s.rail} aria-label="About this task"><About j={j} zone={zone} viewerZone={viewerZone} now={now} defaultModel={defaultModel} /></aside>}
     </div>
   );
 }

@@ -29,6 +29,7 @@ import { CHIEF_PROMPT_REV } from "../chief/paths.js";
 import { bootRelaunch } from "../chief/relaunch.js";
 import { settingModel } from "./model.js";
 import { roleCharter } from "../chief/leads/charter.js";
+import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 import { ROLE_STRONG_ERR, roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, areaWorkDir, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 
@@ -516,6 +517,14 @@ describe("resumeAgent chief identity", () => {
     return { ...c, killed };
   }
   function strongOn() { chiefOn(); vi.stubEnv("CHIEF_AGENT_UID", "1001"); }
+
+  it("resumeAgent refuses a record with removedAt, even when the host says has(id)", async () => {
+    const r = rec({ id: "lead-gone", kind: "lead", area: "gone", repo: "", removedAt: 5, createdAt: 1 });
+    const c = liveCtx([r], new Set(["lead-gone"]));
+    await expect(resumeAgent(r, c.ctx)).rejects.toThrow(LEAD_REMOVED_ERR);
+    expect(c.spawned).toHaveLength(0);
+    expect(c.killed).toEqual([]);
+  });
 
   it("strong protection: a worker in a work folder does not start, also with no areas.json and in another workspace", async () => {
     strongOn();

@@ -21,6 +21,9 @@ export const ServerIcon = () => <Icon><rect x="2.5" y="2.5" width="11" height="4
 export const LockIcon = () => <Icon><rect x="3.5" y="7" width="9" height="6.5" rx="1.2" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" /></Icon>;
 export const LinkIcon = () => <Icon><path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1A2.5 2.5 0 0 1 4.5 9l1-1" /></Icon>;
 export const RepeatIcon = () => <Icon><path d="M3 7.5v-1a2 2 0 0 1 2-2h7.5M10.5 2.5l2 2-2 2M13 8.5v1a2 2 0 0 1-2 2H3.5M5.5 13.5l-2-2 2-2" /></Icon>;
+// A pinned page: a window with its title bar.
+export const PageIcon = () => <Icon><rect x="2.5" y="3" width="11" height="10" rx="1.5" /><path d="M2.5 6h11" /></Icon>;
+export const PagesIcon = () => <Icon><rect x="4.5" y="2.5" width="9" height="8.5" rx="1.5" /><path d="M2.5 5.5v6.5a1.5 1.5 0 0 0 1.5 1.5h7" /></Icon>;
 export const ClockIcon = () => <Icon><circle cx="8" cy="8" r="5.5" /><path d="M8 5v3l2 1.5" /></Icon>;
 export const PlusIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 3v10M3 8h10" /></Icon>;
 export const CloseIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m4 4 8 8M12 4l-8 8" /></Icon>;
@@ -43,6 +46,7 @@ export const MoreIcon = ({ size = 20 }: { size?: number }) => (
 export const AlarmIcon = ({ size = 12 }: { size?: number }) => (
   <Icon size={size}><circle cx="8" cy="9" r="5" /><path d="M8 6.5V9l1.5 1M2.5 3.5 4 2M13.5 3.5 12 2" /></Icon>
 );
+export const MinusIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="M4.5 8h7" /></Icon>;
 export const CheckIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m3.5 8.5 3 3 6-7" /></Icon>;
 // Settings: Rules (a list with marks) and Devices (a phone).
 export const RulesIcon = () => <Icon><path d="M6.5 4h7M6.5 8h7M6.5 12h7M2.5 4l.75.75L4.5 3.25M2.5 8l.75.75L4.5 7.25M2.5 12l.75.75 1.25-1.5" /></Icon>;

@@ -2,6 +2,7 @@
 // All gh and git calls run here, outside any queue lock, through injected deps; only
 // then does store.add take its lock.
 import type { AgentRecord, SessionStore } from "../../agents/store.js";
+import { ALREADY_PAGE } from "../../pages/store.js";
 import type { PrStatus } from "../../gh/status.js";
 import { prSlug } from "../../gh/status.js";
 import { repoNameOf } from "../../master/events.js";
@@ -33,10 +34,14 @@ export type AddDeps = {
   workerArea?: (rec: AgentRecord) => Promise<string | null>;
   // The render check of a document (docRender.ts); a test gives its own.
   docCheck?: (text: string) => Promise<DocRenderResult>;
+  // A pin ticket (server/pages/pin.ts pinAskCheck): why the agent cannot ask to keep this widget as
+  // a page (ALREADY_PAGE, pages/store.ts: it is one), or null. Absent: no pin ticket is made.
+  pinCheck?: (agentId: string, widgetId: string) => Promise<string | null>;
 };
 export class QueueAddError extends Error {
-  constructor(readonly status: 400 | 404 | 503, message: string) { super(message); this.name = "QueueAddError"; }
+  constructor(readonly status: 400 | 404 | 409 | 503, message: string) { super(message); this.name = "QueueAddError"; }
 }
+export const PIN_TICKET_OFF = "pin tickets are not available on this console";
 export type CreatedBy = QueueItem["createdBy"];
 
 export function createdByOf(caller: Caller, rec: AgentRecord | null): CreatedBy {
@@ -69,6 +74,13 @@ async function urlPr(d: AddDeps, url: string): Promise<NonNullable<NewItem["pr"]
 export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean }> {
   const rec = await d.agents.load(agentId);
   if (!rec) throw new QueueAddError(404, "unknown agent");
+  // A pin ticket names a widget of the agent's own that is not a page yet. Fail closed: with no
+  // check, or a check that throws, no ticket is made.
+  if (input.pin) {
+    if (!d.pinCheck) throw new QueueAddError(503, PIN_TICKET_OFF);
+    const why = await d.pinCheck(agentId, input.pin.widget);
+    if (why !== null) throw new QueueAddError(why === ALREADY_PAGE ? 409 : 400, why);
+  }
   // A live lead's worker with no repo: its item's area (the Queue's label) is the lead's area. Its
   // repo stays "workspace", so a rule scoped to a repo of the area's name never decides it
   // (eligibility.ts).
@@ -145,6 +157,7 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     blocking: input.blocking ?? (input.kind === "question" || input.kind === "choice"),
     ...(pr ? { pr } : {}),
     ...(input.options ? { choice: { options: input.options } } : {}),
+    ...(input.pin ? { pin: { widget: input.pin.widget } } : {}),
     ...(input.preview ? { preview: images ? { ...input.preview, images } : input.preview } : {}),
     ...(doc ? { doc: { name: doc.name, bytes: Buffer.byteLength(doc.text, "utf8") } } : {}),
     ...(page !== undefined ? { html: { bytes: Buffer.byteLength(page, "utf8"), ...(input.html?.height !== undefined ? { height: input.html.height } : {}) } } : {}),

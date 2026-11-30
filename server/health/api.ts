@@ -55,10 +55,17 @@ export function makeHealth(d: {
   fixed: PlacesInput["fixed"];
   worktreeDir: string;
   homes?: () => HomesProblem | null;
+  // The folders of the widgets pinned as pages. They are one place "Pages", measured first and
+  // taken out of the place that holds them: a pin list that cannot be read gives no such place.
+  pages?: () => Promise<string[]>;
 }): { monitor: HealthMonitor; places: Places } {
+  const pagesPlace = async (): Promise<Pick<PlacesInput, "first">> => {
+    const paths = d.pages ? await d.pages().catch(() => []) : [];
+    return paths.length ? { first: { id: "pages", kind: "pages", name: "Pages", paths } } : {};
+  };
   const places = new Places({
     input: async () => ({
-      workDir: d.workDir, worktreeDir: d.worktreeDir, fixed: d.fixed,
+      workDir: d.workDir, worktreeDir: d.worktreeDir, fixed: d.fixed, ...(await pagesPlace()),
       // An agent's own clone (strong protection) is not in a folder of copies: not resolved here.
       agents: (await d.agents()).filter((a) => a.worktree && !isClone(a)).map((a) => ({ id: a.id, title: agentName(a).title, worktree: a.worktree, ...(a.repo ? { repo: basename(a.repo) } : {}) })),
     }),

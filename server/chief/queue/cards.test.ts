@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  DOC_NOTE, PAGE_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
+  DOC_NOTE, PAGE_NOTE, PIN_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
   queueCardText,
 } from "./cards.js";
 import type { QueueItem } from "./types.js";
@@ -347,5 +347,29 @@ describe("the Update ticket on a card (the release variant of the console's own 
     expect(text).toContain("× update failed");
     const done = update({ status: "withdrawn", lastError: "updated", closedAt: NOW, deploy: { ...update().deploy!, update: { ...run, state: "updated" } } });
     expect(answeredCardText(done, { now: NOW })).toContain("✓ updated");
+  });
+});
+
+// A pin ticket (server/pages): the person sees the live widget before the pin, and only the
+// console shows it. Telegram has no answer button for it.
+describe("a pin ticket on a card", () => {
+  const pin = (over: Partial<QueueItem> = {}) => item({ kind: "question", choice: undefined, recommend: undefined, pin: { widget: "sales" }, ...over });
+  it("has no answer button, only Snooze", () => {
+    const kb = queueCardKeyboard(pin(), "https://console.example");
+    expect(buttons(kb).map((b) => b.text)).toEqual(["Snooze 1h"]);
+    expect(buttons(kb).some((b) => "callback_data" in b && b.callback_data.startsWith("q:r:"))).toBe(false);
+    // A question with no pin keeps its Reply….
+    expect(buttons(queueCardKeyboard(item({ kind: "question", choice: undefined, recommend: undefined }), "")).map((b) => b.text)).toEqual(["Reply…", "Snooze 1h"]);
+  });
+  it("its text ends with the line that sends the person to the console", () => {
+    expect(PIN_NOTE).toBe("Answer in the console.");
+    expect(queueCardText(pin(), { now: NOW }).endsWith("\nAnswer in the console.")).toBe(true);
+    expect(queueCardText(pin({ status: "snoozed", snoozedUntil: NOW + 60_000 }), { now: NOW }).endsWith("\nAnswer in the console.")).toBe(true);
+  });
+  it("the answered card says pinned or no", () => {
+    const at = NOW;
+    expect(answeredCardText(pin({ status: "answered", answer: { value: "pin", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ pinned · you · 14:02$/);
+    expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ no · you · 14:02$/);
+    expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).not.toContain(PIN_NOTE);
   });
 });

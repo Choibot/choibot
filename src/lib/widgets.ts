@@ -158,9 +158,40 @@ export function bootstrapScript(nonce: string): string {
 })();`;
 }
 
-// First child of <head>; with no head, after any doctype and <html> tag. The pattern
+// The Content-Security-Policy of a pinned page's frame and of the pin preview (the strip has none).
+// Scripts, styles and fonts come inline or from three CDNs (fonts also from Google Fonts); images
+// and media from data: and blob: only. With the frame's sandbox, the page's document has no fetch,
+// socket, form, popup or outside image: it gets its data from the console (the refresh script,
+// then postMessage). The policy does not stop the frame from a change of its own address (the
+// console then mounts it again with the policy), and the page's scripts on the server (refresh,
+// actions) have network access, as for every widget. The console's cookies, tokens and other data
+// cannot leave through the frame: its document has an opaque origin and cannot read them.
+const CDNS = "https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com";
+export const PAGE_POLICY = [
+  "default-src 'none'",
+  `script-src 'unsafe-inline' ${CDNS}`,
+  `style-src 'unsafe-inline' ${CDNS} https://fonts.googleapis.com`,
+  `font-src data: https://fonts.gstatic.com ${CDNS}`,
+  "img-src data: blob:",
+  "media-src data: blob:",
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join("; ");
+
+// A doctype at the start of a page, after only what the parser keeps out of the page: one byte order
+// mark, HTML whitespace and comments. A comment ends as the parser ends it: "<!-->" and "<!--->" are
+// whole comments, else the first "-->" or "--!>" ends it.
+const LEAD_DOCTYPE = /^\uFEFF?(?:[\t\n\f\r ]|<!--(?:>|->|(?!-?>)(?:(?!--!?>)[\s\S])*--!?>))*<!doctype[^>]*>/i;
+const attr = (v: string): string => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
+// The bootstrap: first child of <head>; with no head, after any doctype and <html> tag. The pattern
 // needs whitespace or ">" after "head", so <header> is not taken for it.
-export function injectBootstrap(html: string, js: string): string {
+// A policy: its <meta> goes before every element of the page, after the doctype if there is one,
+// else at the start. No doctype is added, so the page keeps its mode. The bootstrap keeps its place,
+// but never comes before the meta.
+export function injectBootstrap(html: string, js: string, policy?: string): string {
   const tag = `<script>${js}</script>`;
   const m = /<head(\s[^>]*)?>/i.exec(html);
   let at: number;
@@ -173,7 +204,11 @@ export function injectBootstrap(html: string, js: string): string {
     const h = /^\s*<html(\s[^>]*)?>/i.exec(html.slice(at));
     if (h) at += h[0].length;
   }
-  return html.slice(0, at) + tag + html.slice(at);
+  if (policy === undefined) return html.slice(0, at) + tag + html.slice(at);
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${attr(policy)}">`;
+  const metaAt = LEAD_DOCTYPE.exec(html)?.[0].length ?? 0;
+  if (at <= metaAt) return html.slice(0, metaAt) + meta + tag + html.slice(metaAt);
+  return html.slice(0, metaAt) + meta + html.slice(metaAt, at) + tag + html.slice(at);
 }
 
 export type FrameMessage = { type: "ready" } | { type: "call"; reqId: number; method: string; args: unknown };

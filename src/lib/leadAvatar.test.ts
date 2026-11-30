@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AVATAR_COLOURS, AVATAR_GRID, AVATAR_VARIANTS, avatarInks, avatarPaths, avatarPixels, avatarVariant, leadAvatar } from "./leadAvatar";
+import { AVATAR_COLOURS, AVATAR_GRID, AVATAR_VARIANTS, avatarInks, avatarPaths, avatarPixels, avatarVariant, leadAvatar, workerRobot } from "./leadAvatar";
 
 // One real set of area names: the six must be easy to tell apart.
 const AREAS = ["app-shop", "indexer", "console", "sorrel", "report-app", "protocol"];
@@ -93,5 +93,14 @@ describe("avatarPixels", () => {
       // The component keys each path by its colour.
       expect(new Set(paths.map((p) => p.fill)).size).toBe(paths.length);
     }
+  });
+});
+
+describe("workerRobot", () => {
+  it("same id, same spec; two ids differ; not the lead creature of the same string", () => {
+    expect(workerRobot("agent-1")).toEqual(workerRobot("agent-1"));
+    const ids = Array.from({ length: 20 }, (_, i) => `agent-${i + 1}`);
+    expect(new Set(ids.map((id) => JSON.stringify(workerRobot(id)))).size).toBeGreaterThanOrEqual(10);
+    expect(workerRobot("console")).not.toEqual(leadAvatar("console", 0));
   });
 });

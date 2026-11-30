@@ -191,3 +191,32 @@ describe("leadSystemPrompt with a role", () => {
     expect(sections(p).Agents).toBe(sections(r).Agents);
   });
 });
+
+// The Work list part, pinned in full for its three paths.
+describe("the Work list section", () => {
+  const section = (p: string): string => {
+    const i = p.indexOf("## Work list");
+    const j = p.indexOf("\n\n## ", i + 1);
+    return p.slice(i, j < 0 ? undefined : j);
+  };
+  const tail = [
+    "The console keeps your work list. The user watches it in your Work tab. You get it at each start and after each compaction; `C work list` shows it.",
+  ];
+  const sort = 'An answered ticket with no item comes to "To sort". Link it (`C work link`), keep it (`C work add` with "from"), or dismiss it with one line for the user (`C work dismiss`).';
+  const done = "`C work done` when it is done. `C work drop` with a reason when it is not wanted. A note (`C work set`) says what blocks an item.";
+  const want = (add: string) => ["## Work list", ...tail, add, sort, done].join("\n");
+  const role = roleById("research")!;
+  const rbase = { ...base, repos: [], charter: "CH", role, env: {} };
+  it("a code lead: the brief's text", () => {
+    expect(section(leadSystemPrompt({ ...base, env: {} }))).toBe(want(
+      'Each order is an item: `C work add` when you take it. A feature with more than one pull request gets one item for each pull request. Name the item in `agents spawn` and `queue add` ("item": "w3").'));
+  });
+  it("a role lead with a work folder: no pull request sentence, agents spawn named", () => {
+    expect(section(leadSystemPrompt({ ...rbase, workDir: "/work/research" }))).toBe(want(
+      'Each order is an item: `C work add` when you take it. Name the item in `agents spawn` and `queue add` ("item": "w3").'));
+  });
+  it("a role lead without a work folder: queue add only", () => {
+    expect(section(leadSystemPrompt({ ...rbase, workDir: undefined }))).toBe(want(
+      'Each order is an item: `C work add` when you take it. Name the item in `queue add` ("item": "w3").'));
+  });
+});

@@ -6,7 +6,8 @@
 // A probe gives facts, never a verdict: the checks in steps.ts decide. No probe gives a secret,
 // a file path or a settings key: the bot token and the logins stay in here.
 import { accessSync, constants } from "node:fs";
-import { isAbsolute } from "node:path";
+import { readdir } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { run, which } from "../../bin/lib/exec.js";
 import { accountPaths, listAccounts } from "../agents/accounts.js";
 import { agentAuthOf, agentLoginStatus, type LoginRead } from "../agents/agentlogin.js";
@@ -14,7 +15,7 @@ import { runGit } from "../agents/git.js";
 import { isPersistentKind, type AgentRecord } from "../agents/store.js";
 import type { DeviceView } from "../chief/auth.js";
 import { deadline } from "../chief/deadline.js";
-import type { Areas } from "../chief/leads/areas.js";
+import { leadId, type Areas } from "../chief/leads/areas.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { resolveClaudeBin, resolveWorkspaceDir, type Env } from "../defaults.js";
 import type { AppTokenState } from "../gh/applogin.js";
@@ -22,6 +23,8 @@ import { gh, GhError } from "../gh/exec.js";
 import { listRepos } from "../gh/repos.js";
 import { telegramConfig, type BotInfo } from "../settings/telegram.js";
 import { parseIssuesUserId } from "../issues/paths.js";
+import { readProxySettings } from "../frontproxy.js";
+import type { TourFacts } from "./next.js";
 import type { BoxFacts, Probes } from "./steps.js";
 
 // No tool call of a probe waits longer than this.
@@ -73,6 +76,12 @@ export async function consoleAddress(env: Env): Promise<string | null> {
   return privateAddress(r.stdout);
 }
 
+// A hosted console: its proxy settings are set and valid (frontproxy.ts). None set: not hosted.
+export const isHosted = (env: Env): boolean => {
+  const s = readProxySettings(env);
+  return s !== null && !("off" in s);
+};
+
 export type BoxDeps = {
   // The settings of the console: the env it runs with, or (the CLI) the values of its file.
   env: Env;
@@ -84,6 +93,9 @@ export type BoxDeps = {
   // The GitHub app switch is on: the state of the app's key (gh/applogin.ts). Then the step is
   // done only with that key, never with another login of gh.
   githubApp?: () => Promise<AppTokenState>;
+  // The first-repo read of this run, shared with the tour's facts (consoleStepProbes): one read
+  // of the repos for a run. Absent: this probe reads for itself.
+  firstRepos?: () => Promise<{ onBox: number; names: string[] }>;
 };
 
 export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" | "github" | "repos"> {
@@ -109,6 +121,7 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
 
     // The private address: Tailscale hands the console's port to the user's own network.
     async access() {
+      if (isHosted(env)) return { state: "none", hosted: true };
       if (!(await which("tailscale"))) return { state: "none" };
       const r = await run("tailscale", ["serve", "status"], { timeoutMs: TOOL_MS });
       if (r.code !== 0) return { state: "signed-out" };
@@ -153,7 +166,7 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
     // The repos of the workspace with a GitHub address, and the first one (by name) that has a
     // commit and that GitHub lets this login push to.
     async repos() {
-      const r = await pushRepos(env, { first: true });
+      const r = await (d.firstRepos ?? (() => pushRepos(env, { first: true })))();
       return { onBox: r.onBox, canPush: r.names[0] ?? null };
     },
   };
@@ -161,6 +174,9 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
 
 export type ConsoleDeps = {
   env: Env;
+  // The first-repo read of this run, shared with the `repos` probe (consoleStepProbes): one
+  // read of the repos for a run. Absent: each probe reads for itself.
+  firstRepos?: () => Promise<{ onBox: number; names: string[] }>;
   agents: { list(): Promise<AgentRecord[]>; exists(id: string): Promise<boolean> };
   // The chief of staff (the Queue, device pairing), when it is on. `problem`: why it does not
   // run, or null.
@@ -176,6 +192,9 @@ export type ConsoleDeps = {
   // The account connected with a one-time code (settings/link.ts): is one connected, its name,
   // and did the test message go out. Absent: the console has no such state.
   link?: () => Promise<{ connected: boolean; name: string | null; tested: boolean }>;
+  // Does this lead wait for a Claude login: the second sign-in or a hold after a sign-out
+  // (index.ts waitsForLogin)? Only the tour's facts read it. Absent: no.
+  leadWaits?: (id: string) => boolean;
 };
 
 // The record id of a lead: "lead-" and an area name (chief/leads/areas.ts AREA_RE, leadId).
@@ -186,7 +205,7 @@ const LEAD_ID = /^lead-[a-z0-9][a-z0-9-]{0,31}$/;
 export const isLeadHelper = (r: Pick<AgentRecord, "kind" | "spawnedBy">): boolean => !isPersistentKind(r.kind) && LEAD_ID.test(r.spawnedBy ?? "");
 
 // One set per run of the list: the tickets are read one time for the probes that need them.
-export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "leadAgents" | "merged" | "telegram" | "leads"> {
+export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "leadAgents" | "merged" | "answered" | "telegram" | "leads" | "tourFacts"> {
   const chiefRuns = !!d.chief && d.chief.problem === null;
   let items: Promise<QueueItem[]> | undefined;
   const prTickets = async (): Promise<QueueItem[]> =>
@@ -231,6 +250,15 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
       return { count: (await prTickets()).filter((i) => i.status === "withdrawn" && i.lastError === "merged").length };
     },
 
+    // Pull request tickets of a lead or of a lead's helper (the filter of leadAgents) that the user
+    // answered: an answer is set, the status is "answered", or GitHub says merged. A worker ticket
+    // that the user started does not count.
+    async answered() {
+      const ids = new Set((await d.agents.list()).filter(isLeadHelper).map((r) => r.id));
+      const isAnswered = (i: QueueItem) => !!i.answer || i.status === "answered" || (i.status === "withdrawn" && i.lastError === "merged");
+      return { count: (await prTickets()).filter((i) => (ids.has(i.agentId) || LEAD_ID.test(i.agentId)) && isAnswered(i)).length };
+    },
+
     async telegram() {
       const token = (d.env.TELEGRAM_BOT_TOKEN ?? "").trim();
       if (!token) return { bot: "none", account: false, tested: false, name: null, tickets: false, master: false };
@@ -245,6 +273,38 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
         tickets: !!queue && queue.missing.length === 0 && !queue.problem,
         master: targets.find((t) => t.id === "master")?.missing.length === 0,
       };
+    },
+
+    // What the tour's next line reads (next.ts). Each part that fails gives null or false.
+    async tourFacts() {
+      const part = async <T>(read: () => Promise<T>, none: T): Promise<T> => { try { return await read(); } catch { return none; } };
+      const repo = await part(async () => (await (d.firstRepos ?? (() => pushRepos(d.env, { first: true })))()).names[0] ?? null, null);
+      const records = await part(() => d.agents.list(), [] as AgentRecord[]);
+      const lead = await part(async () => {
+        if (!d.areas) return null;
+        for (const [area, a] of Object.entries(await d.areas.read())) {
+          const id = a.leadId ?? leadId(area);
+          if (!records.some((r) => r.id === id)) continue;
+          let waits = false;
+          try { waits = d.leadWaits?.(id) === true; } catch { /* not known: it does not wait */ }
+          return { area, waits, repo: a.repos[0] ?? null };
+        }
+        return null;
+      }, null);
+      const running = records.filter((r) => isLeadHelper(r) && r.status === "running" && r.closedAt === undefined);
+      const newest = running.sort((a, b) => b.createdAt - a.createdAt)[0];
+      const helper = newest ? { id: newest.id, title: newest.label } : null;
+      const ticket = await part(async () => {
+        const ids = new Set(records.filter(isLeadHelper).map((r) => r.id));
+        const t = (await prTickets()).find((i) => i.status === "open" && (ids.has(i.agentId) || LEAD_ID.test(i.agentId)));
+        return t ? { id: t.id } : null;
+      }, null);
+      const readme = await part(async () => {
+        if (!lead?.repo) return false;
+        return (await readdir(join(resolveWorkspaceDir(d.env), lead.repo))).some((n) => /^readme(\.|$)/i.test(n));
+      }, false);
+      const facts: TourFacts = { repo, lead: lead ? { area: lead.area, waits: lead.waits } : null, helper, ticket, readme };
+      return facts;
     },
 
     async leads() {

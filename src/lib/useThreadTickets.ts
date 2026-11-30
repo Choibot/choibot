@@ -47,7 +47,7 @@ export type ThreadTickets = {
 export function useThreadTickets(q: UseQueue, agentId: string | undefined): ThreadTickets {
   const live = useRef(q);
   live.current = q;
-  const { run, respond, checkPr } = useQueueRun(q);
+  const { run, respond, checkPr, pin } = useQueueRun(q);
   const on = q.view === "on";
   const items = on ? q.state.items : NO_ITEMS;
   const tickets = useMemo(() => (agentId ? agentTickets(items, agentId) : NO_ITEMS), [items, agentId]);
@@ -80,7 +80,8 @@ export function useThreadTickets(q: UseQueue, agentId: string | undefined): Thre
     switch (plan.t) {
       case "answer":
         if (shiftGuardBlocks(movedAt, Date.now())) return "blocked";
-        void runAnswer(plan, { respond, clearDraft }); // the draft goes only once the answer landed
+        // A pin ticket's Pin or No is not optimistic (lib/useQueueRun pin): its refusal shows at its buttons.
+        void runAnswer(plan, { respond, clearDraft, pin }); // the draft goes only once the answer landed
         return "done";
       // A pr item is never approved (decision 60): the server reads the PR's state, closes the
       // ticket when the PR is merged, and else gives the reason (the card's error line).
@@ -91,7 +92,7 @@ export function useThreadTickets(q: UseQueue, agentId: string | undefined): Thre
       case "focusReply": return "focusReply";
       default: return "none"; // a snooze is the Queue view's action; a card opens its links itself
     }
-  }, [respond, checkPr, clearDraft]);
+  }, [respond, checkPr, clearDraft, pin]);
 
   const undoItem = useCallback((item: QueueItem) => {
     if (live.current.state.readOnly) return;

@@ -10,6 +10,7 @@ choibot:data fires on every new data.json (script-written or agent-written), and
 choibot.refresh(args?) resolves {mode, data?}. With no refresh script it resolves {mode:"agent"} with no data; the fresh data arrives later as a choibot:data event. choibot.ask(text) and an agent-mode choibot.refresh() first show the user a confirm bar; on Cancel the promise rejects with "cancelled". For agent-mode widgets prefer the console's ⟳ button over an in-widget refresh button.
 Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.
 Make a widget when the user asks to watch or track a number or a state over time.
+To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.
 
 Your repo folder is your own copy of the repo. It has no GitHub login: `git push` and `gh` do not work here. Commit your work, then run `C agents pr` to push your branch and open its pull request (JSON on stdin, optional: {"title":"…","body":"…","draft":true}); run it again later to push new commits to the same pull request. For the newest dev from GitHub: `C agents fetch-base`, then `git fetch console && git merge console/dev`.
 

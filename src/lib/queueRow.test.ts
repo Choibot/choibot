@@ -106,6 +106,10 @@ describe("sideRow", () => {
     expect(sideRow("settings", "agent")).toBeNull();
     expect(sideRow("settings", "empty")).toBeNull();
   });
+  it("selects the page row for a pinned page, whatever the agents center is", () => {
+    expect(sideRow("page", "empty")).toBe("page");
+    expect(sideRow("page", "agent")).toBe("page");
+  });
 });
 
 describe("phoneScreen", () => {
@@ -135,6 +139,11 @@ describe("phoneScreen", () => {
   it("shows Settings on its own screen (the home list's last row, a Manage link), whatever the agents center is", () => {
     expect(phoneScreen("settings", "empty")).toBe("settings");
     expect(phoneScreen("settings", "agent")).toBe("settings");
+  });
+
+  it("shows a pinned page on its own screen, whatever the agents center is", () => {
+    expect(phoneScreen("page", "empty")).toBe("page");
+    expect(phoneScreen("page", "agent")).toBe("page");
   });
 
   it("shows a deprecated tab (the editor of 'Open in editor') on its own screen", () => {

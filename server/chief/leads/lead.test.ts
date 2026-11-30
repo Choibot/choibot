@@ -10,7 +10,8 @@ import { SessionStore, type AgentRecord } from "../../agents/store.js";
 import { agentSessionName } from "../../agents/terminal.js";
 import { EventHub } from "../../events.js";
 import { EventQueue } from "../../master/events.js";
-import { AREA_RE, AreaStore } from "./areas.js";
+import { AREA_RE, AreaStore, LEAD_LEFT_ERR, LEAD_REMOVED_ERR } from "./areas.js";
+import { removeLead, restoreLead, type RemoveDeps } from "./remove.js";
 import { ROLE_STRONG_ERR } from "./roles.js";
 import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, LeadRuntimes, masterAccept } from "./lead.js";
 
@@ -173,6 +174,168 @@ describe("ensureLead", () => {
 });
 
 // Task 2c-7, as ensureFleetMaster: the lead's home in AGENT_HOME_ROOT (hardened only).
+describe("a removed lead", () => {
+  it("doEnsure refuses a removed area: no record, no home, no resume", async () => {
+    const { d, store, areas, chiefDir, log } = await setup();
+    await areas.set("app-shop", { repos: [] });
+    await areas.markRemoved("app-shop", 5);
+    await expect(ensureLead(d, "app-shop")).rejects.toThrow(LEAD_REMOVED_ERR);
+    expect(await store.load(LEAD)).toBeNull();
+    expect(existsSync(join(chiefDir, "leads", "app-shop"))).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it("doEnsure refuses an area whose home was left, with a text that offers no Bring back", async () => {
+    const { d, areas, log } = await setup();
+    await areas.set("app-shop", { repos: [] });
+    await areas.markRemoved("app-shop", 5);
+    await areas.markHomeLeft("app-shop", 6);
+    const err = await ensureLead(d, "app-shop").then(() => null, (e: Error) => e);
+    expect(err?.message).toBe(LEAD_LEFT_ERR);
+    expect(err?.message).not.toContain("Bring it back");
+    expect(log).toEqual([]);
+  });
+
+  it("doEnsure refuses a record with removedAt (a removal that stopped after its record patch)", async () => {
+    const { d, store, areas, log } = await setup();
+    await areas.set("app-shop", { repos: [] });
+    await ensureLead(d, "app-shop");
+    (d.recoveryCtx.terminals as unknown as { kill(id: string): void }).kill(LEAD);
+    await store.patch(LEAD, { removedAt: 5, closedAt: 5, status: "done" });
+    log.length = 0;
+    await expect(ensureLead(d, "app-shop")).rejects.toThrow(LEAD_REMOVED_ERR);
+    expect(log).toEqual([]);
+  });
+
+  it("boot skips a removed lead", async () => {
+    const { d, areas, runtimes, log } = await setup();
+    await ensureLead(d, "app-shop");
+    runtimes.stopAll();
+    await areas.markRemoved("app-shop", 5);
+    log.length = 0;
+    const ensure = vi.spyOn(runtimes, "ensure");
+    expect(await bootLeads({ ...d, runtimes })).toEqual([]);
+    expect(ensure).not.toHaveBeenCalled();
+    expect(log).toEqual([]);
+  });
+
+  it("LeadRuntimes.stop stops and forgets the runtime", async () => {
+    const { runtimes } = await setup();
+    const rt = runtimes.ensure(LEAD, { starting: false, recordExists: true });
+    const stop = vi.spyOn(rt, "stop");
+    runtimes.stop(LEAD);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(runtimes.get(LEAD)).toBeUndefined();
+    expect(() => runtimes.stop("lead-none")).not.toThrow();
+  });
+});
+
+// The area lock (arealock.ts): a start, a removal and a restore of one area run one after the
+// other. The gates hold one of them inside the lock; no timers.
+describe("a start and a removal of one area", () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const turns = async () => { for (let i = 0; i < 20; i++) await flush(); };
+  const terms = (s: Setup) => s.d.recoveryCtx.terminals as unknown as {
+    kill(id: string): void; reattach(id: string): Promise<unknown>;
+  };
+  // The removal's first read of the areas goes into the log: it shows when the removal began.
+  const removeDeps = (s: Setup, o: Partial<RemoveDeps> = {}): RemoveDeps => ({
+    areas: {
+      read: () => s.areas.read(),
+      removed: () => { s.log.push("removal"); return s.areas.removed(); },
+      markRemoved: (a, at) => s.areas.markRemoved(a, at),
+      clearRemoved: (a) => s.areas.clearRemoved(a),
+    },
+    store: s.store, queue: { list: async () => [] }, reminders: { mutateAll: async () => {} },
+    runtimes: s.runtimes, terminals: { has: (id) => s.live.has(id), kill: (id) => terms(s).kill(id) },
+    quiet: new Set(), emit: () => {}, events: { addLead: () => {} }, ensureLead: (area) => ensureLead(s.d, area), ...o,
+  });
+  // A lead with a record and no session: the next start spawns it.
+  const deadLead = async (s: Setup) => {
+    await s.areas.set("app-shop", { repos: [] });
+    await ensureLead(s.d, "app-shop");
+    terms(s).kill(LEAD);
+    s.log.length = 0;
+  };
+
+  it("a removal that starts while a start waits inside the lock runs after it: the lead ends removed and not running", async () => {
+    const s = await setup();
+    await deadLead(s);
+    const entered = deferred(), gate = deferred();
+    const t = terms(s);
+    const reattach = t.reattach.bind(t);
+    t.reattach = async (id) => { entered.resolve(); await gate.promise; return reattach(id); };
+    const start = ensureLead(s.d, "app-shop");
+    await entered.promise;
+    const removal = removeLead(removeDeps(s), "app-shop");
+    await turns();
+    expect(s.log).toEqual([`starting:${LEAD}`]);
+    expect((await s.store.load(LEAD))?.removedAt).toBeUndefined();
+    gate.resolve();
+    expect(await start).toBe(LEAD);
+    expect(await removal).toEqual({ ok: true, closed: [], left: [] });
+    expect(s.log).toEqual([`starting:${LEAD}`, `spawn:${LEAD}`, "removal", `kill:${LEAD}`]);
+    expect(s.live.has(LEAD)).toBe(false);
+    expect((await s.store.load(LEAD))?.removedAt).toEqual(expect.any(Number));
+    expect(await s.areas.isRemoved("app-shop")).toBe(true);
+  });
+
+  it("a start pressed while a removal waits inside the lock runs after it and is refused", async () => {
+    const s = await setup();
+    await deadLead(s);
+    const entered = deferred(), gate = deferred();
+    const removal = removeLead(removeDeps(s, {
+      queue: { list: async () => { entered.resolve(); await gate.promise; return []; } },
+    }), "app-shop");
+    await entered.promise;
+    const check = vi.spyOn(s.areas, "startError");
+    const start = ensureLead(s.d, "app-shop");
+    await turns();
+    expect(check).not.toHaveBeenCalled();
+    gate.resolve();
+    expect((await removal).ok).toBe(true);
+    await expect(start).rejects.toThrow(LEAD_REMOVED_ERR);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(s.log).toEqual(["removal", `kill:${LEAD}`]);
+    expect(s.live.has(LEAD)).toBe(false);
+  });
+
+  it("a removal of one area does not hold the start of another area", async () => {
+    const s = await setup();
+    await deadLead(s);
+    await s.areas.set("web", { repos: [] });
+    const entered = deferred(), gate = deferred();
+    const removal = removeLead(removeDeps(s, {
+      queue: { list: async () => { entered.resolve(); await gate.promise; return []; } },
+    }), "app-shop");
+    await entered.promise;
+    expect(await ensureLead(s.d, "web")).toBe("lead-web");
+    expect(s.live.has("lead-web")).toBe(true);
+    gate.resolve();
+    expect((await removal).ok).toBe(true);
+  });
+
+  it("a restore with the real start completes and starts the lead (the start runs after the lock is released)", async () => {
+    const s = await setup();
+    await deadLead(s);
+    const rd = removeDeps(s);
+    expect((await removeLead(rd, "app-shop")).ok).toBe(true);
+    s.log.length = 0;
+    expect(await restoreLead(rd, "app-shop")).toEqual({ ok: true, id: LEAD });
+    expect(s.log).toEqual(["removal", `starting:${LEAD}`, `spawn:${LEAD}`]);
+    expect(s.live.has(LEAD)).toBe(true);
+    const rec = await s.store.load(LEAD);
+    expect(rec?.removedAt).toBeUndefined();
+    expect(rec?.closedAt).toBeUndefined();
+    expect(await s.areas.isRemoved("app-shop")).toBe(false);
+  });
+});
+
 describe("ensureLead homes", () => {
   const HARDENED = {
     CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001",

@@ -142,6 +142,26 @@ if [ -n "$url" ]; then
     --data-binary "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"$sid\",\"source\":\"startup\"}" || true
 fi
 
+# The lead's work command(s): every SessionStart command of the settings that holds /work-context,
+# run as Claude Code runs it (stdin = the payload). Its stdout goes to the terminal between markers;
+# nothing printed, no markers. Never a command whose URL is on the live console port.
+if [ -n "$settings" ] && [ -f "$settings" ]; then
+  wcmds=$(node -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    for (const g of (s.hooks && s.hooks.SessionStart) || [])
+      for (const h of g.hooks || [])
+        if (typeof h.command === "string" && h.command.includes("/work-context") && !/127\.0\.0\.1:3100\//.test(h.command))
+          console.log(Buffer.from(h.command).toString("base64"));
+  ' "$settings" 2>/dev/null || true)
+  for b in $wcmds; do
+    cmd=$(printf '%s' "$b" | base64 -d)
+    out=$(printf '%s' "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"$sid\",\"source\":\"startup\"}" | sh -c "$cmd" || true)
+    if [ -n "$out" ]; then
+      printf '[session-start context]\n%s\n[/session-start context]\n' "$out"
+    fi
+  done
+fi
+
 # No echo, like the raw-mode TUI: an echoed paste would count as output and
 # hold the console's 10 s output guard on relaunch. Off before the paste-ready
 # signal, so no paste can arrive while echo is still on.

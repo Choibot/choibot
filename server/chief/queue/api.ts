@@ -58,6 +58,12 @@ export type QueueApiDeps = {
   merge?: Pick<QueueMerge, "view" | "merge">;
   // "Share outside" (share.ts). Absent: the share routes do not exist.
   share?: Pick<QueueShare, "view" | "publish" | "stop" | "file">;
+  // The work list (chief/work/watch.ts): a lead may name an item of its own list in the body
+  // (`item`); the new ticket joins it. Absent: `item` is ignored.
+  work?: {
+    check(callerId: string, item: string): Promise<{ area: string } | { error: string; code: 400 | 403 }>;
+    link(leadId: string, item: string, ref: string): Promise<void>;
+  };
   now?: () => number; log?: (s: string) => void;
 };
 
@@ -232,10 +238,21 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     const caller = await gate.caller(req);
     const agentId = caller.agentId;
     if (!ADD_LEVELS.has(caller.level) || agentId === undefined) return reply.code(403).send({ error: ERR.agentsOnly });
-    const v = parseAddInput(req.body, { previewEnabled: d.previewEnabled });
+    // `item` leaves the body before the strict parser, and is checked before anything is made.
+    let body = req.body;
+    let workItem: string | undefined;
+    if (d.work && isObj(body) && "item" in body) {
+      const { item, ...rest } = body;
+      body = rest;
+      const c = await d.work.check(agentId, item as string);
+      if ("error" in c) return reply.code(c.code).send({ error: c.error });
+      workItem = item as string;
+    }
+    const v = parseAddInput(body, { previewEnabled: d.previewEnabled });
     if (!v.ok) return reply.code(400).send({ error: v.error });
     const rec = await d.agents.load(agentId);
     const { id, created } = await d.add(agentId, v.value, createdByOf(caller, rec));
+    if (workItem) await d.work!.link(agentId, workItem, id);
     if (created) await digest(id);
     return { id };
   }));
@@ -248,7 +265,7 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     const auto = isObj(body) && "auto" in body;
     if (caller.level === "user") {
       if (auto) return reply.code(400).send({ error: ERR.autoUser });
-      return send(reply, await d.actions.answerUser(idOf(req), body, "tab"));
+      return send(reply, await d.actions.answerUser(idOf(req), body, "tab", caller.device));
     }
     if (caller.level === "master" && auto) {
       // With strong protection the user alone answers (gate.ts USER_ALONE_ERR).

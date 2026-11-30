@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { SETTINGS_NAME, agentDataDir, releaseLayout, servicesDataDir, settingsFile, widgetsDataDir } from "./layout.js";
+import { SETTINGS_NAME, agentDataDir, pagesDataDir, releaseLayout, servicesDataDir, settingsFile, widgetsDataDir } from "./layout.js";
 import { isRefused, refusalFor } from "./files/refused.js";
 import { names } from "./names.mjs";
 
@@ -27,6 +27,7 @@ describe("the layout of an install", () => {
     expect(agentDataDir(env(), app)).toBe(join(app, ".agent-data"));
     expect(servicesDataDir(env(), app)).toBe(join(app, ".services-data"));
     expect(widgetsDataDir(env(), app)).toBe(join(app, ".widgets-data"));
+    expect(pagesDataDir(env(), app)).toBe(join(app, ".pages-data"));
   });
 
   it("ignores a console.env next to a code folder that is not a release (a git checkout)", () => {
@@ -50,13 +51,15 @@ describe("the layout of an install", () => {
     expect(servicesDataDir(env(), app)).toBe(join(home, "user", ".local", "share", DATA, "services"));
     // The widgets: outside the console user's home (the agents reach them).
     expect(widgetsDataDir(env(), app)).toBe(join(home, "widgets"));
+    // The pin list: private, never beside the widgets.
+    expect(pagesDataDir(env(), app)).toBe(join(home, "user", ".local", "share", DATA, "pages"));
   });
 
   it("a key of the settings wins in both layouts, relative to the code folder as before", () => {
-    const keys = { ...env(), AGENT_DATA_DIR: "/data/agents", SERVICES_DATA_DIR: "svc", WIDGETS_DATA_DIR: " /data/w " };
+    const keys = { ...env(), AGENT_DATA_DIR: "/data/agents", SERVICES_DATA_DIR: "svc", WIDGETS_DATA_DIR: " /data/w ", PAGES_DATA_DIR: "pg" };
     for (const release of [false, true]) {
       if (release) { writeFileSync(join(app, "release.json"), "{}"); writeFileSync(join(home, SETTINGS_NAME), ""); }
-      expect([release, agentDataDir(keys, app), servicesDataDir(keys, app), widgetsDataDir(keys, app)]).toEqual([release, "/data/agents", join(app, "svc"), "/data/w"]);
+      expect([release, agentDataDir(keys, app), servicesDataDir(keys, app), widgetsDataDir(keys, app), pagesDataDir(keys, app)]).toEqual([release, "/data/agents", join(app, "svc"), "/data/w", join(app, "pg")]);
     }
   });
 
@@ -67,6 +70,8 @@ describe("the layout of an install", () => {
     const r = refusalFor({ env: env(), checkout: app });
     expect(isRefused(join(home, "console.env"), r)).toBe(true);
     expect(isRefused(join(home, "user", ".local", "share", DATA, "agents", "a1.json"), r)).toBe(true);
+    expect(isRefused(join(home, "user", ".local", "share", DATA, "pages", "pages.json"), r)).toBe(true);
+    expect(isRefused(join(home, "other", ".pages-data", "pages.json"), refusalFor({ env: env(), checkout: join(home, "other") }))).toBe(true);
     expect(isRefused(join(app, "server", "index.ts"), r)).toBe(false);
   });
 });
