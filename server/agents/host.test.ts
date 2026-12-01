@@ -14,6 +14,7 @@ import { SessionStore, type AgentRecord } from "./store.js";
 // A host that owns `owned`; `live` = the programs that it holds now.
 function fakeHost(owned: string[], live: string[] = []) {
   const sent: [string, string][] = [];
+  const msgIds: Array<string | undefined> = [];
   const killed: string[] = [];
   const held = new Set(live);
   const host: AgentHost = {
@@ -23,13 +24,14 @@ function fakeHost(owned: string[], live: string[] = []) {
     reattach: async () => false,
     inputReady: (id) => held.has(id),
     kill: (id) => { killed.push(id); held.delete(id); },
-    send: async (id, text) => {
+    send: async (id, text, msgId) => {
       if (!held.has(id)) return "not-live";
       sent.push([id, text]);
+      msgIds.push(msgId);
       return "sent";
     },
   };
-  return { host, sent, killed };
+  return { host, sent, msgIds, killed };
 }
 
 // A terminal set that fails the test when a path calls it for an agent that another host owns.
@@ -86,6 +88,7 @@ describe("an agent that another host owns", () => {
     expect(await gate.input("a1", { msgId: "msg-00001", text: "hi" })).toEqual({ code: 200, body: { delivered: true } });
     expect(await gate.input("a2", { msgId: "msg-00002", text: "hi" })).toEqual({ code: 409, body: { reason: "not-live" } });
     expect(f.sent).toEqual([["a1", "hi"]]);
+    expect(f.msgIds).toEqual(["msg-00001"]); // the host keeps it in its send log (I3)
     expect(terms.calls).toEqual([]);
   });
 

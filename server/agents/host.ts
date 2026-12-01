@@ -26,8 +26,11 @@ export interface AgentHost {
   interrupt?(id: string): Promise<boolean>;
   kill(id: string): void;                    // end the program; no-op when it is not live
   // One line as a message of the user, in the place of the terminal's paste and Enter. The
-  // caller holds withTypingLock(id, …), as for the terminal. Never rejects.
-  send(id: string, text: string): Promise<HostSendResult>;
+  // caller holds withTypingLock(id, …), as for the terminal. Never rejects. msgId: the page's id
+  // of the line (the composer's); a host that logs its lines adds it once.
+  send(id: string, text: string, msgId?: string): Promise<HostSendResult>;
+  // The host's log has this line of the page (msgId) already: send() would add nothing.
+  hasLine?(id: string, msgId: string): boolean;
 }
 
 // A message above the host's limit (bytes as the host sends it): nothing was logged or written.

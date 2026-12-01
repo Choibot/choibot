@@ -20,10 +20,11 @@ function stateOf(a: AccountInfo, now: number): string {
 
 // The rows of the control: the agent's own login first, then each other login that is logged in
 // (the ones with room first, the most room first; then the full ones), then the ones that are not
-// logged in (shown, but not a pick). Empty: no control. That is so with one login only, and with
-// strong protection's second sign-in: these agents are on it only.
+// logged in (shown, but not a pick). Empty: no control. That is so with one login only, with
+// strong protection's second sign-in (these agents are on it only), and with the one sign-in
+// (one token for each agent: no move).
 export function loginPickRows(accounts: AccountInfo[], current: string, now: number): LoginPickRow[] {
-  if (accounts.some((a) => a.persistent)) return [];
+  if (accounts.some((a) => a.persistent || a.one)) return [];
   if (accounts.length < 2 && accounts.some((a) => a.id === current)) return [];
   const mine = accounts.find((a) => a.id === current);
   const row = (a: AccountInfo, current: boolean, pick: boolean): LoginPickRow => ({ id: a.id, name: loginName(a), state: stateOf(a, now), current, pick });
@@ -31,6 +32,13 @@ export function loginPickRows(accounts: AccountInfo[], current: string, now: num
   const others = moveChoices(accounts, current, [], now).map((c) => row(accounts.find((x) => x.id === c.id)!, false, true));
   const out = accounts.filter((a) => a.id !== current && !a.loggedIn).map((a) => row(a, false, false));
   return [own, ...others, ...out];
+}
+
+// Does a worker show the login control of the Changes rail (AccountBar)? Not with the one
+// sign-in (no move), and not with one login that the agent is on.
+export function showsLoginControl(accounts: AccountInfo[], current: string): boolean {
+  if (accounts.some((a) => a.one)) return false;
+  return !(accounts.length < 2 && current === DEFAULT_ACCOUNT);
 }
 
 // Can the user move the agent now, and the note of the list. On a login that cannot work (signed

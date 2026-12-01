@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# scripts/path-test/fakes/agent-exec-onesignin — a fake root helper WITH the one sign-in verbs
+# (piece S), for the instance proofs (scripts/path-test/onesignin.mjs). It runs through the fake
+# sudo (agent-sudo), which gives FAKE_UID (the account) and FAKE_STATE (the folder of the run).
+#   $FAKE_STATE/calls.log         one line per call: the uid and the argv (never stdin), written
+#                                 before any check (a refused call is in it too)
+#   $FAKE_STATE/accepted.log      one line per Claude launch that passed every check:
+#                                 "uid=<uid> accepted <verb> <socket|id>"
+#   $FAKE_STATE/refusals.log      one line per refusal (exit 2) of a new verb: the reason, with a
+#                                 name only (a flag's name, a key name, <prompt>), never a value
+#   $FAKE_STATE/exits.log         one line per Claude launch that had no token: "uid=<uid> <verb> 78"
+#   $FAKE_STATE/probe.count       the number of `probe` calls
+#   $FAKE_STATE/<uid>/token       the token of `claude-token set` (0600); .../token.at its time (ms)
+#   $FAKE_STATE/argv              the argv mode, when FAKE_ARGV is not in the env (the proofs
+#                                 write it): `today` (the default) or `contract`
+#   $FAKE_STATE/token-refused     a knob (or FAKE_TOKEN_REFUSED=1 in the env): with a token,
+#                                 `claude-auth --token status` says it is not signed in
+#                                 ({"loggedIn":false}, exit 1), as Claude does with a cut token
+# The argv modes of spawn-claude / hspawn-claude (the flag list of the piece H spec, section 2):
+#   today      the forms of today's builder (server/agents/runtimes/claude.ts): the two-word
+#              `--resume <uuid>` and `--append-system-prompt <text>`, a bare last prompt
+#   contract   the forms of the contract: `--resume=<uuid>` and `--append-system-prompt=<text>`
+#              one word only; spawn-claude: `--`, then one last word, the prompt
+#   Both: each flag at most once, the model / effort / tools / settings checks, the prompt forms,
+#   no other word, no control character (LF and TAB only in a text); hspawn-claude: no prompt.
+# Verbs (argv shapes of the console, server/agents/onesignin.ts and launch.ts):
+#   claude-token status | set | clear      status: "set <ms>" or "none"; set: one stdin line,
+#                                          at most 512 bytes, else exit 2
+#   claude-auth --token status             the account of the token (marker e-mail), JSON;
+#                                          no token: exit 78, no output; token-refused: the
+#                                          not-signed-in JSON, exit 1
+#   claude-auth status | login | logout    today's verbs (login takes good-code-1234#state)
+#   spawn-claude <sock> <cwd> <clone|-> -- <claude args>   a word outside the flag list: exit 2;
+#   hspawn-claude <id> <cwd> <clone|-> -- <claude args>    then no token: exit 78
+#   claude-task --token … | claude-print --token …         no token: exit 78, else exit 0
+#   The new verbs (claude-token, the --token forms, spawn-claude, hspawn-claude) refuse (exit 2)
+#   a key name of the spec's section 1 in the caller's env.
+#   probe | env-check | spawn | attach | the rest          as today's fake: ok, the _AGENT_ names,
+#                                                          cat, exit 0
+set -u
+state=${FAKE_STATE:-"$(cd "$(dirname "$0")" && pwd)/state"}
+uid=${FAKE_UID:-0}
+mkdir -p "$state/$uid"
+# One line per call, written under a lock: parallel calls (two leads that start at once) never mix
+# their words in one line.
+line="uid=$uid"; for w in "$@"; do printf -v q ' %q' "$w"; line+=$q; done
+{ flock 9; printf '%s\n' "$line" >&9; } 9>>"$state/calls.log"
+dir=$state/$uid
+mode=${FAKE_ARGV:-$(cat "$state/argv" 2>/dev/null || echo today)}
+case $mode in today | contract) ;; *) echo "fake helper: FAKE_ARGV is today or contract" >&2; exit 2 ;; esac
+
+KEY_NAMES="CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY XAI_API_KEY CLAUDE_CODE_SIMPLE"
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+MODEL_RE='^[a-z][a-z0-9.-]{0,63}$'
+EFFORT_RE='^[a-z]{1,16}$'
+TOOLS_RE='^[A-Za-z]+(,[A-Za-z]+)*$'
+PROMPT_WORD_RE='^[a-z][a-z0-9-]*$'
+PROMPT_URL_RE='^[A-Za-z][A-Za-z0-9+.-]*://'
+
+# A refusal of a new verb: one line in refusals.log (a name, never a value), exit 2.
+refuse() {
+  echo "uid=$uid $1 refused: $2" >>"$state/refusals.log"
+  echo "choibot-agent-exec: $2" >&2
+  exit 2
+}
+
+# The new verbs refuse a key name of the caller's env (set, also when empty).
+new_verb=0
+case ${1:-} in
+  claude-token | spawn-claude | hspawn-claude) new_verb=1 ;;
+  claude-auth | claude-task | claude-print) [ "${2:-}" = --token ] && new_verb=1 ;;
+esac
+if ((new_verb)); then
+  for k in $KEY_NAMES; do
+    [ -n "${!k+x}" ] && refuse "$1" "a key name in the caller's environment: $k"
+  done
+fi
+
+# A text: no control character other than LF and TAB, at most 131071 bytes.
+text_ok() { local t=${1//[$'\n\t']/}; [[ $t != *[[:cntrl:]]* ]] && ((${#1} <= 131071)); }
+# The prompt of spawn-claude: a text that is not empty and, trimmed of white space, is not one
+# small word (the form of a Claude command), not an address at its start, not a leading hyphen.
+prompt_ok() {
+  local t=$1
+  text_ok "$t" || return 1
+  t=${t#"${t%%[![:space:]]*}"}
+  t=${t%"${t##*[![:space:]]}"}
+  [[ -n $t ]] || return 1
+  [[ $t =~ $PROMPT_WORD_RE || $t =~ $PROMPT_URL_RE || $t == -* ]] && return 1
+  return 0
+}
+settings_ok() {
+  [[ $1 == /* && $1 != *[[:cntrl:]]* && -f $1 && ! -L $1 && -r $1 ]] || return 1
+  (($(stat -c %s -- "$1") <= 1048576))
+}
+
+# The flag list of the Claude verbs (each flag at most once). $1 = terminal (spawn-claude) |
+# stream (hspawn-claude), then Claude's args. A refusal sets why=<name> (a flag's name up to its
+# "=", or <prompt>; never a value) and returns 2.
+check_args() {
+  local host=$1; shift
+  local seen=" " w name
+  why=
+  while (($#)); do
+    w=$1
+    if [[ $w == -- ]]; then
+      why=--
+      [[ $mode == contract && $host == terminal && $# -eq 2 ]] || return 2
+      why="<prompt>"
+      prompt_ok "$2" || return 2
+      return 0
+    fi
+    if [[ $w != -* ]]; then
+      why="<prompt>"
+      [[ $mode == today && $host == terminal && $# -eq 1 ]] && prompt_ok "$w" && return 0
+      return 2
+    fi
+    name=${w%%=*}
+    [[ $w == *=* ]] && name+="="
+    why=${name:0:64}
+    [[ $seen == *" $name "* ]] && return 2
+    seen+="$name "
+    case $mode:$w in
+      *:--dangerously-skip-permissions) shift ;;
+      *:--model) [[ ${2:-} =~ $MODEL_RE ]] || return 2; shift 2 ;;
+      *:--effort) [[ ${2:-} =~ $EFFORT_RE ]] || return 2; shift 2 ;;
+      *:--settings) (($# >= 2)) && settings_ok "$2" || return 2; shift 2 ;;
+      *:--system-prompt-snapshot) [[ ${2:-} == off ]] || return 2; shift 2 ;;
+      *:--setting-sources) [[ ${2:-} == user ]] || return 2; shift 2 ;;
+      *:--disallowedTools) [[ $host == stream && ${2:-} =~ $TOOLS_RE ]] || return 2; shift 2 ;;
+      today:--resume) [[ ${2:-} =~ $UUID_RE ]] || return 2; shift 2 ;;
+      today:--append-system-prompt) (($# >= 2)) && text_ok "$2" || return 2; shift 2 ;;
+      contract:--resume=*) [[ ${w#--resume=} =~ $UUID_RE ]] || return 2; shift ;;
+      contract:--append-system-prompt=*) text_ok "$w" || return 2; shift ;;
+      *) return 2 ;;
+    esac
+  done
+  return 0
+}
+
+case ${1:-} in
+  probe)
+    n=$(cat "$state/probe.count" 2>/dev/null || echo 0)
+    echo $((n + 1)) >"$state/probe.count"
+    echo ok ;;
+  env-check) env | cut -d= -f1 | grep -E "_AGENT_" ;;
+  claude-token)
+    case ${2:-} in
+      status)
+        if [ -f "$dir/token" ]; then echo "set $(cat "$dir/token.at")"; else echo none; fi ;;
+      set)
+        # One line, its newline, nothing after it. head -c reads one byte past the limit.
+        data=$(head -c 514; printf x); data=${data%x}
+        [[ $data == *$'\n' ]] || refuse claude-token "set: not one line"
+        line=${data%$'\n'}
+        [[ -n $line && $line != *$'\n'* && ${#line} -le 512 ]] || refuse claude-token "set: not one line of at most 512 bytes"
+        (umask 077; printf '%s\n' "$line" >"$dir/token.new") && chmod 600 "$dir/token.new" && mv "$dir/token.new" "$dir/token"
+        date +%s%3N >"$dir/token.at" ;;
+      clear) rm -f "$dir/token" "$dir/token.at" ;;
+      *) refuse claude-token "an unknown subcommand" ;;
+    esac ;;
+  claude-auth)
+    if [ "${2:-}" = --token ]; then
+      [ "${3:-}" = status ] && [ $# -eq 3 ] || refuse claude-auth "--token: only status"
+      # No token: exit 78 before any start, with no output (the contract's exit codes).
+      [ -f "$dir/token" ] || exit 78
+      if [ "${FAKE_TOKEN_REFUSED:-}" = 1 ] || [ -f "$state/token-refused" ]; then echo '{"loggedIn":false}'; exit 1; fi
+      echo '{"loggedIn":true,"authMethod":"oauth_token","email":"marker-one@example.invalid","orgName":"Marker Org"}'
+      exit 0
+    fi
+    case ${2:-} in
+      status) if [ -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/in" ]; then echo '{"loggedIn":true,"email":"ada@example.invalid","subscriptionType":"max"}'; exit 0; fi
+        echo '{"loggedIn":false}'; exit 1 ;;
+      login) echo "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y"
+        IFS= read -r code || exit 1
+        if [ "$code" = "good-code-1234#state" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; touch "$CLAUDE_CONFIG_DIR/in"; exit 0; fi
+        echo "OAuth error: Invalid code"; exit 1 ;;
+      logout) rm -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/in"; exit 0 ;;
+      *) exit 2 ;;
+    esac ;;
+  spawn-claude | hspawn-claude)
+    verb=$1
+    (($# >= 5)) && [ "$5" = -- ] || refuse "$verb" "a wrong count of arguments"
+    target=$2
+    for a in "$2" "$3" "$4"; do [[ $a != *[[:cntrl:]]* ]] || refuse "$verb" "a control character in an argument"; done
+    shift 5
+    if [ "$verb" = spawn-claude ]; then host=terminal; else host=stream; fi
+    check_args "$host" "$@" || refuse "$verb" "not a flag of the Claude verbs (FAKE_ARGV=$mode): $why"
+    [ -f "$dir/token" ] || { echo "uid=$uid $verb 78" >>"$state/exits.log"; echo "no Claude sign-in for this account" >&2; exit 78; }
+    echo "uid=$uid accepted $verb $target" >>"$state/accepted.log"
+    exec /bin/cat ;;
+  claude-task | claude-print)
+    [ "${2:-}" = --token ] && [ ! -f "$dir/token" ] && exit 78
+    exit 0 ;;
+  spawn | attach) exec /bin/cat ;;
+  *) exit 0 ;;
+esac

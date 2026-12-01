@@ -1,8 +1,8 @@
 // src/lib/accounts.test.ts — the page's side of the Claude login: the calls and the plain words.
 import { describe, expect, it, vi } from "vitest";
 import {
-  claudeLoginDone, claudeLoginProblem, clockText, fetchClaudeLogin, freeLoginName, limitLine, limitTag, limitText, limitWord, loginMeta, loginToMoveTo, makeDefaultLogin, modelsText, moveAllAgents, moveChoices,
-  moveFacts, movedText, sendClaudeLoginCode, signedOutText, signOutFacts, signOutLogin, signOutNote, startClaudeLogin, useText,
+  claudeLoginDone, claudeLoginProblem, clockText, fetchAccountsState, fetchClaudeLogin, fetchNotMine, ONE_READ_FAILED, freeLoginName, limitLine, limitTag, limitText, limitWord, loginMeta, loginToMoveTo, makeDefaultLogin, modelsText, moveAllAgents, moveChoices,
+  moveFacts, movedText, sendClaudeLoginCode, signedOutText, signOutFacts, signOutLogin, signOutNote, signOutWord, startClaudeLogin, useText,
   type AccountInfo, type ClaudeLoginReason,
 } from "./accounts";
 
@@ -411,5 +411,96 @@ describe("sign out of a login: the facts, the confirm text, the call and the res
         if (over.notEnded) expect(t, why).toMatch(/1 agent did not stop/);
       }
     }
+  });
+});
+
+describe("the one sign-in (piece S): the answer, the words, no move", () => {
+  const NOW = new Date(2026, 10, 30, 12, 0).getTime();
+  const acct = (id: string, over: Partial<AccountInfo> = {}): AccountInfo => ({ id, label: id, email: `${id}@example.com`, loggedIn: true, isDefault: id === "default", ...over });
+  const ONE: AccountInfo = { id: "default", label: "Your lead and your helpers", email: "ada@example.com", loggedIn: true, isDefault: true, use: null, agents: 2, one: true };
+
+  it("fetchAccountsState gives oneSignIn when the answer has it, and no key when it has none", async () => {
+    const one = { available: true, active: true, endsAt: 1_827_000_000_000 };
+    const f = (async () => json(200, { accounts: [ONE], preferred: "default", oneSignIn: one })) as never;
+    expect(await fetchAccountsState(f)).toEqual({ accounts: [ONE], preferred: "default", oneSignIn: one });
+    const old = await fetchAccountsState((async () => json(200, { accounts: [acct("default")] })) as never);
+    expect(old).toEqual({ accounts: [acct("default")], preferred: "default" });
+    expect("oneSignIn" in old).toBe(false);
+  });
+
+  it("Not my account: a failed read is a plain sentence, never the raw error words", async () => {
+    expect(ONE_READ_FAILED).toBe("Could not read the sign-in. Try again.");
+    const one = { available: true, active: true, endsAt: 1_827_000_000_000 };
+    expect(await fetchNotMine((async () => json(200, { accounts: [ONE], preferred: "default", oneSignIn: one })) as never))
+      .toEqual({ accounts: [ONE], preferred: "default", oneSignIn: one });
+    for (const f of [async () => json(500, { error: "x" }), async () => json(401, {}), async () => { throw new Error("load accounts"); }]) {
+      const e = await fetchNotMine(f as never).then(() => null, (x: Error) => x);
+      expect(e?.message).toBe("Could not read the sign-in. Try again.");
+    }
+    // Today's read keeps its own words (the other callers, the switch off).
+    await expect(fetchAccountsState((async () => json(500, {})) as never)).rejects.toThrow("load accounts");
+  });
+
+  it("the reasons of the mint: Try again; without one, each old reason keeps today's text", () => {
+    expect(claudeLoginProblem("not-read", true)).toBe("Could not read the sign-in. Try again.");
+    expect(claudeLoginProblem("not-saved", true)).toBe("The sign-in was not saved. Try again.");
+    expect(claudeLoginProblem("helpers-not-saved", true)).toBe("Your helpers' sign-in was not saved. Try again.");
+    expect(claudeLoginProblem("not-read")).toBe("Could not read the sign-in. Try again.");
+    expect(claudeLoginProblem("helpers-not-saved")).toBe("Your helpers' sign-in was not saved. Try again.");
+    expect(claudeLoginProblem("not-saved")).toBe("Claude did not save the sign-in. Press New link and sign in again.");
+    expect(claudeLoginProblem("expired", true)).toBe(claudeLoginProblem("expired"));
+  });
+
+  it("no login is a move pick when the list has the one row: Move all, the limit line, the sign-out", () => {
+    expect(moveChoices([ONE], "login-2", [], NOW)).toEqual([]);
+    expect(moveChoices([ONE], "", [], NOW)).toEqual([]);
+    expect(moveFacts({ ...ONE, use: { session: 100, week: 0, atLimit: true, until: null } }, [ONE], undefined, NOW).choices).toEqual([]);
+    expect(signOutFacts(ONE, [ONE], undefined, NOW)).toMatchObject({ n: 2, mode: "stop", choices: [], to: null });
+  });
+
+  it("the word of the sign-out press, as today", () => {
+    expect(signOutWord({ n: 0, mode: "none" })).toBe("Sign out");
+    expect(signOutWord({ n: 1, mode: "stop" })).toBe("Stop 1 agent and sign out");
+    expect(signOutWord({ n: 2, mode: "stop" })).toBe("Stop 2 agents and sign out");
+    expect(signOutWord({ n: 3, mode: "move" })).toBe("Move 3 agents and sign out");
+  });
+
+  it("the hold row: Waits for your Claude sign-in (the pane writes it with a capital)", () => {
+    expect(limitWord({ status: "idle", waitsLogin: { until: null, signin: true, one: true } })).toBe("waits for your Claude sign-in");
+    expect(limitTag({ status: "idle", waitsLogin: { until: null, signin: true, one: true } })).toBe("waits");
+  });
+
+  it("the limit line with the one sign-in: no Move, no Start, no Add a login", () => {
+    const facts = (over: Parameters<typeof limitLine>[0]["agent"]) => over;
+    const full = { ...ONE, use: { session: 100, week: 40, atLimit: true, until: null } };
+    const lines = [
+      limitLine({ agent: facts({ status: "idle" }), login: full, others: 0, now: NOW, one: true }),
+      limitLine({ agent: facts({ status: "idle", stop: { why: "limit", text: "x" } }), login: full, others: 0, now: NOW, one: true }),
+      limitLine({ agent: facts({ status: "idle" }), login: { ...ONE, use: { session: 10, week: 10, atLimit: false, until: null, models: [{ name: "Fable", until: null }] } }, others: 0, now: NOW, one: true }),
+      limitLine({ agent: facts({ status: "idle", stop: { why: "login", text: "OAuth token revoked" } }), login: null, others: 0, now: NOW, one: true }),
+      limitLine({ agent: facts({ status: "idle", stop: { why: "limit", text: "x" } }), login: null, others: 0, now: NOW, one: true }),
+      limitLine({ agent: facts({ status: "idle", waitsLogin: { until: null } }), login: ONE, others: 0, now: NOW, one: true }),
+    ];
+    for (const l of lines) {
+      expect(l).not.toBeNull();
+      expect(l!.act).toBeNull();
+      expect(`${l!.head} ${l!.quiet}`).not.toMatch(/move|Move|Add a login|login you pick/);
+    }
+    expect(lines[0]).toEqual({ head: "The Claude login of this agent (ada@example.com) is at its limit.", quiet: "The agent cannot work on it now.", act: null, models: [] });
+    expect(lines[1]!.quiet).toBe("Its last turn was cut.");
+    expect(lines[3]!.quiet).toBe("Claude said: “OAuth token revoked”. Sign in to Claude again in Settings, Claude accounts.");
+    expect(lines[4]!.quiet).toBe("Claude said: “x”.");
+    expect(lines[5]!.quiet).toBe("It starts by itself when a login has room again.");
+    // The hold of the one sign-in keeps its line.
+    expect(limitLine({ agent: { status: "idle", waitsLogin: { until: null, signin: true, one: true } }, login: null, others: 0, now: NOW, one: true }))
+      .toEqual({ head: "This agent starts when you sign in to Claude again in Settings.", quiet: "", act: null, models: [] });
+  });
+
+  it("the limit line without the one sign-in: today's line", () => {
+    const full = { ...acct("default"), use: { session: 100, week: 40, atLimit: true, until: null } };
+    expect(limitLine({ agent: { status: "idle" }, login: full, others: 0, now: NOW })).toEqual({
+      head: "The Claude login of this agent (default@example.com) is at its limit.",
+      quiet: "The agent cannot work on it now. No other login is logged in. Add a login in Settings, Claude accounts.", act: "move", models: [],
+    });
   });
 });

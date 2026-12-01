@@ -192,9 +192,10 @@ describe("what the console refuses from the Coordinator", () => {
 });
 
 describe("coordinatorMay", () => {
-  it("is every read and exactly four writes: three on the queue, and the link of a ticket to a run (on purpose)", () => {
-    expect([...COORDINATOR_WRITES].sort()).toEqual(["POST /api/cron/jobs/:name/note", "POST /api/queue", "POST /api/queue/:id/recommend", "POST /api/queue/:id/withdraw"]);
+  it("is every read and exactly five writes: three on the queue, the link of a ticket to a run, and a message (on purpose)", () => {
+    expect([...COORDINATOR_WRITES].sort()).toEqual(["POST /api/cron/jobs/:name/note", "POST /api/messages", "POST /api/queue", "POST /api/queue/:id/recommend", "POST /api/queue/:id/withdraw"]);
     expect(coordinatorMay("POST", "/api/cron/jobs/:name/note")).toBe(true);
+    expect(coordinatorMay("POST", "/api/messages")).toBe(true);
     expect(coordinatorMay("POST", "/api/cron/jobs/:name/:action")).toBe(false);
     expect(coordinatorMay("POST", "/api/cron/tasks/:name")).toBe(false);
     expect(coordinatorMay("GET", "/api/anything")).toBe(true);

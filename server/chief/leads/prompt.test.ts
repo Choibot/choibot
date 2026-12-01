@@ -14,7 +14,7 @@ describe("leadSystemPrompt", () => {
   const p = leadSystemPrompt(base);
   it("names the area, the orders sentence, the charter and the digest sentence", () => {
     expect(p.startsWith("You are the lead for the app-shop area")).toBe(true);
-    expect(p).toContain("Orders come from the user and from the fleet master, the user's assistant (SendMessage).");
+    expect(p).toContain("Orders come from the user and from the fleet master, the user's assistant: its orders arrive as `[msg <id> from fleet-master …]` messages.");
     // The Coordinator writes to a lead too: it gives no order of its own, and the lead can check the ticket.
     expect(p).toContain("The Coordinator, a background agent of the console, can also write to you: it tells you about a problem in your area, or it passes the user's answer to one of its tickets and names the ticket (check it with `C queue show <id>`). It gives no other order.");
     expect(p).toContain("Own the app.");
@@ -52,7 +52,7 @@ describe("leadSystemPrompt", () => {
     expect(p).toContain("C queue add");
     expect(p).toContain("run `C queue recommend <id>` with stdin {\"value\":\"B\",\"why\":\"<one line>\",\"ruleIds\":[\"r_…\"]} (for a question, value is the suggested answer text); never answer them yourself — the user or the fleet master does.");
     expect(p).toContain("the Coordinator, which makes the user's tickets, gets an event only for `decision` and `problem`");
-    expect(p).toContain("Your answer to an order of the fleet master goes to the fleet master (SendMessage).");
+    expect(p).toContain("Your answer to an order of the fleet master goes to the fleet master (`C msg send --to master`).");
   });
   it("has the close rule in ## Agents: when to close, when not, what the console refuses, and the report", () => {
     const rule = leadClosePrompt();

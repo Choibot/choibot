@@ -137,15 +137,25 @@ export async function relaunchForChief(
 
 // End the session of a persistent agent and start it again, with no check that its
 // conversation can be resumed: for a session that has none yet, because it sits at a dialog of
-// its start (hometrust.ts). Under the agent's typing lock, with its inbox held, as a relaunch.
-export function restartSession(id: string, ctx: ChiefRelaunchCtx): Promise<RelaunchResult> {
-  return withTypingLock(id, async (): Promise<RelaunchResult> => {
+// its start (hometrust.ts), and for a lead's move between its terminal and no terminal
+// (recovery.ts moveLeadHost). Under the agent's typing lock, with its inbox held, as a relaunch.
+// o.when: under the lock, before anything ends: false → "retry-on-idle" (nothing changed); it
+// gets the record and busyNow, and may patch the record (the next start reads it again).
+// After the kill of a move (o.when set), afterRelaunch runs outside the lock, as in
+// relaunchForChief. A restart at a start dialog (no o.when) calls none, as before the moves.
+export async function restartSession(
+  id: string, ctx: ChiefRelaunchCtx, o: { when?: (rec: AgentRecord, busy: boolean) => Promise<boolean> } = {},
+): Promise<RelaunchResult> {
+  let killed = false;
+  const result = await withTypingLock(id, async (): Promise<RelaunchResult> => {
     const rec = await ctx.store.load(id);
     if (!rec) return { outcome: "gone" };
     if (!isPersistentKind(rec.kind)) return { outcome: "not-needed" };
+    if (o.when && !(await o.when(rec, busyNow(rec, ctx)))) return { outcome: "retry-on-idle" };
     ctx.relaunching.add(id);
     try {
       ctx.onRelaunch(rec);
+      killed = true;
       const t = hostOf(id) ?? ctx.terminals;
       t.kill(id);
       const gone = await (ctx.waitGone ? ctx.waitGone(id) : waitUntilGone(t, id));
@@ -158,6 +168,10 @@ export function restartSession(id: string, ctx: ChiefRelaunchCtx): Promise<Relau
       ctx.relaunching.delete(id);
     }
   }).catch((e: unknown): RelaunchResult => ({ outcome: "failed", error: errText(e) }));
+  if (killed && o.when) {
+    void ctx.afterRelaunch(id).catch((e: unknown) => console.warn(`[chief] afterRelaunch ${id} failed:`, errText(e)));
+  }
+  return result;
 }
 
 // The last step of a relaunch: read the record again and start it. A record that is gone, or a

@@ -58,6 +58,24 @@ describe("a login that is signed out", () => {
   });
 });
 
+// The one sign-in (piece S): the helper's `claude-task --token` exits 78 when the agents' account
+// has no Claude sign-in (server/agents/loginwords.mjs NO_SIGN_IN_EXIT).
+describe("no Claude sign-in (exit 78)", () => {
+  const one = { ...strong, oneSignIn: true };
+  it("runFailure: exit 78 with one sign-in is login", () => {
+    expect(runFailure({ code: 78 }, 78, one)).toEqual({ reason: "no Claude sign-in (exit 78)", why: "login" });
+  });
+  it("runFailure: exit 78 without is exit", () => {
+    expect(runFailure({ code: 78 }, 78, strong)).toEqual({ reason: "exit 78", why: "exit" });
+    expect(runFailure({ code: 78 }, 78, { ...strong, oneSignIn: false })).toEqual({ reason: "exit 78", why: "exit" });
+    expect(runFailure({ code: 78 }, 78, basic)).toEqual({ reason: "exit 78", why: "exit" });
+  });
+  it("with one sign-in, another code stays exit (an old helper refuses --token with 2), and a timeout stays a timeout", () => {
+    expect(runFailure({ code: 2 }, 2, one)).toEqual({ reason: "exit 2", why: "exit" });
+    expect(runFailure({ killed: true, signal: null, code: 78 }, 78, one).why).toBe("timeout");
+  });
+});
+
 describe("the shape of Node's error when the timer's kill cannot reach the child", () => {
   it("execFile calls back at once with code EPERM, syscall kill and no `killed`; runFailure reads it as a timeout in strong mode", async () => {
     let child: ChildProcess | undefined;

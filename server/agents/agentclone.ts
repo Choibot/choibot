@@ -48,6 +48,13 @@ export function isClone(rec: { clone?: boolean }): boolean {
   return rec.clone === true;
 }
 
+// The folder of an agent's own clone, from its id only (AGENT_HOME_ROOT/clones/<id>), never from a
+// path of its record. Null for any other agent, or with no AGENT_HOME_ROOT.
+export function ownClonePath(rec: { id: string; clone?: boolean }): string | null {
+  const f = isClone(rec) ? cloneFolders() : null;
+  return f ? clonePath(f, rec.id) : null;
+}
+
 export const CLONE_NO_HELPER = "This agent works in its own copy of the repo, and the helper of strong protection is not ready. The console does nothing with the copy without it.";
 
 // A Codex agent cannot work in its own clone in this version: its home would be a folder of the

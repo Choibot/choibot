@@ -50,7 +50,7 @@ export function Block({ title, right, children }: { title: string; right?: React
         <h3 className={s.blockTitle}>{title}</h3>
         {right}
       </div>
-      <div className={s.list}>{children}</div>
+      <div className={s.list} data-flat="" data-box="">{children}</div>
     </section>
   );
 }

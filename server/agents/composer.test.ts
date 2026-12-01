@@ -3,8 +3,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
-import { ComposerGate, registerComposerApi, DEDUP_KEEP, KEPT_HINT, MAX_TEXT, type ComposerCapture, type ComposerDeps } from "./composer.js";
+import { ComposerGate, registerComposerApi, DEDUP_KEEP, KEPT_HINT, MAX_TEXT, leadStartComes, type ComposerCapture, type ComposerDeps } from "./composer.js";
 import { SessionStore, type AgentRecord } from "./store.js";
+import { addHost, type AgentHost } from "./host.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../chief/auth.js";
 import { makeGate } from "../chief/gate.js";
 import { captureUserLine, composerLineOf, type CaptureDeps } from "../chief/brain/capture.js";
@@ -220,6 +221,74 @@ describe("POST /api/agents/:id/input", () => {
     const r = await app.inject({ method: "POST", url: "/api/agents/a1/input", payload: msg("msg-00001") });
     expect(r.statusCode).toBe(409);
     expect(r.json()).toEqual({ reason: "not-live" });
+  });
+
+  // M3: at boot, before a lead with no terminal is up, its line waits for the start (the page:
+  // "Waits for the agent to start."), not "stopped". A stopped or failed lead stays not-live.
+  it("a lead with no terminal that is not stopped and not in error: 409 starting until it is up (M3)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "composer-m3-"));
+    try {
+      const store = new SessionStore(join(dir, "store"));
+      const rec = (id: string, over: Partial<AgentRecord>): AgentRecord => ({
+        id, label: id, repo: "", worktree: dir, cwd: dir, branch: "", baseBranch: "", sessionId: null,
+        hookToken: `tok-${id}`, status: "idle", createdAt: 1, kind: "lead", host: "headless", ...over,
+      });
+      for (const r of [
+        rec("lead-a", {}), rec("lead-b", { status: "running" }), rec("lead-c", { status: "done" }), rec("lead-d", { status: "error" }),
+        rec("lead-e", { host: undefined }), rec("w1", { kind: undefined }), rec("lead-f", { closedAt: 5 }),
+      ]) await store.save(r);
+      const answers = async (terms: ReturnType<typeof fakeTerms>) => {
+        const gate = new ComposerGate({
+          terminals: terms, agentExists: async () => true, sleep: async () => {}, resumeClosed: async () => false,
+          startComes: async (id) => leadStartComes(await store.load(id)),
+        });
+        const app = Fastify();
+        registerComposerApi(app, gate);
+        const out: Record<string, unknown> = {};
+        for (const id of ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "w1", "lead-f"]) {
+          const r = await app.inject({ method: "POST", url: `/api/agents/${id}/input`, payload: msg(`msg-${id}-1`) });
+          out[id] = [r.statusCode, r.json()];
+        }
+        await app.close();
+        return out;
+      };
+      const want = {
+        "lead-a": [409, { reason: "starting" }], "lead-b": [409, { reason: "starting" }],
+        "lead-c": [409, { reason: "not-live" }], "lead-d": [409, { reason: "not-live" }], "lead-e": [409, { reason: "not-live" }],
+        w1: [409, { reason: "not-live" }], "lead-f": [409, { reason: "not-live" }],
+      };
+      // No session yet; and a session that the type does not reach (its reattach fails).
+      expect(await answers(fakeTerms())).toEqual(want);
+      expect(await answers({ ...fakeTerms(), hasSession: async () => true })).toEqual(want);
+      expect(leadStartComes(null)).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+// A host that logs its lines (a lead with no terminal) keeps the page's msgId: after a console restart
+// the page sends the line again, and the answer is the duplicate one (no second capture, no onTyped).
+describe("a line that the host's log has already", () => {
+  it("answers delivered + duplicate, types nothing and feeds nothing", async () => {
+    const sent: string[] = [];
+    const host: AgentHost = {
+      owns: (id) => id === "h1", has: () => true, hasSession: async () => true, reattach: async () => true,
+      inputReady: () => true, kill: () => {},
+      send: async (_id, text) => { sent.push(text); return "sent"; },
+      hasLine: (_id, msgId) => msgId === "msg-h1-old",
+    };
+    const off = addHost(host);
+    try {
+      const typed: string[] = [];
+      const users: string[] = [];
+      const { gate } = setup({ onTyped: (id) => typed.push(id), onUserLine: (id) => users.push(id) });
+      expect(await gate.input("h1", msg("msg-h1-old"))).toEqual({ code: 200, body: { delivered: true, duplicate: true } });
+      expect(sent).toEqual([]);
+      expect(typed).toEqual([]);
+      expect(users).toEqual([]);
+      expect(await gate.input("h1", msg("msg-h1-new"))).toEqual({ code: 200, body: { delivered: true } });
+      expect(sent).toEqual(["hello"]);
+      expect(typed).toEqual(["h1"]);
+    } finally { off(); }
   });
 });
 

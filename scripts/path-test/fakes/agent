@@ -6,6 +6,20 @@
 # <root>/github.com), a pull request (the fake gh), and the ticket, added with the very command
 # that the console's instructions give the agent.
 #   <root>/state/agent-mode   pr (default) | stop (it stops and opens no pull request)
+# Two modes, as the session of the call:
+#   - in a terminal: it runs next to the fake TUI (scripts/chief-fake-claude.sh) and reads the
+#     user's messages from the input file of that fake; its stdout is <root>/state/agent.log.
+#   - with no terminal (`-p --input-format stream-json`): the fake `claude` execs it, and it is
+#     the session itself. It reads the message stream on stdin and writes the lines of Claude
+#     Code 2.1.332 on stdout. This is a SUBSET of server/agents/testdata/headless/
+#     fake-stream-claude.mjs: only what the tour needs. It has: init, the replay with the
+#     message's uuid, an assistant text, the result, command_lifecycle (queued, started,
+#     completed); a line that is not JSON ends it with Claude's error words (exit 1). It leaves
+#     out: the text of /model, the conversation reset of /clear, the frames of /compact (each of
+#     the three is only a replay and an empty result here), the result after an interrupt (only
+#     its control_response here), and a message that comes during a turn (a turn here ends before
+#     the next line is read). Each line that it read is appended to
+#     <root>/state/claude-log/<id>.stream; what it says goes to agent.log.
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P)
 STATE=$ROOT/state
@@ -14,25 +28,189 @@ case $PWD in "$ROOT"/home/*) ;; *) echo "fake agent: $PWD is not in the test's h
 who=${CHOIBOT_AGENT_ID:-?}
 say() { printf '[%s] %s\n' "$who" "$*"; }
 
-settings= instructions= prev=
+settings= instructions= prev= print=0 informat= resume=
 for a in "$@"; do
   [ "$prev" = --settings ] && settings=$a
   [ "$prev" = --append-system-prompt ] && instructions=$a
+  [ "$prev" = --input-format ] && informat=$a
+  [ "$prev" = --resume ] && resume=$a
+  case $a in -p | --print) print=1 ;; esac
   prev=$a
 done
+streamed=0
+[ "$print" = 1 ] && [ "$informat" = stream-json ] && streamed=1
+sid=fake-${FAKE_SESSION_PID:-0}
+[ "$streamed" = 0 ] || sid=${resume:-$sid}
 url=$(grep -oE 'http://127\.0\.0\.1:[0-9]+/api/agents/[^/"\\]+/hook\?token=[^"\\[:space:]]+' "$settings" 2>/dev/null | head -n 1)
-hook() { [ -z "$url" ] || curl -s -m 10 -o /dev/null -X POST "$url" -H 'content-type: application/json' --data-binary "{\"hook_event_name\":\"$1\",\"session_id\":\"fake-${FAKE_SESSION_PID:-0}\"}"; }
+case $url in http://127.0.0.1:3100/*) url= ;; esac # never the live console
+hook() { [ -z "$url" ] || curl -s -m 10 -o /dev/null -X POST "$url" -H 'content-type: application/json' --data-binary "{\"hook_event_name\":\"$1\",\"session_id\":\"$sid\"${2:+,\"source\":\"$2\"}}"; }
+
+# The lead: each message of the user is a task. It starts a helper for it with the command of its
+# own instructions (`agents spawn`), in the first repo that its instructions name.
+cli=$(printf '%s' "$instructions" | grep -oE 'Run `[^`]+ agents spawn\|' | head -n 1 | sed 's/^Run `//; s/ agents spawn|$//')
+repo=$(printf '%s' "$instructions" | grep -oE 'Spawn only in: [^ ,.]+' | head -n 1 | sed 's/^Spawn only in: //')
+said=
+# $1: the task (on stdin of python3: an argument has a limit of 128 KiB). $2: a tag after the
+# verb (" (stream)" in the stream mode; none in a terminal).
+helper() {
+  local spec out
+  spec=$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"repo": sys.argv[1], "title": "First task", "prompt": sys.stdin.read()}))' "$repo")
+  # shellcheck disable=SC2086
+  if out=$(printf '%s' "$spec" | $cli agents spawn 2>&1); then
+    said="helper started${2:-}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+  else
+    said="spawn failed${2:-}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+  fi
+  say "$said"
+}
+
+# The helper's task: the commit, the push, the pull request and its ticket. `said` is its end.
+job() {
+  local mode branch pr add ticket
+  mode=$(cat "$STATE/agent-mode" 2>/dev/null || echo pr)
+  [ "$mode" = pr ] || { said="stopped with no pull request"; return; }
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  printf '\n## Run it locally\n\nInstall Node, then run `npm start`.\n' >>README.md
+  git add README.md || { said="git add failed"; return; }
+  git commit -q -m 'docs: add a "Run it locally" section to the README' || { said="the commit failed"; return; }
+  git push -q -u origin "$branch" || { said="the push failed"; return; }
+  pr=$(gh pr create --base main --head "$branch" --title 'Add a "Run it locally" section to the README' \
+    --body 'This adds a short "Run it locally" section. The start command comes from package.json.') || { said="the pull request was not opened"; return; }
+  say "pull request $pr"
+  # The command of the console's own instructions: "run `<command> queue add` (JSON on stdin)".
+  add=$(printf '%s' "$instructions" | grep -oE 'run `[^`]+ queue add`' | head -n 1 | sed 's/^run `//; s/`$//')
+  [ -n "$add" ] || { said="the instructions name no command for the ticket"; return; }
+  ticket=$(printf '{"kind":"pr","title":"Add a \\"Run it locally\\" section to the README","body":"The README has a new section **Run it locally**. The start command comes from `package.json`. No app code changed.","pr":{"url":"%s"}}' "$pr")
+  # shellcheck disable=SC2086
+  printf '%s' "$ticket" | $add || { said="the ticket was not added"; return; }
+  said=done
+}
+
+# ------------------------------------------------------------------ with no terminal
+
+# The lines of Claude Code's message stream (2.1.332), made by python3. The input line comes on
+# stdin (a frame can be about 1 MiB; one argument has a limit of 128 KiB):
+#   read                         → 4 lines: user | interrupt | other, the uuid, the request id, the
+#                                  text in one line. Exit 1 for a line that is not JSON.
+#   begin <sid> [local]          → queued, started, init, the replay with the line's uuid (a local
+#                                  command: the replay of its command form)
+#   end <sid> <uuid> <text> <turns> → the assistant text (turns > 0), the result, completed
+#   interrupt <request id>       → control_response success
+#   settings <file>              → the /work-context SessionStart commands, base64, one per line
+PY='
+import base64, datetime, json, os, sys, uuid
+cmd, a = sys.argv[1], sys.argv[2:]
+new = lambda: str(uuid.uuid4())
+def out(v): sys.stdout.write(json.dumps(v, separators=(",", ":")) + "\n")
+usage = {"input_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 7}
+model = "claude-haiku-5-5"
+def text_of(m):
+    c = (m or {}).get("content")
+    if isinstance(c, str): return c
+    if isinstance(c, list): return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+def life(sid, u, state): out({"type": "command_lifecycle", "command_uuid": u, "state": state, "uuid": new(), "session_id": sid})
+if cmd == "read":
+    line = sys.stdin.read()
+    try: m = json.loads(line)
+    except Exception as e:
+        sys.stderr.write("Error parsing streaming input line (type=user, %d chars): %s\n" % (len(line), e)); sys.exit(1)
+    m = m if isinstance(m, dict) else {}
+    kind = "interrupt" if m.get("type") == "control_request" and (m.get("request") or {}).get("subtype") == "interrupt" else "user" if m.get("type") == "user" else "other"
+    print(kind); print(m.get("uuid") or new()); print(m.get("request_id") or "-"); print(" ".join(text_of(m.get("message")).split()) or "-")
+elif cmd == "begin":
+    sid, m = a[0], json.loads(sys.stdin.read()); u = m.get("uuid") or new()
+    life(sid, u, "queued"); life(sid, u, "started")
+    out({"type": "system", "subtype": "init", "cwd": os.getcwd(), "session_id": sid, "tools": ["Bash", "Read", "Edit"], "mcp_servers": [], "model": model,
+         "permissionMode": "bypassPermissions", "slash_commands": ["compact", "context", "model", "clear"], "apiKeySource": "none", "claude_code_version": "2.1.332",
+         "output_style": "default", "agents": ["general-purpose"], "skills": [], "plugins": [], "uuid": new(), "user_message_uuids": []})
+    msg = m.get("message")
+    if len(a) > 1:
+        name, _, rest = text_of(msg).strip().partition(" ")
+        msg = {"role": "user", "content": "<command-name>%s</command-name>\n            <command-message>%s</command-message>\n            <command-args>%s</command-args>" % (name, name[1:], rest.strip())}
+    out({"type": "user", "message": msg, "parent_tool_use_id": None, "session_id": sid, "uuid": u, "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"), "isReplay": True})
+elif cmd == "end":
+    sid, u, text, turns = a[0], a[1], a[2], int(a[3])
+    if turns: out({"type": "assistant", "parent_tool_use_id": None, "session_id": sid, "uuid": new(), "message": {"id": "msg_" + new()[:8], "type": "message", "role": "assistant", "model": model, "content": [{"type": "text", "text": text}], "stop_reason": None, "usage": usage}})
+    out({"duration_api_ms": 10 if turns else 0, "stop_reason": "end_turn", "session_id": sid, "type": "result", "subtype": "success", "is_error": False, "duration_ms": 12,
+         "num_turns": turns, "result": text, "total_cost_usd": 0, "usage": usage, "modelUsage": {}, "permission_denials": [], "uuid": new()})
+    life(sid, u, "completed")
+elif cmd == "interrupt":
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": a[0], "response": {"still_queued": []}}})
+elif cmd == "settings":
+    try: s = json.load(open(a[0]))
+    except Exception: sys.exit(0)
+    for g in (s.get("hooks") or {}).get("SessionStart") or []:
+        for h in g.get("hooks") or []:
+            c = h.get("command")
+            if isinstance(c, str) and "/work-context" in c and "127.0.0.1:3100/" not in c: print(base64.b64encode(c.encode()).decode())
+'
+js() { python3 -c "$PY" "$@"; }
+
+stream() {
+  local line parsed kind uuid rid text b n=0
+  # fd 3: the stream (the holder's out.jsonl); fd 4: Claude's own stderr (the holder's err.log).
+  exec 3>&1 4>&2 >>"$STATE/agent.log" 2>&1
+  mkdir -p "$STATE/claude-log"
+  python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@" >>"$STATE/claude-log/$who.stream-argv"
+  # claudeTranscriptPath: ~/.claude/projects/<cwd, every / and . -> ->/<sid>.jsonl
+  mkdir -p "$HOME/.claude/projects/$(pwd | tr '/.' '--')"
+  printf '{"type":"fake-claude","sessionId":"%s","stream":true}\n' "$sid" >>"$HOME/.claude/projects/$(pwd | tr '/.' '--')/$sid.jsonl"
+  say "stream mode started in $PWD (session $sid${resume:+, resumed})"
+  hook SessionStart "$([ -n "$resume" ] && echo resume || echo startup)"
+  # The lead's work list: the SessionStart commands as Claude Code runs them (stdin = the payload).
+  # Claude adds their stdout to the session; here only its size is noted.
+  for b in $(js settings "$settings" 2>/dev/null); do
+    text=$(printf '%s' "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"$sid\",\"source\":\"startup\"}" | sh -c "$(printf '%s' "$b" | base64 -d)" 2>/dev/null || true)
+    say "session-start context: ${#text} bytes"
+  done
+  case $who in lead-*) [ -n "$cli" ] && [ -n "$repo" ] || say "the instructions name no spawn command or no repo" ;; esac
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >>"$STATE/claude-log/$who.stream"
+    [ -n "${line//[[:space:]]/}" ] || continue
+    if ! parsed=$(printf '%s' "$line" | js read 2>&4); then
+      say "not a stream line: ${#line} bytes; the session ends"
+      exit 1
+    fi
+    { IFS= read -r kind; IFS= read -r uuid; IFS= read -r rid; IFS= read -r text; } <<<"$parsed"
+    case $kind in
+      interrupt) js interrupt "$rid" >&3; continue ;;
+      user) ;;
+      *) continue ;;
+    esac
+    n=$((n + 1))
+    case ${text%% *} in
+      /compact | /model | /clear | /context) # a local command: no turn of the model
+        printf '%s' "$line" | js begin "$sid" local >&3
+        js end "$sid" "$uuid" "" 0 >&3
+        say "local command ${text%% *}"
+        continue ;;
+    esac
+    printf '%s' "$line" | js begin "$sid" >&3
+    hook UserPromptSubmit
+    say "message $n: $(printf '%s' "$text" | cut -c1-120)"
+    case $who in
+      lead-*) helper "$text" " (stream)" ;;
+      *) job; say "$said" ;;
+    esac
+    js end "$sid" "$uuid" "$said" 1 >&3
+    hook Stop
+  done
+  say "the stream ended"
+  exit 0
+}
+[ "$streamed" = 0 ] || stream "$@"
+
+# ------------------------------------------------------------------ in a terminal
+
 # The agent stops: the session waits for the user.
 stop() { say "$*"; hook Stop; exit 0; }
 
-# A lead (the tour's step "Give your lead a first task"): each message of the user is a task.
-# It starts a helper for it with the command of its own instructions (`agents spawn`), in the
-# first repo that its instructions name, and waits for the next message. The messages come from
-# the input file of the fake claude (scripts/chief-fake-claude.sh). It ends with its session.
+# A lead (the tour's step "Give your lead a first task"): it waits for the next message. The
+# messages come from the input file of the fake claude (scripts/chief-fake-claude.sh). It ends
+# with its session.
 lead() {
-  local cli repo input seen=0 now task spec out
-  cli=$(printf '%s' "$instructions" | grep -oE 'Run `[^`]+ agents spawn\|' | head -n 1 | sed 's/^Run `//; s/ agents spawn|$//')
-  repo=$(printf '%s' "$instructions" | grep -oE 'Spawn only in: [^ ,.]+' | head -n 1 | sed 's/^Spawn only in: //')
+  local input seen=0 now task
   input=$STATE/claude-log/$who.input
   say "lead started in $PWD (repo ${repo:-none})"
   [ -n "$cli" ] && [ -n "$repo" ] || stop "the instructions name no spawn command or no repo"
@@ -46,9 +224,7 @@ lead() {
     task=$(tail -n "+$((seen + 1))" "$input" | head -n "$((now - seen))" | sed 's/\x1b\[[0-9;?]*[A-Za-z~]//g' | tr -s '\n' ' ')
     seen=$now
     hook UserPromptSubmit
-    spec=$(python3 -c 'import json,sys; print(json.dumps({"repo": sys.argv[1], "title": "First task", "prompt": sys.argv[2]}))' "$repo" "$task")
-    # shellcheck disable=SC2086
-    out=$(printf '%s' "$spec" | $cli agents spawn 2>&1) && say "helper started: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)" || say "spawn failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+    helper "$task"
     hook Stop
   done
   exit 0
@@ -60,20 +236,5 @@ say "started in $PWD (mode $mode)"
 sleep 2
 hook UserPromptSubmit
 sleep 2
-[ "$mode" = pr ] || stop "stopped with no pull request"
-
-branch=$(git rev-parse --abbrev-ref HEAD)
-printf '\n## Run it locally\n\nInstall Node, then run `npm start`.\n' >>README.md
-git add README.md || stop "git add failed"
-git commit -q -m 'docs: add a "Run it locally" section to the README' || stop "the commit failed"
-git push -q -u origin "$branch" || stop "the push failed"
-pr=$(gh pr create --base main --head "$branch" --title 'Add a "Run it locally" section to the README' \
-  --body 'This adds a short "Run it locally" section. The start command comes from package.json.') || stop "the pull request was not opened"
-say "pull request $pr"
-# The command of the console's own instructions: "run `<command> queue add` (JSON on stdin)".
-add=$(printf '%s' "$instructions" | grep -oE 'run `[^`]+ queue add`' | head -n 1 | sed 's/^run `//; s/`$//')
-[ -n "$add" ] || stop "the instructions name no command for the ticket"
-ticket=$(printf '{"kind":"pr","title":"Add a \\"Run it locally\\" section to the README","body":"The README has a new section **Run it locally**. The start command comes from `package.json`. No app code changed.","pr":{"url":"%s"}}' "$pr")
-# shellcheck disable=SC2086
-printf '%s' "$ticket" | $add || stop "the ticket was not added"
-stop "done"
+job
+stop "$said"

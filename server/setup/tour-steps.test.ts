@@ -1,11 +1,11 @@
 // server/setup/tour-steps.test.ts — the first-run order of a console with a tour (design C1):
 // the lead before the first helper, the lead's own sign-in in its card, and the old list of
 // every other console, as it was. Also the three states of a Claude login read (design B5).
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, NOT_CHECKED, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, NOT_CHECKED, ONE_SIGN_IN_NOTE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
   STEPS, TOUR_STEPS, runSteps, stepOf, stepsFor,
-  type BoxFacts, type Probes, type Step, type StepId, type StepStatus,
+  type BoxFacts, type OneSignInFacts, type Probes, type Step, type StepId, type StepStatus,
 } from "./steps.js";
 
 const BOX: BoxFacts = {
@@ -197,9 +197,9 @@ describe("tour copy and step 9 (round 3)", () => {
   it("the tour has its own claude and merge steps; the old list keeps its words", () => {
     expect(tourOf("claude").why).toBe("Your lead and your helpers work with your Claude plan.");
     expect(tourOf("merge")).toMatchObject({ id: "merge", title: "Answer your first ticket", needs: ["agent"] });
-    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", why: "Your lead gives the task to a helper. You see the helper start." });
+    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", why: "Your lead gives the task to a helper." });
     expect(stepOf("claude")).toMatchObject({ title: "Log in to Claude", why: "Your agents work with your Claude plan." });
-    expect(stepOf("merge")).toMatchObject({ title: "Merge the first PR", why: "Read what your agent did, then merge it here. Then the set-up is done." });
+    expect(stepOf("merge")).toMatchObject({ title: "Merge the first PR", why: "Read what your agent did, then merge it here." });
     expect(stepOf("access").title).toMatch(/from your devices$/);
   });
 
@@ -219,5 +219,80 @@ describe("tour copy and step 9 (round 3)", () => {
     expect(r).toMatchObject({ state: "done", text: ACCESS_HOSTED });
     expect(r.text).not.toBe(ACCESS_TUNNEL);
     expect(ACCESS_HOSTED).toBe("Opens at your web address");
+  });
+});
+
+describe("one sign-in for your lead and your helpers (piece S)", () => {
+  const ALL = { active: true, agent: true, chief: true, chiefLoggedIn: true } as const;
+  const active = (over: Partial<Extract<OneSignInFacts, { active: true }>> = {}) => ({ oneSignIn: async (): Promise<OneSignInFacts> => ({ ...ALL, ...over }) });
+  const NOT_IN = "Claude is not logged in on your server.";
+
+  it("active: step claude done with both tokens and the status", async () => {
+    // The agents' own login read is not the rule while active: the tokens and the chief's status are.
+    const claude = vi.fn(async () => ({ installed: true, loggedIn: false }));
+    for (const s of [await old("claude", { ...active(), claude }), await tour("claude", { ...active(), claude })]) {
+      expect(s).toMatchObject({ state: "done", text: "Logged in · your lead and your helpers" });
+    }
+    expect(ONE_SIGN_IN_NOTE).toBe("Logged in · your lead and your helpers");
+    expect(claude).not.toHaveBeenCalled();
+  });
+
+  it("active: one token missing → not done", async () => {
+    for (const over of [{ agent: false }, { chief: false }, { agent: false, chief: false }, { agent: false, chief: null }, { chief: false, agent: null }]) {
+      expect(await old("claude", active(over)), JSON.stringify(over)).toMatchObject({ state: "todo", text: NOT_IN });
+    }
+    // Both tokens set, but the chief's own status says no login.
+    expect(await old("claude", active({ chiefLoggedIn: false }))).toMatchObject({ state: "todo", text: NOT_IN });
+  });
+
+  it("active: no answer → Could not check", async () => {
+    for (const over of [{ agent: null }, { chief: null }, { agent: null, chief: null }, { chiefLoggedIn: null }]) {
+      const s = await tour("claude", active(over));
+      expect(s, JSON.stringify(over)).toMatchObject({ state: "todo", text: CLAUDE_UNCHECKED });
+    }
+  });
+
+  it("active: persistent is not here", async () => {
+    const persistentLogin = vi.fn(async () => ({ wanted: true, ready: false, loggedIn: false, waits: ["lead-shop"] }));
+    const steps = await runSteps(good({ ...active(), persistentLogin }));
+    expect(steps.map((s) => s.id)).not.toContain("persistent");
+    expect(persistentLogin).not.toHaveBeenCalled();
+  });
+
+  it("active: the lead step has no second approval", async () => {
+    const reads = [
+      { wanted: true, ready: true, loggedIn: false, waits: ["lead-shop"] },
+      { wanted: true, ready: false, loggedIn: false, waits: [] },
+      { wanted: true, ready: true, loggedIn: false, waits: [], unknown: true as const },
+    ];
+    for (const r of reads) {
+      const persistentLogin = vi.fn(async () => r);
+      const s = await tour("lead", { ...active(), persistentLogin });
+      expect(s).toMatchObject({ state: "done", text: "1 lead at work" });
+      expect([LEAD_NEEDS_CLAUDE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED]).not.toContain(s.text);
+      expect(persistentLogin).not.toHaveBeenCalled();
+    }
+    // The lead row still reads the leads.
+    expect(await tour("lead", { ...active(), leads: async () => ({ on: true, live: 0 }) })).toMatchObject({ state: "todo", text: LEAD_NONE });
+  });
+
+  it("not active: today's rows", async () => {
+    const off = { oneSignIn: async (): Promise<OneSignInFacts> => ({ active: false }) };
+    const cases: Partial<Probes>[] = [
+      {},
+      { claude: async () => ({ installed: true, loggedIn: false }) },
+      { claude: async () => ({ installed: true, loggedIn: false, unknown: true }) },
+      { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: ["lead-shop"] }) },
+      { persistentLogin: async () => ({ wanted: true, ready: false, loggedIn: false, waits: [] }) },
+      { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: [], unknown: true }) },
+    ];
+    for (const over of cases) {
+      for (const steps of [STEPS, TOUR_STEPS]) {
+        const today = await runSteps(good({ ...over, oneSignIn: undefined }), { steps });
+        expect(await runSteps(good({ ...over, ...off }), { steps })).toEqual(today);
+      }
+    }
+    // A caller of the check alone, with no such probe (the CLI: bin/lib/login.ts, repair.ts).
+    expect(await stepOf("claude").check({ claude: async () => ({ installed: true, loggedIn: true }) } as unknown as Probes)).toEqual({ done: true, note: "Logged in" });
   });
 });

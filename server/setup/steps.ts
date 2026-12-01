@@ -98,7 +98,17 @@ export type Probes = {
   // The facts the tour's next line reads (next.ts). A part that cannot be read is null or false.
   tourFacts(): Promise<TourFacts>;
   persistentLogin(): Promise<{ wanted: boolean; ready: boolean; loggedIn: boolean; waits: string[]; unknown?: boolean }>;
+  // The one Claude sign-in (agents/onesignin.ts). Only the console has it: a check that is called
+  // alone with the CLI's probes (bin/lib/login.ts) has no such member.
+  oneSignIn?(): Promise<OneSignInFacts>;
 };
+
+// The one sign-in, while active: the token of each account is set (true), known not set (false)
+// or not read (null); chiefLoggedIn: Claude Code's status as the chief's account (null: not read).
+export type OneSignInFacts =
+  | { active: false }
+  | { active: true; agent: boolean | null; chief: boolean | null; chiefLoggedIn: boolean | null };
+type ActiveSignIn = Extract<OneSignInFacts, { active: true }>;
 
 // ------------------------------------------------------------------- the steps
 
@@ -144,7 +154,7 @@ export const STEPS: Step[] = [
   {
     id: "install",
     title: `Install ${DISPLAY_NAME}`,
-    why: "Your server needs Node, some tools and the service that keeps the console on.",
+    why: "Your server needs Node, some tools and the console service.",
     on: "box",
     completes: { kind: "action", name: "setup", built: true },
     async check(p) {
@@ -172,18 +182,20 @@ export const STEPS: Step[] = [
     on: "box",
     completes: { kind: "form", name: "claude-login", built: true },
     async check(p) {
+      const one = await activeSignIn(p);
+      if (one) return oneSignInOutcome(one);
       const c = await p.claude();
       if (!c.installed) return no("The Claude program is not on your server.");
       // A read that failed is not a login that is gone: no new sign-in is asked for.
       if (c.unknown) return no(CLAUDE_UNCHECKED);
-      if (!c.loggedIn) return no("Claude is not logged in on your server.");
+      if (!c.loggedIn) return no(CLAUDE_NOT_IN);
       return ok("Logged in");
     },
   },
   {
     id: "access",
     title: `Open ${DISPLAY_NAME} from your devices`,
-    why: "A private address lets your laptop and your phone open the console. There is no public door.",
+    why: "Only your devices open the console, on a private address.",
     on: "box",
     completes: { kind: "action", name: "private-address", built: false },
     // Done: the private address is ready, OR a device is paired. A paired device proves that
@@ -258,7 +270,7 @@ export const STEPS: Step[] = [
   {
     id: "agent",
     title: "Start the first agent",
-    why: "An agent does one small task and opens a pull request.",
+    why: "An agent does one small task and opens a PR.",
     needs: ["claude", "repo"],
     on: "console",
     completes: { kind: "action", name: "first-agent", built: true },
@@ -278,7 +290,7 @@ export const STEPS: Step[] = [
   {
     id: "merge",
     title: "Merge the first PR",
-    why: "Read what your agent did, then merge it here. Then the set-up is done.",
+    why: "Read what your agent did, then merge it here.",
     needs: ["agent"],
     on: "console",
     completes: { kind: "action", name: "merge", built: true },
@@ -306,7 +318,7 @@ export const STEPS: Step[] = [
   {
     id: "telegram",
     title: "Telegram",
-    why: "Get tickets on your phone and answer with one tap. 3 minutes.",
+    why: "Answer tickets on your phone with one tap. 3 minutes.",
     optional: true,
     on: "console",
     completes: { kind: "form", name: "telegram", built: true },
@@ -326,7 +338,7 @@ export const STEPS: Step[] = [
   {
     id: "lead",
     title: "A lead for your repo",
-    why: "A lead plans the work and runs the agents for you.",
+    why: "A lead plans the work and runs your agents.",
     optional: true,
     needs: ["repo"],
     on: "console",
@@ -343,11 +355,13 @@ export const STEPS: Step[] = [
     id: "persistent",
     sometimes: true,
     title: "Sign in for your assistant",
-    why: "Your assistant (the fleet master), a lead for a repo, and the helper that turns events into tickets need a second sign-in, with the same Claude account and plan. Then your agents cannot act as them.",
+    why: "Your assistant and leads get their own sign-in. Same plan.",
     optional: true,
     on: "console",
     completes: { kind: "form", name: "persistent-login", built: true },
     async check(p) {
+      // One sign-in covers the lead too: there is no second sign-in to ask for.
+      if (await activeSignIn(p)) throw new NotHere();
       const s = await p.persistentLogin().catch((e: unknown) => { throw e instanceof NotChecked ? new NotHere() : e; });
       if (!s.wanted) throw new NotHere();
       // Asked for, but the server cannot make it yet: no sign-in is offered (the page shows
@@ -365,6 +379,30 @@ export const STEPS: Step[] = [
 // the row. The page offers Check again with it, and no sign-in (src/components/setup/SetupList.tsx).
 export const CLAUDE_UNCHECKED = "Could not check your Claude login.";
 export const SIGNIN_UNCHECKED = "Could not check this sign-in.";
+const CLAUDE_NOT_IN = "Claude is not logged in on your server.";
+// The note of step "claude" while the one sign-in is active.
+export const ONE_SIGN_IN_NOTE = "Logged in · your lead and your helpers";
+
+// The facts of the one sign-in while it is active, else null (not active, or a reader with no
+// such probe: the CLI).
+async function activeSignIn(p: Probes): Promise<ActiveSignIn | null> {
+  if (typeof p.oneSignIn !== "function") return null;
+  try {
+    const s = await p.oneSignIn();
+    return s.active ? s : null;
+  } catch (e) {
+    if (e instanceof NotChecked) return null;
+    throw e;
+  }
+}
+
+// Step "claude" while active. A token known not set comes first, then a read with no answer.
+// Both tokens set: the chief's own status decides.
+function oneSignInOutcome(s: ActiveSignIn): Outcome {
+  if (s.agent === false || s.chief === false) return no(CLAUDE_NOT_IN);
+  if (s.agent === null || s.chief === null || s.chiefLoggedIn === null) return no(CLAUDE_UNCHECKED);
+  return s.chiefLoggedIn ? ok(ONE_SIGN_IN_NOTE) : no(CLAUDE_NOT_IN);
+}
 
 // The second sign-in is asked for, but the server is not ready for it: the row's text. The page
 // offers no sign-in with it (src/components/setup/SetupList.tsx).
@@ -389,7 +427,8 @@ export const stepOf = (id: StepId): Step => STEPS.find((s) => s.id === id)!;
 //
 // While two sign-ins exist, the lead's own sign-in (the second account) is part of the lead card:
 // the lead waits for it (chief/chiefwait.ts), so the step is done only when the lead can work.
-// The list has no row "persistent".
+// The list has no row "persistent". With the one sign-in active, step "claude" covers the lead
+// too: the lead card reads only the leads.
 export const LEAD_NONE = "No lead yet.";
 export const LEAD_NEEDS_CLAUDE = "Your lead needs one more approval. Same plan.";
 export const HELPER_NONE = "Your lead has not started a helper yet.";
@@ -402,7 +441,7 @@ export const HELPER_PR = "The helper sent its change.";
 const TOUR_LEAD: Step = {
   id: "lead",
   title: "Make your lead",
-  why: "Your lead plans the work in your repo and starts helpers for it.",
+  why: "Your lead plans the work and starts helpers for it.",
   needs: ["repo", "claude"],
   on: "console",
   completes: { kind: "form", name: "make-lead", built: false },
@@ -410,6 +449,7 @@ const TOUR_LEAD: Step = {
     const l = await p.leads();
     if (!l.on) return no("Leads are off on this console.");
     if (l.live < 1) return no(LEAD_NONE);
+    if (await activeSignIn(p)) return ok(`${count(l.live, "lead")} at work`);
     // The second sign-in: a console with no such reader (the CLI), or where it is not asked for.
     const s = await p.persistentLogin().catch((e: unknown) => { if (e instanceof NotChecked) return null; throw e; });
     if (s?.wanted) {
@@ -424,7 +464,7 @@ const TOUR_LEAD: Step = {
 const TOUR_AGENT: Step = {
   id: "agent",
   title: "Give your lead a first task",
-  why: "Your lead gives the task to a helper. You see the helper start.",
+  why: "Your lead gives the task to a helper.",
   needs: ["lead"],
   on: "console",
   completes: { kind: "action", name: "lead-helper", built: false },
@@ -448,7 +488,7 @@ export const MERGE_WAITS = "Your first ticket waits for your answer.";
 const TOUR_MERGE: Step = {
   id: "merge",
   title: "Answer your first ticket",
-  why: "Your helper's change waits in the Queue. Merge it, or ask for changes.",
+  why: "Merge your helper's change, or ask for changes.",
   needs: ["agent"],
   on: "console",
   completes: { kind: "action", name: "merge", built: true },

@@ -14,6 +14,7 @@ import { fetchAgent } from "../lib/agents";
 import { agentMemory, useRemembered, viewMemory } from "../lib/viewCache";
 import { fetchAccounts, fetchAccountsState, switchAgentAccount, accountShort, DEFAULT_ACCOUNT, type AccountInfo } from "../lib/accounts";
 import { accountLineView } from "../lib/accountLine";
+import { showsLoginControl } from "../lib/loginPick";
 import { useUsageFold, useUsageWorst } from "../lib/useUsageFoot";
 import { Dropdown } from "./Dropdown";
 import { ChevronIcon } from "./SideIcons";
@@ -47,7 +48,8 @@ export function AccountBar({ agentId, status }: { agentId: string; status: strin
   }, [agentId, setAccounts, setCurrent]);
 
   if (!accounts || current === null || current === "") return null;
-  if (accounts.length < 2 && current === DEFAULT_ACCOUNT) return null;
+  // One login that the agent is on, or the one sign-in (no move): no control.
+  if (!showsLoginControl(accounts, current)) return null;
 
   const running = status === "running";
   const onPick = async (id: string) => {

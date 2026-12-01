@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# scripts/path-test/fakes/root-claude — the root-owned copy of Claude, as the gate of the one
+# sign-in sees it (onesignin-preload.mjs runs this file in its place). It answers only
+# `--version`, with the version of the file `version` next to it (default 2.1.340). Any other
+# call is refused: the console starts Claude through the helper's Claude verbs, never this file.
+set -u
+if [ "${1:-}" = --version ] && [ $# -eq 1 ]; then
+  v=$(cat "$(dirname "$0")/version" 2>/dev/null || echo 2.1.340)
+  echo "$v (Claude Code)"
+  exit 0
+fi
+echo "root-claude: only --version" >&2
+exit 2

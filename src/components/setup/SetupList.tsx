@@ -21,6 +21,7 @@ import { ClaudeLogin } from "../settings/ClaudeLogin";
 import { cx as k, Dot } from "../settings/kit";
 import { TelegramSetupForm } from "../settings/TelegramSetupForm";
 import { TelegramConnect } from "../settings/TelegramConnect";
+import { StateLine } from "../StateLine";
 import { DISPLAY_NAME, USER_CLI } from "../../../server/brand";
 import type { StepId } from "../../../server/setup/steps";
 import { areaFromRepo } from "../../lib/areaFromRepo";
@@ -182,19 +183,36 @@ function ClaudeLogins() {
 // id. Where the console cannot save from the page, the row says why and opens the Telegram
 // section. `onDone` reads the step list again; it does not close the card (the card has more
 // than one step, and the console restarts between them).
-function TelegramStep({ nav, onDone }: { nav: SetupNav; onDone: () => Promise<void> }) {
+// On the stage, a bot that answers is one state line ("Change" opens the token field), and the
+// fleet master chat is in "More" (Settings has it).
+function TelegramStep({ nav, onDone, stage = false }: { nav: SetupNav; onDone: () => Promise<void>; stage?: boolean }) {
   const [v, setV] = useState<TelegramView | null>(null);
+  const [changeBot, setChangeBot] = useState(false);
   // The last good answer stays while the console restarts.
   const load = async (fresh = false) => { const next = await fetchTelegram(fresh).catch(() => null); if (next) setV(next); };
   useEffect(() => { void load(true); }, []);
   if (v?.setup?.canSave) {
     const botOk = v.token && v.bot?.ok === true;
+    const botLine = stage && botOk && !changeBot;
     return (
       <div className={c.embed}>
-        {!v.token && <Today>In Telegram, open @BotFather and send `/newbot`. Give the bot a name. BotFather answers with a token. Paste the token here: it goes straight to your server and is never shown again.</Today>}
+        {!v.token && <Today>{stage ? "Send `/newbot` to @BotFather in Telegram. Paste its token here." : "In Telegram, open @BotFather and send `/newbot`. Give the bot a name. BotFather answers with a token. Paste the token here: it goes straight to your server and is never shown again."}</Today>}
         {v.token && v.bot && !v.bot.ok && <p className={c.error} role="alert">Telegram does not accept the bot token. Copy it again from @BotFather.</p>}
-        <TelegramSetupForm tokenOnly botName={v.bot?.ok ? v.bot.username : undefined} setup={v.setup} bootAt={v.bootAt ?? null} onDone={async () => { await load(true); await onDone(); }} />
-        {botOk && <TelegramConnect v={v} reload={() => load()} onChange={() => void onDone()} />}
+        {!botLine && (
+          <TelegramSetupForm tokenOnly openAtStart={changeBot} botName={v.bot?.ok ? v.bot.username : undefined} setup={v.setup} bootAt={v.bootAt ?? null}
+            onDone={async () => { await load(true); setChangeBot(false); await onDone(); }} />
+        )}
+        {botOk && <TelegramConnect v={v} stage={stage} reload={() => load()} onChange={() => void onDone()} />}
+        {/* While a code waits, its own line is the state: no second line. */}
+        {botLine && v.bot?.ok && !v.link?.pending && (
+          <StateLine tone="ok" text={v.bot.username ? `@${v.bot.username} answers` : "The bot answers"} acts={[{ label: "Change the bot", disabled: !v.setup.canSave || v.setup.restarting, onClick: () => setChangeBot(true) }]} />
+        )}
+        {botLine && (
+          <More label="a group chat">
+            <p className={c.quiet}>Tickets can go to a topic of a Telegram group. Set it up in Settings.</p>
+            <div className={c.acts}><Open onClick={nav.go && (() => nav.go?.("telegram"))}>Open Telegram in Settings</Open></div>
+          </More>
+        )}
       </div>
     );
   }
@@ -224,9 +242,9 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       if (stage) {
         return (
           <>
-            <Today>You sign in on the page of Claude and paste its code here. Your agents then work with your Claude plan.</Today>
             <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
             <More label="the logins">
+              <p className={c.quiet}>The code goes to your server one time and is not kept.</p>
               <ClaudeLogins />
               <div className={c.acts}><Open onClick={settings("accounts")}>More logins</Open></div>
             </More>
@@ -236,7 +254,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       return (
         <>
           <ClaudeLogins />
-          <Today>You sign in on the page of Claude and paste its code here. Your agents then work with your Claude plan.</Today>
+          <Today>You sign in on the page of Claude and paste its code here.</Today>
           <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
           <div className={c.acts}><Open onClick={settings("accounts")}>More logins</Open></div>
         </>
@@ -276,7 +294,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       // The code picture for the phone, in the row. After the add: the row of the phone with Revoke.
       return <AddDevice what="phone" row auto={auto} onAdded={onDone} />;
     case "telegram":
-      return <TelegramStep nav={nav} onDone={onDone} />;
+      return <TelegramStep nav={nav} onDone={onDone} stage={stage} />;
     case "lead":
       // The lead is made: the card names its room (the Leads room opens with this step).
       if (row.state === "done") return <Today>{LEAD_IN_LEADS}</Today>;
@@ -379,7 +397,7 @@ export function SetupDone({ setup, nav, phone = false, narrow = false }: { setup
           ))}
         </div>
         {/* "Add your phone" was the press: the code picture shows at once. */}
-        {row && <div className={c.nextBody}><StepAction row={row} nav={nav} auto onDone={async () => { if (!STAYS.includes(row.id)) setOpen(null); await setup.refresh(); }} /></div>}
+        {row && <div className={c.nextBody} data-flat=""><StepAction row={row} nav={nav} auto onDone={async () => { if (!STAYS.includes(row.id)) setOpen(null); await setup.refresh(); }} /></div>}
       </div>
       <p className={c.foot}>
         The steps stay in Settings, under Set-up. <button type="button" className={`${k.btn} ${k.link}`} aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Hide the steps" : "Show the steps"}</button>
@@ -404,7 +422,7 @@ export function SetupList({ setup, phone = false, nav, counted = false, closed =
   const main = rows.filter((r) => !r.optional), extra = rows.filter((r) => r.optional);
   const allDone = done === total;
   const list = (items: SetupRow[]) => (
-    <div className={c.list}>
+    <div className={c.list} data-flat="">
       {items.map((r) => (
         <StepRow key={r.id} row={r} open={openId === r.id} onToggle={() => setPicked(openId === r.id ? null : r.id)} nav={nav}
           // The phone step and the Telegram step stay open after their action (STAYS).

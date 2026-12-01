@@ -15,6 +15,8 @@ import { isPersistentKind, type AgentRecord } from "./store.js";
 import { envKey, envKeys, names } from "../names.mjs";
 import { resolveClaudeBin, resolveDtachBin } from "../defaults.js";
 import { agentEnv, NEVER_PASS } from "../../bin/lib/agent-env.mjs";
+import type { HelperLaunch } from "./launch.js";
+import { NO_SIGN_IN_EXIT, noSignInLine } from "./loginwords.mjs";
 
 type SpawnOpts = {
   id: string; cwd: string; args: string[]; command?: string;
@@ -22,9 +24,10 @@ type SpawnOpts = {
   // When true the command is hosted inside a detached dtach session so it
   // outlives this server process; a restart reattaches via reattach(id).
   persist?: boolean;
-  // The command for a spawn through the helper only (AgentRuntime.helperLaunch): in place of
-  // `command` and `args` there; a direct spawn ignores it.
-  helperLaunch?: { command: string; args: string[] };
+  // How the helper starts it (launch.ts helperLaunchOf). A `spawn` launch: the command for a spawn
+  // through the helper only, in place of `command` and `args` there; a direct spawn ignores it. A
+  // Claude verb runs only through the helper: on any other route the spawn is refused.
+  helperLaunch?: HelperLaunch;
 };
 export type Attachment = {
   // What to write first: all retained history, or only the part after `resume`.
@@ -96,12 +99,33 @@ type Term = {
   redraw: "none" | "wanted" | "armed";
   // The count of resize() calls: the nudge never sets back a size that a client set.
   resizes: number;
+  // The exit follows the no-sign-in rule (noSignInTail): a `spawn-claude` spawn through the helper,
+  // or a reattach on the helper route of a Claude agent while the one sign-in is active
+  // (opts.signCheckOf; its launch verb is not known there). Off for any other spawn or reattach:
+  // a plain `spawn` (a codex agent, a shell) keeps its own code (ruling R9).
+  signCheck: boolean;
 };
 
 // redrawSoon(): how long a size from the client may take (it draws), then the pause between the
 // nudge's two size changes.
 const REDRAW_WAIT_MS = 300;
 const REDRAW_NUDGE_MS = 150;
+
+// One sign-in (piece S): a Claude launch inside dtach that finds no token prints the helper's line
+// and exits 78, but the dtach client then ends with code 0. So a session with the check on
+// (Term.signCheck: a `spawn-claude` spawn, or a helper reattach of a Claude agent while the one
+// sign-in is active) whose last NO_SIGN_IN_TAIL chars
+// of output hold the line as a whole line reports 78 (exit.ts holds it).
+// The tail is read from the session's ring at exit only: it is never kept, logged or sent.
+export const NO_SIGN_IN_TAIL = 2048;
+export function noSignInTail(buffer: Scrollback): boolean {
+  // One char more than the tail: the char before it tells whether the tail starts a line.
+  const t = buffer.tail(NO_SIGN_IN_TAIL + 1);
+  if (t.length <= NO_SIGN_IN_TAIL && buffer.end === t.length) return noSignInLine(t); // all the output
+  // A line that the cut starts inside is no whole line: from the first line end on.
+  const cut = t.search(/[\r\n]/);
+  return cut >= 0 && noSignInLine(t.slice(cut));
+}
 
 // Matches a leading run of cursor-home / erase-display sequences — exactly what
 // dtach emits on attach (ESC[H ESC[J).
@@ -175,7 +199,8 @@ export const SUDO_ENV_KEEP: readonly string[] = [
 // strips them, so they never reach the helper or the agent.
 const USER_MANAGER_ENV = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
-export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "home-remove" | "alive" | "env-check";
+export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "home-remove" | "alive" | "env-check" | "claude-token" | "spawn-claude"
+  | "caps" | "hspawn" | "hspawn-claude" | "hsend" | "hstream" | "hkill" | "halive" | "hread";
 
 // The full argv (argv[0] is sudo) of one helper call as the agent uid. The keys of SUDO_ENV_KEEP
 // reach the helper through the sudoers line's env_keep (bin/lib/strong.ts), never through
@@ -189,11 +214,15 @@ export function helperArgv(x: AgentExec, verb: HelperVerb, rest: string[]): stri
 
 // A spawn through the helper, scope-wrapped like persistCommand so the dtach
 // master stays outside the console's service cgroup and survives restarts.
+// `spawn-claude`: the agent's own clone or "-", then only Claude's args (the helper picks the binary).
 export function helperSpawnCommand(
   x: AgentExec, deps: { systemdRun: string | null },
-  socket: string, cwd: string, inner: string, args: string[],
+  socket: string, cwd: string, launch: HelperLaunch,
 ): { command: string; args: string[] } {
-  const argv = helperArgv(x, "spawn", [socket, cwd, "--", inner, ...args]);
+  let argv: string[];
+  if (launch.verb === "spawn") argv = helperArgv(x, "spawn", [socket, cwd, "--", launch.command, ...launch.args]);
+  else if (launch.verb === "spawn-claude") argv = helperArgv(x, "spawn-claude", [socket, cwd, launch.clone ?? "-", "--", ...launch.args]);
+  else throw new Error(`not a terminal verb: ${launch.verb}`);
   if (!deps.systemdRun) return { command: argv[0], args: argv.slice(1) };
   return { command: deps.systemdRun, args: ["--user", "--scope", "--quiet", "--collect", "--", ...argv] };
 }
@@ -231,7 +260,7 @@ const errText = (e: unknown): string => (e instanceof Error ? e.message : String
 
 // Run one helper call to its end with the helper env. Never rejects: execFile
 // can also throw at once (e.g. ERR_INVALID_ARG_VALUE), which is a failed run.
-function execHelper(timeoutMs: number): HelperRun {
+export function execHelper(timeoutMs: number): HelperRun {
   return (cmd, args, extraEnv) => new Promise((done) => {
     const env = { ...helperEnv(process.env), ...(extraEnv ?? {}) } as NodeJS.ProcessEnv;
     try {
@@ -293,6 +322,22 @@ async function envCheckReason(x: AgentExec, run: HelperRun, note: (s: string) =>
     return null;
   }
   return reasonLine(r);
+}
+
+// What the helper of one account can do (its caps verb). hverbs: it has the h-verbs of the
+// headless host (false: its conf key or its folder is missing or bad). tools: the tools on its
+// AGENT_PATH. old: a helper with no caps verb. failed: no answer (a timeout, a sudo fault).
+export type Caps = { hverbs: boolean; tools: string[] } | { hverbs: false; old: true } | { hverbs: false; failed: string };
+export async function helperCaps(x: AgentExec, timeoutMs = PROBE_TIMEOUT_MS): Promise<Caps> {
+  const [cmd, ...args] = helperArgv(x, "caps", []);
+  const r = await execHelper(timeoutMs)(cmd, args);
+  if (r.code === 0) {
+    const m = /^hverbs=([01]) tools=([a-z,]*)$/.exec(firstLine(r.stdout) ?? "");
+    if (m) return { hverbs: m[1] === "1", tools: m[2] ? m[2].split(",").filter(Boolean) : [] };
+    return { hverbs: false, failed: "caps gave a line in another form" };
+  }
+  if (/unknown verb: caps\b/.test(r.stderr)) return { hverbs: false, old: true };
+  return { hverbs: false, failed: reasonLine(r) };
 }
 
 // The agentExec of a hardened deployment once its probe passed. A failed probe
@@ -626,6 +671,10 @@ export class TerminalManager {
       // .scrollback. Unset: the dtach dir, as before.
       scrollbackDir?: string;
       observer?: TerminalObserver;
+      // A reattach on the helper route: whether the session follows the no-sign-in rule (exit 78
+      // from the sign line). Only while the one sign-in is active, and only for a Claude agent
+      // (server/index.ts). Unset: never (today's reattach).
+      signCheckOf?: (id: string) => Promise<boolean>;
     } = {},
   ) {}
 
@@ -745,7 +794,7 @@ export class TerminalManager {
   //     not a reattach to existing history).
   private register(
     id: string, proc: pty.IPty, session: string | null,
-    opts: { stripClear?: boolean; freshTranscript?: boolean; fresh?: boolean; drawn?: boolean } = {},
+    opts: { stripClear?: boolean; freshTranscript?: boolean; fresh?: boolean; drawn?: boolean; signCheck?: boolean } = {},
   ): void {
     let transcript: Transcript | null = null;
     if (session) {
@@ -756,6 +805,7 @@ export class TerminalManager {
     const term: Term = {
       proc, pasteReady: !opts.fresh, pasteTail: "", startedAt: Date.now(), buffer: new Scrollback(this.opts.scrollbackBytes), subs: new Set(), ends: new Set(), epoch: randomUUID(),
       session, transcript, stripClear: opts.stripClear ?? false, drawn: opts.drawn ?? true, redraw: "none", resizes: 0,
+      signCheck: opts.signCheck ?? false,
     };
     this.terms.set(id, term);
     this.observe((o) => o.open(id, { cols: PTY_COLS, rows: PTY_ROWS }));
@@ -788,7 +838,8 @@ export class TerminalManager {
       term.transcript?.remove(); // history is meaningless once the agent is really gone
       this.observe((o) => o.close(id));
       for (const cb of [...term.ends]) cb();
-      this.opts.onExit?.(id, exitCode, killed);
+      const code = term.signCheck && exitCode !== NO_SIGN_IN_EXIT && noSignInTail(term.buffer) ? NO_SIGN_IN_EXIT : exitCode;
+      this.opts.onExit?.(id, code, killed);
     });
   }
 
@@ -796,10 +847,15 @@ export class TerminalManager {
     if (this.terms.has(o.id)) throw new Error(`terminal ${o.id} already exists`);
     let env = this.childEnv(o.id, o.env);
     const inner = o.command ?? DEFAULT_COMMAND;
+    const launch: HelperLaunch = o.helperLaunch ?? { verb: "spawn", command: inner, args: o.args };
+    // A Claude verb starts only through the helper (ruling R4): run direct, it would start Claude
+    // on this console's own sign-in, a fall-back that the one sign-in never takes.
+    const helperOnly = `[terminal] ${o.id}: ${launch.verb} starts only through the helper; refused`;
 
     let command = inner;
     let args = o.args;
     let session: string | null = null;
+    let viaHelper = false;
     if (o.persist) {
       mkdirSync(DTACH_DIR, { recursive: true });
       session = dtachSocket(o.id);
@@ -808,23 +864,14 @@ export class TerminalManager {
       // argv — including a prompt with spaces/quotes — passes through verbatim.
       // Scope-wrapped (see persistCommand) so the master survives service restarts.
       const route = this.route(o.id, session);
-      if (route.via === "refused") {
-        // Fail like a command that exits at once: onExit with code 1 (the
-        // ServiceManager's crash path), never a throw, which its restart
-        // timer would turn into an uncaughtException.
-        console.warn(route.reason);
-        setImmediate(() => {
-          if (this.shuttingDown) return;
-          this.opts.onExit?.(o.id, 1, this.killed.delete(o.id));
-        });
-        return;
-      }
+      if (route.via === "refused") return this.failAtOnce(o.id, route.reason);
+      if (route.via === "direct" && launch.verb !== "spawn") return this.failAtOnce(o.id, helperOnly);
       if (route.via === "helper") {
+        viaHelper = true;
         // As the agent uid: sudo passes only the env_keep keys on, the
         // helper starts the same dtach command in `cwd`.
-        const launch = o.helperLaunch ?? { command: inner, args: o.args };
         ({ command, args } = helperSpawnCommand(
-          route.x, { systemdRun: scopeRunner() }, session, resolve(o.cwd), launch.command, launch.args,
+          route.x, { systemdRun: scopeRunner() }, session, resolve(o.cwd), launch,
         ));
         env = helperEnv({ ...env, ...this.opts.agentEnv });
       } else {
@@ -832,7 +879,7 @@ export class TerminalManager {
           { dtach: DTACH, systemdRun: scopeRunner() }, session, inner, o.args,
         ));
       }
-    }
+    } else if (launch.verb !== "spawn") return this.failAtOnce(o.id, helperOnly);
 
     const proc = pty.spawn(command, args, {
       name: "xterm-256color",
@@ -843,7 +890,19 @@ export class TerminalManager {
     });
     // A brand-new session: start its transcript clean (don't inherit a stale
     // file should an id ever be reused).
-    this.register(o.id, proc, session, { freshTranscript: true, fresh: true });
+    // Piece H gives the sign line (moment b) to `spawn-claude` only.
+    this.register(o.id, proc, session, { freshTranscript: true, fresh: true, signCheck: viaHelper && launch.verb === "spawn-claude" });
+  }
+
+  // Fail like a command that exits at once: onExit with code 1 (the
+  // ServiceManager's crash path), never a throw, which its restart
+  // timer would turn into an uncaughtException.
+  private failAtOnce(id: string, reason: string): void {
+    console.warn(reason);
+    setImmediate(() => {
+      if (this.shuttingDown) return;
+      this.opts.onExit?.(id, 1, this.killed.delete(id));
+    });
   }
 
   // Whether the live PTY of `id` takes a pasted prompt now: its TUI turned on
@@ -898,13 +957,16 @@ export class TerminalManager {
       if (this.cancelledAttach.has(id)) return null; // killed meanwhile
       await this.helperCall(x, "kill-clients", sock, HELPER_CLIENTS_TIMEOUT_MS);
       if (this.cancelledAttach.has(id)) return null; // killed meanwhile
+      // Before the PTY starts: its first output must find the session registered.
+      const signCheck = this.opts.signCheckOf ? await this.opts.signCheckOf(id).catch(() => false) : false;
+      if (this.cancelledAttach.has(id)) return null; // killed meanwhile
       const live = this.attach(id);
       if (live) return live; // a spawn came first
       const [cmd, ...args] = helperArgv(x, "attach", [sock]);
       const proc = pty.spawn(cmd, args, {
         name: "xterm-256color", cols: PTY_COLS, rows: PTY_ROWS, cwd: process.cwd(), env: helperEnv(this.childEnv(id)),
       });
-      return this.adoptReattached(id, proc, sock);
+      return this.adoptReattached(id, proc, sock, signCheck);
     })().finally(() => {
       this.pendingAttach.delete(id);
       this.cancelledAttach.delete(id);
@@ -949,11 +1011,11 @@ export class TerminalManager {
   }
 
   // Wire a reattached client PTY in and seed its history.
-  private adoptReattached(id: string, proc: pty.IPty, sock: string): Attachment | null {
+  private adoptReattached(id: string, proc: pty.IPty, sock: string, signCheck = false): Attachment | null {
     // Keep the existing transcript (it holds history from the previous server)
     // and strip dtach's attach-time clear so it can't blank the replay. The agent has drawn
     // nothing for this console yet (redrawSoon()).
-    this.register(id, proc, sock, { stripClear: true, drawn: false });
+    this.register(id, proc, sock, { stripClear: true, drawn: false, signCheck });
     this.outputAt.set(id, this.now()); // reattach counts as output
     // Seed the fresh in-memory buffer with the durable transcript so attach()'s
     // snapshot replays history — the whole point of surviving a restart. Idle

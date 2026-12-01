@@ -23,6 +23,14 @@
 # is the content of the file $CHIEF_FAKE_GUIDE (default: one fixed line), and with a log dir
 # its stdin goes to print.stdin.<n>. $CHIEF_FAKE_GUIDE_FAIL=login|limit|limit:<epoch seconds>|down
 # gives the error envelope of that kind and exit 1 (limit:<epoch>: the plan comes back then). Both knobs come from fake-claude.env, read at each call.
+#
+# `claude setup-token` (the one sign-in, server/agents/claudemint.ts) runs in a terminal: it prints
+# a made-up link as OSC 8 and as a plain line, reads one code line, prints it again (the echo of
+# the real terminal), then prints a made-up token. Its knobs come ONLY from fake-claude.env (the
+# mint gives the command no knob in its env): CHIEF_FAKE_MINT_NO_LINK=1 (no link, it waits),
+# CHIEF_FAKE_MINT_WRONG=1 (the code is not accepted, exit 1), CHIEF_FAKE_MINT_SPLIT=1 (a colour
+# code inside the token), CHIEF_FAKE_MINT_SLEEP=<s> (a wait before the token),
+# CHIEF_FAKE_MINT_TOKEN=<token> (the token; a made-up default).
 set -euo pipefail
 
 # `claude --version`: the console asks for it before its first usage read (server/usage.ts).
@@ -46,6 +54,54 @@ case "${1:-} ${2:-}" in
     echo "Login successful."; exit 0 ;;
 esac
 
+# The knobs of fake-claude.env (KEY=VALUE lines) next to the bin dir of this script.
+conf="$(dirname "${BASH_SOURCE[0]}")/../fake-claude.env"
+read_conf() {
+  [ -f "$conf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+      CHIEF_FAKE_DISTILL=*) CHIEF_FAKE_DISTILL=${line#*=} ;;
+      CHIEF_FAKE_SELFTEST=*) CHIEF_FAKE_SELFTEST=${line#*=} ;;
+      CHIEF_FAKE_LOG=*) CHIEF_FAKE_LOG=${line#*=} ;;
+      CHIEF_FAKE_GUIDE=*) CHIEF_FAKE_GUIDE=${line#*=} ;;
+      CHIEF_FAKE_GUIDE_FAIL=*) CHIEF_FAKE_GUIDE_FAIL=${line#*=} ;;
+      CHIEF_FAKE_MINT_NO_LINK=*) CHIEF_FAKE_MINT_NO_LINK=${line#*=} ;;
+      CHIEF_FAKE_MINT_WRONG=*) CHIEF_FAKE_MINT_WRONG=${line#*=} ;;
+      CHIEF_FAKE_MINT_SPLIT=*) CHIEF_FAKE_MINT_SPLIT=${line#*=} ;;
+      CHIEF_FAKE_MINT_SLEEP=*) CHIEF_FAKE_MINT_SLEEP=${line#*=} ;;
+      CHIEF_FAKE_MINT_TOKEN=*) CHIEF_FAKE_MINT_TOKEN=${line#*=} ;;
+    esac
+  done <"$conf"
+}
+
+if [ "${1:-}" = setup-token ]; then
+  unset CHIEF_FAKE_MINT_NO_LINK CHIEF_FAKE_MINT_WRONG CHIEF_FAKE_MINT_SPLIT CHIEF_FAKE_MINT_SLEEP CHIEF_FAKE_MINT_TOKEN
+  read_conf
+  # The real command shows no typed text: the echo below is the only one.
+  stty -echo 2>/dev/null || true
+  # A wait that ends at once on a stop of the console (TERM or HUP).
+  pause() { sleep "$1" & local p=$!; trap 'kill $p 2>/dev/null; exit 143' TERM HUP; wait $p || true; trap - TERM HUP; }
+  echo "Starting the sign-in..."
+  if [ "${CHIEF_FAKE_MINT_NO_LINK:-}" = 1 ]; then pause 600; exit 1; fi
+  link="https://claude.ai/oauth/authorize?code=true&client_id=fake-instance&state=fake-mint"
+  printf '\033]8;;%s\033\\Sign in to Claude\033]8;;\033\\\n' "$link"
+  printf 'Use the url below to sign in:\n%s\n\n' "$link"
+  printf 'Paste code here if prompted > '
+  IFS= read -r code || exit 1
+  printf '%s\n' "$code"
+  if [ "${CHIEF_FAKE_MINT_WRONG:-}" = 1 ]; then echo "OAuth error: That code wasn't accepted."; exit 1; fi
+  [ -z "${CHIEF_FAKE_MINT_SLEEP:-}" ] || pause "$CHIEF_FAKE_MINT_SLEEP"
+  token=${CHIEF_FAKE_MINT_TOKEN:-sk-ant-oat01-fake-instance-marker-000000000000000000000000}
+  echo "Long-lived authentication token created:"
+  if [ "${CHIEF_FAKE_MINT_SPLIT:-}" = 1 ]; then
+    printf '%s\033[2m%s\033[0m\n' "${token:0:40}" "${token:40}"
+  else
+    printf '%s\n' "$token"
+  fi
+  echo "Store this token securely."
+  exit 0
+fi
+
 print_mode=0 guide_mode=0
 for a in "$@"; do
   case $a in
@@ -54,18 +110,7 @@ for a in "$@"; do
   esac
 done
 if [ $print_mode = 1 ]; then
-  conf="$(dirname "${BASH_SOURCE[0]}")/../fake-claude.env"
-  if [ -f "$conf" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      case $line in
-        CHIEF_FAKE_DISTILL=*) CHIEF_FAKE_DISTILL=${line#*=} ;;
-        CHIEF_FAKE_SELFTEST=*) CHIEF_FAKE_SELFTEST=${line#*=} ;;
-        CHIEF_FAKE_LOG=*) CHIEF_FAKE_LOG=${line#*=} ;;
-        CHIEF_FAKE_GUIDE=*) CHIEF_FAKE_GUIDE=${line#*=} ;;
-        CHIEF_FAKE_GUIDE_FAIL=*) CHIEF_FAKE_GUIDE_FAIL=${line#*=} ;;
-      esac
-    done <"$conf"
-  fi
+  read_conf
   if [ -n "${CHIEF_FAKE_LOG:-}" ] && [ -d "$CHIEF_FAKE_LOG" ]; then
     n=1
     while ! { set -C; : >"$CHIEF_FAKE_LOG/print.argv.$n"; } 2>/dev/null; do

@@ -4,7 +4,7 @@
 //   POST /api/leads/:area/avatar  USER: the avatar pick of an area's lead (a number, lib/leadAvatar)
 //   POST /api/leads/report  LEAD only: write report.md and add a lead-report digest line
 //                           (no line for a report marked `needs: "none"`, master/quiet.ts)
-//   GET  /api/leads         any session: the areas with their lead (sessionId, cwd)
+//   GET  /api/leads         any session: the areas with their lead (sessionId, cwd, host)
 //   GET  /api/leads/:area   any session: repos, lead id and the last report
 //   GET  /api/leads/:area/about  USER: the "About your work" text of a lead with a role
 //   PUT  /api/leads/:area/about  USER: write that text (it holds from the lead's next start)
@@ -16,7 +16,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import type { SessionStore } from "../../agents/store.js";
+import type { AgentRecord, SessionStore } from "../../agents/store.js";
 import type { EventQueue } from "../../master/events.js";
 import { LEAD_REPORT_NEEDS, leadReportIsAlert } from "../../master/quiet.js";
 import { atomicWrite, onChain, readText } from "../files.js";
@@ -44,6 +44,12 @@ export type LeadsApiDeps = {
   waitsLogin?: (leadId: string) => boolean;
   // Remove and restore (remove.ts). Absent: those four routes answer 503.
   removal?: RemoveDeps;
+  // The item "Run with no terminal" of the lead's pane (agents/recovery.ts noTerminalOffer): null
+  // is no item; `why` holds it. The page has no rule of its own for it.
+  noTerminal?: (rec: AgentRecord) => { why?: string } | null;
+  // The switch of the leads is on (agents/recovery.ts noTerminalLeadsOn): GET /api/leads says so
+  // in the header x-leads-no-terminal: 1, so the page waits for a lead's row before its terminal.
+  leadsOn?: () => boolean;
 };
 
 // `role` and `about`: a lead with a role (roles.ts, charter.ts); `about` only with a role.
@@ -231,6 +237,7 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
       const model = rec?.runModel ?? rec?.model;
       const account = rec?.account;
       const role = roleById(e.role);
+      const offer = rec && d.noTerminal ? d.noTerminal(rec) : null;
       rows.push({
         area, repos: e.repos, leadId: e.leadId ?? null, status: rec?.status ?? null, avatar: e.avatar ?? 0,
         reportAt: await reportAt(area), sessionId: rec?.sessionId ?? null, cwd: rec?.cwd ?? null,
@@ -238,8 +245,13 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
         ...(account ? { account } : {}),
         ...(role ? { role: { id: role.id, name: role.name } } : {}),
         ...(e.leadId && d.waits?.(e.leadId) ? { waits: true, ...(d.waitsLogin?.(e.leadId) ? { waitsLogin: true } : {}) } : {}),
+        // host: the lead runs with no terminal; terminal: the user's choice of a terminal.
+        ...(rec?.host === "headless" ? { host: "headless" as const } : {}),
+        ...(rec?.terminal === true ? { terminal: true as const } : {}),
+        ...(offer ? { noTerminal: offer } : {}),
       });
     }
+    if (d.leadsOn?.()) reply.header("x-leads-no-terminal", "1");
     return rows;
   }));
 

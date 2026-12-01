@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { helperEnv, persistCommand, sessionTreePids } from "../agents/terminal.js";
 import { onboardedLaunch } from "../agents/runtimes/claude-trust.js";
+import type { HelperLaunch } from "../agents/launch.js";
 import { parseRead, setCloneExec, type Run as CloneRun } from "../agents/agentclone.js";
 import { spawnAgent } from "../agents/spawn.js";
 import { SessionStore } from "../agents/store.js";
@@ -1108,7 +1109,7 @@ describe("choibot-agent-exec: repo-clone, repo-remove, read-file", () => {
       vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude);
       setCloneExec({ sudo: "/usr/bin/sudo", helper: HELPER, uid: 4242 }, sudo);
       setAgentHelper(true);
-      type Spawned = { cwd: string; command: string; args: string[]; env?: Record<string, string>; helperLaunch?: { command: string; args: string[] } };
+      type Spawned = { cwd: string; command: string; args: string[]; env?: Record<string, string>; helperLaunch?: HelperLaunch };
       const spawned: Spawned[] = [];
       const d = {
         terminals: { spawn: (o: Spawned) => { spawned.push(o); }, kill: () => {} } as never,
@@ -1125,11 +1126,13 @@ describe("choibot-agent-exec: repo-clone, repo-remove, read-file", () => {
       expect(spawned.map((o) => [o.cwd, o.env?.CLAUDE_CONFIG_DIR])).toEqual([[dest, `${home}/.claude`]]);
       const [o] = spawned;
       expect(o.command).toBe(fakeClaude);
-      expect(o.helperLaunch).toEqual(onboardedLaunch(fakeClaude, o.args, dest));
+      expect(o.helperLaunch).toEqual({ verb: "spawn", ...onboardedLaunch(fakeClaude, o.args, dest) });
+      const l = o.helperLaunch!;
+      if (l.verb !== "spawn") throw new Error("not the plain launcher");
 
       // The helper's spawn verb, as terminal.ts calls it (helperSpawnCommand, helperEnv).
       const s = sock(`choibot-${r.id}.sock`);
-      ptyRun(["spawn", s, dest, "--", o.helperLaunch!.command, ...o.helperLaunch!.args], helperEnv(o.env ?? {}));
+      ptyRun(["spawn", s, dest, "--", l.command, ...l.args], helperEnv(o.env ?? {}));
       await waitFor(() => existsSync(seen), 10_000);
       expect(readFileSync(seen, "utf8").split("\0").slice(0, -1)).toEqual(["tty", `${home}/.claude`, ...o.args]);
       // The Claude folder had no .claude.json before repo-clone. At Claude's start: the first-run

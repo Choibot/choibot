@@ -35,14 +35,16 @@ export const EXAMPLE_TAIL = "Give it to one helper, so I can watch it work.";
 // The steps where the lead is already there: a lead that waits for its sign-in blocks all of them.
 const FROM_LEAD = new Set<StepId>(["lead", "agent", "merge"]);
 
-export function nextLine(steps: StepStatus[], f: TourFacts): NextLine | null {
+// oneSignIn: the one Claude sign-in is active (agents/onesignin.ts). The lead then has no approval
+// of its own, so the line never says "Approve your lead".
+export function nextLine(steps: StepStatus[], f: TourFacts, o: { oneSignIn?: boolean } = {}): NextLine | null {
   // The first required step that is not done. An optional step (phone, Telegram) never gives a line.
   const open = steps.find((s) => !s.optional && s.state !== "done");
   if (!open) return null;
   const base = { step: open.id, repo: f.repo };
   const stage: NextTarget = { kind: "stage", step: open.id };
 
-  if (FROM_LEAD.has(open.id) && f.lead?.waits) {
+  if (FROM_LEAD.has(open.id) && f.lead?.waits && o.oneSignIn !== true) {
     return { ...base, phase: "approve", text: "Approve your lead", target: { kind: "lead", area: f.lead.area } };
   }
   if (open.id === "agent") {

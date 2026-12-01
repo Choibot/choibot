@@ -1,0 +1,44 @@
+/* src/components/LeadLog.module.css — the log panel of a lead with no terminal, above the composer. */
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-family: var(--font-sans);
+}
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-sm);
+  color: var(--ink-0);
+}
+.close {
+  height: 28px;
+  padding: 0 10px;
+  font: var(--weight-medium) var(--text-sm) var(--font-sans);
+  color: var(--ink-1);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+@media (hover: hover) { .close:hover { background: var(--bg-3); color: var(--ink-0); } }
+.close:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+/* The lines: as written (no wrap), scrolled inside the panel. */
+.lines {
+  max-height: 40vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 12px;
+  font: var(--weight-regular) var(--text-xs)/1.5 var(--font-mono);
+  color: var(--ink-1);
+  white-space: pre;
+}
+.note { padding: 10px 12px; font-size: var(--text-sm); color: var(--ink-2); }
+.note[data-err] { color: var(--err); }

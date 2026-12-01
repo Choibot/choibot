@@ -30,19 +30,35 @@ export type AccountInfo = {
   // Basic protection's main login: the Claude login of your server's own user (also of a terminal
   // there). Sign out says so. Absent: another login, or an older server.
   userLogin?: true;
+  // The one Claude sign-in of the lead and the helpers (server/agents/onesignin-api.ts OneRow):
+  // then this row is the only one. Absent: today's logins.
+  one?: true;
 };
+
+// The one sign-in of this server (GET /api/accounts `oneSignIn`). available: the switch is on
+// and the server can use it. active: a sign-in was made (its record exists). endsAt: the end of
+// its token (mintedAt + 365 days); null when not active. Absent: an older server, or the switch
+// is off: then the page is today's.
+export type OneSignInState = { available: true; active: boolean; endsAt: number | null };
 
 export async function fetchAccounts(): Promise<AccountInfo[]> {
   return (await fetchAccountsState()).accounts;
 }
 
 // The accounts plus the one new agents get by default (CLAUDE_DEFAULT_ACCOUNT
-// on the server; "default" when unset).
-export async function fetchAccountsState(): Promise<{ accounts: AccountInfo[]; preferred: string }> {
-  const r = await chiefFetch("/api/accounts");
+// on the server; "default" when unset), and the one sign-in when the server has it.
+export async function fetchAccountsState(f: typeof chiefFetch = chiefFetch): Promise<{ accounts: AccountInfo[]; preferred: string; oneSignIn?: OneSignInState }> {
+  const r = await f("/api/accounts");
   if (!r.ok) throw new Error("load accounts");
-  const j = (await r.json()) as { accounts: AccountInfo[]; preferred?: string };
-  return { accounts: j.accounts, preferred: j.preferred ?? DEFAULT_ACCOUNT };
+  const j = (await r.json()) as { accounts: AccountInfo[]; preferred?: string; oneSignIn?: OneSignInState };
+  return { accounts: j.accounts, preferred: j.preferred ?? DEFAULT_ACCOUNT, ...(j.oneSignIn ? { oneSignIn: j.oneSignIn } : {}) };
+}
+
+// "Not my account" (the one sign-in, ClaudeLogin): the accounts for its confirm. A failed read
+// gives a plain sentence, never the raw words of the error.
+export const ONE_READ_FAILED = "Could not read the sign-in. Try again.";
+export async function fetchNotMine(f: typeof chiefFetch = chiefFetch): ReturnType<typeof fetchAccountsState> {
+  try { return await fetchAccountsState(f); } catch { throw new Error(ONE_READ_FAILED); }
 }
 
 export async function createAccount(id: string): Promise<{ ok: boolean; account?: AccountInfo; error?: string }> {
@@ -80,13 +96,16 @@ export async function switchAgentAccount(agentId: string, account: string, f: ty
 // ---- the Claude login of an account, from the page (server/agents/claudelogin.ts) ----
 // The console runs the login of Claude Code for the account. The page shows the sign-in link
 // and takes the code that the page of Claude gives. No terminal.
-export type ClaudeLoginReason = "wrong-code" | "expired" | "no-claude" | "no-answer" | "not-saved" | "failed";
+// The one sign-in (server/agents/claudemint.ts) adds "not-read" (the token was not read) and
+// "helpers-not-saved" (the helpers' account did not take it). `one`: the view is of the one
+// sign-in, whichever account started it. `org`: the organisation of the account, when Claude says it.
+export type ClaudeLoginReason = "wrong-code" | "expired" | "no-claude" | "no-answer" | "not-saved" | "failed" | "not-read" | "helpers-not-saved";
 export type ClaudeLoginView =
   | { state: "idle" }
-  | { state: "starting" | "checking"; account: string }
-  | { state: "waiting"; account: string; url: string; leftMs: number }
-  | { state: "done"; account: string; email: string | null; plan: string | null }
-  | { state: "failed"; account: string; reason: ClaudeLoginReason };
+  | { state: "starting" | "checking"; account: string; one?: true }
+  | { state: "waiting"; account: string; url: string; leftMs: number; one?: true }
+  | { state: "done"; account: string; email: string | null; plan: string | null; org?: string | null; one?: true }
+  | { state: "failed"; account: string; reason: ClaudeLoginReason; one?: true };
 
 const NO_ANSWER = "The console did not answer. Try again.";
 type Fetch = typeof chiefFetch;
@@ -117,15 +136,18 @@ export const cancelClaudeLogin = (f: Fetch = chiefFetch, account?: string): Prom
 // leads and the helper for tickets, where the console has it.
 export const PERSISTENT_LOGIN = "persistent";
 
-// Why a login ended with no success, and what to press.
-export function claudeLoginProblem(reason: ClaudeLoginReason): string {
+// Why a login ended with no success, and what to press. `one`: the one sign-in (its card says
+// Try again).
+export function claudeLoginProblem(reason: ClaudeLoginReason, one = false): string {
   switch (reason) {
-    case "wrong-code": return "Claude did not accept the code. A code works one time, with the link it came from. Press New link, sign in again, and paste the new code.";
+    case "not-read": return "Could not read the sign-in. Try again.";
+    case "helpers-not-saved": return "Your helpers' sign-in was not saved. Try again.";
+    case "wrong-code": return "Claude did not accept the code. A code works one time. Press New link.";
     case "expired": return "The sign-in link ran out. Press New link.";
     case "no-claude": return "The Claude program is not on your server. Run the install line of the console again: it installs Claude.";
     case "no-answer": return "Claude gave no sign-in link. Check the internet connection of your server. Then press New link.";
-    case "not-saved": return "Claude did not save the sign-in. Press New link and sign in again.";
-    default: return "The login did not work. Press New link.";
+    case "not-saved": return one ? "The sign-in was not saved. Try again." : "Claude did not save the sign-in. Press New link and sign in again.";
+    default: return "The login did not work. It needs a paid Claude plan (Pro, Max, Team or Enterprise). Press New link.";
   }
 }
 
@@ -264,9 +286,11 @@ export function loginToMoveTo(accounts: AccountInfo[], from: string, models: str
 // in. The ones with room come first (the most room first: the first one is the pick of
 // loginToMoveTo), then the ones with no room. `label`: the name with one word of its state, so
 // the user sees what each pick gives. `models`: as in loginToMoveTo. The second sign-in (your
-// assistant's) is not a pick: it is for the persistent agents only.
+// assistant's) is not a pick: it is for the persistent agents only. The one sign-in: no pick at
+// all (one token for each agent; the server refuses a move).
 export type MoveChoice = { id: string; name: string; room: boolean; label: string };
 export function moveChoices(accounts: AccountInfo[], from: string, models: string[] = [], now: number = Date.now()): MoveChoice[] {
+  if (accounts.some((a) => a.one)) return [];
   const others = accounts.filter((a) => a.id !== from && a.loggedIn && !a.persistent);
   const fullHere = (a: AccountInfo) => (a.use?.models ?? []).filter((m) => models.includes(m.name)).map((m) => m.name);
   const hasRoom = (a: AccountInfo) => !a.use?.atLimit && fullHere(a).length === 0;
@@ -295,6 +319,12 @@ export function signOutFacts(a: AccountInfo, rows: AccountInfo[], pick: string |
   const choices = n > 0 && !a.persistent ? moveChoices(rows, a.id, [], now) : [];
   const mode: SignOutMode = n === 0 ? "none" : choices.length ? "move" : "stop";
   return { n, mode, choices, to: choices.find((c) => c.id === pick) ?? choices.find((c) => c.room) ?? choices[0] ?? null };
+}
+
+// The word of the press of the confirm block: "Stop 2 agents and sign out".
+export function signOutWord(f: Pick<SignOutFacts, "n" | "mode">): string {
+  const n = f.n === 1 ? "1 agent" : `${f.n} agents`;
+  return f.mode === "move" ? `Move ${n} and sign out` : f.mode === "stop" ? `Stop ${n} and sign out` : "Sign out";
 }
 
 // The text of the confirm block: what the press does, before it is pressed. `to`: the name of the
@@ -394,7 +424,7 @@ export function signedOutText(r: SignOutResult, name: string, to?: string, secon
 export type AgentLimitFacts = {
   status?: string;
   stop?: { why: "limit" | "model" | "login"; text: string };
-  waitsLogin?: { until: number | null; signin?: true };
+  waitsLogin?: { until: number | null; signin?: true; one?: true };
   startedOn?: { from: string; until: number | null };
 };
 
@@ -416,12 +446,17 @@ export function limitTag(a: AgentLimitFacts): string | null {
 // button ("move": to another login; "start": the agent has no session yet). Null: no line.
 export type LimitLine = { head: string; quiet: string; act: "move" | "start" | null; models: string[] };
 
-export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null; others: number; now: number }): LimitLine | null {
+// `one`: the one sign-in. There is no other login and no move: the lines keep what is so, with no
+// Move, no Start and no "Add a login".
+export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null; others: number; now: number; one?: boolean }): LimitLine | null {
   const { agent, login, now } = o;
+  const one = o.one === true;
   const name = login ? loginName(login) : "its login";
   const use = login?.use ?? null;
   const until = (t: number | null) => (t ? ` until ${clockText(t, now)}` : "");
-  const none = o.others === 0 ? " No other login is logged in. Add a login in Settings, Claude accounts." : "";
+  const none = !one && o.others === 0 ? " No other login is logged in. Add a login in Settings, Claude accounts." : "";
+  const cut = one ? "Its last turn was cut." : "Its last turn was cut. After a move the agent goes on by itself.";
+  const act = one ? null : "move";
   // One line and no button: on a strong console the agents have one sign-in, so no other login
   // can start it.
   if (agent.waitsLogin?.signin) {
@@ -430,24 +465,24 @@ export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null
   if (agent.waitsLogin) {
     return {
       head: `No Claude login has room now, so this agent did not start.`,
-      quiet: `It starts by itself when a login has room again${agent.waitsLogin.until ? ` (about ${clockText(agent.waitsLogin.until, now)})` : ""}. You can also start it now on the login you pick.`,
-      act: "start", models: [],
+      quiet: `It starts by itself when a login has room again${agent.waitsLogin.until ? ` (about ${clockText(agent.waitsLogin.until, now)})` : ""}.${one ? "" : " You can also start it now on the login you pick."}`,
+      act: one ? null : "start", models: [],
     };
   }
   const stopped = agent.stop && agent.status !== "running" ? agent.stop : null;
   if (use?.atLimit) {
     return {
       head: `The Claude login of this agent (${name}) is at its limit${until(use.until)}.`,
-      quiet: stopped ? `Its last turn was cut. After a move the agent goes on by itself.${none}` : `The agent cannot work on it now.${none}`,
-      act: "move", models: [],
+      quiet: stopped ? `${cut}${none}` : `The agent cannot work on it now.${none}`,
+      act, models: [],
     };
   }
   const models = (use?.models ?? []).map((m) => m.name);
   if (models.length) {
     return {
       head: `The Claude login of this agent (${name}) has ${modelsText(use, now).replace(/^No room/, "no room")}.`,
-      quiet: stopped ? `Its last turn was cut. After a move the agent goes on by itself.${none}` : `An agent that uses ${models.length === 1 ? "that model" : "one of them"} waits. The other models work.${none}`,
-      act: "move", models,
+      quiet: stopped ? `${cut}${none}` : `An agent that uses ${models.length === 1 ? "that model" : "one of them"} waits. The other models work.${none}`,
+      act, models,
     };
   }
   // The console has no usage that shows it (the read is late, or it failed), but the agent
@@ -455,8 +490,10 @@ export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null
   if (stopped?.why === "login") {
     return {
       head: `This agent stopped: its Claude login (${name}) is signed out.`,
-      quiet: `Claude said: “${stopped.text}”. Sign in to that login again in Settings, Claude accounts, or move the agent to another login. After a move the agent goes on by itself.${none}`,
-      act: "move", models: [],
+      quiet: one
+        ? `Claude said: “${stopped.text}”. Sign in to Claude again in Settings, Claude accounts.`
+        : `Claude said: “${stopped.text}”. Sign in to that login again in Settings, Claude accounts, or move the agent to another login. After a move the agent goes on by itself.${none}`,
+      act, models: [],
     };
   }
   if (stopped) {
@@ -464,8 +501,8 @@ export function limitLine(o: { agent: AgentLimitFacts; login: AccountInfo | null
       head: stopped.why === "limit"
         ? `This agent stopped: its Claude login (${name}) has no room.`
         : `This agent stopped: the model of its session does not work for its Claude login (${name}).`,
-      quiet: `Claude said: “${stopped.text}”. After a move to another login the agent goes on by itself.${none}`,
-      act: "move", models: [],
+      quiet: one ? `Claude said: “${stopped.text}”.` : `Claude said: “${stopped.text}”. After a move to another login the agent goes on by itself.${none}`,
+      act, models: [],
     };
   }
   if (agent.startedOn) {

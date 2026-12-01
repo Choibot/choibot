@@ -18,6 +18,7 @@ import { fetchLeadsState, reportAge, type LeadRow } from "../lib/leads";
 import { statusDot } from "../lib/agentGroups";
 import type { UseQueue } from "../lib/useQueue";
 import { ExampleTask } from "./setup/ExampleTask";
+import { leadComposerHint } from "../lib/stageMove";
 import s from "./MasterView.module.css";
 import { WaitsForSignIn } from "./WaitsForSignIn";
 
@@ -119,6 +120,10 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
               avatar={shownLead && onBack ? <LeadAvatar area={shownLead.area} size={36} /> : undefined}
               onBack={onBack}
               aboveComposer={openLead && shownLead ? <ExampleTask area={shownLead.area} /> : undefined}
+              // An open lead: its host from its row (no terminal: thread only, the ⋯ items, the hint).
+              headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : false}
+              leadHost={openLead ? (shownLead?.noTerminal ? { noTerminal: shownLead.noTerminal } : {}) : undefined}
+              composerHint={openLead ? leadComposerHint([], openLead, shownLead?.host === "headless") : undefined}
             />
           </div>
         )}

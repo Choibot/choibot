@@ -58,15 +58,14 @@ export function appReachLine(place: "setup" | "settings"): string {
   return `ChoiBot then works only in the repos that you choose ${where}. There it can read and change the code, pull requests and issues, and read the checks.`;
 }
 
-// Step 2 of the code card of the ChoiBot app: the approval, and in the same line what it gives.
+// The line of the code card of the ChoiBot app: the approval, and in the same line what it gives.
 // GitHub's approval page says that the app "wants access to your GitHub account" (the owner's
 // screen, 2026-11-26), and lists no right of the app. The fact behind this line, from GitHub's
 // docs: "a user access token can only access resources that both the user and app can access"
 // ("Generating a user access token for a GitHub App"), so with no repo picked it reaches none.
 // One short line on purpose.
 export function appApproveLine(place: "setup" | "settings"): string {
-  const where = place === "setup" ? "that you pick next" : "that you pick on GitHub";
-  return `Type the code, then approve. ChoiBot gets access only to the repos ${where}.`;
+  return place === "setup" ? "Type the code and approve. ChoiBot sees only the repos you pick next." : "Type the code and approve. ChoiBot sees only the repos you pick on GitHub.";
 }
 
 // The device page with the code in it: GitHub may fill in the code boxes. NOT in GitHub's docs
@@ -94,7 +93,7 @@ export type OneStepCard =
   | ({ kind: "approve" } & OneStepPress)
   | { kind: "failed"; line: string };
 // The approval and the choice of repos are one trip to GitHub (src/lib/githubTrip.ts).
-export const ONE_STEP_ACCESS = "On GitHub you approve, then pick your repos. ChoiBot gets access only to those.";
+export const ONE_STEP_ACCESS = "On GitHub, approve and pick the repos ChoiBot may use.";
 export function oneStepCard(login: LoginView | null, pressed: boolean): OneStepCard {
   if (!login || login.state === "idle" || login.state === "starting") return { kind: "starting", line: "Asking GitHub for a code…" };
   if (login.state === "done") return { kind: "approved", line: "Approved on GitHub. One moment…" };
@@ -102,7 +101,7 @@ export function oneStepCard(login: LoginView | null, pressed: boolean): OneStepC
   if (login.state !== "waiting") return { kind: "starting", line: "Asking GitHub for a code…" };
   const href = deviceLink(login.url, login.code);
   return pressed
-    ? { kind: "approve", code: login.code, href, line: "Approve ChoiBot on GitHub, then pick your repos there. If it asks for the code, paste it.", button: "Open GitHub again" }
+    ? { kind: "approve", code: login.code, href, line: "If GitHub asks for the code, paste it. Then approve.", button: "Open GitHub again" }
     : { kind: "connect", code: login.code, href, line: ONE_STEP_ACCESS, button: "Connect GitHub" };
 }
 
@@ -217,7 +216,7 @@ export function firstSay(v: FirstView): FirstSay {
   const a = v.agent;
   if (!a) {
     return v.repo
-      ? { tone: "off", line: `The agent works in its own copy of ${v.repo}. Your main branch is not touched.`, hint: "A first task takes 3 to 6 minutes.", acts: ["start"] }
+      ? { tone: "off", line: "Takes 3 to 6 minutes.", acts: ["start"] }
       : { tone: "warn", line: "No repo with push access is on your server. Do the step “Pick a repo” first.", acts: [] };
   }
   if (v.ticket?.state === "open") return { tone: "ok", line: "The pull request is open. Its ticket is in the next step.", acts: [] };
@@ -234,21 +233,21 @@ export function firstSay(v: FirstView): FirstSay {
       const ms = v.now - a.startedAt;
       return ms >= SLOW_MS
         ? { tone: "run", line: `Working for ${since(ms)}. This takes longer than usual.`, hint: "You can close this page: the agent keeps working.", acts: [] }
-        : { tone: "run", line: `Working · started ${since(ms)} ago`, hint: "A first task takes 3 to 6 minutes. You can close this page: the agent keeps working.", acts: [] };
+        : { tone: "run", line: `Working · started ${since(ms)} ago`, acts: [] };
     }
     case "waiting":
       return a.pullRequest
-        ? { tone: "warn", line: "The agent opened a pull request, but its ticket did not come.", hint: "If the ticket does not come in a few minutes, start the task again.", acts: ["again"] }
-        : { tone: "warn", line: "The agent stopped and opened no pull request.", hint: "Start the task again.", acts: ["again"] };
+        ? { tone: "warn", line: "The agent opened a pull request, but its ticket did not come.", hint: "If it does not come in a few minutes, press Try again.", acts: ["again"] }
+        : { tone: "warn", line: "The agent stopped and opened no pull request.", acts: ["again"] };
     case "error":
       // The error's own sentence where the console has it (a limit, a model error, a login).
       return { tone: "warn", line: "The agent stopped with an error.", ...(a.error ? { hint: a.error } : {}), acts: ["again"] };
     case "ended":
-      return { tone: "warn", line: "The agent ended and opened no pull request.", hint: "Start the task again.", acts: ["again"] };
+      return { tone: "warn", line: "The agent ended and opened no pull request.", acts: ["again"] };
     case "closed":
-      return { tone: "warn", line: "The agent was closed before it opened a pull request.", hint: "Start the task again.", acts: ["again"] };
+      return { tone: "warn", line: "The agent was closed before it opened a pull request.", acts: ["again"] };
     default:
-      return { tone: "warn", line: "The agent is not there any more.", hint: "Start the task again.", acts: ["again"] };
+      return { tone: "warn", line: "The agent is not there any more.", acts: ["again"] };
   }
 }
 

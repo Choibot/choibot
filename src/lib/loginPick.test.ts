@@ -2,7 +2,7 @@
 // master, a lead, the helper for tickets).
 import { describe, expect, it } from "vitest";
 import { switchAgentAccount, type AccountInfo } from "./accounts";
-import { loginPickRows, loginShort, moveGate, movedOneText } from "./loginPick";
+import { loginPickRows, loginShort, moveGate, movedOneText, showsLoginControl } from "./loginPick";
 
 const NOW = new Date(2026, 10, 24, 12, 0).getTime();
 const acct = (id: string, over: Partial<AccountInfo> = {}): AccountInfo => ({ id, label: id, email: `${id}@example.com`, loggedIn: true, isDefault: id === "default", ...over });
@@ -85,5 +85,22 @@ describe("the move of one agent", () => {
       .rejects.toThrow(/^A move of this agent needs a paired device/);
     await expect(switchAgentAccount("lead-app", "work", (async () => json(409, { error: "That login is signed out. Log in to it again first." })) as never))
       .rejects.toThrow("That login is signed out. Log in to it again first.");
+  });
+});
+
+describe("the one sign-in: no login control on a pane", () => {
+  const ONE = acct("default", { label: "Your lead and your helpers", email: "ada@example.com", use: null, one: true });
+
+  it("loginPickRows with the one row: none, also for an agent on an old extra login", () => {
+    expect(loginPickRows([ONE], "default", NOW)).toEqual([]);
+    expect(loginPickRows([ONE], "login-2", NOW)).toEqual([]);
+  });
+
+  it("showsLoginControl: never with the one row; else as today (one login and the agent on it: none)", () => {
+    expect(showsLoginControl([ONE], "login-2")).toBe(false);
+    expect(showsLoginControl([ONE], "default")).toBe(false);
+    expect(showsLoginControl([acct("default")], "default")).toBe(false);
+    expect(showsLoginControl([acct("default")], "login-2")).toBe(true);
+    expect(showsLoginControl([acct("default"), acct("login-2")], "default")).toBe(true);
   });
 });

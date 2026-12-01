@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# scripts/path-test/fakes/node-onesignin — the `node` of an isolated instance in the one sign-in
+# proofs (scripts/path-test/onesignin.mjs). The proofs copy it to <root>/bin/node, the first PATH
+# folder of the instance's server, so `tsx server/index.ts` starts through it. It adds the KEY=VALUE
+# lines of <root>/onesignin.env (only the keys below) to the env, then runs the next `node` on
+# PATH. scripts/chief-instance.sh writes a fixed list of keys, so this is how a proof gives the
+# switch (CLAUDE_ONE_SIGN_IN) and the in-process stand-in (onesignin-preload.mjs). With no file,
+# or an empty one, it changes nothing.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+conf=$here/../onesignin.env
+if [ -f "$conf" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+      CLAUDE_ONE_SIGN_IN=* | NODE_OPTIONS=* | ONESIGNIN_ROOT_CLAUDE_FROM=* | ONESIGNIN_ROOT_CLAUDE=*) export "${line?}" ;;
+    esac
+  done <"$conf"
+fi
+IFS=: read -ra dirs <<<"${PATH:-}"
+for d in "${dirs[@]}"; do
+  [ -n "$d" ] && [ "$(cd "$d" 2>/dev/null && pwd)" != "$here" ] && [ -x "$d/node" ] && exec "$d/node" "$@"
+done
+echo "node-onesignin: no other node on PATH" >&2
+exit 127

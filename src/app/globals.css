@@ -147,6 +147,12 @@ body {
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
+/* One frame, no box in a box (the set-up step card, a block of Settings): a part inside a frame
+   (`data-flat`) that draws a box of its own (`data-box`) shows with no border, no background and
+   no padding of its own. A part that is a frame on its own carries both: its box shows where it
+   is the outer frame, and goes flat in another frame. */
+[data-flat] [data-box] { border: 0; border-radius: 0; background: none; box-shadow: none; padding: 0; }
+
 /* A wait line ("Loading…") shows only once the wait is long enough to notice: a fast answer
    never flashes it. Its box is there from the first frame, so nothing moves when it shows.
    (Not motion: it only appears later, so reduced motion keeps it.) */

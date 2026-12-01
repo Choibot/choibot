@@ -21,7 +21,9 @@ import { AVATAR_VARIANTS, avatarVariant } from "../../lib/leadAvatar";
 import { leadsStatus, leadWord, sameRepos, saveLead, saveLeadAvatar, type Read } from "../../lib/settings";
 import { useRemembered, viewMemory } from "../../lib/viewCache";
 import { LeadAvatar } from "../LeadAvatar";
-import { PERSISTENT_LOGIN } from "../../lib/accounts";
+import { DEFAULT_ACCOUNT, PERSISTENT_LOGIN } from "../../lib/accounts";
+import { waitCardLine } from "../../lib/oneSignIn";
+import { useOneSignIn } from "../../lib/useOneSignIn";
 import { ClaudeLogin } from "./ClaudeLogin";
 import { approvalLine } from "../WaitsForSignIn";
 import { PlusIcon } from "../SideIcons";
@@ -38,7 +40,8 @@ const coordinatorSeen = viewMemory<CoordinatorView | null>(1);
 
 // The Coordinator: the console's background agent. One quiet row: its state, its last activity
 // and a look at its thread. It has no settings and no row in the sidebar.
-function CoordinatorRow({ openAgent }: { openAgent?: (id: string) => void }) {
+// `one`: the one sign-in is on (its wait ends with that sign-in).
+function CoordinatorRow({ openAgent, one = false }: { openAgent?: (id: string) => void; one?: boolean }) {
   const [view, setView] = useRemembered(coordinatorSeen, "coordinator", null);
   useEffect(() => {
     let live = true;
@@ -55,7 +58,7 @@ function CoordinatorRow({ openAgent }: { openAgent?: (id: string) => void }) {
         <div className={`${s.row} ${s.coordRow}`} title="The background agent of the console. It reads the events, the runs of the recurring tasks and the lead reports. It writes to you only through the Queue.">
           <Dot tone={coordinatorTone(view.state)} />
           <span className={s.rowName}>Coordinator</span>
-          <span className={s.rowMeta}>{coordinatorLine(view)}</span>
+          <span className={s.rowMeta}>{coordinatorLine(view, undefined, one)}</span>
           {openAgent && view.state !== "not-started" && (
             <button type="button" className={`${s.btn} ${s.quiet}`} onClick={() => openAgent(COORDINATOR_ID)}>Open its thread</button>
           )}
@@ -128,6 +131,8 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
 
   const rows = read && "rows" in read ? read.rows : [];
   const off = !!read && "off" in read;
+  // The one sign-in of the lead and the helpers: a lead that waits, waits for it.
+  const one = useOneSignIn()?.active === true;
   // One form at a time: the new lead, the repos of one area, or the about text of one role area.
   const [form, setForm] = useState<{ kind: "new" } | { kind: "edit"; area: string } | { kind: "about"; area: string } | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
@@ -252,14 +257,14 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
                 <Row title={l.leadId ?? undefined} className={rv.action === "about" ? `${s.leadRow} ${s.roleRow}` : s.leadRow}>
                   <button type="button" className={s.avatarBtn} onClick={() => void nextAvatar(l)}
                     title="Change avatar" aria-label={`Change the avatar of ${l.area}`}>
-                    <LeadAvatar area={l.area} variant={avatarVariant(l.avatar)} size={24} status={{ ...statusDot(l.waits ? "" : l.status ?? ""), word: leadWord(l.status, l.waits) }} />
+                    <LeadAvatar area={l.area} variant={avatarVariant(l.avatar)} size={24} status={{ ...statusDot(l.waits ? "" : l.status ?? ""), word: leadWord(l.status, l.waits, one) }} />
                   </button>
                   <span className={s.rowName}>{l.area}</span>
                   <span className={s.rowMeta}>{rv.meta}</span>
                   {l.waits && !l.waitsLogin
                     ? <button type="button" className={`${s.tag} ${s.tagBtn}`} onClick={() => setApprove(approve === l.area ? null : l.area)}
-                        aria-expanded={approve === l.area} aria-label={`Approve the sign-in of ${l.area}`}>{leadWord(l.status, l.waits)}</button>
-                    : <span className={s.tag}>{leadWord(l.status, l.waits)}</span>}
+                        aria-expanded={approve === l.area} aria-label={one ? `Sign in for ${l.area}` : `Approve the sign-in of ${l.area}`}>{leadWord(l.status, l.waits, one)}</button>
+                    : <span className={s.tag}>{leadWord(l.status, l.waits, one)}</span>}
                   {/* The actions: at the end of the row; on the phone a line of their own. */}
                   <span className={s.leadActs} data-part="acts">
                     {rv.action === "repos" && !editRow(l) && (
@@ -278,8 +283,8 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
                 </Row>
                 {l.waits && !l.waitsLogin && approve === l.area && (
                   <>
-                    <Note>{approvalLine("Your lead")}</Note>
-                    <ClaudeLogin account={PERSISTENT_LOGIN} auto onClose={() => setApprove(null)} onDone={load} />
+                    <Note>{one ? waitCardLine("Your lead") : approvalLine("Your lead")}</Note>
+                    <ClaudeLogin account={one ? DEFAULT_ACCOUNT : PERSISTENT_LOGIN} auto onClose={() => setApprove(null)} onDone={load} />
                   </>
                 )}
                 {removing?.area === l.area && <RemovePanel r={removing} onConfirm={() => void confirmRemove()} onCancel={() => setRemoving(null)} />}
@@ -292,7 +297,7 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
                     <FieldGroup label={`Repos of ${l.area}`}>
                       <RepoPicker all={allRepos} picked={picked} onChange={setPicked} disabled={busy} />
                     </FieldGroup>
-                    {l.waits ? <Note>This lead starts after you press Approve on its row.</Note>
+                    {l.waits ? <Note>{one ? waitCardLine("This lead") : "This lead starts after you press Approve on its row."}</Note>
                       : l.status !== "running" && l.status !== "idle" && <Note>Save also starts this lead: it is not live now.</Note>}
                     <div className={s.actions}>
                       <button type="submit" className={`${s.btn} ${s.primary}`} disabled={busy || sameRepos(picked, l.repos)}>{busy ? "Saving…" : "Save"}</button>
@@ -325,7 +330,7 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
           {done && <Note>{done}</Note>}
           {rows.length > 0 && <Note>Each lead has its own avatar, made from its area name. Press an avatar to change it.</Note>}
           <Note>Missing a repo? <button type="button" className={`${s.btn} ${s.link}`} onClick={() => go("repos")}>Add it in Repos</button>.</Note>
-          <CoordinatorRow openAgent={openAgent} />
+          <CoordinatorRow openAgent={openAgent} one={one} />
         </>
       )}
     </>

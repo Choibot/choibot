@@ -8,8 +8,9 @@ export type AgentSession = {
   // A limit in the way of the agent (server/agents/store.ts): its last turn was cut; it has no
   // session yet; it started on another login than the default one.
   stop?: { why: "limit" | "model" | "login"; text: string; at: number };
-  // signin: the wait is for the Claude sign-in of the agents (signed out), not for room.
-  waitsLogin?: { until: number | null; signin?: true };
+  // signin: the wait is for the Claude sign-in of the agents (signed out), not for room. one: the
+  // one sign-in of the lead and the helpers is on.
+  waitsLogin?: { until: number | null; signin?: true; one?: true };
   startedOn?: { from: string; until: number | null };
   // Chief (spec §13): the agent id that spawned this one (a lead's workers carry the lead id).
   spawnedBy?: string;

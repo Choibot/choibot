@@ -24,6 +24,8 @@ import { clockText } from "../../lib/queueInbox";
 import { ACCESS_TODAY, fetchSetup } from "../../lib/setup";
 import { DISPLAY_NAME } from "../../../server/brand";
 import { ACCESS_READY, type StepStatus } from "../../../server/setup/steps";
+import { CopyCode } from "../CopyCode";
+import { StateLine } from "../StateLine";
 import { cx as s, Dot, ErrorLine, Row } from "./kit";
 import a from "./AddDevice.module.css";
 import b from "./Brain.module.css";
@@ -92,19 +94,14 @@ export function AccountCodePanel({ account, code, left, noTab, noun, title, onSh
   account: string; code: string; left: number; noTab: boolean; noun: string; title: string; onShow: () => void; onCancel: () => void;
 }) {
   return (
-    <div className={a.panel} role="group" aria-label="Add a device" data-add="code" data-account="">
+    <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="code" data-account="">
       <p className={a.text}><b>{title}</b> · {accountShowsWords(account)}</p>
       <div className={a.acts}>
         <button type="button" className={`${s.btn} ${s.primary}`} onClick={onShow} data-add-show>Show the picture</button>
-        <span className={a.code} data-add-code>{code}</span>
       </div>
+      <CopyCode code={code} />
       {noTab && <p className={a.text} role="status" data-add-by-hand>{accountByHandWords(account)}</p>}
-      <div className={a.foot}>
-        <span className={a.wait} role="status"><i className={a.pulse} aria-hidden />Waiting for the {noun}…</span>
-        <span className={a.grow} />
-        <span>One use · <time>{countdown(left)}</time> left</span>
-        <button type="button" className={`${s.btn} ${s.quiet}`} onClick={onCancel}>Cancel</button>
-      </div>
+      <StateLine wait text={<>Waiting for the {noun} · <time>{countdown(left)}</time> left</>} acts={[{ label: "Cancel", onClick: onCancel }]} />
     </div>
   );
 }
@@ -228,14 +225,14 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
     const ready = view.step?.state === "done" && view.step.text === ACCESS_READY;
     const tunnel = view.step?.state === "done" && !ready;
     return (
-      <div className={a.panel} role="group" aria-label="Add a device" data-add="local">
+      <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="local">
         <h4 className={a.title}>{theNew} cannot open this address</h4>
         <p className={a.text}>
           This browser opens {DISPLAY_NAME} at <b>{window.location.host}</b>. That address works on this computer only.{" "}
           {theNew} needs the private address of your server first.{tunnel ? "" : ` That is the step “Open ${DISPLAY_NAME} from your devices”.`}
         </p>
         {view.step && (
-          <div className={a.step}>
+          <div className={a.step} data-box="">
             <Dot tone={ready ? "ok" : "off"} />
             <span>
               <span className={a.stepName}>{view.step.title}</span>
@@ -258,7 +255,7 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
 
   if (view.at === "old") {
     return (
-      <div className={a.panel} role="group" aria-label="Add a device" data-add="old">
+      <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="old">
         <p className={a.text}>This code is too old. A code works for 5 minutes.</p>
         <div className={a.acts}>
           {button("New code", true)}
@@ -270,11 +267,11 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
 
   if (view.at === "added") {
     return (
-      <div className={a.panel} role="group" aria-label="Add a device" data-add="added">
+      <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="added">
         <p className={a.done} role="status"><Dot tone="ok" />{what === "phone" ? "Phone added" : addedWords(view.device.label)}</p>
         <p className={a.text}>It is paired as <b>{view.device.label}</b>. It can do what this device can do. To stop it, press Revoke on its row.</p>
         {row && (
-          <div className={a.rows}>
+          <div className={a.rows} data-box="">
             <DeviceRow d={view.device} now={now} onError={setErr} onChange={async () => { setView({ at: "idle" }); await onAdded?.(); }} />
           </div>
         )}
@@ -295,7 +292,7 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
   const origin = view.origin ?? window.location.origin;
   const host = new URL(origin).host;
   return (
-    <div className={a.panel} role="group" aria-label="Add a device" data-add="code" data-private={view.origin ? "" : undefined}>
+    <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="code" data-private={view.origin ? "" : undefined}>
       {view.origin && (
         <>
           <p className={a.text}>
@@ -316,17 +313,11 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
         </div>
         <div className={a.side}>
           <h4 className={a.title}>Scan this code with {what === "phone" ? "your phone" : "the new device"}</h4>
-          <p className={a.text}>Point the camera of the {noun} at the picture. The page that opens pairs the {noun} with one press.</p>
           <p className={a.text}>No camera? Open <b>{host}{PAIR_PAGE}</b> on the {noun} and type this code:</p>
-          <span className={a.code} data-add-code>{view.code}</span>
+          <CopyCode code={view.code} />
         </div>
       </div>
-      <div className={a.foot}>
-        <span className={a.wait} role="status"><i className={a.pulse} aria-hidden />Waiting for the {noun}…</span>
-        <span className={a.grow} />
-        <span>One use · <time>{countdown(view.until - now)}</time> left</span>
-        <button type="button" className={`${s.btn} ${s.quiet}`} onClick={close}>Cancel</button>
-      </div>
+      <StateLine wait text={<>Waiting for the {noun} · <time>{countdown(view.until - now)}</time> left</>} acts={[{ label: "Cancel", onClick: close }]} />
     </div>
   );
 }

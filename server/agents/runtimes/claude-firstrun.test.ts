@@ -8,7 +8,7 @@
 //     a trusted parent folder does not count.
 //   no skipDangerousModePermissionPrompt with --dangerously-skip-permissions -> bypass dialog
 //   all set                           -> the input box, "Not logged in · run /login"
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
@@ -41,9 +41,14 @@ const SCREENS = {
 const READY = /run \/login|Please run \/login/;
 // Never a console port: the hooks of the settings point here, where nothing listens.
 const DEAD_PORT = 9;
+// Strong protection with the second account (made-up uids; nothing here runs as them).
+const STRONG_TWO = {
+  CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4343",
+};
 
 const tmps: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (tmps.length) await rm(tmps.pop()!, { recursive: true, force: true });
 });
 async function tmp(prefix: string): Promise<string> {
@@ -108,6 +113,8 @@ describe.skipIf(!CLAUDE)("real Claude Code: no first-run screen before the login
   it("own install with a fresh Claude config: a lead's start, after prepare, shows the login hint", async () => {
     const home = await tmp("firstrun-home-");
     const leadHome = await tmp("firstrun-lead-");
+    // The console makes a lead's home a git repo root (leads/lead.ts: git init).
+    execFileSync("git", ["init", "-q", leadHome]);
     const accounts: AccountPaths = { root: join(home, "accounts"), defaultDir: join(home, ".claude"), defaultClaudeJson: join(home, ".claude.json") };
     const r0 = rec({ id: "lead-app", kind: "lead", area: "app", worktree: leadHome, cwd: leadHome });
     const prepared = await claudeRuntime.prepare(r0, { port: DEAD_PORT, workspaceDir: leadHome, accounts });
@@ -170,6 +177,50 @@ describe.skipIf(!CLAUDE)("real Claude Code: no first-run screen before the login
     expect(cfg.projects[clone].hasTrustDialogAccepted).toBe(true);
     expect(existsSync(join(agentHome, ".claude.json"))).toBe(false);
   }, 40_000);
+
+  // Strong protection with the second account (a hosted console): a console-made agent starts in
+  // its own home, which the console made a git repo root (lead.ts, coordinator.ts, master.ts
+  // `git init`), with the config of its account that no Claude has started on yet (no
+  // .claude.json). The console writes nothing in that config: the launcher of the helper's spawn
+  // marks the home, as the agent.
+  for (const [kind, id, area, sub] of [
+    ["lead", "lead-app", "app", join("leads", "app")],
+    ["coordinator", "coordinator", undefined, "coordinator"],
+    ["fleet-master", "fleet-master", undefined, "fleet-master"],
+  ] as const) {
+    it(`strong protection: a ${kind}'s own home (a git repo root), a fresh config of its account: the helper's launcher shows the login hint`, async () => {
+      const base = await tmp("firstrun-home-trust-");
+      const homeRoot = join(base, "agent-homes");
+      const agentDir = join(homeRoot, "chief", sub, "agent");
+      const accountHome = join(base, "chief-home");
+      const cfgDir = join(accountHome, ".claude");
+      for (const d of [agentDir, cfgDir]) await mkdir(d, { recursive: true });
+      execFileSync("git", ["init", "-q", agentDir]);
+      // The hook settings of prepare (the skip key); its own config marks go to another login.
+      const other = join(base, "console-login");
+      await mkdir(other);
+      const accounts: AccountPaths = { root: join(other, "accounts"), defaultDir: join(other, ".claude"), defaultClaudeJson: join(other, ".claude.json") };
+      const r0 = rec({ id, kind, ...(area ? { area } : {}), worktree: agentDir, cwd: agentDir });
+      const prepared = await claudeRuntime.prepare(r0, { port: DEAD_PORT, workspaceDir: base, accounts });
+      const args = claudeRuntime.buildArgs({}, { prompt: "the task", settingsPath: prepared.settingsPath, cwd: agentDir });
+      // The launch that spawn.ts gives the helper, in strong protection with the second account.
+      for (const [k, v] of Object.entries(STRONG_TWO)) vi.stubEnv(k, v);
+      vi.stubEnv("AGENT_HOME_ROOT", homeRoot);
+      const l = claudeRuntime.helperLaunch!(CLAUDE!, args, r0);
+      vi.unstubAllEnvs();
+      const r = await firstScreens(start(l.command, l.args, agentDir, {
+        HOME: accountHome, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, CLAUDE_CONFIG_DIR: cfgDir,
+      }));
+      expect(r.seen, r.text).toEqual([]);
+      expect(r.ready, r.text).toBe(true);
+      expect(r.text).toMatch(/❯ the task/);
+      const cfg = JSON.parse(await readFile(join(cfgDir, ".claude.json"), "utf8"));
+      expect(cfg.hasCompletedOnboarding).toBe(true);
+      expect(cfg.projects[agentDir].hasTrustDialogAccepted).toBe(true);
+      // Only the home: no parent folder, no other path.
+      expect(Object.entries(cfg.projects).filter(([, v]) => (v as { hasTrustDialogAccepted?: boolean }).hasTrustDialogAccepted === true).map(([k]) => k)).toEqual([agentDir]);
+    }, 40_000);
+  }
 
   it("own install: a worker in a folder that nobody trusted gets only the folder question (the user's answer)", async () => {
     const home = await tmp("firstrun-home-");

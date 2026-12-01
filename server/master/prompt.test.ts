@@ -188,9 +188,9 @@ describe("fleetMasterSystemPrompt", () => {
       const c = fleetMasterSystemPrompt({ ...base, chief });
       const l = c.slice(c.indexOf("## Leads"), c.indexOf("## Brain"));
       expect(c.indexOf("## Leads")).toBeGreaterThan(-1);
-      expect(l).toContain("For an area with a lead, give orders to the lead with SendMessage; do not spawn workers for that area yourself.");
+      expect(l).toContain("For an area with a lead, give orders to the lead with `/r/node_modules/.bin/tsx /r/bin/choibot.ts msg send --to lead:<area>`; do not spawn workers for that area yourself.");
       expect(l).toContain("`/r/node_modules/.bin/tsx /r/bin/choibot.ts leads list` (leads are not in `/r/node_modules/.bin/tsx /r/bin/choibot.ts agents list`)");
-      expect(l).toContain("`/opt/bin/claude agents --json`, then use SendMessage.");
+      expect(l).not.toMatch(/claude agents|SendMessage|sessionId/);
       expect(l).not.toContain("<cli>");
       expect(l).not.toContain("<claudeBin>");
       const q = c.slice(c.indexOf("## Queue"), c.indexOf("## Leads"));

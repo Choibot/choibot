@@ -10,8 +10,9 @@ import {
   type CloneState, type PickRow, type RepoPage,
 } from "../../lib/setupActions";
 import { ExternalIcon, RefreshIcon } from "../SideIcons";
+import { StateLine } from "../StateLine";
 import { cx as k } from "../settings/kit";
-import { Pending } from "./Fold";
+import { More, Pending } from "./Fold";
 import c from "./Setup.module.css";
 
 const POLL_MS = 1000;
@@ -28,23 +29,15 @@ export function ChooseCard({ appUrl, moved, emptyReads, reading, listErr, onRead
   return (
     <>
       {listErr && <p className={c.error} role="alert">{listErr}</p>}
-      <div className={c.card} data-part="choose">
-        {card.link
-          ? (
-            <div className={c.acts}>
-              <a className={`${k.btn} ${card.link.primary ? k.primary : k.quiet}`} href={card.link.href} target="_blank" rel="noopener noreferrer">{card.link.text}<ExternalIcon /></a>
-              <span className={c.quiet}>{card.line}</span>
-            </div>
-          )
-          : <p className={c.quiet}>{card.line}</p>}
-        {emptyReads > 0 && (
-          <p className={c.today} role="status">ChoiBot still reaches no repo. On GitHub, check that you picked your repos and pressed Install or Save.</p>
+      <div className={c.card} data-box="" data-part="choose">
+        {card.link && (
+          <div className={c.acts}>
+            <a className={`${k.btn} ${card.link.primary ? k.primary : k.quiet}`} href={card.link.href} target="_blank" rel="noopener noreferrer">{card.link.text}<ExternalIcon /></a>
+          </div>
         )}
-        <div className={c.acts}>
-          <button type="button" className={`${k.btn} ${k.quiet}`} disabled={reading} onClick={onRead}>
-            {reading ? "Reading…" : "Read the list again"}
-          </button>
-        </div>
+        <p className={c.today}>{card.line}</p>
+        {emptyReads > 0 && <p className={c.error} role="status">ChoiBot still reaches no repo. Check that you pressed Install or Save.</p>}
+        <StateLine wait text={reading ? "Reading the list…" : "Waiting for your repos"} acts={[{ label: "Read the list again", disabled: reading, onClick: onRead }]} />
       </div>
     </>
   );
@@ -153,10 +146,9 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
 
   if (clone.state === "copying") {
     return (
-      <div className={c.card} data-part="copy" role="status">
+      <div className={c.card} data-box="" data-part="copy" role="status">
         <p className={c.today}>{cloneLine(clone)}</p>
         <div className={c.bar} aria-hidden><i style={{ width: `${clone.percent ?? 4}%` }} data-unknown={clone.percent === null ? "" : undefined} /></div>
-        <p className={c.quiet}>You can close this page. The copy goes on.</p>
       </div>
     );
   }
@@ -176,7 +168,7 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
       {clone.state === "failed" && <p className={c.error} role="alert">{clone.repo}: {cloneProblem(clone.reason)}</p>}
       {err && <p className={c.error} role="alert">{err}</p>}
       {wait === "own" && appUrl && <OwnCard appUrl={appUrl} moved={sent} onGo={() => setWent(true)} />}
-      <div className={c.card} data-part="repos">
+      <div className={c.card} data-box="" data-part="repos">
         <div className={c.search}>
           <input className={k.input} type="search" value={q} placeholder="Search your repos" aria-label="Search your repos"
             autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={(e) => { setQ(e.target.value); setPicked(null); }} />
@@ -212,8 +204,8 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
         )}
       </div>
       <div className={c.acts}>
-        <button type="button" className={`${k.btn} ${k.primary}`} disabled={!pick} onClick={() => void use()}>{pick ? `Use ${pick.slug}` : "Pick a repo"}</button>
-        <span className={c.quiet}>{pick?.here ? "This repo is on your server already." : "The repo is copied to your server. You can add more repos later."}</span>
+        <button type="button" className={`${k.btn} ${k.primary}`} disabled={!pick} onClick={() => void use()}>{pick ? `Use ${pick.slug}` : "Use this repo"}</button>
+        {pick?.here && <span className={c.quiet}>It is on your server already.</span>}
       </div>
       {list?.last.capped && <p className={c.quiet}>The list holds the 500 repos you pushed to last.</p>}
       {app ? (
@@ -224,13 +216,15 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
               ...(app.appUrl ? [{ url: app.appUrl, text: "another account" }] : []),
             ].map((l, i) => (
               <Fragment key={l.url}>{i > 0 && " · "}<a href={l.url} target="_blank" rel="noopener noreferrer">{l.text}</a></Fragment>
-            ))}. Then press the arrows.</>}
+            ))}</>}
           </p>
         </>
       ) : (
         // No ChoiBot app here: the login is `gh auth login` (server/setup/ghlogin.ts), whose app on
         // GitHub is "GitHub CLI". With the app, this line never shows (the links above instead).
-        <p className={c.quiet}>Is a repo of an organisation not in the list? An owner of the organisation must allow “GitHub CLI” first: <a href="https://github.com/settings/applications" target="_blank" rel="noopener noreferrer">github.com/settings/applications</a>.</p>
+        <More label="a repo is not in the list">
+          <p className={c.quiet}>A repo of an organisation shows after an owner allows “GitHub CLI”: <a href="https://github.com/settings/applications" target="_blank" rel="noopener noreferrer">github.com/settings/applications</a>.</p>
+        </More>
       )}
     </>
   );

@@ -1,11 +1,13 @@
 // scripts/release/release.test.ts — the rules of the release builder (release.mjs): the entry rules
-// of the tree, app/release.json and index.json (format v1, release-format.md).
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+// of the tree, app/release.json and index.json (format v1, release-format.md); index v2, the root
+// copy manifest, the signers file and the join of several signatures.
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, checkFacts, checkIndex, checkNotes, checkRelease, checkTree, cleanNote, expiresAt, expiresRefusal, indexJson, releaseJson, tarName } from "./release.mjs";
+import { dirname, join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName } from "./release.mjs";
 
 const COMMIT = "33c531a" + "1".repeat(33);
 const facts = { version: 840, commit: COMMIT, channel: "test", builtAt: "2026-11-26T19:00:00Z", node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0" };
@@ -176,5 +178,788 @@ describe("a published release: its end time and its notes for a person", () => {
       ["  Indented.", "notes line 1 starts or ends with white space"],
     ];
     for (const [text, why] of no) expect(() => checkNotes(text)).toThrow(why);
+  });
+});
+
+// ---- index v2 ---------------------------------------------------------------------------------
+
+const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
+const EMPTY = sha("");
+// The manifest of the shared fixture below. The updater's own test asserts the same literal.
+const FIXTURE_ROOT_COPY = "12cd1eebfb211359ff8b65d00049fd378dcfc885fc4834a0eaa4c3ee9389ca2d";
+
+describe("the root copy manifest", () => {
+  let top: string;
+  const put = (p: string, bytes: string | Buffer, mode: number) => {
+    mkdirSync(join(top, p, ".."), { recursive: true });
+    writeFileSync(join(top, p), bytes);
+    chmodSync(join(top, p), mode);
+  };
+  // The shared fixture: a 0755 file, a link, a non-ASCII name, and two names whose line order is
+  // not their path order ("node/n !" before "node/n"); gh/ is a folder with one 0755 file, the two
+  // file entries are empty 0644 files.
+  beforeEach(() => {
+    top = mkdtempSync(join(tmpdir(), "release-copy-"));
+    put("node/bin/a", "a\n", 0o755);
+    symlinkSync("a", join(top, "node/bin/l"));
+    put("node/n", "1", 0o644);
+    put("node/n !", "2", 0o644);
+    put("app/deploy/é.txt", "x", 0o644);
+    put("gh/bin/gh", "gh\n", 0o755);
+    put("app/bin/lib/strong-root.ts", "", 0o644);
+    put("app/package.json", "", 0o644);
+  });
+  afterEach(() => { rmSync(top, { recursive: true, force: true }); });
+
+  it("the copy list", () => {
+    expect(COPY_LIST).toEqual(["node/", "gh/", "app/bin/lib/strong-root.ts", "app/deploy/", "app/package.json"]);
+  });
+
+  it("one line per file and link, the whole lines sorted by UTF-8 bytes; the fixture's hash is the shared literal", () => {
+    const text = copyManifest(top);
+    expect(text).toBe([
+      "app/bin/lib/strong-root.ts 0644 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "app/deploy/é.txt 0644 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+      "app/package.json 0644 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "gh/bin/gh 0755 b8ce6a0b31240fe7461c73c46f6bd5641bdd352a5e668dbd9e36b278525ed1d0",
+      "node/bin/a 0755 87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "node/bin/l link ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+      "node/n ! 0644 d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "node/n 0644 6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "",
+    ].join("\n"));
+    // The hashes of the lines, from the bytes of each entry.
+    expect([EMPTY, sha("x"), sha("gh\n"), sha("a\n"), sha("a"), sha("2"), sha("1")].every((h) => text.includes(h))).toBe(true);
+    // The path "node/n" comes before "node/n !", the line "node/n ! ..." before "node/n ...".
+    expect(text.indexOf("node/n ! ")).toBeLessThan(text.indexOf("node/n 0644"));
+    expect(sha(Buffer.from(text, "utf8"))).toBe(FIXTURE_ROOT_COPY);
+  });
+
+  it("a folder is walked, not listed; a mode change or a new file changes the hash", () => {
+    mkdirSync(join(top, "node/empty"));
+    expect(sha(copyManifest(top))).toBe(FIXTURE_ROOT_COPY);
+    // gh/ with only an empty folder in it: no line for gh.
+    rmSync(join(top, "gh/bin/gh"));
+    expect(copyManifest(top)).not.toContain("gh/");
+    put("gh/bin/gh", "gh\n", 0o755);
+    chmodSync(join(top, "node/bin/a"), 0o644);
+    expect(copyManifest(top)).toContain(`node/bin/a 0644 ${sha("a\n")}\n`);
+    put("node/bin/a b", "", 0o644);
+    expect(copyManifest(top)).toContain(`node/bin/a b 0644 ${EMPTY}\n`);
+  });
+
+  it("refuses a fifo in the copy list", () => {
+    execFileSync("mkfifo", [join(top, "app/deploy/pipe")]);
+    expect(() => copyManifest(top)).toThrow("app/deploy/pipe: not a file, a folder or a link (a device, a fifo or a socket)");
+  });
+
+  it("refuses a name with a newline or a DEL byte", () => {
+    put("node/bin/x\ny", "", 0o644);
+    expect(() => copyManifest(top)).toThrow('a path in the copy holds a control character: "node/bin/x\\ny"');
+    rmSync(join(top, "node/bin/x\ny"));
+    put("app/deploy/z\u007f", "", 0o644);
+    expect(() => copyManifest(top)).toThrow('a path in the copy holds a control character: "app/deploy/z\u007f"');
+  });
+
+  it("refuses a name that is not UTF-8", () => {
+    writeFileSync(Buffer.concat([Buffer.from(join(top, "node/bin/")), Buffer.from([0xff])]), "");
+    expect(() => copyManifest(top)).toThrow("a path in the copy is not UTF-8");
+  });
+
+  it("refuses a missing copy list entry, and a link or a file in the middle of an entry's path", () => {
+    rmSync(join(top, "app/package.json"));
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/package.json is missing");
+    put("app/package.json", "", 0o644);
+    rmSync(join(top, "app/bin"), { recursive: true });
+    mkdirSync(join(top, "elsewhere/lib"), { recursive: true });
+    writeFileSync(join(top, "elsewhere/lib/strong-root.ts"), "");
+    symlinkSync("../elsewhere", join(top, "app/bin"));
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/bin/lib/strong-root.ts: app/bin is not a folder");
+  });
+
+  it("a folder entry must be a real folder, a file entry a regular file (by lstat)", () => {
+    // app/deploy as a link to a folder.
+    execFileSync("mv", [join(top, "app/deploy"), join(top, "deploy-elsewhere")]);
+    symlinkSync("../deploy-elsewhere", join(top, "app/deploy"));
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/deploy/ is not a folder (a link or a file is refused)");
+    rmSync(join(top, "app/deploy"));
+    writeFileSync(join(top, "app/deploy"), "");
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/deploy/ is not a folder (a link or a file is refused)");
+    rmSync(join(top, "app/deploy"));
+    execFileSync("mv", [join(top, "deploy-elsewhere"), join(top, "app/deploy")]);
+    rmSync(join(top, "gh"), { recursive: true });
+    writeFileSync(join(top, "gh"), "");
+    expect(() => copyManifest(top)).toThrow("the copy list entry gh/ is not a folder (a link or a file is refused)");
+    rmSync(join(top, "gh"));
+    put("gh/bin/gh", "gh\n", 0o755);
+    expect(sha(copyManifest(top))).toBe(FIXTURE_ROOT_COPY);
+    // app/package.json as a link to a file, then as a folder.
+    rmSync(join(top, "app/package.json"));
+    put("package-elsewhere.json", "", 0o644);
+    symlinkSync("../package-elsewhere.json", join(top, "app/package.json"));
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/package.json is not a regular file (a link or a folder is refused)");
+    rmSync(join(top, "app/package.json"));
+    mkdirSync(join(top, "app/package.json"));
+    expect(() => copyManifest(top)).toThrow("the copy list entry app/package.json is not a regular file (a link or a folder is refused)");
+  });
+
+  // A signer's check (release.mjs root-copy): the rootCopy again, from a folder or from the tar. The
+  // tar is made as build.sh makes its tar; its extract goes into a temp folder of the check's own,
+  // which is removed in all cases (`temp` stands for the system's temp folder here).
+  describe("root-copy: the rootCopy of a folder or of a tar", () => {
+    let box: string, temp: string;
+    const tarOf = (name = "r.tar.gz") => {
+      const f = join(box, name);
+      execFileSync("tar", ["--sort=name", "--owner=0", "--group=0", "--numeric-owner", "--format=gnu", "-czf", f, "-C", top, "app", "node", "gh"]);
+      return f;
+    };
+    beforeEach(() => {
+      box = mkdtempSync(join(tmpdir(), "release-root-copy-test-"));
+      temp = join(box, "temp");
+      mkdirSync(temp);
+    });
+    afterEach(() => { rmSync(box, { recursive: true, force: true }); });
+
+    it("the fixture folder gives the shared literal, the value of the build (rootCopyHash)", () => {
+      expect(rootCopyOf(top, temp)).toEqual({ kind: "folder", hex: FIXTURE_ROOT_COPY });
+      expect(rootCopyHash(top)).toBe(FIXTURE_ROOT_COPY);
+      expect(readdirSync(temp)).toEqual([]);
+    });
+
+    it("a tar.gz of the fixture gives the same value; its extract is removed", () => {
+      expect(rootCopyOf(tarOf(), temp)).toEqual({ kind: "tar", hex: FIXTURE_ROOT_COPY });
+      expect(readdirSync(temp)).toEqual([]);
+    });
+
+    it("one changed byte in a root part changes the value", () => {
+      put("app/deploy/é.txt", "y", 0o644);
+      const changed = rootCopyOf(tarOf(), temp).hex;
+      expect(changed).toMatch(/^[0-9a-f]{64}$/);
+      expect(changed).not.toBe(FIXTURE_ROOT_COPY);
+      expect(changed).toBe(rootCopyHash(top));
+    });
+
+    it("a missing part is refused, and the extract is removed; so is a folder without the write bit", () => {
+      rmSync(join(top, "app/package.json"));
+      const t = tarOf();
+      expect(() => rootCopyOf(t, temp)).toThrow("the copy list entry app/package.json is missing");
+      expect(readdirSync(temp)).toEqual([]);
+      put("app/package.json", "", 0o644);
+      chmodSync(join(top, "node/bin"), 0o555);
+      try {
+        expect(rootCopyOf(tarOf("ro.tar.gz"), temp)).toEqual({ kind: "tar", hex: FIXTURE_ROOT_COPY });
+      } finally {
+        chmodSync(join(top, "node/bin"), 0o755);
+      }
+      expect(readdirSync(temp)).toEqual([]);
+    });
+
+    it("a file that is not a .tar.gz, a broken tar and a path that is not there are refused", () => {
+      writeFileSync(join(box, "r.tar"), "not a tar");
+      expect(() => rootCopyOf(join(box, "r.tar"), temp)).toThrow("is not a folder or a .tar.gz file");
+      writeFileSync(join(box, "broken.tar.gz"), "not a tar");
+      expect(() => rootCopyOf(join(box, "broken.tar.gz"), temp)).toThrow(/^the tar could not be extracted \(tar stopped with exit code 2\) \(tar said: /);
+      expect(readdirSync(temp)).toEqual([]);
+      expect(() => rootCopyOf(join(box, "none"), temp)).toThrow("is not there");
+    });
+  });
+});
+
+// ed25519 public key blobs of the right form (not real keys): the fixed head and 32 bytes.
+const ED_HEAD = Buffer.from("0000000b7373682d6564323535313900000020", "hex");
+const blob = (n: number) => Buffer.concat([ED_HEAD, Buffer.alloc(32, n)]).toString("base64");
+const keyLine = (name: string, n: number) => `${name}@choibot namespaces="choibot-release" ssh-ed25519 ${blob(n)}`;
+const text = (...lines: string[]) => `${lines.join("\n")}\n`;
+
+describe("the signers file (each row of the shared table)", () => {
+  it("1 key, seq 0, min 1, comments and blank lines between: ok", () => {
+    const t = text("# the release signers", "", keyLine("key-1", 1), "# a comment", "", "# seq=0", "", "# min-signatures=1", "");
+    expect(parseSigners(t)).toEqual({ keys: [{ name: "key-1", blob: blob(1) }], seq: 0, min: 1 });
+  });
+
+  it("2 keys, min 2: ok", () => {
+    expect(parseSigners(text(keyLine("release", 1), keyLine("key-2", 2), "# seq=3", "# min-signatures=2"))).toEqual({
+      keys: [{ name: "release", blob: blob(1) }, { name: "key-2", blob: blob(2) }], seq: 3, min: 2,
+    });
+  });
+
+  it("a second seq line; a second min-signatures line: refused", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0", "# min-signatures=1", "# seq=0"))).toThrow("signers line 4 is a second seq line");
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0", "# min-signatures=1", "# min-signatures=1"))).toThrow("signers line 4 is a second min-signatures line");
+  });
+
+  it("no seq line; no min-signatures line: refused", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# min-signatures=1"))).toThrow('the signers file has no "# seq=<N>" line');
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0"))).toThrow('the signers file has no "# min-signatures=<M>" line');
+  });
+
+  it("min 0; min 9; min more than the keys: refused", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0", "# min-signatures=0"))).toThrow("min-signatures is 0: give 1 to 8");
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0", "# min-signatures=9"))).toThrow("min-signatures is 9: give 1 to 8");
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0", "# min-signatures=2"))).toThrow("min-signatures is 2, more than the 1 keys");
+  });
+
+  it("the same key under two names; the same name twice: refused", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), keyLine("key-2", 1), "# seq=0", "# min-signatures=1"))).toThrow("signers line 2: the key of key-2@choibot is there twice");
+    expect(() => parseSigners(text(keyLine("key-1", 1), keyLine("key-1", 2), "# seq=0", "# min-signatures=1"))).toThrow("signers line 2: the name key-1@choibot is there twice");
+  });
+
+  it("an option other than namespaces=; a list of principals: refused", () => {
+    const notKey = (n: number) => `signers line ${n} is not a key line of the form '<name>@choibot namespaces="choibot-release" ssh-ed25519 <key>', a comment or blank`;
+    expect(() => parseSigners(text(`key-1@choibot cert-authority ssh-ed25519 ${blob(1)}`, "# seq=0", "# min-signatures=1"))).toThrow(notKey(1));
+    expect(() => parseSigners(text(`key-1@choibot cert-authority,namespaces="choibot-release" ssh-ed25519 ${blob(1)}`, "# seq=0", "# min-signatures=1"))).toThrow(notKey(1));
+    expect(() => parseSigners(text(`a@choibot,b@choibot namespaces="choibot-release" ssh-ed25519 ${blob(1)}`, "# seq=0", "# min-signatures=1"))).toThrow(notKey(1));
+  });
+
+  it('namespaces="other"; key type ssh-rsa; a name with upper case or 33 characters: refused', () => {
+    const notKey = /signers line 1 is not a key line of the form/;
+    expect(() => parseSigners(text(`key-1@choibot namespaces="other" ssh-ed25519 ${blob(1)}`, "# seq=0", "# min-signatures=1"))).toThrow(notKey);
+    expect(() => parseSigners(text(`key-1@choibot namespaces="choibot-release" ssh-rsa ${blob(1)}`, "# seq=0", "# min-signatures=1"))).toThrow(notKey);
+    expect(() => parseSigners(text(keyLine("Key-1", 1), "# seq=0", "# min-signatures=1"))).toThrow(notKey);
+    expect(() => parseSigners(text(keyLine("k".repeat(33), 1), "# seq=0", "# min-signatures=1"))).toThrow(notKey);
+    expect(parseSigners(text(keyLine("k".repeat(32), 1), "# seq=0", "# min-signatures=1")).keys[0].name).toBe("k".repeat(32));
+  });
+
+  it("9 keys: refused", () => {
+    const keys = Array.from({ length: 9 }, (_, n) => keyLine(`key-${n + 1}`, n + 1));
+    expect(parseSigners(text(...keys.slice(0, 8), "# seq=0", "# min-signatures=8")).keys).toHaveLength(8);
+    expect(() => parseSigners(text(...keys, "# seq=0", "# min-signatures=1"))).toThrow("the signers file has more than 8 keys");
+  });
+
+  it("a seq or min-signatures line that is not of the exact form: refused", () => {
+    const form = (n: number) => `signers line ${n} is not of the form "# seq=<N>" or "# min-signatures=<M>"`;
+    for (const bad of ["# seq=01", "#seq=1", "# seq = 1", "#  seq=1", "# seq=", "# seq=1 ", "# seq=-1", "# seq-1", "#min-signatures=1", "# min-signatures=01", "# min-signatures = 1"]) {
+      expect(() => parseSigners(text(keyLine("key-1", 1), bad, "# seq=0", "# min-signatures=1")), bad).toThrow(form(2));
+    }
+    // Other comments stay comments.
+    expect(parseSigners(text(keyLine("key-1", 1), "# seqs=5", "# SEQ=5", "# the seq goes up", "# seq=0", "# min-signatures=1")).seq).toBe(0);
+  });
+
+  it("only lowercase seq and min-signatures lines count: a capital letter makes a plain comment (a shared case for each reader)", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# Seq=1", "# min-signatures=1"))).toThrow('the signers file has no "# seq=<N>" line');
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=1", "# Min-signatures=1"))).toThrow('the signers file has no "# min-signatures=<M>" line');
+    const s = parseSigners(text(keyLine("key-1", 1), "# Seq=5", "# seq=0", "# min-signatures=1"));
+    expect(s.seq).toBe(0);
+    expect(s.min).toBe(1);
+  });
+
+  it("a CR in a line; blank space at the end of a key line; a file over 8 KiB: refused", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=0\r", "# min-signatures=1"))).toThrow("signers line 2 holds a carriage return");
+    expect(() => parseSigners(text(`${keyLine("key-1", 1)} `, "# seq=0", "# min-signatures=1"))).toThrow(/signers line 1 is not a key line of the form/);
+    const big = text(keyLine("key-1", 1), "# seq=0", "# min-signatures=1", `# ${"x".repeat(8192)}`);
+    expect(() => parseSigners(big)).toThrow("the signers file is larger than 8192 bytes");
+  });
+
+  it("the rest of the strict form: printable ASCII only, a blank line is empty, a key is an ed25519 key, seq has at most 9 digits", () => {
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# é", "# seq=0", "# min-signatures=1"))).toThrow("signers line 2 holds a character that is not printable ASCII");
+    expect(() => parseSigners(text(keyLine("key-1", 1), "#\tnote", "# seq=0", "# min-signatures=1"))).toThrow("signers line 2 holds a character that is not printable ASCII");
+    expect(() => parseSigners(text(keyLine("key-1", 1), "  ", "# seq=0", "# min-signatures=1"))).toThrow(/signers line 2 is not a key line of the form/);
+    expect(() => parseSigners(text(` ${keyLine("key-1", 1)}`, "# seq=0", "# min-signatures=1"))).toThrow(/signers line 1 is not a key line of the form/);
+    const rsaHead = Buffer.concat([Buffer.from("00000007", "hex"), Buffer.from("ssh-rsa"), Buffer.alloc(40, 1)]).toString("base64");
+    expect(rsaHead).toHaveLength(68);
+    expect(() => parseSigners(text(`key-1@choibot namespaces="choibot-release" ssh-ed25519 ${rsaHead}`, "# seq=0", "# min-signatures=1"))).toThrow("signers line 1: the key is not an ed25519 public key");
+    expect(parseSigners(text(keyLine("key-1", 1), "# seq=999999999", "# min-signatures=1")).seq).toBe(999999999);
+    expect(() => parseSigners(text(keyLine("key-1", 1), "# seq=1000000000", "# min-signatures=1"))).toThrow(/signers line 2 is not of the form/);
+    // The last line may have no newline.
+    expect(parseSigners(`${keyLine("key-1", 1)}\n# seq=0\n# min-signatures=1`).min).toBe(1);
+    expect(() => parseSigners("")).toThrow('the signers file has no "# seq=<N>" line');
+  });
+});
+
+const BUILT_V2 = "2026-11-26T19:00:00Z";
+// A good index v2 (the v1 fields with v 2, then the new ones), for the checks.
+const v2 = (extra: Record<string, unknown> = {}) => ({
+  v: 2, channel: "test", version: 840, commit: COMMIT, builtAt: BUILT_V2, file: tarName(840, COMMIT), size: 1, sha256: "a".repeat(64), arch: "x86_64", os: "ubuntu-24.04",
+  node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0", minFrom: 0, security: false, expires: null, claude: null,
+  rootParts: ROOT_PARTS.map((r) => ({ path: r.path, sha256: "b".repeat(64), from: r.from })), revoke: [], hold: false, notes: ["One line."],
+  rootCopy: "c".repeat(64), rootFloor: 0, rootRevoked: [] as number[], ...extra,
+});
+const V1_KEYS = ["v", "channel", "version", "commit", "builtAt", "file", "size", "sha256", "arch", "os", "node", "pnpm", "gh", "minFrom", "security", "expires", "claude", "rootParts", "revoke", "hold", "notes"];
+const UPDATER_COMMIT = "5f5ccab" + "2".repeat(33);
+const trustText = (seq: number, min: number) => text("# the release signers", keyLine("release", 1), keyLine("key-2", 2), `# seq=${seq}`, `# min-signatures=${min}`);
+
+describe("index v2: built from the stage, and checked", () => {
+  let stage: string;
+  let out: string;
+  const put = (p: string, bytes: string, mode = 0o644) => {
+    mkdirSync(join(stage, p, ".."), { recursive: true });
+    writeFileSync(join(stage, p), bytes);
+    chmodSync(join(stage, p), mode);
+  };
+  const name = tarName(840, COMMIT);
+  const f = { ...facts, file: name, sudoers: "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n" };
+  beforeEach(() => {
+    stage = mkdtempSync(join(tmpdir(), "release-v2-stage-"));
+    out = mkdtempSync(join(tmpdir(), "release-v2-out-"));
+    for (const { from } of ROOT_PARTS) if (from) put(from, `text of ${from}`);
+    put("node/bin/node", "elf", 0o755);
+    put("gh/bin/gh", "elf", 0o755);
+    put("app/bin/lib/strong-root.ts", "// strong root");
+    put("app/package.json", '{"type":"module"}');
+    writeFileSync(join(out, name), "the tar's bytes");
+  });
+  afterEach(() => {
+    rmSync(stage, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  });
+
+  it("the v1 fields with v 2, then rootCopy, rootFloor, rootRevoked; no updater and no trust when not given", () => {
+    const i = checkIndexV2(indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [] }));
+    expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked"]);
+    const v1 = indexJson(f, join(out, name), stage);
+    expect(i).toEqual({ ...v1, v: 2, rootCopy: sha(copyManifest(stage)), rootFloor: 0, rootRevoked: [] });
+    expect(i.rootCopy).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("updater: only when the stage has the file, and then it needs the commit", () => {
+    expect(() => indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], updaterCommit: UPDATER_COMMIT })).toThrow("an updater commit is given, and the stage has no app/deploy/choibot-update");
+    put("app/deploy/choibot-update", "#!/usr/bin/python3\n", 0o755);
+    expect(() => indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [] })).toThrow("the stage has app/deploy/choibot-update, and no updater commit is given");
+    expect(() => indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], updaterCommit: "5f5ccab" })).toThrow("the updater commit is not a full commit id (40 hex)");
+    const i = checkIndexV2(indexV2(f, join(out, name), stage, { rootFloor: 3, rootRevoked: [5, 7], updaterCommit: UPDATER_COMMIT }));
+    expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "updater"]);
+    expect(i.updater).toEqual({ sha256: sha("#!/usr/bin/python3\n"), size: 19, commit: UPDATER_COMMIT });
+    expect(Object.keys(i.updater)).toEqual(["sha256", "size", "commit"]);
+    // The updater is in the copy too (through app/deploy/).
+    expect(copyManifest(stage)).toContain(`app/deploy/choibot-update 0755 ${sha("#!/usr/bin/python3\n")}\n`);
+  });
+
+  it("updater: refused when app/deploy/choibot-update or app/deploy is not what lstat wants", () => {
+    const o = { rootFloor: 0, rootRevoked: [], updaterCommit: UPDATER_COMMIT };
+    put("updater-elsewhere", "#!/usr/bin/python3\n", 0o755);
+    symlinkSync("../../updater-elsewhere", join(stage, "app/deploy/choibot-update"));
+    expect(() => indexV2(f, join(out, name), stage, o)).toThrow("app/deploy/choibot-update is not a regular file");
+    rmSync(join(stage, "app/deploy/choibot-update"));
+    mkdirSync(join(stage, "app/deploy/choibot-update"));
+    expect(() => indexV2(f, join(out, name), stage, o)).toThrow("app/deploy/choibot-update is not a regular file");
+    rmSync(join(stage, "app/deploy/choibot-update"), { recursive: true });
+    // app/deploy as a link to a folder that holds an updater: the manifest refuses it first.
+    execFileSync("mv", [join(stage, "app/deploy"), join(stage, "deploy-elsewhere")]);
+    put("deploy-elsewhere/choibot-update", "#!/usr/bin/python3\n", 0o755);
+    symlinkSync("../deploy-elsewhere", join(stage, "app/deploy"));
+    expect(() => indexV2(f, join(out, name), stage, o)).toThrow("the copy list entry app/deploy/ is not a folder (a link or a file is refused)");
+  });
+
+  it("trust: the block from the signers text, last; with the updater before it", () => {
+    put("app/deploy/choibot-update", "#!/usr/bin/python3\n", 0o755);
+    const t = trustText(1, 2);
+    const i = checkIndexV2(indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], updaterCommit: UPDATER_COMMIT, trust: t }));
+    expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "updater", "trust"]);
+    expect(i.trust).toEqual({ seq: 1, minSignatures: 2, signers: t });
+    expect(Object.keys(i.trust)).toEqual(["seq", "minSignatures", "signers"]);
+    rmSync(join(stage, "app/deploy/choibot-update"));
+    const j = checkIndexV2(indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], trust: t }));
+    expect(Object.keys(j)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "trust"]);
+    expect(() => indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], trust: "# seq=1\n" })).toThrow('the signers file has no "# min-signatures=<M>" line');
+  });
+
+  it("checkIndexV2: the key order, with the optional keys absent or in place", () => {
+    expect(checkIndexV2(v2()).v).toBe(2);
+    expect(() => checkIndexV2({ ...v2(), v: 1 })).toThrow("v, arch or os is wrong");
+    const { rootCopy, ...noCopy } = v2();
+    expect(rootCopy).toBeDefined();
+    expect(() => checkIndexV2(noCopy)).toThrow(/the index has the fields/);
+    const trust = { seq: 1, minSignatures: 2, signers: trustText(1, 2) };
+    const updater = { sha256: "d".repeat(64), size: 19, commit: UPDATER_COMMIT };
+    expect(Object.keys(checkIndexV2(v2({ updater, trust })))).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "updater", "trust"]);
+    const { trust: _t, updater: _u, ...base } = v2({ updater, trust });
+    expect(() => checkIndexV2({ ...base, trust, updater })).toThrow(/the index has the fields/);
+    expect(() => checkIndexV2({ ...v2(), extra: 1 })).toThrow(/the index has the fields/);
+    expect(() => checkIndexV2([])).toThrow("the index is not an object");
+  });
+
+  it("checkIndexV2: rootFloor, rootRevoked", () => {
+    expect(checkIndexV2(v2({ rootFloor: 840, rootRevoked: [1, 2, 839] })).rootFloor).toBe(840);
+    expect(() => checkIndexV2(v2({ rootFloor: 841 }))).toThrow("rootFloor is not a whole number from 0 to the version 840");
+    expect(() => checkIndexV2(v2({ rootFloor: -1 }))).toThrow("rootFloor is not a whole number from 0 to the version 840");
+    expect(() => checkIndexV2(v2({ rootFloor: "3" }))).toThrow("rootFloor is not a whole number from 0 to the version 840");
+    expect(() => checkIndexV2(v2({ rootRevoked: [5, 4] }))).toThrow("rootRevoked is not in strictly ascending order");
+    expect(() => checkIndexV2(v2({ rootRevoked: [4, 4] }))).toThrow("rootRevoked is not in strictly ascending order");
+    expect(checkIndexV2(v2({ rootRevoked: Array.from({ length: 64 }, (_, n) => n + 1) })).rootRevoked).toHaveLength(64);
+    expect(() => checkIndexV2(v2({ rootRevoked: Array.from({ length: 65 }, (_, n) => n + 1) }))).toThrow("rootRevoked is not a list of at most 64 release numbers");
+    expect(() => checkIndexV2(v2({ rootRevoked: [840] }))).toThrow("rootRevoked: 840 is not a release number from 1 to 839");
+    expect(() => checkIndexV2(v2({ rootRevoked: [0] }))).toThrow("rootRevoked: 0 is not a release number from 1 to 839");
+    expect(() => checkIndexV2(v2({ rootRevoked: ["3"] }))).toThrow('rootRevoked: "3" is not a release number from 1 to 839');
+    expect(() => checkIndexV2(v2({ rootCopy: "C".repeat(64) }))).toThrow("rootCopy is not a SHA-256");
+  });
+
+  it("checkIndexV2: the updater form", () => {
+    const u = { sha256: "d".repeat(64), size: 19, commit: UPDATER_COMMIT };
+    expect(checkIndexV2(v2({ updater: u })).updater).toEqual(u);
+    expect(() => checkIndexV2(v2({ updater: { size: 19, sha256: u.sha256, commit: u.commit } }))).toThrow("updater has not exactly the fields sha256, size, commit");
+    expect(() => checkIndexV2(v2({ updater: null }))).toThrow("updater has not exactly the fields sha256, size, commit");
+    for (const bad of [{ ...u, sha256: ["d".repeat(64)] }, { ...u, size: 0 }, { ...u, size: 1.5 }, { ...u, commit: "5f5ccab" }]) {
+      expect(() => checkIndexV2(v2({ updater: bad }))).toThrow("updater: sha256, size or commit is wrong");
+    }
+  });
+
+  it("checkIndexV2: the trust block and its signers text agree", () => {
+    const t = (seq: number, minSignatures: number, signers: unknown) => v2({ trust: { seq, minSignatures, signers } });
+    expect(checkIndexV2(t(1, 2, trustText(1, 2))).trust.seq).toBe(1);
+    expect(() => checkIndexV2(t(2, 2, trustText(1, 2)))).toThrow('trust: the signers text holds "# seq=1", not the seq 2 of the block');
+    expect(() => checkIndexV2(t(1, 1, trustText(1, 2)))).toThrow('trust: the signers text holds "# min-signatures=2", not the minSignatures 1 of the block');
+    expect(() => checkIndexV2(t(0, 1, trustText(0, 1)))).toThrow("trust: seq is not a whole number of 1 or more");
+    expect(() => checkIndexV2(t(1, 9, trustText(1, 2)))).toThrow("trust: minSignatures is not a whole number from 1 to 8");
+    expect(() => checkIndexV2(t(1, 0, trustText(1, 2)))).toThrow("trust: minSignatures is not a whole number from 1 to 8");
+    expect(() => checkIndexV2(t(1, 2, 5))).toThrow("trust: signers is not text");
+    expect(() => checkIndexV2(t(1, 3, trustText(1, 3)))).toThrow("trust: min-signatures is 3, more than the 2 keys");
+    expect(() => checkIndexV2(v2({ trust: { minSignatures: 2, seq: 1, signers: trustText(1, 2) } }))).toThrow("trust has not exactly the fields seq, minSignatures, signers");
+  });
+});
+
+describe("the join of several signatures", () => {
+  let keys: string;
+  const blobOf = (k: string) => readFileSync(join(keys, `${k}.pub`), "utf8").split(" ")[1];
+  const signers = (names: string[], seq: number, min: number) =>
+    text(...names.map((k) => `key-${k.slice(1)}@choibot namespaces="choibot-release" ssh-ed25519 ${blobOf(k)}`), `# seq=${seq}`, `# min-signatures=${min}`);
+  // Signs the bytes with a test key of the temp folder, as a release signer does.
+  const sign = (k: string, bytes: Buffer) => {
+    const file = join(keys, "data");
+    rmSync(`${file}.sig`, { force: true });
+    writeFileSync(file, bytes);
+    execFileSync("ssh-keygen", ["-Y", "sign", "-f", join(keys, k), "-n", "choibot-release", file], { stdio: ["ignore", "ignore", "ignore"], timeout: 30_000 });
+    const sig = readFileSync(`${file}.sig`, "utf8");
+    rmSync(`${file}.sig`);
+    return sig;
+  };
+  const bytes = (i: object) => Buffer.from(`${JSON.stringify(i, null, 2)}\n`);
+  beforeAll(() => {
+    keys = mkdtempSync(join(tmpdir(), "release-keys-"));
+    for (const k of ["k1", "k2", "k3"]) execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", k, "-f", join(keys, k)], { stdio: ["ignore", "ignore", "ignore"], timeout: 30_000 });
+  });
+  afterAll(() => { rmSync(keys, { recursive: true, force: true }); });
+
+  it("the signers of now want 1, one signature: ok (real ssh-keygen; its temp folders are removed)", () => {
+    const index = bytes(v2());
+    const sig = sign("k1", index);
+    const tmp = mkdtempSync(join(tmpdir(), "release-join-tmp-"));
+    const before = process.env.TMPDIR;
+    try {
+      // The verify makes its files in the temp folder: one that does not exist stops it.
+      process.env.TMPDIR = join(tmp, "none");
+      expect(() => joinSigs(index, signers(["k1"], 0, 1), [{ principal: "key-1@choibot", sig }])).toThrow(/ENOENT/);
+      process.env.TMPDIR = tmp;
+      expect(joinSigs(index, signers(["k1"], 0, 1), [{ principal: "key-1@choibot", sig }])).toEqual({ v: 1, sigs: [{ principal: "key-1@choibot", sig }] });
+      expect(readdirSync(tmp)).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("the signers of now want 2, one signature: refused", () => {
+    const index = bytes(v2());
+    expect(() => joinSigs(index, signers(["k1", "k2"], 0, 2), [{ principal: "key-1@choibot", sig: sign("k1", index) }])).toThrow("the signers of now need 2 signatures, and 1 verify");
+  });
+
+  it("a trust block that wants 2: refused with k1 only, ok with k1 and k2", () => {
+    const index = bytes(v2({ trust: { seq: 1, minSignatures: 2, signers: signers(["k1", "k2"], 1, 2) } }));
+    const now = signers(["k1"], 0, 1);
+    const s1 = { principal: "key-1@choibot", sig: sign("k1", index) };
+    const s2 = { principal: "key-2@choibot", sig: sign("k2", index) };
+    expect(() => joinSigs(index, now, [s1])).toThrow("the signers of the trust block need 2 signatures, and 1 verify");
+    expect(joinSigs(index, now, [s1, s2])).toEqual({ v: 1, sigs: [s1, s2] });
+  });
+
+  it("one signers file for each generation a server can still hold: the threshold of each file holds (real ssh-keygen)", () => {
+    // Two changes in a row: a server can hold seq 0 or seq 1; the trust block brings seq 2.
+    const seq0 = signers(["k1"], 0, 1);
+    const seq1 = signers(["k1", "k2"], 1, 2);
+    const index = bytes(v2({ trust: { seq: 2, minSignatures: 2, signers: signers(["k1", "k3"], 2, 2) } }));
+    const s1 = { principal: "key-1@choibot", sig: sign("k1", index) };
+    const s2 = { principal: "key-2@choibot", sig: sign("k2", index) };
+    const s3 = { principal: "key-3@choibot", sig: sign("k3", index) };
+    const files = [{ name: "seq0", text: seq0 }, { name: "seq1", text: seq1 }];
+    // The oldest file alone takes k1 and k3, but a server that holds seq 1 would not take the release.
+    expect(joinSigs(index, seq0, [s1, s3]).sigs).toHaveLength(2);
+    expect(() => joinSigs(index, files, [s1, s3])).toThrow(/^the signers of seq1 need 2 signatures, and 1 verify$/);
+    expect(joinSigs(index, files, [s1, s2, s3])).toEqual({ v: 1, sigs: [s1, s2, s3] });
+    // The order of the files does not matter; each signature must verify with one file or the trust block.
+    expect(joinSigs(index, [...files].reverse(), [s1, s2, s3]).sigs).toHaveLength(3);
+    const other = { principal: "key-2@choibot", sig: sign("k2", bytes(v2({ rootFloor: 1 }))) };
+    expect(() => joinSigs(index, files, [s1, other, s3])).toThrow("the signature of key-2@choibot does not verify with any given signers file or the signers of the trust block");
+    expect(() => joinSigs(bytes(v2()), [{ name: "seq1", text: seq1 }], [{ principal: "key-3@choibot", sig: sign("k3", bytes(v2())) }])).toThrow("the signature of key-3@choibot does not verify with the signers of seq1");
+  });
+
+  describe("several signers files, with a stand-in verify", () => {
+    const armor = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+    const two = [{ principal: "key-1@choibot", sig: armor }, { principal: "key-2@choibot", sig: armor }];
+    const yes = () => true;
+    const withTrust = (t: string) => { const p = parseSigners(t); return bytes(v2({ trust: { seq: p.seq, minSignatures: p.min, signers: t } })); };
+
+    it("two files with one seq: refused; no file: refused; a file that breaks a rule is named", () => {
+      const a = signers(["k1"], 1, 1);
+      const b = signers(["k1", "k2"], 1, 2);
+      expect(() => joinSigs(bytes(v2()), [{ name: "a", text: a }, { name: "b", text: b }], two, yes)).toThrow("the signers files a and b both have the seq 1: give one file for each generation");
+      expect(() => joinSigs(bytes(v2()), [], two, yes)).toThrow("give at least one signers file");
+      expect(() => joinSigs(bytes(v2()), [{ name: "a", text: a }, { name: "c", text: "# seq=0\n" }], two, yes)).toThrow('c: the signers file has no "# min-signatures=<M>" line');
+    });
+
+    it("the trust rules hold against the newest file (the highest seq), whatever the order", () => {
+      const old = { name: "old", text: signers(["k1"], 0, 1) };
+      const newest = { name: "newest", text: signers(["k1", "k2"], 2, 2) };
+      for (const files of [[old, newest], [newest, old]]) {
+        expect(() => joinSigs(withTrust(signers(["k1", "k2"], 1, 2)), files, two, yes)).toThrow(/^the trust block has the seq 1, below the seq 2 of the signers of newest$/);
+        expect(() => joinSigs(withTrust(`# another comment\n${newest.text}`), files, two, yes)).toThrow(/^the trust block has the seq 2 of the signers of newest, with another text$/);
+        expect(() => joinSigs(withTrust(signers(["k1", "k2"], 3, 1)), files, two, yes)).toThrow(/^the trust block lowers min-signatures from 2 to 1 \(the signers of newest\); the updater never applies it$/);
+        expect(joinSigs(withTrust(newest.text), files, two, yes).sigs).toHaveLength(2);
+        expect(joinSigs(withTrust(signers(["k1", "k2"], 3, 2)), files, two, yes).sigs).toHaveLength(2);
+      }
+    });
+  });
+
+  it("index-v2.json in another form than index-v2 writes (a hand edit, other spaces, a key twice): refused before any verify", () => {
+    const armor = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+    const one = [{ principal: "key-1@choibot", sig: armor }];
+    const now = signers(["k1"], 0, 1);
+    const calls: string[] = [];
+    const yes = (_s: string, p: string) => { calls.push(p); return true; };
+    const good = bytes(v2()).toString("utf8");
+    expect(joinSigs(Buffer.from(good), now, one, yes).sigs).toHaveLength(1);
+    calls.length = 0;
+    const forms = [
+      `${JSON.stringify(v2())}\n`,
+      good.trimEnd(),
+      `${good}\n`,
+      good.replace(/\n/g, "\r\n"),
+      good.replace('"channel": "test"', '"channel":  "test"'),
+      good.replace('"rootFloor": 0,', '"rootFloor": 1,\n  "rootFloor": 0,'),
+      good.replace('"channel": "test"', '"channel": "t\\u0065st"'),
+    ];
+    for (const bad of forms) {
+      expect(bad).not.toBe(good);
+      expect(JSON.parse(bad)).toEqual(v2());
+      expect(() => joinSigs(Buffer.from(bad), now, one, yes), JSON.stringify(bad.slice(0, 40))).toThrow("index-v2.json is not in the exact form that index-v2 writes (JSON with 2 spaces, one newline at the end): make it again with index-v2; do not edit it");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("the same principal twice: refused", () => {
+    const index = bytes(v2());
+    const s = { principal: "key-1@choibot", sig: sign("k1", index) };
+    expect(() => joinSigs(index, signers(["k1"], 0, 1), [s, s])).toThrow("key-1@choibot is given twice");
+  });
+
+  it("a signature over other bytes: refused by its principal", () => {
+    const index = bytes(v2());
+    const other = sign("k1", bytes(v2({ rootFloor: 1 })));
+    expect(() => joinSigs(index, signers(["k1"], 0, 1), [{ principal: "key-1@choibot", sig: other }])).toThrow("the signature of key-1@choibot does not verify with the signers of now");
+    const withTrust = bytes(v2({ trust: { seq: 1, minSignatures: 1, signers: signers(["k2"], 1, 1) } }));
+    expect(() => joinSigs(withTrust, signers(["k1"], 0, 1), [{ principal: "key-1@choibot", sig: other }])).toThrow("the signature of key-1@choibot does not verify with the signers of now or the signers of the trust block");
+  });
+
+  it("a valid signature from a principal that the signers file does not hold: refused", () => {
+    const index = bytes(v2());
+    const s2 = sign("k2", index);
+    // A good signature of k2; the signers of now hold only key-1.
+    expect(() => joinSigs(index, signers(["k1"], 0, 1), [{ principal: "key-2@choibot", sig: s2 }])).toThrow("the signature of key-2@choibot does not verify with the signers of now");
+    // The key of k2 is in the file as key-2; the same signature under a name that is not there, or under key-1.
+    expect(() => joinSigs(index, signers(["k1", "k2"], 0, 1), [{ principal: "key-9@choibot", sig: s2 }])).toThrow("the signature of key-9@choibot does not verify with the signers of now");
+    expect(() => joinSigs(index, signers(["k1", "k2"], 0, 1), [{ principal: "key-1@choibot", sig: s2 }])).toThrow("the signature of key-1@choibot does not verify with the signers of now");
+    expect(joinSigs(index, signers(["k1", "k2"], 0, 1), [{ principal: "key-2@choibot", sig: s2 }]).sigs).toHaveLength(1);
+  });
+
+  it("the call of ssh-keygen (a stand-in first on PATH): 0600 files, the index on stdin, exit 0 / 255 / other", () => {
+    const dir = mkdtempSync(join(tmpdir(), "release-standin-"));
+    const bin = join(dir, "bin");
+    const rec = join(dir, "rec");
+    mkdirSync(bin);
+    mkdirSync(rec);
+    // The stand-in records its arguments, the modes of its files and folder, and its stdin; it
+    // exits with the code of rec/code ("kill": a signal) after it writes rec/err to its stderr.
+    writeFileSync(join(dir, "standin.cjs"), [
+      'const fs = require("node:fs"), path = require("node:path");',
+      `const rec = ${JSON.stringify(rec)};`,
+      "const a = process.argv.slice(2), at = (k) => a[a.indexOf(k) + 1];",
+      'const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8).padStart(4, "0");',
+      'fs.writeFileSync(path.join(rec, "call.json"), JSON.stringify({ args: a, modes: [mode(at("-f")), mode(at("-s")), mode(path.dirname(at("-f")))], signers: fs.readFileSync(at("-f"), "utf8"), sig: fs.readFileSync(at("-s"), "utf8"), stdin: fs.readFileSync(0).toString("base64") }));',
+      'if (fs.existsSync(path.join(rec, "err"))) fs.writeSync(2, fs.readFileSync(path.join(rec, "err")));',
+      'const code = fs.readFileSync(path.join(rec, "code"), "utf8");',
+      'if (code === "kill") process.kill(process.pid, "SIGKILL");',
+      "process.exit(Number(code));",
+    ].join("\n"));
+    writeFileSync(join(bin, "ssh-keygen"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "standin.cjs"))} "$@"\n`);
+    chmodSync(join(bin, "ssh-keygen"), 0o755);
+    const index = bytes(v2());
+    const now = signers(["k1"], 0, 1);
+    const sig = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+    const one = [{ principal: "key-1@choibot", sig }];
+    const before = process.env.PATH;
+    try {
+      process.env.PATH = `${bin}:${before}`;
+      writeFileSync(join(rec, "code"), "0");
+      expect(joinSigs(index, now, one)).toEqual({ v: 1, sigs: one });
+      const call = JSON.parse(readFileSync(join(rec, "call.json"), "utf8"));
+      const tmp = dirname(call.args[3]);
+      expect(call.args).toEqual(["-Y", "verify", "-f", join(tmp, "signers"), "-I", "key-1@choibot", "-n", "choibot-release", "-s", join(tmp, "sig")]);
+      expect(call.modes).toEqual(["0600", "0600", "0700"]);
+      expect(call.signers).toBe(now);
+      expect(call.sig).toBe(sig);
+      expect(Buffer.from(call.stdin, "base64").equals(index)).toBe(true);
+      expect(existsSync(tmp)).toBe(false);
+
+      // 255: the normal refusal, without the error output.
+      writeFileSync(join(rec, "code"), "255");
+      writeFileSync(join(rec, "err"), "Signature verification failed\n");
+      expect(() => joinSigs(index, now, one)).toThrow(/^the signature of key-1@choibot does not verify with the signers of now$/);
+
+      // Another code, or a signal: an error with the start of the error output, control characters made spaces.
+      writeFileSync(join(rec, "code"), "1");
+      writeFileSync(join(rec, "err"), `line one\n\u001b[31mline two\u0007${"x".repeat(400)}`);
+      let message = "";
+      try { joinSigs(index, now, one); } catch (e) { message = (e as Error).message; }
+      expect(message).toMatch(/^ssh-keygen stopped with exit code 1 \(ssh-keygen said: line one \[31mline two x+\)$/);
+      expect(message.match(/(x+)\)$/)![1].length).toBe(300 - "line one\n\u001b[31mline two\u0007".length);
+      writeFileSync(join(rec, "code"), "kill");
+      rmSync(join(rec, "err"));
+      expect(() => joinSigs(index, now, one)).toThrow(/^ssh-keygen stopped with the signal SIGKILL$/);
+
+      // No ssh-keygen on PATH.
+      process.env.PATH = rec;
+      expect(() => joinSigs(index, now, one)).toThrow(/^ssh-keygen could not run: spawnSync ssh-keygen ENOENT$/);
+    } finally {
+      process.env.PATH = before;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("9 signatures: refused", () => {
+    const index = bytes(v2());
+    const sig = sign("k1", index);
+    const nine = Array.from({ length: 9 }, (_, n) => ({ principal: `key-${n + 1}@choibot`, sig }));
+    expect(() => joinSigs(index, signers(["k1"], 0, 1), nine)).toThrow("give 1 to 8 signatures, not 9");
+  });
+
+  it("the forms, with a stand-in verify: the principal, the armor, the index, the 16 KiB cap", () => {
+    const index = bytes(v2());
+    const now = signers(["k1"], 0, 1);
+    const calls: string[] = [];
+    const yes = (s: string, p: string, g: string, i: Buffer) => { calls.push(`${p} ${s === now ? "now" : "trust"} ${i.equals(index)}`); return true; };
+    const armor = (body: string) => `-----BEGIN SSH SIGNATURE-----\n${body}\n-----END SSH SIGNATURE-----\n`;
+    expect(joinSigs(index, now, [{ principal: "key-1@choibot", sig: armor("AAAA") }], yes).sigs).toHaveLength(1);
+    expect(calls).toEqual(["key-1@choibot now true"]);
+    expect(() => joinSigs(index, now, [], yes)).toThrow("give 1 to 8 signatures, not 0");
+    for (const p of ["Key-1@choibot", "a@choibot,b@choibot", "key-1@other", "key-1", `${"k".repeat(33)}@choibot`]) {
+      expect(() => joinSigs(index, now, [{ principal: p, sig: armor("AAAA") }], yes)).toThrow(`${JSON.stringify(p)} is not a principal of the form <name>@choibot`);
+    }
+    expect(() => joinSigs(index, now, [{ principal: "key-1@choibot", sig: "AAAA" }], yes)).toThrow("the signature of key-1@choibot is not an armored SSH signature");
+    expect(() => joinSigs(bytes({ ...v2(), v: 1 }), now, [{ principal: "key-1@choibot", sig: armor("AAAA") }], yes)).toThrow("v, arch or os is wrong");
+    expect(() => joinSigs(Buffer.from("not json"), now, [{ principal: "key-1@choibot", sig: armor("AAAA") }], yes)).toThrow("index-v2.json is not JSON");
+    const big = Array.from({ length: 6 }, (_, n) => ({ principal: `key-${n + 1}@choibot`, sig: armor("A".repeat(3000)) }));
+    expect(() => joinSigs(index, now, big, yes)).toThrow("index-v2.json.sigs is larger than 16384 bytes");
+    expect(() => joinSigs(index, "# seq=0\n", [{ principal: "key-1@choibot", sig: armor("AAAA") }], yes)).toThrow('the signers file has no "# min-signatures=<M>" line');
+  });
+
+  describe("a trust block that the updater never applies: refused before any verify", () => {
+    const armor = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+    const two = [{ principal: "key-1@choibot", sig: armor }, { principal: "key-2@choibot", sig: armor }];
+    const join2 = (trust: string, now: string) => {
+      const calls: string[] = [];
+      const yes = (_s: string, p: string) => { calls.push(p); return true; };
+      const t = parseSigners(trust);
+      const run = () => joinSigs(bytes(v2({ trust: { seq: t.seq, minSignatures: t.min, signers: trust } })), now, two, yes);
+      return { run, calls };
+    };
+
+    it("a lower min-signatures: refused", () => {
+      const { run, calls } = join2(signers(["k1", "k2"], 3, 1), signers(["k1", "k2"], 2, 2));
+      expect(run).toThrow(/^the trust block lowers min-signatures from 2 to 1; the updater never applies it$/);
+      expect(calls).toEqual([]);
+    });
+
+    it("a seq below the seq of now: refused", () => {
+      const { run, calls } = join2(signers(["k1", "k2"], 1, 2), signers(["k1", "k2"], 2, 2));
+      expect(run).toThrow(/^the trust block has the seq 1, below the seq 2 of the signers of now$/);
+      expect(calls).toEqual([]);
+    });
+
+    it("the seq of now with another text: refused", () => {
+      const now = signers(["k1", "k2"], 2, 2);
+      const { run, calls } = join2(`# another comment\n${now}`, now);
+      expect(run).toThrow(/^the trust block has the seq 2 of the signers of now, with another text$/);
+      expect(calls).toEqual([]);
+    });
+
+    it("the seq of now with the same text (a later build carries the latest block again): ok", () => {
+      const now = signers(["k1", "k2"], 2, 2);
+      const { run, calls } = join2(now, now);
+      expect(run().sigs).toHaveLength(2);
+      expect(calls).toEqual(["key-1@choibot", "key-1@choibot", "key-2@choibot", "key-2@choibot"]);
+    });
+  });
+
+  it("the commands: index-v2, join-sigs, signers, root-copy", () => {
+    const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+    const run = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { encoding: "utf8", timeout: 60_000 });
+    const stage = mkdtempSync(join(tmpdir(), "release-cli-stage-"));
+    const out = mkdtempSync(join(tmpdir(), "release-cli-out-"));
+    try {
+      const put = (p: string, b: string, mode = 0o644) => { mkdirSync(join(stage, p, ".."), { recursive: true }); writeFileSync(join(stage, p), b); chmodSync(join(stage, p), mode); };
+      for (const { from } of ROOT_PARTS) if (from) put(from, `text of ${from}`);
+      put("node/bin/node", "elf", 0o755);
+      put("gh/bin/gh", "elf", 0o755);
+      put("app/bin/lib/strong-root.ts", "// strong root");
+      put("app/package.json", '{"type":"module"}');
+      const name = tarName(840, COMMIT);
+      writeFileSync(join(out, name), "the tar's bytes");
+      writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, file: name, sudoers: "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n" }));
+      const trust = join(keys, "trust");
+      writeFileSync(trust, signers(["k1", "k2"], 1, 2));
+      const now = join(keys, "now");
+      writeFileSync(now, signers(["k1"], 0, 1));
+
+      expect(run("signers", trust)).toMatchObject({ status: 0, stdout: "1 2 2\n" });
+      expect(run("signers", join(keys, "k1.pub"))).toMatchObject({ status: 1, stderr: expect.stringContaining("✖ signers line 1 is not a key line") });
+
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--revoke", "3,x")).toMatchObject({ status: 1, stderr: expect.stringContaining('--revoke is not a list of release numbers: "3,x"') });
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--root-floor", "x")).toMatchObject({ status: 1, stderr: expect.stringContaining('--root-floor is not a whole number: "x"') });
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--revoke", "5,4")).toMatchObject({ status: 1, stderr: expect.stringContaining("rootRevoked is not in strictly ascending order") });
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--other", "1")).toMatchObject({ status: 1, stderr: expect.stringContaining("--other is not an option of index-v2") });
+      expect(existsSync(join(out, "index-v2.json"))).toBe(false);
+
+      const r = run("index-v2", out, join(out, "facts.json"), stage, "--root-floor", "3", "--revoke", "5,7", "--trust", trust);
+      expect(r).toMatchObject({ status: 0 });
+      const raw = readFileSync(join(out, "index-v2.json"));
+      const i = JSON.parse(raw.toString("utf8"));
+      expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "trust"]);
+      expect(i).toMatchObject({ v: 2, rootFloor: 3, rootRevoked: [5, 7], rootCopy: sha(copyManifest(stage)), trust: { seq: 1, minSignatures: 2 } });
+      expect(existsSync(join(out, "index.json"))).toBe(false);
+
+      // root-copy: the stage, and a tar of it as build.sh makes it, give the rootCopy of the index.
+      const tarFile = join(keys, name);
+      execFileSync("tar", ["--sort=name", "--owner=0", "--group=0", "--numeric-owner", "--format=gnu", "-czf", tarFile, "-C", stage, "app", "node", "gh"]);
+      expect(run("root-copy", stage)).toMatchObject({ status: 0, stdout: `${i.rootCopy}\n` });
+      expect(run("root-copy", tarFile, "--index", join(out, "index-v2.json"))).toMatchObject({ status: 0, stdout: `tar    ${i.rootCopy}\nindex  ${i.rootCopy}\n`, stderr: "" });
+      const otherIndex = join(keys, "other-index-v2.json");
+      const other = "0".repeat(64);
+      writeFileSync(otherIndex, `${JSON.stringify({ ...i, rootCopy: other }, null, 2)}\n`);
+      expect(run("root-copy", tarFile, "--index", otherIndex)).toMatchObject({ status: 1, stdout: `tar    ${i.rootCopy}\nindex  ${other}\n`, stderr: `✖ the root copy of the tar is ${i.rootCopy}, the index names ${other}\n` });
+      writeFileSync(otherIndex, "{}\n");
+      expect(run("root-copy", tarFile, "--index", otherIndex)).toMatchObject({ status: 1, stdout: "", stderr: `✖ ${otherIndex} has no rootCopy (64 lowercase hex)\n` });
+      expect(run("root-copy")).toMatchObject({ status: 1, stderr: expect.stringContaining("usage: release.mjs root-copy <a tar.gz or a folder> [--index <index-v2.json>]") });
+
+      writeFileSync(join(keys, "s1"), sign("k1", raw));
+      writeFileSync(join(keys, "s2"), sign("k2", raw));
+      expect(run("join-sigs", out, "--signers", now, `key-1@choibot=${join(keys, "s1")}`)).toMatchObject({ status: 1, stderr: expect.stringContaining("the signers of the trust block need 2 signatures, and 1 verify") });
+      writeFileSync(join(keys, "later"), signers(["k1", "k2"], 2, 2));
+      expect(run("join-sigs", out, "--signers", join(keys, "later"), `key-1@choibot=${join(keys, "s1")}`, `key-2@choibot=${join(keys, "s2")}`)).toMatchObject({ status: 1, stderr: expect.stringContaining(`the trust block has the seq 1, below the seq 2 of the signers of ${join(keys, "later")}`) });
+      // --signers once for each generation: each file's threshold holds, and the trust rules against the newest.
+      writeFileSync(join(keys, "seq1"), signers(["k1", "k2"], 1, 2));
+      expect(run("join-sigs", out, "--signers", now, "--signers", now, `key-1@choibot=${join(keys, "s1")}`)).toMatchObject({ status: 1, stderr: expect.stringContaining(`the signers files ${now} and ${now} both have the seq 0`) });
+      expect(run("join-sigs", out, "--signers", now, "--signers", join(keys, "seq1"), `key-1@choibot=${join(keys, "s1")}`)).toMatchObject({ status: 1, stderr: expect.stringContaining(`the signers of ${join(keys, "seq1")} need 2 signatures, and 1 verify`) });
+      expect(run("join-sigs", out, "--signers", now, "--signers")).toMatchObject({ status: 1, stderr: expect.stringContaining("--signers needs a value") });
+      expect(existsSync(join(out, "index-v2.json.sigs"))).toBe(false);
+      expect(run("join-sigs", out, "--signers", now, "--signers", join(keys, "seq1"), `key-1@choibot=${join(keys, "s1")}`, `key-2@choibot=${join(keys, "s2")}`)).toMatchObject({ status: 0 });
+      rmSync(join(out, "index-v2.json.sigs"));
+      expect(run("join-sigs", out, "--signers", now, `key-1@choibot=${join(keys, "s1")}`, `key-2@choibot=${join(keys, "s2")}`)).toMatchObject({ status: 0 });
+      const sigsText = readFileSync(join(out, "index-v2.json.sigs"), "utf8");
+      expect(sigsText.endsWith("}\n")).toBe(true);
+      expect(sigsText.indexOf("\n")).toBe(sigsText.length - 1);
+      expect(JSON.parse(sigsText)).toEqual({ v: 1, sigs: [{ principal: "key-1@choibot", sig: readFileSync(join(keys, "s1"), "utf8") }, { principal: "key-2@choibot", sig: readFileSync(join(keys, "s2"), "utf8") }] });
+      expect(readdirSync(out).sort()).toEqual(["facts.json", "index-v2.json", "index-v2.json.sigs", name].sort());
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
   });
 });

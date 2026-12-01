@@ -59,7 +59,7 @@ export function PromptCard({ prompt, who, busy, note, onPress }: {
   }, [keyed, busy, onPress, prompt]);
 
   return (
-    <section ref={card} className={s.card} data-kind={prompt.kind} aria-label="The agent waits on a prompt" aria-busy={busy}>
+    <section ref={card} className={s.card} data-box="" data-kind={prompt.kind} aria-label="The agent waits on a prompt" aria-busy={busy}>
       <h3 className={s.question}>
         <span className={s.dot} aria-hidden />
         <span>{unknown ? `${who ?? "The agent"} waits on a prompt` : prompt.question}</span>

@@ -22,7 +22,41 @@ Ctrl-C stops the run and removes its installs.
 
 Options: `--out <folder>` (the output folder), `--shots <folder>` (pictures of some screens of the
 path), `--until <step>` (stop after that step), `--only a` or `--only b` (one of the two installs),
-`--keep` (leave the two installs running to look at them; the test then prints how to stop them).
+`--keep` (leave the two installs running to look at them; the test then prints how to stop them),
+`--headless-leads` (the lead of install A runs with no terminal: see below).
+
+## `--headless-leads`: the lead with no terminal
+
+```
+CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path --headless-leads
+```
+
+Install A gets `AGENT_HEADLESS_LEADS=1`. Its lead runs as `claude -p` with a message stream. The
+fake agent is that session (`fakes/agent`, in stream mode). From “Make my lead” to the first
+task, the test also checks these things:
+
+- the record of the lead says that it has no terminal;
+- its pane has no Thread / Terminal switch, no terminal, and the ⋯ items of a lead with no
+  terminal;
+- its Claude has the message stream and no question tool (`--disallowedTools AskUserQuestion`);
+- the first task comes to the session through the stream, whole;
+- the helper starts from that turn (agent.log: `[lead-hello] helper started (stream): …`) and
+  does its work (the commit, the push, the pull request and the ticket);
+- no dialog shows: no folder trust card and no login card on the page. The fake of a terminal
+  session never starts for the lead, and the lead gets no key of a terminal.
+
+Install B keeps its lead in a terminal. The run with no option is the same as before.
+
+The lead with no terminal runs in a REAL transient systemd scope of the user that runs the test
+(`agent-headless-lead-hello.scope`). The console starts it with `/usr/bin/systemd-run` by its full
+path (`server/agents/headless/local.ts`), not from the `PATH` of fakes, and it stops that unit
+only with `/usr/bin/systemctl --user stop agent-headless-lead-hello.scope`. A transient unit leaves
+no unit file, and the lists of step z4 do not count it. The name comes from the product's rule
+(`DEFAULT_UNIT_PREFIX` + the lead's id). The test refuses to start when a unit with that name is
+there, checks that the scope is there while the lead runs, and checks in step z3 that it is gone
+after the end. An error of `systemctl --user` (no user manager) is a failure, not "no scope". To
+clear a scope that a stopped run left: `systemctl --user stop agent-headless-lead-hello.scope`.
+Only one run with this option at a time on a machine: two runs would use the same unit name.
 
 ## What it needs
 
@@ -43,11 +77,12 @@ The test is made for a machine that runs a live console under the same Linux use
 - Each install is in a throwaway folder `/tmp/choibot-it-<name>` with its own `HOME`. Its
   commands start with an empty environment and a `PATH` that holds only fakes and links to the
   plain tools of `/usr/bin` (scripts/install-test/run.sh). The real `systemctl`, `loginctl`,
-  `sudo`, `tailscale`, `crontab`, `claude`, `gh` and `systemd-run` are not on that `PATH`.
+  `sudo`, `tailscale`, `crontab`, `claude`, `gh` and `systemd-run` are not on that `PATH`. (With
+  `--headless-leads`, the console starts the lead in a real transient scope: see above.)
 - The fakes: `systemctl` (it starts the console as a plain process), `systemd-run`, `loginctl`,
   `sudo` (it runs nothing and counts the calls), `tailscale`, `curl`, `claude` (the login, the
   model of the guide, the session of the install agent, the lead of the tour that starts a
-  helper for each message, the helper), `gh` (the GitHub tool
+  helper for each message, in a terminal or with a message stream, the helper), `gh` (the GitHub tool
   and GitHub itself: bare git repos in the test folder), a Telegram Bot API on 127.0.0.1 and the
   private address (a TLS listener on 127.0.0.1).
 - A guard in each Node process of the test (the console and the commands) refuses a connection
@@ -113,3 +148,41 @@ The test also uses 2 test switches of the console that a real install does not h
 of the fake Telegram, and (inside the console's Node process) the answer to “do I run in my own
 service?” (scripts/path-test/fakes/preload.mjs). The second one makes the save in Settings
 possible under the fake service manager.
+
+## The one sign-in proofs (a separate command)
+
+`scripts/path-test/onesignin.mjs` proves the one Claude sign-in of piece S on real console
+processes: two isolated instances of `scripts/chief-instance.sh` with strong protection
+(made-up uids), a fake root helper and the fake claude. It is not part of `pnpm test:path`,
+and that command does not change.
+
+```
+CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> node scripts/path-test/onesignin.mjs [--shots <folder>] [--keep] [--out <folder>]
+```
+
+- Instance A uses the fake helper with the one sign-in verbs (`fakes/agent-exec-onesignin`).
+  Instance B uses the fake helper of today (`fakes/agent-exec-old`). The switch
+  `CLAUDE_ONE_SIGN_IN` and the root copy of Claude that the gate reads come from a node shim
+  (`fakes/node-onesignin`, `fakes/onesignin-preload.mjs`, `fakes/root-claude`). The fake sudo
+  (`fakes/agent-sudo`) runs the helper as the same user.
+- The proofs, by name:
+  1. instance: the marker token and the marker e-mail are in no log, event, scrollback or data file
+  2. instance: kill -9 during a mint, then restart → no mint folder
+  3. instance: an old helper with the new console keeps two sign-ins
+  4. instance: probe output stays ok
+  5. instance: after the mint, a new Claude launch uses the token verb
+  6. instance: a lead with removedAt is never started by a mint
+  7. instance: switch off → today's boot
+  8. instance: Claude says the new token is not signed in (mint 3) → failed, both cleared, no
+     record write, no logout (the knob `$FAKE_STATE/token-refused` of the fake helper)
+- `FAKE_ARGV` sets the argv mode of the fake helper's `spawn-claude` and `hspawn-claude`:
+  `today` (the default) takes the forms of today's builder; `contract` takes only the forms of
+  the piece H contract (`--resume=<id>`, `--append-system-prompt=<text>`, `-- <prompt>`). After
+  piece H merges, run with `FAKE_ARGV=contract`. Step f0 checks both modes on the fake alone.
+  Before piece H, `contract` refuses today's `--append-system-prompt <text>`: p5 and p6 fail.
+- `--shots` takes the pictures `one-sign-in-1.png` (the set-up card that waits for the code),
+  `one-sign-in-1-390.png` (the same at phone width), `one-sign-in-2.png` (the done card with
+  "Not my account"), `one-sign-in-3.png` (Claude accounts with the one row) and
+  `one-sign-in-4.png` (a lead that waits for the sign-in).
+- Exit code 0: each step passed. 1: a step failed (the output folder stays, with a `<step>.log`
+  and the boot logs). 2: no browser, or a bad `FAKE_ARGV`. Run time: about 1 minute 30 seconds.

@@ -77,7 +77,7 @@ describe("T4: the whole-page stage on a desktop (design C7)", () => {
   it("G2: the lead's message box says the next act while the tour's helper step is open (not the Coordinator's)", () => {
     const coord = page.slice(page.indexOf("leadSel.id === COORDINATOR_ID"), page.indexOf(": leadSel.waits"));
     expect(coord).not.toContain("composerHint");
-    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)}`);
+    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id, leadSel.host === "headless")}`);
   });
 
   it("wave 2: the whole-page stage has the next-step context (the lead card reads the repo, the example task shows) and no second line", () => {

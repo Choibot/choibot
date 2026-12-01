@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# scripts/path-test/fakes/agent-sudo — the `sudo` of the one sign-in instance proofs
+# (scripts/path-test/onesignin.mjs). It is never the system sudo and never setuid: it takes only
+# the argv shape of the console's helper calls, `-n -u #<uid> <helper> <verb> …`, and runs the
+# helper as the same user, with FAKE_UID=<uid> (each account then has its own fake state) and
+# FAKE_STATE=<this dir>/state. The proofs copy it next to the fake helper in a folder of the run.
+set -u
+[[ ${1:-} == -n && ${2:-} == -u && ${3:-} == '#'[0-9]* ]] || { echo "fake sudo: bad argv" >&2; exit 64; }
+uid=${3#'#'}
+shift 3
+[[ ${1:-} == /* ]] || { echo "fake sudo: the helper must be an absolute path" >&2; exit 64; }
+FAKE_STATE="$(cd "$(dirname "$0")" && pwd)/state"
+export FAKE_UID=$uid FAKE_STATE
+exec "$@"

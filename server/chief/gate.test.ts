@@ -16,7 +16,7 @@ function rec(id: string, kind: string | undefined, hookToken: string): AgentReco
 }
 
 const RECORDS: Record<string, AgentRecord> = {
-  master: rec("master", "fleet-master", "tok-master"),
+  "fleet-master": rec("fleet-master", "fleet-master", "tok-master"),
   worker: rec("worker", undefined, "tok-worker"),
   lead1: rec("lead1", "lead", "tok-lead1"),
   iss1: rec("iss1", "issue", "tok-iss1"),
@@ -105,8 +105,8 @@ describe("makeGate", () => {
       got = await gate.caller(req);
       return {};
     });
-    await app.inject({ method: "GET", url: "/who", headers: agent("master", "tok-master") });
-    expect(got).toEqual({ level: "master", agentHeaders: true, agentId: "master", kind: "fleet-master" });
+    await app.inject({ method: "GET", url: "/who", headers: agent("fleet-master", "tok-master") });
+    expect(got).toEqual({ level: "master", agentHeaders: true, agentId: "fleet-master", kind: "fleet-master" });
     await app.inject({ method: "GET", url: "/who", headers: user });
     expect(got).toEqual({ level: "user", agentHeaders: false, device: "laptop" });
   });
@@ -116,7 +116,7 @@ describe("misconfigured", () => {
   for (const url of ["/route", "/user", "/merge"]) {
     it(`${url} answers 503 chief-misconfigured for every caller and never runs the handler`, async () => {
       const { calls } = await build({ misconfigured: "CHIEF_USER_AUTH=telegram but the Master topic is not configured" });
-      for (const headers of [{}, user, agent("master", "tok-master"), agent("worker", "tok-worker")]) {
+      for (const headers of [{}, user, agent("fleet-master", "tok-master"), agent("worker", "tok-worker")]) {
         const res = await hit(url, headers);
         expect(res.statusCode).toBe(503);
         expect(res.json()).toEqual({ error: "chief-misconfigured" });
@@ -178,8 +178,8 @@ describe("gateUser", () => {
   it("agent headers of any kind, valid or not → 403 pair-required", async () => {
     await build();
     for (const headers of [
-      agent("master", "tok-master"), agent("worker", "tok-worker"), agent("lead1", "tok-lead1"),
-      agent("master", "wrong"), { [AGENT_TOKEN_HEADER]: "tok-master" }, { ...user, ...agent("master", "tok-master") },
+      agent("fleet-master", "tok-master"), agent("worker", "tok-worker"), agent("lead1", "tok-lead1"),
+      agent("fleet-master", "wrong"), { [AGENT_TOKEN_HEADER]: "tok-master" }, { ...user, ...agent("fleet-master", "tok-master") },
     ]) {
       const res = await hit("/user", headers);
       expect(res.statusCode).toBe(403);
@@ -199,7 +199,7 @@ describe("gateMerge", () => {
 
   it("fleet-master agent headers → 200", async () => {
     await build();
-    const res = await hit("/merge", agent("master", "tok-master"));
+    const res = await hit("/merge", agent("fleet-master", "tok-master"));
     expect(res.statusCode).toBe(200);
     expect(ran).toEqual(["merge"]);
   });
@@ -207,7 +207,7 @@ describe("gateMerge", () => {
   it("strong protection: the user merges; the fleet master gets 403 with the reason and what to do", async () => {
     const { gate } = await build({ strong: true });
     expect(gate.strong).toBe(true);
-    const res = await hit("/merge", agent("master", "tok-master"));
+    const res = await hit("/merge", agent("fleet-master", "tok-master"));
     expect(res.statusCode).toBe(403);
     expect(res.json()).toEqual({ error: USER_ALONE_ERR.merge });
     expect(res.json().error).toMatch(/only the user merges: use the Merge button of the Queue/);
@@ -221,14 +221,14 @@ describe("gateMerge", () => {
   it("strong is off by default (basic mode): the master merges as before", async () => {
     const { gate } = await build();
     expect(gate.strong).toBe(false);
-    expect((await hit("/merge", agent("master", "tok-master"))).statusCode).toBe(200);
+    expect((await hit("/merge", agent("fleet-master", "tok-master"))).statusCode).toBe(200);
   });
 
   const refused: [string, Record<string, string>][] = [
     ["worker", agent("worker", "tok-worker")],
     ["lead", agent("lead1", "tok-lead1")],
     ["issue agent", agent("iss1", "tok-iss1")],
-    ["fleet-master id with a wrong token", agent("master", "wrong")],
+    ["fleet-master id with a wrong token", agent("fleet-master", "wrong")],
     ["cron:<job> header with no record", agent("cron:nightly", "tok-master")],
     ["agent token header alone", { [AGENT_TOKEN_HEADER]: "tok-master" }],
     ["valid user token plus agent headers", { ...user, ...agent("worker", "tok-worker") }],

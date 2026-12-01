@@ -54,12 +54,13 @@ export function withTypingLock<T>(agentId: string, fn: () => Promise<T>): Promis
 // move). So the rule is here: no line while Claude shows a dialog on the agent's screen. A line
 // typed there answers the dialog by accident (Enter at the folder trust dialog is "No, exit":
 // the incident of 2026-11-20). "dialog": nothing was written; the caller keeps the line.
+// o.msgId: the composer's id of the line, for a host that logs its lines (host.ts AgentHost.send).
 export async function typeIntoAgentWhy(
-  terminals: ReplyTerminals, agentId: string, text: string, sleep = defaultSleep,
+  terminals: ReplyTerminals, agentId: string, text: string, sleep = defaultSleep, o: { msgId?: string } = {},
 ): Promise<TypeResult> {
   const host = hostOf(agentId);
   if (host) {
-    const r = await host.send(agentId, text);
+    const r = await host.send(agentId, text, o.msgId);
     if (typeof r === "string") return r;
     console.warn(`[reply] ${agentId}: a message of ${r.bytes} bytes is above the worker's limit of ${r.limit}: not sent`);
     return "too-large";

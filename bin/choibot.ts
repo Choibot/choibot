@@ -8,6 +8,7 @@ import { runWork } from "./lib/work.js";
 import { runCoordinator, runFleet } from "./lib/fleet.js";
 import { runQueue } from "./lib/queue.js";
 import { runRemind } from "./lib/remind.js";
+import { runMsg } from "./lib/msg.js";
 import { runDoctor } from "./lib/doctor.js";
 import { runPair } from "./lib/pair.js";
 import { runLogin } from "./lib/login.js";
@@ -45,6 +46,7 @@ Usage: pnpm ${CLI_NAME} <command>     (short: pnpm ${CLI_SHORT_NAME})
   brain <sub>       brain devices, rules and decisions: claim, pair, devices, revoke, decision, add, list, show, confirm, retire, distill, apply, rollback, import-memory, triage
   queue <sub>       decision queue: add, show, list, withdraw, recommend
   remind <sub>      reminders an agent sets for itself: add, list, cancel
+  msg <sub>         messages to other agents: send, peers, log
   leads <sub>       area leads: start, report, show, list
   work <sub>        the lead's work list: list, add, set, link, done, drop, dismiss
   fleet [part]      the state of the fleet in short lines (read-only): queue, agents, leads, cron, work
@@ -93,6 +95,7 @@ const commands: Record<string, Handler> = {
   brain: (target, rest, flags) => runBrain(target, rest, { flags }),
   queue: (target, rest, flags) => runQueue(target, rest, { flags }),
   remind: (target, rest, flags) => runRemind(target, rest, { flags }),
+  msg: (target, rest, flags) => runMsg(target, rest, { flags }),
   leads: (target, rest, flags) => runLeads(target, rest, { flags }),
   work: (target, rest, flags) => runWork(target, rest, { flags }),
   fleet: (target, rest, flags) => runFleet(target, rest, { flags }),

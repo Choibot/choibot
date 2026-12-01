@@ -11,7 +11,7 @@ import { chiefCronArgs, chiefCronEnv, hardenedCronArgs, hardenedRunRefusal, stro
 import { agentEnv } from "./lib/agent-env.mjs";
 import { runFailure } from "./lib/cron-failure.mjs";
 import { runModel } from "./lib/cron-model.mjs";
-import { MAIN_LOGIN, consoleDefaultLogin, isLoginId, readLogins } from "./lib/cron-login.mjs";
+import { MAIN_LOGIN, consoleDefaultLogin, isLoginId, readLogins, strongLogin } from "./lib/cron-login.mjs";
 import { WHY_WORDS, readResultLine, runMessageHtml, taskPageUrl, withResultInstruction } from "./lib/cron-result.mjs";
 
 const RING_KEEP = 20;
@@ -66,9 +66,12 @@ const markRunning = (extra) => {
 };
 markRunning({});
 // Strong protection with the agents' login (pick A): the task runs as the agents' account, on
-// their one login, through the exec helper. A named login of the spec is not used there.
+// their one login, through the exec helper. A named login of the spec is not used there. On the
+// one sign-in (piece S: the switch and the console's mint record) the login is "one" and the
+// helper's form is `claude-task --token`.
 const strong = strongTask(process.env);
-const account = strong ? { login: MAIN_LOGIN } : resolveAccount(spec, env);
+const one = strong ? strongLogin(process.env) : null;
+const account = strong ? { login: one.login } : resolveAccount(spec, env);
 if (account.login) markRunning({ login: account.login });
 if (strong && spec.account != null && spec.account !== "" && spec.account !== "default") {
   console.error(`[cron-runner] ${name}: the login "${spec.account}" is not used in strong protection; the task runs on the agents' login`);
@@ -101,7 +104,7 @@ if (account.error) {
   // Strong: sudo runs the helper as the agents' account; a stop is SIGTERM to sudo, which relays
   // it (SIGKILL would end sudo alone), and the helper ends the task a little later in any case.
   const call = strong
-    ? strongTaskCall(strong, cwd, timeoutMinutes, args, agentEnv(env))
+    ? strongTaskCall(strong, cwd, timeoutMinutes, args, agentEnv(env), one.oneSignIn)
     : { bin: claudeBin, args, env: agentEnv(env) };
   const child = execFile(call.bin, call.args, {
     cwd,
@@ -129,7 +132,7 @@ function finish(err, stdout, stderr) {
   // What the task said of its own run (the last line of its answer). Only a run that finished
   // keeps it: a run that failed or ran out of time is never "all clear", whatever it printed.
   const said = ok ? readResultLine(String(stdout)) : { result: null, text: "" };
-  const failure = ok ? null : runFailure(err, exitCode, { strong: !!strong, timeoutMinutes, output });
+  const failure = ok ? null : runFailure(err, exitCode, { strong: !!strong, oneSignIn: !!one?.oneSignIn, timeoutMinutes, output });
   const why = failure?.why ?? null;
   const result = {
     startedAt, finishedAt, exitCode, ok, outputTail,

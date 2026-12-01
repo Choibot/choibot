@@ -130,6 +130,9 @@
 /* "Sending…" is on screen only after 700 ms of a send (not motion: it only appears later). */
 .outSlow { animation: outSlow 1ms linear 700ms backwards; }
 @keyframes outSlow { from { visibility: hidden; } }
+/* "sent" under the last message of a lead with no terminal: it goes after 2 s. */
+.ackFade { animation: ackFade 200ms ease-out 2000ms forwards; }
+@keyframes ackFade { to { opacity: 0; } }
 /* Not sent, or not read: the text is there, lighter. */
 .bubble[data-off] > :not(.outState), .msg[data-off] > :not(.outState) { opacity: 0.55; }
 /* A message that was not sent: its reason, Retry and Remove, with room of their own. */
@@ -412,7 +415,7 @@
    the mark stays whole when the step text is cut. */
 .live[data-quiet] .liveDot { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 24%, transparent); animation: none; }
 .liveQuiet { color: var(--warn); }
-@media (prefers-reduced-motion: reduce) { .liveDot { animation: none; } .chev, .count, .subHead, .earlier { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .ackFade { animation: none; } .liveDot { animation: none; } .chev, .count, .subHead, .earlier { transition: none; } }
 
 .unseen {
   position: absolute;

@@ -89,8 +89,11 @@ export async function resumeClosedWithPrompt(
     await reopenIfClosed(deps, id);
     return "kept";
   }
-  await deps.resume(rec, { prompt });
+  const outcome = await deps.resume(rec, { prompt });
   await reopenIfClosed(deps, id);
+  // A worker whose start found no Claude sign-in (recovery.ts "waits"): its hold keeps the line for
+  // the start after the sign-in, and its status stays "done".
+  if (outcome === "waits") return "kept";
   deps.emit({ type: "agent-status", agentId: id, status: "idle" });
   return true;
 }

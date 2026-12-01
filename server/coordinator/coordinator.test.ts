@@ -94,11 +94,11 @@ describe("ensureCoordinator", () => {
 });
 
 describe("coordinatorSystemPrompt", () => {
-  const prompt = coordinatorSystemPrompt({ dataDir: "/data/coordinator", claudeBin: "/bin/claude", chief: { cli: "CLI", brain: "## Always\n- Prefer B [r_1]" } });
+  const prompt = coordinatorSystemPrompt({ dataDir: "/data/coordinator", chief: { cli: "CLI", brain: "## Always\n- Prefer B [r_1]" } });
   it("names its three outputs and what the console refuses", () => {
     expect(prompt).toContain("`CLI queue recommend <id>`");
     expect(prompt).toContain("`CLI queue add`");
-    expect(prompt).toContain("A message to a lead (the SendMessage tool)");
+    expect(prompt).toContain("3. A message to a lead: `CLI msg send --to lead:<area>`.");
     expect(prompt).toContain("You never answer a ticket, merge, deploy, pair a device, spawn, stop, resume, close or delete an agent, change or run a recurring task or change a rule.");
   });
   it("holds the quiet rule of 2026-11-10 for its tickets and asks for no chat line", () => {
@@ -134,16 +134,17 @@ describe("coordinatorSystemPrompt", () => {
   it("carries the brain and its own memory dir", () => {
     expect(prompt).toContain("- Prefer B [r_1]");
     expect(prompt).toContain("/data/coordinator/memory/MEMORY.md");
-    expect(coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "c", chief: { cli: "CLI", brain: "" } })).toContain("(The brain is empty.)");
+    expect(coordinatorSystemPrompt({ dataDir: "/d", chief: { cli: "CLI", brain: "" } })).toContain("(The brain is empty.)");
   });
-  it("a two-account console: the sessions list reads only user settings; one account keeps the line", () => {
+  it("names no sessions list of one runtime, also on a two-account console", () => {
     const env = {
       CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001",
       AGENT_HOME_ROOT: "/h",
     };
-    const two = coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "/bin/claude", chief: { cli: "CLI", brain: "" }, env: { ...env, CHIEF_PERSISTENT_UID: "1002" } });
-    expect(two).toContain("`/bin/claude agents --json --setting-sources user`");
-    expect(prompt).toContain("`/bin/claude agents --json`");
-    expect(coordinatorSystemPrompt({ dataDir: "/d", claudeBin: "/bin/claude", chief: { cli: "CLI", brain: "" }, env })).toContain("`/bin/claude agents --json`");
+    const two = coordinatorSystemPrompt({ dataDir: "/d", chief: { cli: "CLI", brain: "" }, env: { ...env, CHIEF_PERSISTENT_UID: "1002" } });
+    for (const p of [two, prompt, coordinatorSystemPrompt({ dataDir: "/d", chief: { cli: "CLI", brain: "" }, env })]) {
+      expect(p).not.toMatch(/claude agents|--setting-sources|SendMessage/);
+      expect(p).toContain("`CLI msg send --to lead:<area>`");
+    }
   });
 });

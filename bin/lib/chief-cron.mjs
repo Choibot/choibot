@@ -283,8 +283,12 @@ export function strongTask(env) {
   };
 }
 
-/** The sudo call of a task: its bin and args, and the env that sudo gets (the keep list only). */
-export function strongTaskCall(t, cwd, minutes, claudeArgs, childEnv) {
+/**
+ * The sudo call of a task: its bin and args, and the env that sudo gets (the keep list only). With
+ * `token` (the one sign-in, cron-login.mjs strongLogin) the helper's form `claude-task --token`:
+ * the task reads the console's token. Without it, the argv of today.
+ */
+export function strongTaskCall(t, cwd, minutes, claudeArgs, childEnv, token = false) {
   const env = {};
   for (const k of STRONG_ENV_KEEP) if (childEnv[k] !== undefined) env[k] = childEnv[k];
   env.CLAUDE_CONFIG_DIR = t.configDir;
@@ -292,7 +296,7 @@ export function strongTaskCall(t, cwd, minutes, claudeArgs, childEnv) {
     bin: t.sudo,
     // No --preserve-env: sudo would log each value (ENV=); the sudoers line's env_keep keeps these
     // keys (server/agents/terminal.ts helperArgv).
-    args: ["-n", "-u", `#${t.uid}`, t.helper, "claude-task", cwd, String(minutes), "--", ...claudeArgs],
+    args: ["-n", "-u", `#${t.uid}`, t.helper, "claude-task", ...(token ? ["--token"] : []), cwd, String(minutes), "--", ...claudeArgs],
     env,
   };
 }

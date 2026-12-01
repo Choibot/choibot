@@ -3,6 +3,7 @@
 export { buildClaudeArgs } from "./runtimes/claude.js";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../chief/brain/prompt.js";
 import type { Role } from "../chief/leads/roles.js";
+import { msgPrompt, workerMsgLineFor } from "../chief/messages/prompt.js";
 import { queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { join } from "node:path";
@@ -87,7 +88,7 @@ export function clonePushPrompt(cli: string, base: string): string {
 }
 
 export function agentPrompt(
-  rec: { kind?: string; repo?: string; id: string; clone?: boolean; baseBranch?: string },
+  rec: { kind?: string; repo?: string; id: string; clone?: boolean; baseBranch?: string; spawnedBy?: string },
   widgetsRoot: string,
   chief?: ChiefPromptOpts,
   // The role of the worker's lead (leads with a role): used only with the chief, for a worker with no repo.
@@ -101,16 +102,19 @@ export function agentPrompt(
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;
   const base = rec.repo && rec.clone === true && chief ? `${withDocs}\n\n${clonePushPrompt(chief.cli, rec.baseBranch || "main")}` : withDocs;
-  // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> build
-  // method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents. Without
-  // the chief the build method comes last.
+  // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> messages
+  // -> build method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents.
+  // Without the chief the build method comes last, and there are no messages (they need the core).
   if (!chief) return withMethod ? `${base}\n\n${buildMethodWorker({ chief: false })}` : base;
+  // The report line only for a starter that the worker may write to (the master or its lead).
+  const report = workerMsgLineFor(chief.cli, rec.spawnedBy);
+  const messages = `## Messages\n${msgPrompt(chief.cli)}${report ? `\n${report}` : ""}`;
   // A role lead's worker: the rule against outward acts in the merge rule's slot, the role's
   // rules, and the role queue text (the doc item form, no word of code work). It has no repo,
   // so no build method.
   const withQueue = role && !rec.repo
-    ? `${base}\n\n${TOKEN_RULES}\n\n${NO_OUTWARD_RULE}\n\n${role.workerRules}\n\n${queueRolePrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}`
-    : `${base}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}` +
+    ? `${base}\n\n${TOKEN_RULES}\n\n${NO_OUTWARD_RULE}\n\n${role.workerRules}\n\n${queueRolePrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}\n\n${messages}`
+    : `${base}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}\n\n${messages}` +
       (withMethod ? `\n\n${buildMethodWorker({ chief: true })}` : "");
   return chief.brain !== "" ? `${withQueue}\n\n${brainPrompt(chief.brain)}` : withQueue;
 }

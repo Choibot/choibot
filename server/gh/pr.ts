@@ -61,6 +61,13 @@ export async function createPr(
   return { url, number: Number(url.match(/\/pull\/(\d+)/)![1]) };
 }
 
+// The record of a PR on its agent. A new address also gets `prAt`, the time the console recorded
+// it: a lead's quiet policy reads it as "opened in this turn" (chief/leads/quiet.ts).
+export function prRecord(cur: { prUrl?: string }, pr: { url: string; number: number }, now: number = Date.now()):
+  { prUrl: string; prNumber: number; prAt?: number } {
+  return { prUrl: pr.url, prNumber: pr.number, ...(cur.prUrl !== pr.url ? { prAt: now } : {}) };
+}
+
 const KIND_STATUS: Record<string, number> = {
   not_authed: 401, no_github_remote: 400, not_fast_forward: 409,
   already_exists: 409, not_found: 404, rate_limited: 429, unknown: 502,
@@ -106,14 +113,14 @@ export function registerGhPrApi(app: FastifyInstance, deps: { store: SessionStor
         return await oneAtATime(id, async () => {
           const cur = (await deps.store.load(id)) ?? rec;
           const pr = await clonePushAndPr(cur, input, { exec: x, folders, gh: ghRun, ghCwd: deps.ghCwd ?? process.cwd() });
-          if (!cur.prUrl) await deps.store.patch(id, { prUrl: pr.url, prNumber: pr.number });
+          if (!cur.prUrl) await deps.store.patch(id, prRecord(cur, pr));
           return pr;
         });
       } catch (e) {
         if (e instanceof ClonePrError) { reply.code(e.code); return { error: e.message }; }
         if (e instanceof GhError && e.kind === "already_exists" && e.url) {
           const number = Number(e.url.match(/\/pull\/(\d+)/)?.[1]);
-          await deps.store.patch(id, { prUrl: e.url, prNumber: number });
+          await deps.store.patch(id, prRecord((await deps.store.load(id)) ?? rec, { url: e.url, number }));
           return { url: e.url, number };
         }
         const kind = e instanceof GhError ? e.kind : "unknown";
@@ -133,13 +140,13 @@ export function registerGhPrApi(app: FastifyInstance, deps: { store: SessionStor
         { repoPath: rec.repo, base: rec.baseBranch, head: rec.branch, title, body: prBody, draft: body.draft },
         ghRun,
       );
-      await deps.store.patch(id, { prUrl: pr.url, prNumber: pr.number });
+      await deps.store.patch(id, prRecord(rec, pr));
       return pr;
     } catch (e) {
       // If the PR already existed, gh gives us its url — record and return it.
       if (e instanceof GhError && e.kind === "already_exists" && e.url) {
         const number = Number(e.url.match(/\/pull\/(\d+)/)?.[1]);
-        await deps.store.patch(id, { prUrl: e.url, prNumber: number });
+        await deps.store.patch(id, prRecord(rec, { url: e.url, number }));
         return { url: e.url, number };
       }
       const kind = e instanceof GhError ? e.kind : "unknown";

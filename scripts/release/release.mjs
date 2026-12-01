@@ -11,11 +11,23 @@
 //                                                          "<version> <commit> <channel>"
 //   node release.mjs notes <file>                          the notes of a published release, checked
 //   node release.mjs expires <builtAt> <days>              the end time of a published release
+//   node release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE]
+//                                                          write <out>/index-v2.json (and check it)
+//   node release.mjs join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>...
+//                                                          write <out>/index-v2.json.sigs from the signatures;
+//                                                          --signers once for each generation a server can hold
+//   node release.mjs signers FILE                          the strict form of a signers file: "<seq> <min> <keys>"
+//   node release.mjs root-copy <a tar.gz or a folder> [--index <index-v2.json>]
+//                                                          the rootCopy of a release, made again from its tar or a
+//                                                          folder (a signer's check); with --index, exit 1 when the
+//                                                          index names another one
 //
 // facts.json: {version, commit, channel, builtAt, node, pnpm, gh, file?, notes?, sudoers?, expires?}, made by
 // build.sh. Every value is checked here again: a wrong one stops the build.
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -220,15 +232,365 @@ const FIELDS = ["v", "channel", "version", "commit", "builtAt", "file", "size", 
 export function checkIndex(i) {
   const keys = Object.keys(i);
   if (keys.join(",") !== FIELDS.join(",")) fail(`the index has the fields ${keys.join(", ")}`);
+  checkV1Fields(i, 1);
+  return i;
+}
+
+// The checks of the v1 fields, for an index of format `v`.
+function checkV1Fields(i, v) {
   checkFacts(i, ["file"]);
-  if (i.v !== 1 || i.arch !== "x86_64" || i.os !== "ubuntu-24.04") fail("v, arch or os is wrong");
+  if (i.v !== v || i.arch !== "x86_64" || i.os !== "ubuntu-24.04") fail("v, arch or os is wrong");
   if (!Number.isInteger(i.size) || i.size < 1 || !HEX64.test(i.sha256)) fail("size or sha256 is wrong");
   if (i.minFrom !== 0 || i.security !== false || i.claude !== null || i.hold !== false || i.revoke.length !== 0) fail("a field of a later phase is set");
   const ends = expiresRefusal(i.expires, i.builtAt);
   if (ends) fail(ends);
   if (i.rootParts.length !== ROOT_PARTS.length || i.rootParts.some((r, n) => r.path !== ROOT_PARTS[n].path || r.from !== ROOT_PARTS[n].from || !HEX64.test(r.sha256))) fail("rootParts is wrong");
   if (i.notes.length > NOTES_MAX || i.notes.some((n) => typeof n !== "string" || n.length > NOTE_CHARS)) fail("notes is wrong");
+}
+
+// ---- index v2 (index-v2.json and index-v2.json.sigs) -------------------------------------------
+// The updater of hosted ChoiBot verifies index v2 by several signatures (a threshold of the keys
+// in its signers file), checks root's copy of the release by its manifest hash (rootCopy), and
+// takes a signed change of its signers file (trust). It reads these fields with the same rules.
+
+// The parts of the release that root keeps as its own copy (the updater is app/deploy/choibot-update).
+// An entry that ends with "/" is a folder, the others are regular files (each by its lstat).
+export const COPY_LIST = Object.freeze(["node/", "gh/", "app/bin/lib/strong-root.ts", "app/deploy/", "app/package.json"]);
+export const UPDATER_FILE = "app/deploy/choibot-update";
+export const REVOKED_MAX = 64;
+export const SIGNERS_MAX = 8 * 1024;
+export const SIGNERS_KEYS_MAX = 8;
+export const SIGS_MAX = 16 * 1024;
+export const SIGS_ENTRIES_MAX = 8;
+export const NAMESPACE = "choibot-release";
+
+const fileSha = (p) => {
+  const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const h = createHash("sha256");
+    const buf = Buffer.alloc(1 << 20);
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n));
+    return h.digest("hex");
+  } finally {
+    closeSync(fd);
+  }
+};
+
+// The manifest of the copy list under `top` (a stage or root's copy). By lstat: an entry that ends
+// with "/" must be a folder and the other entries regular files, and each part above an entry (app,
+// app/bin, app/bin/lib) a folder (a link is refused there). Under a folder entry, each name is taken
+// by its lstat: a folder is walked (it has no line of its own), a regular file is
+// `<path> <mode> <sha256>` (mode = st_mode & 0o7777 as 4 octal digits), a link is
+// `<path> link <sha256 of the link text>`. Refused: any other type; a path that is not UTF-8 or
+// holds a byte below 0x20 or 0x7f; a missing entry. The whole lines are sorted by their UTF-8 bytes
+// (not by path), each ends with a newline. rootCopy is the SHA-256 of this text.
+export function copyManifest(top) {
+  const base = Buffer.from(`${resolve(top)}/`);
+  const slash = Buffer.from("/");
+  const lines = [];
+  const visit = (rel) => {
+    const name = rel.toString("utf8");
+    if (!Buffer.from(name, "utf8").equals(rel)) fail(`a path in the copy is not UTF-8: ${JSON.stringify(name)}`);
+    if (rel.some((b) => b < 0x20 || b === 0x7f)) fail(`a path in the copy holds a control character: ${JSON.stringify(name)}`);
+    const p = Buffer.concat([base, rel]);
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) lines.push(Buffer.from(`${name} link ${sha256(readlinkSync(p, { encoding: "buffer" }))}\n`));
+    else if (st.isFile()) lines.push(Buffer.from(`${name} ${(st.mode & 0o7777).toString(8).padStart(4, "0")} ${fileSha(p)}\n`));
+    else if (st.isDirectory()) for (const c of readdirSync(p, { encoding: "buffer" })) visit(Buffer.concat([rel, slash, c]));
+    else fail(`${name}: not a file, a folder or a link (a device, a fifo or a socket)`);
+  };
+  for (const entry of COPY_LIST) {
+    const folder = entry.endsWith("/");
+    const path = folder ? entry.slice(0, -1) : entry;
+    const parts = path.split("/");
+    for (let k = 1; k <= parts.length; k++) {
+      const part = parts.slice(0, k).join("/");
+      let st;
+      try { st = lstatSync(join(top, part)); } catch { fail(`the copy list entry ${entry} is missing`); }
+      if (k < parts.length && !st.isDirectory()) fail(`the copy list entry ${entry}: ${part} is not a folder`);
+      if (k === parts.length && folder && !st.isDirectory()) fail(`the copy list entry ${entry} is not a folder (a link or a file is refused)`);
+      if (k === parts.length && !folder && !st.isFile()) fail(`the copy list entry ${entry} is not a regular file (a link or a folder is refused)`);
+    }
+    visit(Buffer.from(path));
+  }
+  return Buffer.concat(lines.sort(Buffer.compare)).toString("utf8");
+}
+
+// rootCopy: the SHA-256 hex of the copy manifest of `top`. index-v2 and root-copy both use it.
+export const rootCopyHash = (top) => sha256(Buffer.from(copyManifest(top), "utf8"));
+
+// A folder that a check made: removed in all cases, also when the tar gave it a folder without
+// the write bit (its modes are made writable first, links are not followed).
+function removeTree(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    spawnSync("chmod", ["-R", "u+rwX", "--", dir], { stdio: "ignore" });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The rootCopy of a release, made again for a signer's check, with the same manifest as the build:
+// of a folder (a stage, or an extract of the tar), or of the tar itself (a `.tar.gz` file). The tar
+// is extracted with its modes (-p), and with no owner of its own, into a new 0700 folder under
+// `tempBase`; its top is the stage top (app, node, gh). That folder is removed in all cases.
+export function rootCopyOf(path, tempBase = tmpdir()) {
+  let st;
+  try { st = lstatSync(path); } catch { fail(`${path} is not there`); }
+  if (st.isDirectory()) return { kind: "folder", hex: rootCopyHash(path) };
+  if (!st.isFile() || !path.endsWith(".tar.gz")) fail(`${path} is not a folder or a .tar.gz file`);
+  const dir = mkdtempSync(join(tempBase, "release-root-copy-"));
+  try {
+    const r = spawnSync("tar", ["-xpzf", resolve(path), "-C", dir, "--no-same-owner"], { stdio: ["ignore", "ignore", "pipe"] });
+    if (r.error) fail(`tar could not run: ${r.error.message}`);
+    if (r.status !== 0) fail(`the tar could not be extracted (tar stopped with ${r.status === null ? `the signal ${r.signal}` : `exit code ${r.status}`})${said(r.stderr, "tar")}`);
+    return { kind: "tar", hex: rootCopyHash(dir) };
+  } finally {
+    removeTree(dir);
+  }
+}
+
+// The signers file (the release keys that a server trusts, and the text of a trust block), strict
+// form. At most SIGNERS_MAX bytes; lines split at "\n" (the last one may have no newline); each line
+// printable ASCII only (0x20-0x7e; a CR has its own refusal). A line is one of:
+//   - a key line: `<name>@choibot namespaces="choibot-release" ssh-ed25519 <key>`, name
+//     [a-z0-9-]{1,32}, key the 68 base64 characters of an ed25519 public key; nothing more;
+//   - exactly `# seq=<N>` (N: 0, or no leading zero and at most 9 digits) or exactly
+//     `# min-signatures=<M>`; any other line that matches ^#\s*(seq|min-signatures)\b is refused;
+//   - another comment (it starts with "#"), or blank (empty).
+// One seq line and one min-signatures line; 1 <= M <= 8 and M <= the number of keys; at most 8
+// keys; no name twice, no key twice. ssh-keygen reads the "#" lines as comments.
+const KEY_LINE = /^([a-z0-9-]{1,32})@choibot namespaces="choibot-release" ssh-ed25519 ([A-Za-z0-9+/]{68})$/;
+const ED25519_HEAD = Buffer.from("0000000b7373682d6564323535313900000020", "hex");
+const COUNT_LINE = /^#\s*(seq|min-signatures)\b/;
+const SEQ_LINE = /^# seq=(0|[1-9][0-9]{0,8})$/;
+const MIN_LINE = /^# min-signatures=(0|[1-9][0-9]{0,8})$/;
+
+export function parseSigners(text) {
+  if (typeof text !== "string") fail("the signers file is not text");
+  if (Buffer.byteLength(text) > SIGNERS_MAX) fail(`the signers file is larger than ${SIGNERS_MAX} bytes`);
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  const keys = [];
+  let seq = null;
+  let min = null;
+  lines.forEach((l, k) => {
+    const n = k + 1;
+    if (l.includes("\r")) fail(`signers line ${n} holds a carriage return`);
+    if (!/^[\x20-\x7e]*$/.test(l)) fail(`signers line ${n} holds a character that is not printable ASCII`);
+    if (l === "") return;
+    if (COUNT_LINE.test(l)) {
+      const s = SEQ_LINE.exec(l);
+      const m = MIN_LINE.exec(l);
+      if (s) {
+        if (seq !== null) fail(`signers line ${n} is a second seq line`);
+        seq = Number(s[1]);
+      } else if (m) {
+        if (min !== null) fail(`signers line ${n} is a second min-signatures line`);
+        min = Number(m[1]);
+      } else {
+        fail(`signers line ${n} is not of the form "# seq=<N>" or "# min-signatures=<M>"`);
+      }
+      return;
+    }
+    if (l.startsWith("#")) return;
+    const key = KEY_LINE.exec(l);
+    if (!key) fail(`signers line ${n} is not a key line of the form '<name>@choibot namespaces="choibot-release" ssh-ed25519 <key>', a comment or blank`);
+    const [, name, blob] = key;
+    const raw = Buffer.from(blob, "base64");
+    if (raw.length !== 51 || !raw.subarray(0, ED25519_HEAD.length).equals(ED25519_HEAD)) fail(`signers line ${n}: the key is not an ed25519 public key`);
+    if (keys.some((x) => x.name === name)) fail(`signers line ${n}: the name ${name}@choibot is there twice`);
+    if (keys.some((x) => x.blob === blob)) fail(`signers line ${n}: the key of ${name}@choibot is there twice`);
+    keys.push({ name, blob });
+    if (keys.length > SIGNERS_KEYS_MAX) fail(`the signers file has more than ${SIGNERS_KEYS_MAX} keys`);
+  });
+  if (seq === null) fail('the signers file has no "# seq=<N>" line');
+  if (min === null) fail('the signers file has no "# min-signatures=<M>" line');
+  if (min < 1 || min > SIGNERS_KEYS_MAX) fail(`min-signatures is ${min}: give 1 to ${SIGNERS_KEYS_MAX}`);
+  if (min > keys.length) fail(`min-signatures is ${min}, more than the ${keys.length} keys`);
+  return { keys, seq, min };
+}
+
+const FIELDS_V2 = [...FIELDS, "rootCopy", "rootFloor", "rootRevoked", "updater", "trust"];
+const OPTIONAL_V2 = ["updater", "trust"];
+const isRecord = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
+
+// index-v2.json: the fields of index.json with v 2, then rootCopy, rootFloor, rootRevoked; then
+// updater only when the stage has app/deploy/choibot-update (it needs the 40-hex commit the file
+// comes from); then trust only when a signers text is given (the latest trust block of the release
+// folder, so a server that missed a release still gets it).
+export function indexV2(f, tar, stage, o) {
+  const v1 = indexJson(f, tar, stage);
+  const i = {};
+  for (const k of FIELDS) i[k] = v1[k];
+  i.v = 2;
+  i.rootCopy = rootCopyHash(stage);
+  i.rootFloor = o.rootFloor;
+  i.rootRevoked = Array.isArray(o.rootRevoked) ? [...o.rootRevoked] : o.rootRevoked;
+  let st = null;
+  try { st = lstatSync(join(stage, UPDATER_FILE)); } catch { /* no updater in this release */ }
+  if (st === null) {
+    if (o.updaterCommit !== undefined) fail(`an updater commit is given, and the stage has no ${UPDATER_FILE}`);
+  } else {
+    if (!st.isFile()) fail(`${UPDATER_FILE} is not a regular file`);
+    if (o.updaterCommit === undefined) fail(`the stage has ${UPDATER_FILE}, and no updater commit is given`);
+    if (typeof o.updaterCommit !== "string" || !SHA.test(o.updaterCommit)) fail("the updater commit is not a full commit id (40 hex)");
+    const fd = openSync(join(stage, UPDATER_FILE), constants.O_RDONLY | constants.O_NOFOLLOW);
+    let bytes;
+    try {
+      if (!fstatSync(fd).isFile()) fail(`${UPDATER_FILE} is not a regular file`);
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    i.updater = { sha256: sha256(bytes), size: bytes.length, commit: o.updaterCommit };
+  }
+  if (o.trust !== undefined) {
+    const s = parseSigners(o.trust);
+    i.trust = { seq: s.seq, minSignatures: s.min, signers: o.trust };
+  }
   return i;
+}
+
+// The check that the updater makes of index v2 (strict), here on our own output.
+export function checkIndexV2(i) {
+  if (!isRecord(i)) fail("the index is not an object");
+  const keys = Object.keys(i);
+  const want = FIELDS_V2.filter((k) => !OPTIONAL_V2.includes(k) || Object.hasOwn(i, k));
+  if (keys.join(",") !== want.join(",")) fail(`the index has the fields ${keys.join(", ")}`);
+  checkV1Fields(i, 2);
+  if (typeof i.rootCopy !== "string" || !HEX64.test(i.rootCopy)) fail("rootCopy is not a SHA-256");
+  if (!Number.isInteger(i.rootFloor) || i.rootFloor < 0 || i.rootFloor > i.version) fail(`rootFloor is not a whole number from 0 to the version ${i.version}`);
+  const r = i.rootRevoked;
+  if (!Array.isArray(r) || r.length > REVOKED_MAX) fail(`rootRevoked is not a list of at most ${REVOKED_MAX} release numbers`);
+  r.forEach((n, k) => {
+    if (!Number.isInteger(n) || n < 1 || n >= i.version) fail(`rootRevoked: ${JSON.stringify(n)} is not a release number from 1 to ${i.version - 1}`);
+    if (k > 0 && n <= r[k - 1]) fail("rootRevoked is not in strictly ascending order");
+  });
+  if (Object.hasOwn(i, "updater")) {
+    const u = i.updater;
+    if (!isRecord(u) || Object.keys(u).join(",") !== "sha256,size,commit") fail("updater has not exactly the fields sha256, size, commit");
+    if (typeof u.sha256 !== "string" || !HEX64.test(u.sha256) || !Number.isInteger(u.size) || u.size < 1 || typeof u.commit !== "string" || !SHA.test(u.commit)) fail("updater: sha256, size or commit is wrong");
+  }
+  if (Object.hasOwn(i, "trust")) {
+    const t = i.trust;
+    if (!isRecord(t) || Object.keys(t).join(",") !== "seq,minSignatures,signers") fail("trust has not exactly the fields seq, minSignatures, signers");
+    if (!Number.isInteger(t.seq) || t.seq < 1) fail("trust: seq is not a whole number of 1 or more");
+    if (!Number.isInteger(t.minSignatures) || t.minSignatures < 1 || t.minSignatures > SIGNERS_KEYS_MAX) fail(`trust: minSignatures is not a whole number from 1 to ${SIGNERS_KEYS_MAX}`);
+    if (typeof t.signers !== "string") fail("trust: signers is not text");
+    let s;
+    try { s = parseSigners(t.signers); } catch (e) { fail(`trust: ${e instanceof Error ? e.message : e}`); }
+    if (s.seq !== t.seq) fail(`trust: the signers text holds "# seq=${s.seq}", not the seq ${t.seq} of the block`);
+    if (s.min !== t.minSignatures) fail(`trust: the signers text holds "# min-signatures=${s.min}", not the minSignatures ${t.minSignatures} of the block`);
+  }
+  return i;
+}
+
+// The start of a tool's error output (ssh-keygen, tar) for a refusal text: at most 300 bytes,
+// control characters replaced by a space.
+const said = (stderr, tool = "ssh-keygen") => {
+  const t = (stderr ?? Buffer.alloc(0)).subarray(0, 300).toString("utf8").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim();
+  return t ? ` (${tool} said: ${t})` : "";
+};
+
+// One signature checked with ssh-keygen (the updater's own way): the signers text and the
+// signature go to 0600 files in a temp folder of its own, the index goes on stdin. Exit 0: true
+// (it verifies for this principal); exit 255: false (each refusal of `-Y verify`). ssh-keygen that
+// does not run, or stops in another way, is an error with the start of its error output. The temp
+// folder is removed in all cases.
+function sshVerify(signers, principal, sig, index) {
+  const dir = mkdtempSync(join(tmpdir(), "release-verify-"));
+  try {
+    const signersFile = join(dir, "signers");
+    const sigFile = join(dir, "sig");
+    writeFileSync(signersFile, signers, { mode: 0o600 });
+    writeFileSync(sigFile, sig, { mode: 0o600 });
+    const r = spawnSync("ssh-keygen", ["-Y", "verify", "-f", signersFile, "-I", principal, "-n", NAMESPACE, "-s", sigFile], { input: index, stdio: ["pipe", "ignore", "pipe"], timeout: 30_000 });
+    if (r.error) fail(`ssh-keygen could not run: ${r.error.message}${said(r.stderr)}`);
+    if (r.status === 0) return true;
+    if (r.status === 255) return false;
+    fail(`ssh-keygen stopped with ${r.status === null ? `the signal ${r.signal}` : `exit code ${r.status}`}${said(r.stderr)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const PRINCIPAL = /^[a-z0-9-]{1,32}@choibot$/;
+const ARMOR = /^-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]+\n-----END SSH SIGNATURE-----\n?$/;
+
+// The signers files of joinSigs: one text (the signers of now), or a list of { name, text }, one
+// for each generation that a server can still hold (each named in a refusal). Parsed, with distinct
+// seqs, oldest first.
+function signersGenerations(present) {
+  const list = typeof present === "string" ? [{ name: null, text: present }] : present;
+  if (!Array.isArray(list) || list.length === 0) fail("give at least one signers file");
+  const gens = list.map((g) => {
+    if (!isRecord(g) || typeof g.text !== "string" || (g.name !== null && typeof g.name !== "string")) fail("a signers file is not { name, text }");
+    let p;
+    try { p = parseSigners(g.text); } catch (e) { if (g.name === null) throw e; fail(`${g.name}: ${e.message}`); }
+    return { ...p, text: g.text, label: g.name === null ? "the signers of now" : `the signers of ${g.name}`, name: g.name };
+  });
+  gens.sort((a, b) => a.seq - b.seq);
+  for (let k = 1; k < gens.length; k += 1) {
+    if (gens[k].seq === gens[k - 1].seq) fail(`the signers files ${gens[k - 1].name} and ${gens[k].name} both have the seq ${gens[k].seq}: give one file for each generation`);
+  }
+  return gens;
+}
+
+// index-v2.json.sigs: {"v":1,"sigs":[{principal, sig}]}, from the signatures of the release
+// signers. `index`: the bytes of index-v2.json, exactly as index-v2 writes them (the JSON of its
+// value with 2 spaces and one "\n" at the end; a hand edit, other spaces or a key twice is
+// refused). `present`: the signers file that servers hold now, or one file for each generation that
+// a server can still hold (signersGenerations). 1 to 8 entries, distinct principals of the form
+// <name>@choibot, each sig an armored SSH signature. Each entry must verify with a given signers
+// file or with the trust block's signers (else it is refused by its principal); for each given
+// file, the entries that verify with it reach its min-signatures (each server that holds it takes
+// the release); when the index has a trust block, the entries that verify with its signers reach
+// its minSignatures (the updater applies a trust block only then). A trust block that the updater
+// never applies is refused, against the newest given file (the highest seq): a lower seq, or its
+// seq with another text; a lower minSignatures than any given file is refused too. At most
+// SIGS_MAX bytes.
+export function joinSigs(index, present, entries, verify = sshVerify) {
+  if (!Buffer.isBuffer(index)) fail("the index is not bytes");
+  if (index.length > INDEX_MAX) fail(`index-v2.json is larger than ${INDEX_MAX} bytes`);
+  let i;
+  try { i = JSON.parse(index.toString("utf8")); } catch { fail("index-v2.json is not JSON"); }
+  checkIndexV2(i);
+  if (!index.equals(Buffer.from(`${JSON.stringify(i, null, 2)}\n`))) {
+    fail("index-v2.json is not in the exact form that index-v2 writes (JSON with 2 spaces, one newline at the end): make it again with index-v2; do not edit it");
+  }
+  const gens = signersGenerations(present);
+  const newest = gens[gens.length - 1];
+  const trust = Object.hasOwn(i, "trust") ? i.trust : null;
+  if (trust !== null) {
+    for (const g of [...gens].reverse()) {
+      if (trust.minSignatures < g.min) fail(`the trust block lowers min-signatures from ${g.min} to ${trust.minSignatures}${g.name === null ? "" : ` (${g.label})`}; the updater never applies it`);
+    }
+    if (trust.seq < newest.seq) fail(`the trust block has the seq ${trust.seq}, below the seq ${newest.seq} of ${newest.label}`);
+    if (trust.seq === newest.seq && trust.signers !== newest.text) fail(`the trust block has the seq ${newest.seq} of ${newest.label}, with another text`);
+  }
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > SIGS_ENTRIES_MAX) fail(`give 1 to ${SIGS_ENTRIES_MAX} signatures, not ${Array.isArray(entries) ? entries.length : 0}`);
+  const seen = new Set();
+  for (const e of entries) {
+    if (!isRecord(e) || typeof e.principal !== "string" || !PRINCIPAL.test(e.principal)) fail(`${JSON.stringify(isRecord(e) ? e.principal : e)} is not a principal of the form <name>@choibot`);
+    if (seen.has(e.principal)) fail(`${e.principal} is given twice`);
+    seen.add(e.principal);
+    if (typeof e.sig !== "string" || !ARMOR.test(e.sig)) fail(`the signature of ${e.principal} is not an armored SSH signature`);
+  }
+  const byGen = gens.map(() => 0);
+  let byTrust = 0;
+  for (const e of entries) {
+    const a = gens.map((g) => verify(g.text, e.principal, e.sig, index));
+    const b = trust !== null && verify(trust.signers, e.principal, e.sig, index);
+    if (!a.includes(true) && !b) fail(`the signature of ${e.principal} does not verify with ${gens.length === 1 ? gens[0].label : "any given signers file"}${trust !== null ? " or the signers of the trust block" : ""}`);
+    a.forEach((ok, k) => { if (ok) byGen[k] += 1; });
+    if (b) byTrust += 1;
+  }
+  gens.forEach((g, k) => { if (byGen[k] < g.min) fail(`${g.label} need ${g.min} signatures, and ${byGen[k]} verify`); });
+  if (trust !== null && byTrust < trust.minSignatures) fail(`the signers of the trust block need ${trust.minSignatures} signatures, and ${byTrust} verify`);
+  const out = { v: 1, sigs: entries.map(({ principal, sig }) => ({ principal, sig })) };
+  if (Buffer.byteLength(`${JSON.stringify(out)}\n`) > SIGS_MAX) fail(`index-v2.json.sigs is larger than ${SIGS_MAX} bytes`);
+  return out;
 }
 
 // install.sh's check of an extracted release (its release mode, CHOIBOT_RELEASE): the entry rules
@@ -253,13 +615,36 @@ export function checkRelease(stage, pins) {
   return { version: r.version, commit: r.commit, channel: r.channel };
 }
 
-// Written whole (tmp + rename), with a newline at the end.
-function writeJson(file, value, max = Infinity) {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
+// Written whole (tmp + rename).
+function writeText(file, text, max = Infinity) {
   if (Buffer.byteLength(text) > max) fail(`${basename(file)} is larger than ${max} bytes`);
   writeFileSync(`${file}.tmp`, text, { mode: 0o644 });
   renameSync(`${file}.tmp`, file);
 }
+
+// Written whole (tmp + rename), with a newline at the end.
+function writeJson(file, value, max = Infinity) {
+  writeText(file, `${JSON.stringify(value, null, 2)}\n`, max);
+}
+
+// The options of a command (each with a value; each at most once, but an option of `many` can be
+// given again and gives a list) and the other arguments.
+function options(cmd, args, known, many = []) {
+  const o = {};
+  const rest = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const a = args[k];
+    if (!a.startsWith("--")) { rest.push(a); continue; }
+    if (!known.includes(a)) fail(`${a} is not an option of ${cmd}`);
+    if (Object.hasOwn(o, a) && !many.includes(a)) fail(`${a} is given twice`);
+    if (k + 1 >= args.length) fail(`${a} needs a value`);
+    const v = args[++k];
+    o[a] = many.includes(a) ? [...(o[a] ?? []), v] : v;
+  }
+  return { o, rest };
+}
+
+const WHOLE = /^(0|[1-9][0-9]{0,8})$/;
 
 function main(argv) {
   const [cmd, a, b, c] = argv;
@@ -296,7 +681,63 @@ function main(argv) {
     const i = checkIndex(indexJson(f, join(out, f.file), resolve(c ?? fail("give the stage folder"))));
     return writeJson(join(out, "index.json"), i, INDEX_MAX);
   }
-  fail("usage: release.mjs check <stage> | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
+  if (cmd === "index-v2") {
+    const { o, rest } = options(cmd, argv.slice(1), ["--root-floor", "--revoke", "--updater-commit", "--trust"]);
+    if (rest.length !== 3) fail("usage: release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE]");
+    const [outDir, factsFile, stageDir] = rest;
+    const floor = o["--root-floor"] ?? "0";
+    if (!WHOLE.test(floor)) fail(`--root-floor is not a whole number: ${JSON.stringify(floor)}`);
+    const revoke = o["--revoke"];
+    if (revoke !== undefined && !revoke.split(",").every((n) => WHOLE.test(n))) fail(`--revoke is not a list of release numbers: ${JSON.stringify(revoke)}`);
+    const f = JSON.parse(readFileSync(factsFile, "utf8"));
+    const out = resolve(outDir);
+    const i = checkIndexV2(indexV2(f, join(out, f.file), resolve(stageDir), {
+      rootFloor: Number(floor),
+      rootRevoked: revoke === undefined ? [] : revoke.split(",").map(Number),
+      updaterCommit: o["--updater-commit"],
+      trust: o["--trust"] === undefined ? undefined : readFileSync(o["--trust"], "utf8"),
+    }));
+    return writeJson(join(out, "index-v2.json"), i, INDEX_MAX);
+  }
+  if (cmd === "join-sigs") {
+    const { o, rest } = options(cmd, argv.slice(1), ["--signers"], ["--signers"]);
+    const [outDir, ...pairs] = rest;
+    if (outDir === undefined || o["--signers"] === undefined) fail("usage: release.mjs join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>...");
+    const entries = pairs.map((p) => {
+      const at = p.indexOf("=");
+      if (at < 1) fail(`${p} is not <principal>=<signature file>`);
+      return { principal: p.slice(0, at), sig: readFileSync(p.slice(at + 1), "utf8") };
+    });
+    const out = resolve(outDir);
+    const files = o["--signers"].map((f) => ({ name: f, text: readFileSync(f, "utf8") }));
+    const sigs = joinSigs(readFileSync(join(out, "index-v2.json")), files, entries);
+    return writeText(join(out, "index-v2.json.sigs"), `${JSON.stringify(sigs)}\n`, SIGS_MAX);
+  }
+  if (cmd === "signers") {
+    const s = parseSigners(readFileSync(a ?? fail("give the signers file"), "utf8"));
+    process.stdout.write(`${s.seq} ${s.min} ${s.keys.length}\n`);
+    return;
+  }
+  if (cmd === "root-copy") {
+    const { o, rest } = options(cmd, argv.slice(1), ["--index"]);
+    if (rest.length !== 1) fail("usage: release.mjs root-copy <a tar.gz or a folder> [--index <index-v2.json>]");
+    // The index first: a wrong one stops before the tar is extracted.
+    let named = null;
+    if (o["--index"] !== undefined) {
+      const bytes = readFileSync(o["--index"]);
+      if (bytes.length > INDEX_MAX) fail(`${o["--index"]} is larger than ${INDEX_MAX} bytes`);
+      let i;
+      try { i = JSON.parse(bytes.toString("utf8")); } catch { fail(`${o["--index"]} is not JSON`); }
+      if (!isRecord(i) || typeof i.rootCopy !== "string" || !HEX64.test(i.rootCopy)) fail(`${o["--index"]} has no rootCopy (64 lowercase hex)`);
+      named = i.rootCopy;
+    }
+    const { kind, hex } = rootCopyOf(rest[0]);
+    if (named === null) { process.stdout.write(`${hex}\n`); return; }
+    process.stdout.write(`${kind.padEnd(6)} ${hex}\n${"index".padEnd(6)} ${named}\n`);
+    if (hex !== named) fail(`the root copy of the ${kind} is ${hex}, the index names ${named}`);
+    return;
+  }
+  fail("usage: release.mjs check <stage> | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

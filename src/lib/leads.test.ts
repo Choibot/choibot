@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { fetchLeads, fetchLeadsState, leadLooks, removeLead, reportAge, restoreLead } from "./leads";
+import { fetchLeads, fetchLeadsState, leadLooks, noTerminalLeads, removeLead, reportAge, restoreLead } from "./leads";
 
 const deps = (res: Response) => ({ fetch: vi.fn(async () => res) as unknown as typeof fetch, storage: null });
 
@@ -20,6 +20,27 @@ describe("fetchLeadsState", () => {
   it("flags a 404 as missing so the poll can stop", async () => {
     expect(await fetchLeadsState(deps(new Response("", { status: 404 })))).toEqual({ rows: [], missing: true });
     expect(await fetchLeadsState(deps(new Response("[]", { status: 200 })))).toEqual({ rows: [], missing: false });
+  });
+});
+
+describe("noTerminalLeads", () => {
+  it("not known before a read; each read says if a lead may run with no terminal: the switch header, or a row with that host", async () => {
+    vi.resetModules();
+    expect((await import("./leads")).noTerminalLeads()).toBeNull();
+    const res = (body: string, h?: Record<string, string>) => new Response(body, { status: 200, ...(h ? { headers: h } : {}) });
+    await fetchLeadsState(deps(res("[]", { "x-leads-no-terminal": "1" })));
+    expect(noTerminalLeads()).toBe(true);
+    await fetchLeadsState(deps(res("[]")));
+    expect(noTerminalLeads()).toBe(false);
+    await fetchLeadsState(deps(res(JSON.stringify([{ area: "app", repos: [], leadId: "lead-app", status: "idle", host: "headless" }]))));
+    expect(noTerminalLeads()).toBe(true);
+    // No leads route: no lead runs with no terminal.
+    await fetchLeadsState(deps(new Response("", { status: 404 })));
+    expect(noTerminalLeads()).toBe(false);
+    // A failed read changes nothing.
+    await fetchLeadsState(deps(res("[]", { "x-leads-no-terminal": "1" })));
+    await expect(fetchLeadsState(deps(new Response("", { status: 500 })))).rejects.toThrow();
+    expect(noTerminalLeads()).toBe(true);
   });
 });
 

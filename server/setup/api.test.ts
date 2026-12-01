@@ -2,8 +2,8 @@
 // few seconds, and nothing in the answer but plain words.
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
-import { consoleStepProbes, makesStale, registerSetupApi, STEPS_TTL_MS } from "./api.js";
-import { CHECK_FAILED, CLAUDE_UNCHECKED, STEPS, TOUR_STEPS, type BoxFacts, type Probes } from "./steps.js";
+import { CLAUDE_STATUS_LIMIT, consoleStepProbes, makesStale, registerSetupApi, STEPS_TTL_MS } from "./api.js";
+import { CHECK_FAILED, CLAUDE_UNCHECKED, STEPS, TOUR_STEPS, runSteps, stepOf, type BoxFacts, type Probes } from "./steps.js";
 
 const BOX: BoxFacts = {
   linux: true, node: "22.11.0", userServices: true, missingTools: [], checkout: true, settings: true,
@@ -78,6 +78,16 @@ describe("GET /api/setup/steps", () => {
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/next line did not run: boom/));
   });
 
+  it("active: no Approve your lead; not active or no reader of it: the line as it was", async () => {
+    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null, readme: false };
+    const ALL = { active: true as const, agent: true, chief: true, chiefLoggedIn: true };
+    const next = async (over: Partial<Probes>) =>
+      (await app({ tour: () => true, make: () => probes({ tourFacts: async () => facts, leads: async () => ({ on: true, live: 1 }), ...over }) }).get()).json().next;
+    expect(await next({ oneSignIn: async () => ALL })).toMatchObject({ step: "agent", phase: "first-task", target: { kind: "lead", area: "shop" } });
+    expect(await next({ oneSignIn: async () => ({ active: false }) })).toMatchObject({ step: "agent", phase: "approve", text: "Approve your lead" });
+    expect(await next({})).toMatchObject({ step: "agent", phase: "approve", text: "Approve your lead" });
+  });
+
   it("a tour store that does not answer gives the list as it was, and a line in the log", async () => {
     const log = vi.fn();
     const body = (await app({ log, tour: () => { throw new Error("disk"); } }).get()).json();
@@ -112,7 +122,7 @@ describe("GET /api/setup/steps", () => {
       "agent:todo", "merge:blocked", "phone:todo", "telegram:todo", "lead:todo",
     ]);
     expect(body.steps[6]).toEqual({
-      id: "agent", title: "Start the first agent", why: "An agent does one small task and opens a pull request.",
+      id: "agent", title: "Start the first agent", why: "An agent does one small task and opens a PR.",
       optional: false, state: "todo", text: "No agent has started yet.", completes: { kind: "action", name: "first-agent" },
     });
     expect(body.steps[7]).toMatchObject({ blockedBy: "agent", text: "First: Start the first agent.", completes: { kind: "action", name: "merge" } });
@@ -307,5 +317,97 @@ describe("the probe of the second sign-in", () => {
     const status = vi.fn(async () => ({ loggedIn: true, email: null, plan: null }));
     expect(await of(status, "no helper")).toEqual({ wanted: true, ready: false, loggedIn: false, waits: ["lead-app"] });
     expect(status).not.toHaveBeenCalled();
+  });
+});
+
+describe("the probe of the one sign-in", () => {
+  type Read = { loggedIn: boolean; email: null; plan: null; unknown?: true };
+  type Answer = boolean | null;
+  const IN: Read = { loggedIn: true, email: null, plan: null };
+  // A fake ClaudeHold: each account answers set (true), none (false) or no answer (null).
+  const holdOf = (t: { agent: Answer | Promise<never>; chief: Answer | Promise<never> }) => {
+    const v = async (a: "agent" | "chief") => t[a];
+    return { tokenSet: vi.fn(async (a: "agent" | "chief") => (await v(a)) === true), signedOut: vi.fn(async (a: "agent" | "chief") => (await v(a)) === false) };
+  };
+  const of = (one?: { active: () => boolean; hold: ReturnType<typeof holdOf>; chiefStatus: (() => Promise<Read>) | null }) =>
+    consoleStepProbes({
+      env: {}, repoDir: "/nowhere", agents: { list: async () => [], exists: async () => false }, bot: async () => ({ ok: false, error: "x" }),
+      ...(one ? { oneSignIn: one } : {}),
+    }).oneSignIn!();
+
+  it("not active, or no reader of it: not active, and nothing is read", async () => {
+    expect(await of()).toEqual({ active: false });
+    const hold = holdOf({ agent: true, chief: true });
+    const chiefStatus = vi.fn(async () => IN);
+    expect(await of({ active: () => false, hold, chiefStatus })).toEqual({ active: false });
+    expect(hold.tokenSet).not.toHaveBeenCalled();
+    expect(chiefStatus).not.toHaveBeenCalled();
+  });
+
+  it("reads both tokens, then the chief's status", async () => {
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: async () => IN }))
+      .toEqual({ active: true, agent: true, chief: true, chiefLoggedIn: true });
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: async () => ({ ...IN, loggedIn: false }) }))
+      .toEqual({ active: true, agent: true, chief: true, chiefLoggedIn: false });
+    // A status with no answer of Claude, or no reader: not known.
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: async () => ({ ...IN, loggedIn: false, unknown: true }) }))
+      .toEqual({ active: true, agent: true, chief: true, chiefLoggedIn: null });
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: null }))
+      .toEqual({ active: true, agent: true, chief: true, chiefLoggedIn: null });
+  });
+
+  it("a token that is not set: the chief's status is not read", async () => {
+    const chiefStatus = vi.fn(async () => IN);
+    expect(await of({ active: () => true, hold: holdOf({ agent: false, chief: true }), chiefStatus })).toEqual({ active: true, agent: false, chief: true, chiefLoggedIn: null });
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: null }), chiefStatus })).toEqual({ active: true, agent: true, chief: null, chiefLoggedIn: null });
+    expect(chiefStatus).not.toHaveBeenCalled();
+  });
+
+  it("a read that throws is no answer", async () => {
+    const boom = { tokenSet: vi.fn(async () => { throw new Error("helper gone"); }), signedOut: vi.fn(async () => false) };
+    expect(await of({ active: () => true, hold: boom as unknown as ReturnType<typeof holdOf>, chiefStatus: async () => IN }))
+      .toEqual({ active: true, agent: null, chief: null, chiefLoggedIn: null });
+    expect(await of({ active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: async () => { throw new Error("helper gone"); } }))
+      .toEqual({ active: true, agent: null, chief: null, chiefLoggedIn: null });
+  });
+
+  it("a read with no answer in CLAUDE_STATUS_LIMIT is no answer", async () => {
+    expect(CLAUDE_STATUS_LIMIT).toBe(15_000);
+    vi.useFakeTimers();
+    try {
+      for (const one of [
+        { active: () => true, hold: holdOf({ agent: new Promise<never>(() => {}), chief: true }), chiefStatus: async () => IN },
+        { active: () => true, hold: holdOf({ agent: true, chief: true }), chiefStatus: () => new Promise<Read>(() => {}) },
+      ]) {
+        let got: unknown;
+        void of(one).then((r) => { got = r; });
+        await vi.advanceTimersByTimeAsync(CLAUDE_STATUS_LIMIT - 1);
+        expect(got).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(got).toEqual({ active: true, agent: null, chief: null, chiefLoggedIn: null });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the step reads it: a hanging read gives Could not check, and Try again reads again", async () => {
+    vi.useFakeTimers();
+    try {
+      let hang = true;
+      const hold = { tokenSet: vi.fn(async () => (hang ? new Promise<never>(() => {}) : true)), signedOut: vi.fn(async () => false) };
+      const probes = () => consoleStepProbes({
+        env: {}, repoDir: "/nowhere", agents: { list: async () => [], exists: async () => false }, bot: async () => ({ ok: false, error: "x" }),
+        oneSignIn: { active: () => true, hold, chiefStatus: async () => IN },
+      });
+      const claude = () => runSteps({ oneSignIn: probes().oneSignIn }, { steps: [stepOf("claude")] });
+      const late = claude();
+      await vi.advanceTimersByTimeAsync(CLAUDE_STATUS_LIMIT);
+      expect((await late)[0]).toMatchObject({ id: "claude", state: "todo", text: CLAUDE_UNCHECKED });
+      hang = false;
+      expect((await claude())[0]).toMatchObject({ id: "claude", state: "done", text: "Logged in · your lead and your helpers" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

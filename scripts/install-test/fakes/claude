@@ -88,7 +88,17 @@ export CHIEF_FAKE_LOG=$STATE/claude-log
 mkdir -p "$CHIEF_FAKE_LOG"
 [ ! -f "$STATE/guide-reply" ] || export CHIEF_FAKE_GUIDE=$STATE/guide-reply
 [ ! -f "$STATE/guide-fail" ] || export CHIEF_FAKE_GUIDE_FAIL=$(cat "$STATE/guide-fail")
-print=0; for a in "$@"; do case $a in -p | --print) print=1 ;; esac; done
+print=0 stream=0 prev=
+for a in "$@"; do
+  case $a in -p | --print) print=1 ;; esac
+  [ "$prev" = --input-format ] && [ "$a" = stream-json ] && stream=1
+  prev=$a
+done
+# An agent with no terminal (`-p` with a message stream): the fake agent is the session itself.
+# stdin and stdout are the stream; what it says goes to agent.log.
+if [ $print = 1 ] && [ $stream = 1 ] && [ -x "$STATE/agent" ]; then
+  FAKE_SESSION_PID=$$ exec "$STATE/agent" "$@"
+fi
 if [ $print = 0 ] && [ -x "$STATE/agent" ]; then
   FAKE_SESSION_PID=$$ setsid "$STATE/agent" "$@" >>"$STATE/agent.log" 2>&1 </dev/null &
 fi

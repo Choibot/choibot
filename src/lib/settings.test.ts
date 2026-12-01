@@ -44,6 +44,11 @@ describe("leadWord", () => {
   it("a lead that waits for the second sign-in: that, whatever its status (never Stopped or Error)", () => {
     for (const x of ["idle", "done", "error", null]) expect(leadWord(x, true)).toBe("Waits for its sign-in");
   });
+  it("the one sign-in: a lead that waits, waits for your Claude sign-in; else the same words", () => {
+    for (const x of ["idle", "done", "error", null]) expect(leadWord(x, true, true)).toBe("Waits for your Claude sign-in");
+    expect(["running", "idle", "done", "error", null].map((x) => leadWord(x, false, true))).toEqual(["Working", "Waiting", "Stopped", "Error", "Not started"]);
+    expect(leadWord("idle", true, false)).toBe("Waits for its sign-in");
+  });
 });
 
 describe("accountsStatus", () => {

@@ -18,7 +18,10 @@
 // one list with the console). Only the last lines with text are read: Claude's error is the last
 // thing that `claude -p` prints, and a task can quote the same words in its own text. Not in
 // strong protection: there the task runs on the agents' one login, and this change does not apply.
-import { LOGIN_RE } from "../../server/agents/loginwords.mjs";
+//
+// The one sign-in (piece S, `claude-task --token`): the helper exits 78 when the agents' account
+// has no Claude sign-in (NO_SIGN_IN_EXIT). Only on that form: elsewhere 78 is the task's own code.
+import { LOGIN_RE, noSignInExit } from "../../server/agents/loginwords.mjs";
 
 const LAST_LINES = 3;
 const lastLines = (output) => String(output ?? "").split("\n").filter((l) => l.trim()).slice(-LAST_LINES).join("\n");
@@ -26,7 +29,7 @@ const lastLines = (output) => String(output ?? "").split("\n").filter((l) => l.t
 /**
  * @param {{ killed?: boolean, signal?: string | null, code?: unknown, syscall?: string } | null | undefined} err
  * @param {number | null} exitCode
- * @param {{ strong: boolean, timeoutMinutes: number, output?: string }} o
+ * @param {{ strong: boolean, oneSignIn?: boolean, timeoutMinutes: number, output?: string }} o
  * @returns {{ reason: string, why: "timeout" | "account" | "login" | "refused" | "start" | "exit" | "killed" }}
  */
 export function runFailure(err, exitCode, o) {
@@ -37,6 +40,7 @@ export function runFailure(err, exitCode, o) {
   if (err?.code === "EREFUSED") return { reason: "refused", why: "refused" };
   if (typeof err?.code === "string") return { reason: `spawn failed: ${err.code}`, why: "start" };
   if (typeof exitCode === "number") {
+    if (noSignInExit(exitCode, o.oneSignIn)) return { reason: `no Claude sign-in (exit ${exitCode})`, why: "login" };
     if (!o.strong && LOGIN_RE.test(lastLines(o.output))) return { reason: `login signed out (exit ${exitCode})`, why: "login" };
     return { reason: `exit ${exitCode}`, why: "exit" };
   }

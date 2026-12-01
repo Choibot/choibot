@@ -17,6 +17,11 @@ export type LeadRow = {
   account?: string;
   // A lead with a role (server/chief/leads/roles.ts): it owns a job and has no repos.
   role?: { id: string; name: string };
+  // The lead runs with no terminal; terminal: the user's choice of a terminal for it.
+  host?: "headless";
+  terminal?: true;
+  // The item "Run with no terminal" of its pane, as the server decides it; why: what holds it.
+  noTerminal?: { why?: string };
 };
 
 // The areas that have a lead, each with its avatar pick: what LeadAvatar and the Queue need to
@@ -47,16 +52,23 @@ export function ensureLeadLooks(): void {
   void fetchLeadsState().catch(() => { asked = false; });
 }
 
+// May a lead run with no terminal on this server (the switch of the leads is on: the header of
+// GET /api/leads, or a row says so)? null until the first read. When false, the lead pane mounts
+// a lead's terminal at once; else it waits for the lead's row (useLiveLead.ts leadHeadless).
+let noTerminal: boolean | null = null;
+export const noTerminalLeads = (): boolean | null => noTerminal;
+
 type FetchDeps = Parameters<typeof chiefFetch>[2];
 
 // 404 (chief off or no leads route) is an empty list, not an error; `missing`
 // tells a poller the route does not exist, so it can stop.
 export async function fetchLeadsState(deps?: FetchDeps): Promise<{ rows: LeadRow[]; missing: boolean }> {
   const res = await chiefFetch("/api/leads", undefined, deps);
-  if (res.status === 404) { noteLeads([]); return { rows: [], missing: true }; }
+  if (res.status === 404) { noteLeads([]); noTerminal = false; return { rows: [], missing: true }; }
   if (!res.ok) throw new Error(`leads: ${res.status}`);
   const rows = (await res.json()) as LeadRow[];
   noteLeads(rows);
+  noTerminal = res.headers.get("x-leads-no-terminal") === "1" || rows.some((r) => r.host === "headless");
   return { rows, missing: false };
 }
 

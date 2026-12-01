@@ -28,8 +28,8 @@ describe("the code panel with an account address", () => {
     expect(t).toContain("Your phone · Your account page (app.example.com) shows the picture.");
     expect(t).toContain("Show the picture");
     expect(t).toContain("K7QF-2M9X");
-    expect(t).toContain("One use · 4:59 left");
-    expect(t).toContain("Waiting for the phone…");
+    expect(t).toContain("Waiting for the phone · 4:59 left");
+    expect(t).not.toContain("One use");
     expect(t).not.toContain("by hand");
   });
   it("names the device in the title: the phone card says Your phone, Settings says A new device", () => {

@@ -59,6 +59,9 @@ export type LimitAgents = {
   // Null: the use of the logins is not known here (strong protection): rows with no buttons.
   logins(): Promise<LimitLogin[] | null>;
   move(rec: AgentRecord, login: string): Promise<"resumed" | "cold" | "patched" | "waits">;
+  // A text: no agent moves now (the one sign-in: there is no other login). The ticket has no
+  // target and a move press gets this text. Absent or null: moves as the logins allow.
+  moveRefusal?(): string | null;
   // The agent was moved while it was busy and its relaunch still waits (the relaunch's own list).
   waitsToMove(id: string): boolean;
   goOn(id: string): Promise<GoOnResult>;
@@ -215,7 +218,7 @@ export class LimitTicket {
     const rank = (f: { row: LimitRow }) => order.get(f.row.agentId) ?? Number.MAX_SAFE_INTEGER;
     found.sort((a, b) => rank(a) - rank(b) || a.since - b.since || (a.row.agentId < b.row.agentId ? -1 : 1));
     const free = (logins ?? []).filter((l): l is LimitLogin & { use: LoginUse } => l.loggedIn && !l.signedOut && l.use !== null && hasRoom(l.use));
-    const best = free.sort((a, b) => roomLeft(b.use) - roomLeft(a.use) || (a.id < b.id ? -1 : 1))[0];
+    const best = agents.moveRefusal?.() ? undefined : free.sort((a, b) => roomLeft(b.use) - roomLeft(a.use) || (a.id < b.id ? -1 : 1))[0];
     return { rows: found.map((f) => f.row), ...(best ? { to: { id: best.id, name: best.name } } : {}) };
   }
 
@@ -308,6 +311,8 @@ export class LimitTicket {
   private async pressNow(itemId: string, p: LimitPress): Promise<PressResult> {
     if (p.row !== LIMIT_ALL && !LIMIT_TAG_RE.test(p.row)) return { code: 400, error: "no such row" };
     if (p.act === "move" && typeof p.to !== "string") return { code: 400, error: "a move needs a login" };
+    const refusal = p.act === "move" ? this.d.agents.moveRefusal?.() ?? null : null;
+    if (refusal) return { code: 409, error: refusal };
     // The rows as they are now.
     await this.syncNow();
     const item = await this.d.store.get(itemId);

@@ -22,7 +22,8 @@ describe("chief paths", () => {
       decisions: "/c/brain/decisions.jsonl", classified: "/c/brain/classified.jsonl", brain: "/c/brain/BRAIN.md",
       proposed: "/c/brain/BRAIN.proposed.md", versionsDir: "/c/brain/versions", cards: "/c/brain/cards.json",
       runDir: "/c/brain/run", suggest: "/c/brain/suggest.json", queueDir: "/c/queue", mediaDir: "/c/queue/media", brainDir: "/c/brain",
-      auditAuto: "/c/audit/auto.jsonl", leadsDir: "/c/leads", areas: "/c/areas.json", reminders: "/c/reminders.json" });
+      auditAuto: "/c/audit/auto.jsonl", leadsDir: "/c/leads", areas: "/c/areas.json", reminders: "/c/reminders.json",
+      messagesDir: "/c/messages" });
   });
   it("flag and predicates", () => {
     expect(chiefFlag({ CHIEF_ENABLED: "true" })).toBe(false);
@@ -52,7 +53,7 @@ describe("chief paths", () => {
     expect(chiefCli("/a b/c'd", true)).toBe(
       "env -C '/a b/c'\\''d' TSX_DISABLE_CACHE=1 '/a b/c'\\''d'/node_modules/.bin/tsx --tsconfig '/a b/c'\\''d'/tsconfig.json '/a b/c'\\''d'/bin/choibot.ts");
     expect(chiefCli("/a b")).toBe("'/a b'/node_modules/.bin/tsx '/a b'/bin/choibot.ts");
-    expect(CHIEF_PROMPT_REV).toBe(19);
+    expect(CHIEF_PROMPT_REV).toBe(20);
     expect(agentIdentityEnv({ id: "a", hookToken: "h" })).toEqual({ CHOIBOT_AGENT_ID: "a", CHOIBOT_AGENT_PASS: "h" });
   });
 });

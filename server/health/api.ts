@@ -19,6 +19,7 @@ import { HealthMonitor, type AgentName } from "./monitor.js";
 import { Places, type PlacesInput } from "./places.js";
 import { isClone } from "../agents/agentclone.js";
 import type { HomesProblem } from "../chief/homeslayout.js";
+import type { Warning } from "./warn.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -55,6 +56,8 @@ export function makeHealth(d: {
   fixed: PlacesInput["fixed"];
   worktreeDir: string;
   homes?: () => HomesProblem | null;
+  // Warnings of other parts of the console (HealthMonitor extraWarnings).
+  extraWarnings?: () => Warning[];
   // The folders of the widgets pinned as pages. They are one place "Pages", measured first and
   // taken out of the place that holds them: a pin list that cannot be read gives no such place.
   pages?: () => Promise<string[]>;
@@ -74,6 +77,7 @@ export function makeHealth(d: {
     workDir: d.workDir, places, sessionName: d.sessionName,
     agents: async () => (await d.agents()).map(agentName),
     ...(d.homes ? { homes: d.homes } : {}),
+    ...(d.extraWarnings ? { extraWarnings: d.extraWarnings } : {}),
   });
   return { monitor, places };
 }

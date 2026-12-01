@@ -17,8 +17,9 @@ import { patchEnvText } from "../../server/settings/envfile.js";
 import {
   CONSOLE_GROUP_CHECK, CONSOLE_STOPPED_CHECK, COPY_DIRS, COPY_FILES, FIXED_PATH, NAMES, NODE_FROM_COPY, PRODUCT, RESTART_STEP, SUDO_KEEP,
   STDERR_MAX, STRONG_DEFAULTS, applyPlan, checkFacts, chiefId, copyRefusal, ensureSharedDir, helperConfText, sudoersText, factRefusal, factsArgv, pipeRun, planText,
-  CGROUP_NAMES_MAX, COPY_ENTRIES_MAX, printable, procOf, processRefusal, readFacts, readSystemdEnv, realExec, runRootCopy, settingsRefusal, settingsText, strongPlan, systemdValues,
-  type Action, type CopyFs, type DirFs, type Exec, type Pipe, type Proc, type StrongFacts,
+  CGROUP_NAMES_MAX, COPY_ENTRIES_MAX, chiefHomes, chiefTmpDir, printable, procOf, processRefusal, readFacts, readSystemdEnv, realExec, runRootCopy, settingsRefusal, settingsText, strongPlan, systemdValues,
+  COPY_KINDS, READ_ONLY_RUNS, homesPlan, planWrites,
+  type Action, type CopyFs, type DirFs, type Exec, type Pipe, type Proc, type Step, type StrongFacts, type Write,
 } from "./strong-root.js";
 
 // The strays and layout actions of a fake run: they read no real folder.
@@ -590,6 +591,182 @@ describe("the run of a root copy plan, with a fake exec", () => {
   });
 });
 
+describe("the write list of a plan (--write-list)", () => {
+  const ENV = "/opt/choibot/console.env";
+  const one = (...actions: Action[]): Step[] => [{ id: "x", why: "", actions }];
+
+  it("a run action that declares no writes stops the list, with its step and its command; a declared one and a read-only one give no row", () => {
+    expect(() => planWrites(one({ run: ["touch", "/x"] }), ENV)).toThrow(/\bx\b.*touch \/x/);
+    expect(planWrites(one({ run: ["touch", "/x"], writes: [] }), ENV)).toEqual([]);
+    expect(planWrites(one({ run: ["test", "-e", "/x"] }), ENV)).toEqual([]);
+    expect(READ_ONLY_RUNS).toEqual(["test", "getent", "id", "stat"]);
+    // A command that only starts with a read-only name is not one.
+    expect(() => planWrites(one({ run: ["tester", "/x"] }), ENV)).toThrow(/tester/);
+  });
+
+  it("write, dir, strays and env give their own rows, in plan order (a write and env also the temp name of their file); layout and settingsCheck none; a row twice is one row", () => {
+    const write = { write: "/etc/x.conf", text: "", mode: 0o644, owner: "root", group: "root" };
+    const steps: Step[] = [
+      { id: "a", why: "", actions: [
+        write,
+        { dir: "/srv/h/clones", owner: "root", group: "g", mode: 0o3770 },
+        { strays: "/srv/h", owner: "choibot" },
+        { env: { A: "1" }, as: "choibot" },
+        { layout: "/srv/h", consoleUser: "choibot", chiefUser: "c", agentUser: "a" },
+        { settingsCheck: { A: "1" }, as: "choibot" },
+      ] },
+      { id: "b", why: "", actions: [write, { run: ["chmod", "0755", "/srv/h"], writes: [{ path: "/srv/h", kind: "meta", as: "root" }, { path: "/srv/h", kind: "strays", as: "root" }] }] },
+    ];
+    expect(planWrites(steps, ENV)).toEqual([
+      { path: "/etc/x.conf", kind: "whole", as: "root" },
+      { path: "/etc/x.conf.tmp-strong", kind: "temp", as: "root" },
+      { path: "/srv/h/clones", kind: "folder", as: "root" },
+      { path: "/srv/h", kind: "strays", as: "root" },
+      { path: ENV, kind: "keys", as: "choibot" },
+      { path: `${ENV}.strong-new`, kind: "temp", as: "choibot" },
+      { path: "/srv/h", kind: "meta", as: "root" },
+    ]);
+  });
+
+  it("each plan declares each of its writes: a root copy, a first set-up, a used server, --homes", () => {
+    const o = STRONG_DEFAULTS;
+    const plans: [string, Step[]][] = [
+      ["copy", fromCopy()],
+      ["copy, no gh in the facts", fromCopy({ ...FACTS, gh: null })],
+      ["set-up", strongPlan(FACTS)],
+      ["set-up, used server", strongPlan(FACTS, { ...o, acceptUsed: true })],
+      ["set-up, no gh", strongPlan({ ...FACTS, gh: null })],
+      ["homes", homesPlan(o, "/opt/choibot/app", "choibot", COPY, "")],
+    ];
+    const accounts = ["root", "choibot", o.agentUser, o.chiefUser];
+    // A temp row: an absolute pattern, one "*" at most, in its last part only, with a literal head
+    // before the "*" (so "/*" and "/etc/*" are no temp row). No other row has a "*".
+    const TEMP_ROW = /^(\/[^/*]+)*\/[^/*]+(\*[^/*]*)?$/;
+    for (const p of ["/*", "/etc/*", "/etc/*.x", "/etc/a*b*", "/etc/*/x", "/etc//a.*", "etc/a.*"]) expect(p).not.toMatch(TEMP_ROW);
+    for (const p of ["/etc/cron.deny.strong-*", "/etc/ssh/sshd_config.d/.strong-*", "/var/backups/.a.old.*", "/etc/x.conf.tmp-strong"]) expect(p).toMatch(TEMP_ROW);
+    for (const [name, steps] of plans) {
+      const w = planWrites(steps, FACTS.envFile);
+      expect(w.length, name).toBeGreaterThan(0);
+      // No row twice.
+      expect(new Set(w.map((x) => JSON.stringify([x.path, x.kind, x.as]))).size, name).toBe(w.length);
+      for (const x of w) {
+        expect(accounts, `${name}: ${JSON.stringify(x)}`).toContain(x.as);
+        expect(x.path, `${name}: ${JSON.stringify(x)}`).toMatch(x.kind === "effect" ? /^(\/[^*]*|unit:[a-z0-9@.-]+)$/ : x.kind === "account" ? /^(user|group):[a-z0-9-]+$/ : x.kind === "package" ? /^package:[a-z0-9.+-]+$/ : x.kind === "temp" ? TEMP_ROW : /^\/[^*]*$/);
+      }
+      if (name.startsWith("set-up")) continue;
+      // A root copy and --homes change no account and install no package.
+      for (const x of w) expect(COPY_KINDS, `${name}: ${JSON.stringify(x)}`).toContain(x.kind);
+    }
+    expect(COPY_KINDS).toEqual(["whole", "folder", "meta", "keys", "acl", "tree", "strays", "effect", "lines", "backup", "temp"]);
+    const setup = planWrites(strongPlan(FACTS), FACTS.envFile);
+    expect(setup).toContainEqual({ path: `user:${o.agentUser}`, kind: "account", as: "root" });
+    expect(setup).toContainEqual({ path: `group:${o.group}`, kind: "account", as: "root" });
+    expect(setup).toContainEqual({ path: "package:acl", kind: "package", as: "root" });
+    expect(setup).toContainEqual({ path: "package:sudo", kind: "package", as: "root" });
+  });
+
+  it("the declared rows of each action are frozen: an action that shares them with another cannot change them", () => {
+    const o = STRONG_DEFAULTS;
+    for (const steps of [fromCopy(), strongPlan(FACTS), homesPlan(o, "/opt/choibot/app", "choibot", COPY, "")]) {
+      for (const s of steps) {
+        for (const a of s.actions) {
+          if (!("run" in a) || a.writes === undefined) continue;
+          expect(Object.isFrozen(a.writes), `${s.id}: ${a.run.join(" ")}`).toBe(true);
+          for (const x of a.writes) expect(Object.isFrozen(x), `${s.id}: ${JSON.stringify(x)}`).toBe(true);
+          // Still not an own enumerable key of the action.
+          expect(Object.keys(a), s.id).not.toContain("writes");
+        }
+      }
+    }
+    const git = strongPlan(FACTS).find((s) => s.id === "agent-git")!.actions.filter((a): a is Extract<Action, { run: string[] }> => "run" in a && a.run[0] === "git");
+    expect(git.length).toBe(3);
+    expect(() => { (git[0].writes as Write[]).push({ path: "/x", kind: "whole", as: "root" }); }).toThrow(TypeError);
+    expect(() => { (git[0].writes![0] as Write).path = "/x"; }).toThrow(TypeError);
+    expect(git[1].writes).toEqual([{ path: `/home/${o.agentUser}/.gitconfig`, kind: "keys", as: o.agentUser }, { path: `/home/${o.agentUser}/.gitconfig.lock`, kind: "temp", as: o.agentUser }]);
+  });
+
+  it("the rows of a root copy name the account of each write", () => {
+    const o = STRONG_DEFAULTS;
+    const w = planWrites(fromCopy(), FACTS.envFile);
+    const has = (path: string, kind: Write["kind"], as = "root") => expect(w, `${path} ${kind} ${as}`).toContainEqual({ path, kind, as });
+    has(`${o.toolsDir}/node`, "tree");
+    has(`${o.toolsDir}/bin/gh`, "tree");
+    has(FACTS.privateDirs[0], "folder", "choibot");
+    has(FACTS.envFile, "meta", "choibot");
+    has(FACTS.envFile, "keys", "choibot");
+    has(FACTS.widgetsDir, "acl", "choibot");
+    has(o.dtachDir, "effect");
+    has(o.helper, "whole");
+    has(o.helperConf, "whole");
+    has(o.sudoers, "whole");
+    has(`/home/${o.chiefUser}/.tmp`, "folder", o.chiefUser);
+    has(`/home/${o.agentUser}/.gitconfig`, "keys", o.agentUser);
+    has(`/home/${o.chiefUser}/.gitconfig`, "keys", o.chiefUser);
+    has("/etc/cron.deny", "lines");
+    has("/etc/at.deny", "lines");
+    has(o.sshDropin, "whole");
+    has(o.sshdBackup, "backup");
+    // The checks of a root copy write nothing: no row of the console's process or of its unit.
+    expect(w.some((x) => x.path === `unit:${FACTS.unit}` || x.path.startsWith("unit:user@"))).toBe(false);
+  });
+
+  describe("runRootCopy --write-list", () => {
+    const proc: Proc = { env: { PATH: FIXED_PATH }, execArgv: [], execPath: `${COPY}/node/bin/node`, cwd: COPY, uid: 0, self: `${COPY}/app/bin/lib/strong-root.ts` };
+    function deps(f: unknown) {
+      const calls: string[] = [];
+      const out: string[] = [];
+      const err: string[] = [];
+      const exec: Exec = (argv, x = {}) => {
+        calls.push(`${x.as ? `[${x.as}] ` : ""}${argv.join(" ")}`);
+        return { code: 0, out: argv[0] === "getent" ? "choibot:x:1000:1000:,,,:/home/choibot:/bin/bash\n" : "" };
+      };
+      const pipe: Pipe = async (argv, o) => { calls.push(`pipe [${o.as}] ${argv.join(" ")}`); return { code: 0, out: JSON.stringify(f) }; };
+      return { calls, out, err, d: { proc, copyFs: copyTree(), exec, pipe, findOldHomes: () => [], ...NO_FS, out: (s: string) => out.push(s), err: (s: string) => err.push(s) } };
+    }
+    const ARGS = ["--user", "choibot", "--app", "/opt/choibot/app"];
+
+    it("prints one line, {v:1, writes}, the list of the plan; the same lookups as --dry-run and nothing else", async () => {
+      const w = deps(FACTS);
+      expect(await runRootCopy([...ARGS, "--write-list"], w.d)).toBe(0);
+      expect(w.err).toEqual([]);
+      expect(w.out).toHaveLength(1);
+      expect(w.out[0]).not.toContain("\n");
+      const got = JSON.parse(w.out[0]);
+      expect(Object.keys(got)).toEqual(["v", "writes"]);
+      expect(got.v).toBe(1);
+      expect(got.writes).toEqual(planWrites(fromCopy(), FACTS.envFile));
+      for (const x of got.writes) expect(Object.keys(x)).toEqual(["path", "kind", "as"]);
+      const dry = deps(FACTS);
+      expect(await runRootCopy([...ARGS, "--dry-run"], dry.d)).toBe(0);
+      expect(w.calls.length).toBeGreaterThan(0);
+      expect(w.calls).toEqual(dry.calls);
+    });
+
+    it("refuses --dry-run and --homes with it (2), and refused facts as --dry-run does (1)", async () => {
+      for (const more of [["--write-list", "--dry-run"], ["--dry-run", "--write-list"], ["--write-list", "--homes"], ["--homes", "--write-list"]]) {
+        const w = deps(FACTS);
+        expect(await runRootCopy([...ARGS, ...more], w.d), more.join(" ")).toBe(2);
+        expect(w.out).toEqual([]);
+        expect(w.calls).toEqual([]);
+      }
+      const bad = { ...FACTS, workspace: "/etc/w" };
+      const w = deps(bad);
+      const dry = deps(bad);
+      expect(await runRootCopy([...ARGS, "--write-list"], w.d)).toBe(1);
+      expect(await runRootCopy([...ARGS, "--dry-run"], dry.d)).toBe(1);
+      expect(w.err).toEqual(["✖ The facts are refused: workspace: in /etc."]);
+      expect(w.err).toEqual(dry.err);
+      expect(w.out).toEqual([]);
+    });
+
+    it("--help names --write-list", async () => {
+      const w = deps(FACTS);
+      expect(await runRootCopy(["--help"], w.d)).toBe(0);
+      expect(w.out.join("\n")).toContain("--write-list");
+    });
+  });
+});
+
 // The rules of systemd's reading (src/basic/env-file.c, systemd 255), one case each: text → values.
 const SYSTEMD_TABLE: [string, Record<string, string>][] = [
   // A comment that holds "=": no key.
@@ -609,6 +786,384 @@ const SYSTEMD_TABLE: [string, Record<string, string>][] = [
   ["A=\nB=''\n", { A: "", B: "" }],
   ["A=1\nA=2", { A: "2" }],
 ];
+
+describe("the pinned write list, by path, kind and account", () => {
+  const O = STRONG_DEFAULTS;
+  const U = FACTS.user;
+  // One row, written out: the paths come from the defaults and the facts, never from the plan.
+  const row = (path: string, kind: Write["kind"], as: string): Write => ({ path, kind, as });
+  const homes = O.homesRoot;
+  // The rows after the tools, in plan order: the same in a root copy and in a first set-up. Each
+  // temp row comes right after the row of its file.
+  const restRows = (): Write[] => [
+    row(FACTS.privateDirs[0], "folder", U), row(FACTS.privateDirs[0], "meta", U),
+    row(FACTS.privateDirs[1], "folder", U), row(FACTS.privateDirs[1], "meta", U),
+    row(FACTS.privateDirs[2], "folder", U), row(FACTS.privateDirs[2], "meta", U),
+    row(FACTS.envFile, "meta", U),
+    row(FACTS.privateFiles[0], "meta", U),
+    row(dirname(homes), "folder", "root"), row(dirname(homes), "meta", "root"),
+    row(homes, "folder", "root"), row(homes, "meta", "root"), row(homes, "strays", "root"),
+    row(`${homes}/clones`, "folder", "root"),
+    row(`${homes}/uploads`, "folder", "root"),
+    row(`${homes}/settings`, "folder", "root"),
+    row(`${homes}/cron-spool`, "folder", "root"),
+    row(O.tmpfiles, "whole", "root"), row(`${O.tmpfiles}.tmp-strong`, "temp", "root"),
+    row(O.dtachDir, "effect", "root"),
+    row(chiefHomes(O), "folder", "root"),
+    row(O.chiefTmpfiles, "whole", "root"), row(`${O.chiefTmpfiles}.tmp-strong`, "temp", "root"),
+    row(O.chiefDtachDir, "effect", "root"),
+    row(FACTS.widgetsDir, "folder", U), row(FACTS.widgetsDir, "meta", U), row(FACTS.widgetsDir, "acl", U),
+    row(FACTS.workspace, "meta", U),
+    row(O.helperConf, "whole", "root"), row("/etc/choibot-agent-exec.conf.tmp-strong", "temp", "root"),
+    row(chiefTmpDir(O), "folder", O.chiefUser), row(chiefTmpDir(O), "meta", O.chiefUser),
+    row(O.helper, "whole", "root"), row(`${O.helper}.new`, "temp", "root"),
+    row(O.sudoers, "whole", "root"), row(`${O.sudoers}.tmp-strong`, "temp", "root"),
+    // git's own lock file next to the git file, as that account.
+    row(`/home/${O.agentUser}/.gitconfig`, "keys", O.agentUser), row(`/home/${O.agentUser}/.gitconfig.lock`, "temp", O.agentUser),
+    row(`/home/${O.chiefUser}/.gitconfig`, "keys", O.chiefUser), row(`/home/${O.chiefUser}/.gitconfig.lock`, "temp", O.chiefUser),
+    row("/etc/cron.deny", "lines", "root"), row("/etc/cron.deny.strong-*", "temp", "root"),
+    row("/etc/at.deny", "lines", "root"), row("/etc/at.deny.strong-*", "temp", "root"),
+    row(O.sshDropin, "whole", "root"), row("/etc/ssh/sshd_config.d/.strong-*", "temp", "root"),
+    row(O.sshdBackup, "backup", "root"), row("/var/backups/.choibot-agents-sshd.conf.old.*", "temp", "root"),
+    row(O.sshdPrivsep, "effect", "root"),
+    row("unit:ssh.service", "effect", "root"),
+    row("unit:sshd.service", "effect", "root"),
+    row(FACTS.envFile, "keys", U), row(`${FACTS.envFile}.strong-new`, "temp", U),
+  ];
+  // The test file of the check step in the second account's homes, made as the console user.
+  const checkRow = (): Write => row(`${chiefHomes(O)}/.strong-check.*`, "temp", U);
+  // The rows of the plan of a root copy, in plan order.
+  const copyRows = (): Write[] => [
+    row(O.toolsDir, "folder", "root"),
+    row(`${O.toolsDir}/bin`, "folder", "root"),
+    row(`${O.toolsDir}/node`, "tree", "root"), row(`${O.toolsDir}/node.new`, "temp", "root"), row(`${O.toolsDir}/node.old`, "temp", "root"),
+    row(`${O.toolsDir}/bin/gh`, "tree", "root"), row(`${O.toolsDir}/bin/gh.new`, "temp", "root"),
+    ...restRows(),
+    checkRow(),
+  ];
+
+  it("a root copy writes exactly these rows, in this order", () => {
+    expect(planWrites(fromCopy(), FACTS.envFile)).toEqual(copyRows());
+    expect(copyRows().length).toBe(61);
+  });
+
+  it("a first set-up writes the rows of a root copy, plus its packages, accounts, tools and the restart", () => {
+    const expected: Write[] = [
+      row("package:acl", "package", "root"),
+      row("package:sudo", "package", "root"),
+      row(`group:${O.group}`, "account", "root"),
+      row(`user:${O.agentUser}`, "account", "root"),
+      row(`group:${O.agentUser}`, "account", "root"),
+      row(`/home/${O.agentUser}`, "folder", "root"),
+      row(`user:${U}`, "account", "root"),
+      row(`/home/${O.agentUser}`, "meta", O.agentUser),
+      row(`/home/${O.agentUser}/.claude`, "folder", O.agentUser),
+      row(`user:${O.chiefUser}`, "account", "root"),
+      row(`group:${O.chiefUser}`, "account", "root"),
+      row(`/home/${O.chiefUser}`, "folder", "root"),
+      row(`/home/${O.chiefUser}`, "meta", O.chiefUser),
+      row(`/home/${O.chiefUser}/.claude`, "folder", O.chiefUser),
+      // The tools: the copies of the facts' tools, in place of the root copy's ones.
+      row(O.toolsDir, "folder", "root"),
+      row(`${O.toolsDir}/bin`, "folder", "root"),
+      row(`${O.toolsDir}/node`, "tree", "root"), row(`${O.toolsDir}/node.new`, "temp", "root"),
+      row(`${O.toolsDir}/bin/claude`, "tree", "root"), row(`${O.toolsDir}/bin/claude.new`, "temp", "root"),
+      row(`${O.toolsDir}/bin/dtach`, "tree", "root"), row(`${O.toolsDir}/bin/dtach.new`, "temp", "root"),
+      row(`${O.toolsDir}/bin/gh`, "tree", "root"), row(`${O.toolsDir}/bin/gh.new`, "temp", "root"),
+      ...restRows(),
+      row(`unit:user@${FACTS.uid}.service`, "effect", "root"),
+      checkRow(),
+    ];
+    expect(planWrites(strongPlan(FACTS), FACTS.envFile)).toEqual(expected);
+    expect(expected.length).toBe(79);
+  });
+
+  it("--homes writes exactly these rows, in this order", () => {
+    expect(planWrites(homesPlan(O, FACTS.app, U, COPY, ""), FACTS.envFile)).toEqual([
+      row("/etc/cron.deny", "lines", "root"), row("/etc/cron.deny.strong-*", "temp", "root"),
+      row("/etc/at.deny", "lines", "root"), row("/etc/at.deny.strong-*", "temp", "root"),
+      row(O.sshDropin, "whole", "root"), row("/etc/ssh/sshd_config.d/.strong-*", "temp", "root"),
+      row(O.sshdBackup, "backup", "root"), row("/var/backups/.choibot-agents-sshd.conf.old.*", "temp", "root"),
+      row(O.sshdPrivsep, "effect", "root"),
+      row("unit:ssh.service", "effect", "root"),
+      row("unit:sshd.service", "effect", "root"),
+      row(O.helperConf, "whole", "root"), row("/etc/choibot-agent-exec.conf.tmp-strong", "temp", "root"),
+      row(chiefTmpDir(O), "folder", O.chiefUser), row(chiefTmpDir(O), "meta", O.chiefUser),
+      row(O.helper, "whole", "root"), row(`${O.helper}.new`, "temp", "root"),
+      row(homes, "meta", "root"), row(homes, "strays", "root"),
+      row(`${homes}/clones`, "folder", "root"),
+      row(`${homes}/uploads`, "folder", "root"),
+      row(`${homes}/settings`, "folder", "root"),
+      row(`${homes}/cron-spool`, "folder", "root"),
+      row(chiefHomes(O), "folder", "root"),
+    ]);
+  });
+
+  // Each temp name that strong-root.ts makes next to a target (a stop can leave it), as the code
+  // writes it, and the temp rows that cover it; or why it is not a temp name. A new form in the code
+  // (a mktemp template, a name that ends in .new, .old, .tmp-strong or .strong-new) stops the test
+  // below until it is here, with rows that the plans give.
+  const TEMP_FORMS: Record<string, Write[] | string> = {
+    '"$1/.strong-check.XXXXXX"': [checkRow()],
+    '"$f.strong-XXXXXX"': [row("/etc/cron.deny.strong-*", "temp", "root"), row("/etc/at.deny.strong-*", "temp", "root")],
+    '"${bk%/*}/.${bk##*/}.XXXXXX"': [row("/var/backups/.choibot-agents-sshd.conf.old.*", "temp", "root")],
+    '"$d/.strong-old-XXXXXX"': [row("/etc/ssh/sshd_config.d/.strong-*", "temp", "root")],
+    '"$d/.strong-XXXXXX"': [row("/etc/ssh/sshd_config.d/.strong-*", "temp", "root")],
+    "${a.write}.tmp-strong": [O.tmpfiles, O.chiefTmpfiles, O.helperConf, O.sudoers].map((p) => row(`${p}.tmp-strong`, "temp", "root")),
+    "$1.strong-new": [row(`${FACTS.envFile}.strong-new`, "temp", U)],
+    "${envFile}.strong-new": [row(`${FACTS.envFile}.strong-new`, "temp", U)],
+    "${dest}.new": [...["claude", "dtach", "gh"].map((t) => row(`${O.toolsDir}/bin/${t}.new`, "temp", "root")), row(`${O.helper}.new`, "temp", "root")],
+    "${node}.new": [row(`${O.toolsDir}/node.new`, "temp", "root")],
+    "$2.new": [row(`${O.toolsDir}/node.new`, "temp", "root")],
+    "$2.old": [row(`${O.toolsDir}/node.old`, "temp", "root")],
+    "${node}.old": [row(`${O.toolsDir}/node.old`, "temp", "root")],
+    "/var/backups/choibot-agents-sshd.conf.old": "the default name of the sshd backup: a backup row; it stays",
+  };
+  // A temp name and a temp row: the same path, or the pattern with its "*" in the last part.
+  const covers = (pattern: string, p: string): boolean => {
+    const star = pattern.indexOf("*");
+    if (star < 0) return pattern === p;
+    const head = pattern.slice(0, star);
+    const tail = pattern.slice(star + 1);
+    return p.length >= head.length + tail.length && p.startsWith(head) && p.endsWith(tail) && !p.slice(head.length, p.length - tail.length).includes("/");
+  };
+
+  it("each temp-name form of strong-root.ts has its temp rows, and each action declares the temp names of its own command", () => {
+    const code = readFileSync(FILE, "utf8").split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+    const templates = [...code.matchAll(/mktemp -- ("[^"]*")/g)].map((m) => m[1]);
+    // Each mktemp has its template next to the target (none in /tmp), and each XXXXXX is in one.
+    expect(code).not.toMatch(/\bmktemp\s+(?!-- ")/);
+    expect(code).not.toMatch(/mkdtemp/);
+    expect((code.match(/XXXXXX/g) ?? []).length).toBe(templates.length);
+    const names = [...code.matchAll(/(?:\$\{[^}]+\}|\$\w+|[\w/-][\w./-]*)\.(?:new|old|tmp-strong|strong-new)(?![\w-])/g)].map((m) => m[0]);
+    expect([...new Set([...templates, ...names])].sort()).toEqual(Object.keys(TEMP_FORMS).sort());
+    const plans: [string, Step[]][] = [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "")]];
+    const all = plans.flatMap(([, p]) => planWrites(p, FACTS.envFile));
+    for (const [form, rows] of Object.entries(TEMP_FORMS)) {
+      if (typeof rows === "string") continue;
+      for (const r of rows) expect(all, form).toContainEqual(r);
+    }
+    // In each plan: a temp name in the command of an action ($N of its shell script, or a path in
+    // its argv) is in a temp row of that action. A path in the argv that is a backup row of the
+    // action (the sshd copy, which ends in .old) is that row, not a temp. A check (no rows) only
+    // reads the paths of its argv, but a check never makes a temp name (mktemp).
+    let seen = 0;
+    for (const [name, steps] of plans) {
+      for (const s of steps) {
+        for (const a of s.actions) {
+          if (!("run" in a)) continue;
+          if ((a.writes ?? []).length === 0) {
+            expect(a.run.join(" "), `${name}, step ${s.id}: a check that makes a temp name`).not.toMatch(/mktemp/);
+            continue;
+          }
+          const backups = (a.writes ?? []).filter((x) => x.kind === "backup").map((x) => x.path);
+          const own = a.run.filter((x) => /^\/.*\.(new|old)$/.test(x) && !backups.includes(x));
+          if ((a.run[0] === "sh" || a.run[0] === "bash") && a.run[1] === "-c") {
+            for (const m of a.run[2].matchAll(/"\$(\d)\.(new|old)"/g)) own.push(`${a.run[3 + Number(m[1])]}.${m[2]}`);
+            for (const m of a.run[2].matchAll(/mktemp -- "\$(\d)(\/[^"$]*)XXXXXX"/g)) own.push(`${a.run[3 + Number(m[1])]}${m[2]}X`);
+          }
+          for (const p of new Set(own)) {
+            seen += 1;
+            const temps = (a.writes ?? []).filter((x) => x.kind === "temp");
+            expect(temps.some((x) => covers(x.path, p)), `${name}, step ${s.id}: ${p} (${a.run.slice(0, 3).join(" ")})`).toBe(true);
+          }
+        }
+      }
+    }
+    expect(seen).toBeGreaterThan(10);
+  });
+
+  it("every row of a root copy has a kind of a copy and an account of the plan", () => {
+    const accounts = ["root", U, O.agentUser, O.chiefUser];
+    for (const x of planWrites(fromCopy(), FACTS.envFile)) {
+      expect(COPY_KINDS, JSON.stringify(x)).toContain(x.kind);
+      expect(accounts, JSON.stringify(x)).toContain(x.as);
+    }
+  });
+
+  it("the chief's temp folder is the chief's, the widgets and the workspace are the console user's, and root owns no row in a home", () => {
+    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)]] as const) {
+      const w = planWrites(steps, FACTS.envFile);
+      const of = (p: string) => w.filter((x) => x.path === p);
+      expect(of(chiefTmpDir(O)).length, name).toBeGreaterThan(0);
+      for (const x of of(chiefTmpDir(O))) expect(x.as, name).toBe(O.chiefUser);
+      for (const p of [FACTS.widgetsDir, FACTS.workspace]) {
+        expect(of(p).length, `${name} ${p}`).toBeGreaterThan(0);
+        for (const x of of(p)) expect(x.as, `${name} ${JSON.stringify(x)}`).toBe(U);
+      }
+      // Only useradd makes a home, as root (a set-up): the folder of the home itself, nothing in it.
+      for (const x of w) {
+        if (x.as !== "root" || !/^\/home\//.test(x.path)) continue;
+        expect([name, x.kind, x.path], JSON.stringify(x)).toEqual(["set-up", "folder", expect.stringMatching(/^\/home\/[^/]+$/)]);
+      }
+    }
+  });
+
+  it("--homes: the list does not stop, and every row has a kind of a copy", () => {
+    const w = planWrites(homesPlan(O, FACTS.app, U, COPY, ""), FACTS.envFile);
+    expect(w.length).toBeGreaterThan(0);
+    for (const x of w) expect(COPY_KINDS, JSON.stringify(x)).toContain(x.kind);
+  });
+
+  // The `unless` and `check` commands declare no writes: each must only read. A shell one is named
+  // by its whole script, so a new one (that could write) stops the test below.
+  const READ_ONLY_SH = [
+    'test -f "$2" && test ! -L "$2" && cmp -s -- "$1" "$2"',
+    "command -v setfacl && command -v visudo",
+    'id -nG -- "$1" | tr " " "\\n" | grep -qx -- "$2"',
+  ];
+  const readOnly = (argv: readonly string[]) =>
+    READ_ONLY_RUNS.includes(argv[0])
+    || (argv[0] === "sh" && argv[1] === "-c" && READ_ONLY_SH.includes(argv[2]))
+    || (argv.length === 2 && argv[0] === "visudo" && argv[1] === "-cf");
+
+  it("every command of every plan declares its writes, or is a read-only one; each unless and check is a read-only one", () => {
+    let unless = 0;
+    let checks = 0;
+    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "")]] as const) {
+      for (const s of steps) {
+        for (const a of s.actions) {
+          if ("write" in a && a.check) {
+            checks += 1;
+            expect(readOnly(a.check), `${name}, step ${s.id}: check ${a.check.join(" ")}`).toBe(true);
+          }
+          if (!("run" in a)) continue;
+          const declared = (a as { writes?: readonly Write[] }).writes !== undefined;
+          expect(declared || READ_ONLY_RUNS.includes(a.run[0]), `${name}, step ${s.id}: ${a.run.join(" ")}`).toBe(true);
+          if (a.unless) {
+            unless += 1;
+            expect(readOnly(a.unless), `${name}, step ${s.id}: unless ${a.unless.join(" ")}`).toBe(true);
+          }
+        }
+      }
+    }
+    expect(unless).toBeGreaterThan(0);
+    expect(checks).toBeGreaterThan(0);
+  });
+
+  // Each command that runs with no declared write, per mode, as it runs: each check, each unless and
+  // the check of a write. [step, account, argv...]; a long script of the code by its name, pinned
+  // line by line below. A new check, or a changed one, shows in this list.
+  it("the commands that write nothing, pinned per mode: each check, each unless, each check of a write", () => {
+    const named = (x: string) => (x === CONSOLE_STOPPED_CHECK ? "<CONSOLE_STOPPED_CHECK>" : x === CONSOLE_GROUP_CHECK ? "<CONSOLE_GROUP_CHECK>" : x);
+    const list = (steps: Step[]): string[][] => steps.flatMap((s) => s.actions.flatMap((a): string[][] => {
+      if ("write" in a) return a.check ? [[`${s.id} write check`, "root", ...a.check]] : [];
+      if (!("run" in a)) return [];
+      const out: string[][] = [];
+      if (a.unless) out.push([`${s.id} unless`, a.as ?? "root", ...a.unless.map(named)]);
+      if (a.writes === undefined || a.writes.length === 0) out.push([s.id, a.as ?? "root", ...a.run.map(named)]);
+      return out;
+    }));
+    const COPY_CHECKS: string[][] = [
+      ["stopped", "root", "bash", "-c", "<CONSOLE_STOPPED_CHECK>", "bash", "1000", "choibot.service", "/sys/fs/cgroup"],
+      ["packages", "root", "sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"],
+      ["packages", "root", "sh", "-c", "command -v setfacl && command -v visudo"],
+      ["accounts", "root", "getent", "group", "choibot-shared"],
+      ["accounts", "root", "id", "-u", "--", "choibot-agent"],
+      ["accounts", "root", "id", "-u", "--", "choibot-chief"],
+      ["accounts", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot-agent", "choibot-shared"],
+      ["accounts", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot", "choibot-shared"],
+      ["accounts", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot-chief", "choibot-shared"],
+      ["accounts", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot", "choibot-chief"],
+      ["accounts", "root", "sh", "-c", "! id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot-agent", "choibot-chief"],
+      ["accounts", "root", "sh", "-c", "g=$(id -gn -- \"$2\") && ! id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$g\"", "sh", "choibot-chief", "choibot"],
+      ["tools unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/gh/bin/gh", "/usr/local/lib/choibot/bin/gh"],
+      ["tools unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/gh/bin/gh", "/usr/local/lib/choibot/bin/gh"],
+      ["tools", "root", "test", "-x", "/usr/local/lib/choibot/bin/claude"],
+      ["tools", "root", "test", "-x", "/usr/local/lib/choibot/bin/dtach"],
+      ["private", "choibot", "test", "-O", "/opt/choibot/console.env"],
+      ["shared", "root", "test", "!", "-L", "/srv/choibot/agent-homes"],
+      ["shared", "choibot", "test", "-d", "/srv/choibot/workspace", "-a", "-O", "/srv/choibot/workspace"],
+      ["helper", "choibot-chief", "test", "!", "-L", "/home/choibot-chief/.tmp"],
+      ["helper", "choibot-chief", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U %a\" -- \"$1\")\" = \"$2 700\"", "sh", "/home/choibot-chief/.tmp", "choibot-chief"],
+      ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
+      ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
+      ["helper write check", "root", "visudo", "-cf"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared 2750"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes/chief", "root:choibot-chief 3770"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/run/choibot-dtach-chief", "choibot:choibot-chief 3770"],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+    ];
+    const SETUP: string[][] = [
+      ["fresh", "choibot", "sh", "-c", "for d in \"$1\" \"$2\"; do if [ -d \"$d\" ] && [ -n \"$(ls -A -- \"$d\")\" ]; then echo \"$d is not empty\"; exit 1; fi; done", "sh", "/home/choibot/.local/share/choibot/agents", "/home/choibot/.claude/projects"],
+      ["packages", "root", "sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"],
+      ["packages unless", "root", "sh", "-c", "command -v setfacl && command -v visudo"],
+      ["accounts unless", "root", "getent", "group", "choibot-shared"],
+      ["accounts unless", "root", "id", "-u", "choibot-agent"],
+      ["accounts unless", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot", "choibot-shared"],
+      ["accounts unless", "root", "id", "-u", "choibot-chief"],
+      ["accounts unless", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot", "choibot-chief"],
+      ["accounts", "root", "sh", "-c", "! id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot-agent", "choibot-chief"],
+      ["accounts", "root", "sh", "-c", "g=$(id -gn -- \"$2\") && ! id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$g\"", "sh", "choibot-chief", "choibot"],
+      ["tools", "root", "sh", "-c", "test -z \"$(find \"$1\" \\( -type b -o -type c -o -type p -o -type s -o -perm /6000 \\) -print -quit)\"", "sh", "/usr/local/lib/choibot/node.new"],
+      ["private", "choibot", "test", "-O", "/opt/choibot/console.env"],
+      ["shared", "root", "test", "!", "-L", "/srv/choibot/agent-homes"],
+      ["shared", "choibot", "test", "-d", "/srv/choibot/workspace", "-a", "-O", "/srv/choibot/workspace"],
+      ["helper", "choibot-chief", "test", "!", "-L", "/home/choibot-chief/.tmp"],
+      ["helper", "choibot-chief", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U %a\" -- \"$1\")\" = \"$2 700\"", "sh", "/home/choibot-chief/.tmp", "choibot-chief"],
+      ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/usr/local/bin/choibot-agent-exec.new", "/usr/local/bin/choibot-agent-exec"],
+      ["helper write check", "root", "visudo", "-cf"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared 2750"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes/chief", "root:choibot-chief 3770"],
+      ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/run/choibot-dtach-chief", "choibot:choibot-chief 3770"],
+      ["check", "root", "sh", "-c", "<CONSOLE_GROUP_CHECK>", "sh", "1000", "choibot.service", "choibot-chief", "/sys/fs/cgroup", "/proc"],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+    ];
+    const HOMES: string[][] = [
+      ["chief-tmp", "choibot-chief", "test", "!", "-L", "/home/choibot-chief/.tmp"],
+      ["chief-tmp", "choibot-chief", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U %a\" -- \"$1\")\" = \"$2 700\"", "sh", "/home/choibot-chief/.tmp", "choibot-chief"],
+      ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
+      ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
+      ["homes", "root", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U:%G\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+    ];
+    expect(list(fromCopy())).toEqual(COPY_CHECKS);
+    expect(list(fromCopy({ ...FACTS, gh: null }))).toEqual(COPY_CHECKS);
+    expect(list(strongPlan(FACTS))).toEqual(SETUP);
+    expect(list(strongPlan({ ...FACTS, gh: null }))).toEqual(SETUP);
+    expect(list(strongPlan(FACTS, { ...O, acceptUsed: true }))).toEqual(SETUP.filter((x) => x[0] !== "fresh"));
+    expect(list(homesPlan(O, FACTS.app, U, COPY, ""))).toEqual(HOMES);
+    expect(CONSOLE_STOPPED_CHECK.split("\n")).toEqual([
+      "systemctl is-active --quiet \"user@$1.service\" || { echo \"The user manager does not run: the console does not run.\"; exit 0; }",
+      "cg=$(systemctl show -p ControlGroup --value \"user@$1.service\")",
+      "[ -n \"$cg\" ] && [ -d \"$3$cg\" ] || { echo \"The cgroup of the user manager of $1 is not there.\"; exit 1; }",
+      "list=$(timeout -s KILL 20 find \"$3$cg\" -type d -name \"$2\" -print 2>/dev/null); rc=$?",
+      "if [ \"$rc\" = 124 ] || [ \"$rc\" = 137 ]; then echo \"The cgroup tree of the user manager of $1 could not be read within 20 seconds.\"; exit 1; fi",
+      "if [ \"$rc\" != 0 ] && [ \"$rc\" != 1 ]; then echo \"The cgroup tree of the user manager of $1 could not be read (find: $rc).\"; exit 1; fi",
+      "n=0",
+      "while IFS= read -r d; do",
+      "  [ -n \"$d\" ] || continue",
+      "  n=$((n + 1))",
+      "  [ \"$n\" -le 100 ] || { echo \"More than 100 folders named $2 in the cgroup tree of the user manager of $1.\"; exit 1; }",
+      "  [ -r \"$d/cgroup.events\" ] || continue",
+      "  while IFS= read -r l; do [ \"$l\" = \"populated 1\" ] && { echo \"The console ($2) runs.\"; exit 1; }; done < \"$d/cgroup.events\"",
+      "done <<< \"$list\"",
+      "echo \"The console does not run.\"",
+    ]);
+    expect(CONSOLE_GROUP_CHECK.split("\n")).toEqual([
+      "systemctl is-active --quiet \"user@$1.service\" || { echo \"The console does not run: its first start gets the group.\"; exit 0; }",
+      "cg=$(systemctl show -p ControlGroup --value \"user@$1.service\")",
+      "gid=$(getent group \"$3\" | cut -d: -f3)",
+      "[ -n \"$cg\" ] && [ -n \"$gid\" ] || { echo \"no cgroup or no group $3\"; exit 1; }",
+      "i=0; pid=\"\"",
+      "while [ $i -lt 60 ]; do",
+      "  d=$(find \"$4$cg\" -mindepth 1 -maxdepth 3 -type d -name \"$2\" 2>/dev/null | head -n 1)",
+      "  [ -n \"$d\" ] && pid=$(head -n 1 \"$d/cgroup.procs\" 2>/dev/null)",
+      "  [ -n \"$pid\" ] && break",
+      "  i=$((i + 1)); sleep 1",
+      "done",
+      "[ -n \"$pid\" ] || { echo \"The console ($2) did not start within 60 seconds.\"; exit 1; }",
+      "grep \"^Groups:\" \"$5/$pid/status\" | tr -s \" \\t\" \"\\n\" | grep -qx -- \"$gid\" || { echo \"The console (pid $pid) does not have the group $3 (gid $gid).\"; exit 1; }",
+      "echo \"The console (pid $pid) has the group $3.\"",
+    ]);
+  });
+});
 
 describe("the settings file, as systemd reads it", () => {
   it("the rules, one case each (a table)", () => {

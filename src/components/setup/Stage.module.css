@@ -40,8 +40,13 @@
 .cell[data-gone] { pointer-events: none; }
 .stage .card { gap: 10px; padding: 14px 16px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-1); }
 .stage[data-phone] .card { padding: 14px; }
+/* A step card: two groups on one left edge. The title with its one line, then the action column
+   (one measure, one gap between rows). The gap between the groups is the larger one. */
+.stage .card[data-step] { gap: 16px; }
+.intro { display: grid; gap: 2px; min-width: 0; }
+.stepMain { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; max-width: 520px; min-width: 0; }
 .cardHead { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.cardTitle { flex: 1; min-width: 0; margin: 0; color: var(--ink-0); font-size: var(--text-base); font-weight: var(--weight-semibold); }
+.cardTitle { flex: 0 1 auto; min-width: 0; margin: 0; color: var(--ink-0); font-size: var(--text-base); font-weight: var(--weight-semibold); }
 .cardWord { flex: none; color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; }
 .stage[data-phone] .cardTitle { font-size: var(--text-phone-body); }
 

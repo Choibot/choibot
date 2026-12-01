@@ -147,18 +147,25 @@ cmd_set() {
 
 # Every process of the root: the ones that carry its HOME in their environment. Never by a
 # name pattern: a live console on this machine is also a `tsx server/index.ts` process.
+# Scan again until a scan finds none (at most 5 rounds): the console can start an agent session
+# after a scan and before it dies, and that session's dtach master is not its child.
 cmd_down() {
   need_root_dir
-  local p pids=()
-  for p in /proc/[0-9]*; do
-    # Only this user's own processes can be read; the others give nothing.
-    if cat "$p/environ" 2>/dev/null | tr '\0' '\n' | grep -qx "HOME=$ROOT/home"; then pids+=("${p#/proc/}"); fi
+  local p round total=0
+  for round in 1 2 3 4 5; do
+    local pids=()
+    for p in /proc/[0-9]*; do
+      # Only this user's own processes can be read; the others give nothing.
+      if cat "$p/environ" 2>/dev/null | tr '\0' '\n' | grep -qx "HOME=$ROOT/home"; then pids+=("${p#/proc/}"); fi
+    done
+    [ ${#pids[@]} -gt 0 ] || break
+    total=$((total + ${#pids[@]}))
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    sleep 1
+    kill -KILL "${pids[@]}" 2>/dev/null || true
   done
-  [ ${#pids[@]} -eq 0 ] || kill -TERM "${pids[@]}" 2>/dev/null || true
-  sleep 1
-  for p in "${pids[@]-}"; do [ -z "$p" ] || kill -KILL "$p" 2>/dev/null || true; done
   rm -f "$ROOT"/state/*.pid
-  echo "[install-test] stopped ${#pids[@]} process(es) of $ROOT"
+  echo "[install-test] stopped $total process(es) of $ROOT"
 }
 
 # Read only. The lists a test must leave as they were.

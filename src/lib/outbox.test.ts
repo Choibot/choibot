@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { outbox, outLabel, sameText, MATCH_SLACK_MS, SENT_GIVE_UP_MS, STALE_AFTER_MS, type OutboxInput } from "./outbox";
+import { ACK_TEXT, ACK_SHOW_MS, ackLine, newlySent, outbox, outLabel, sameText, MATCH_SLACK_MS, SENT_GIVE_UP_MS, STALE_AFTER_MS, type OutboxInput } from "./outbox";
 import type { ComposerItem, SentItem } from "./composer";
 import type { Message, Shown, Waiting } from "./thread";
 
@@ -165,5 +165,39 @@ describe("sameText", () => {
   it("takes a longer file text that holds the sent text (an image marker)", () => {
     expect(sameText("look at uploads/shot-1.png\n[image]", "look at uploads/shot-1.png")).toBe(true);
     expect(sameText("okay then", "ok")).toBe(false); // a short text must be the whole text
+  });
+});
+
+// The line under the user's last message in the pane of a lead with no terminal: from the post
+// to the host's answer, then the answer for a short time.
+describe("ackLine", () => {
+  it("sending… while a post is open, then sent for ACK_SHOW_MS after the host's answer, then none", () => {
+    expect(ackLine({ sending: true, ackAt: null, now: 10 })).toBe("sending");
+    expect(ackLine({ sending: true, ackAt: 5, now: 10 })).toBe("sending");
+    expect(ackLine({ sending: false, ackAt: 1000, now: 1000 })).toBe("sent");
+    expect(ackLine({ sending: false, ackAt: 1000, now: 1000 + ACK_SHOW_MS - 1 })).toBe("sent");
+    expect(ackLine({ sending: false, ackAt: 1000, now: 1000 + ACK_SHOW_MS })).toBeNull();
+    expect(ackLine({ sending: false, ackAt: null, now: 1000 })).toBeNull();
+    expect(ACK_TEXT).toEqual({ sending: "sending…", sent: "sent" });
+    // It fades after 2 s: the line is there a little longer than the fade's start.
+    expect(ACK_SHOW_MS).toBeGreaterThan(2000);
+  });
+});
+
+describe("newlySent: the host's answer to a post, from the composer's sent list", () => {
+  const item = (n: number, sentAt = 1_000): SentItem => ({ id: `m${n}`, text: `t${n}`, at: sentAt, sentAt });
+  const full = Array.from({ length: 20 }, (_, i) => item(i + 1));
+  it("a full list of 20: one more send keeps the length, and still counts", () => {
+    const next = [...full.slice(1), item(21)];
+    expect(next).toHaveLength(full.length);
+    expect(newlySent(full, next)).toBe(true);
+    expect(newlySent(next, next)).toBe(false);
+  });
+  it("a settle (an item out), an empty list or an old item again: no answer", () => {
+    expect(newlySent(full, full.slice(0, -1))).toBe(false);
+    expect(newlySent(full, full.slice(1))).toBe(false);
+    expect(newlySent(full, [])).toBe(false);
+    expect(newlySent([], [item(1)])).toBe(true);
+    expect(newlySent([item(1)], [item(1, 2_000)])).toBe(true);           // the same id posted again
   });
 });

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../chief/brain/prompt.js";
 import { roleById } from "../chief/leads/roles.js";
 import { DOC_ITEM_RULE, queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
+import { msgPrompt } from "../chief/messages/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
@@ -142,10 +143,10 @@ describe("agentPrompt", () => {
   it("workspace agent: widgets only", () => {
     expect(agentPrompt({ id: "w1", repo: "" }, root)).toBe(tail("w1"));
   });
-  it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, then the queue paragraph, for worker, issue and workspace", () => {
+  it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, the queue paragraph, the reminders, then the messages, for worker, issue and workspace", () => {
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "i1", repo: "/r", kind: "issue" }, { id: "w1", repo: "" }]) {
       const withChief = agentPrompt(rec, root, { brain: "", cli: "C" });
-      expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}`);
+      expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}`);
       expect(withChief).not.toContain(ISSUE_AGENT_PROMPT);
       expect(withChief).not.toContain(SHARED_DOCS_PROMPT);
       expect(withChief.indexOf("queue withdraw")).toBeGreaterThan(withChief.indexOf(NO_MERGE_RULE));
@@ -163,7 +164,7 @@ describe("agentPrompt", () => {
   it("with a brain: brainPrompt follows NO_MERGE_RULE", () => {
     const rec = { id: "a1", repo: "/r" };
     const out = agentPrompt(rec, root, { brain: "## Always\n- x [r_1]", cli: "C" });
-    expect(out).toBe(`${chiefTail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
+    expect(out).toBe(`${chiefTail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
   });
 });
 
@@ -263,10 +264,10 @@ describe("agentPrompt of a role lead's worker", () => {
   const chief = { brain: "## Workers\n- Cite each source [r_1]", cli: "pnpm choibot" };
   const p = agentPrompt({ id: "a1", repo: "" }, "/w", chief, research);
 
-  it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, the brain", () => {
+  it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, messages, the brain", () => {
     expect(p).toBe([
       widgetsPrompt("/w/a1", { pin: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
-      queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), brainPrompt(chief.brain),
+      queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), `## Messages\n${msgPrompt("pnpm choibot")}`, brainPrompt(chief.brain),
     ].join("\n\n"));
   });
   it("holds the doc item form and the role's rules; no merge rule, no code queue text, no dev word", () => {
@@ -278,7 +279,7 @@ describe("agentPrompt of a role lead's worker", () => {
   });
   it("with an empty brain: no brain text", () => {
     const q = agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, research);
-    expect(q.endsWith(remindAgentPrompt("C"))).toBe(true);
+    expect(q.endsWith(`${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}`)).toBe(true);
     expect(q).not.toMatch(DEV_WORDS);
   });
 });

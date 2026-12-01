@@ -2,13 +2,15 @@
 // (server/agents/accounts.ts preferredAccount): the same files on disk give the same login. Each
 // case is a throwaway folder with the console's data dir, a main Claude folder and an accounts
 // folder; the runner reads first, then the server loads the same files.
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { accountPaths, forgetDefaultLogin, forgetSignedOut, loadDefaultLogin, loadSignedOut, preferredAccount } from "../../server/agents/accounts.js";
+import { ONE_SIGN_IN_MIN_CLAUDE, mintRecordFile, oneSignInMode, probeOneSignIn, refreshOneSignIn, setOneSignIn } from "../../server/agents/onesignin.js";
 import { resolveAppDataDir } from "../../server/defaults.js";
-import { appDataDir, consoleDefaultLogin, pickLogin, readLogins } from "./cron-login.mjs";
+import { strongTask, strongTaskCall } from "./chief-cron.mjs";
+import { ONE_SIGN_IN_LOGIN, appDataDir, consoleDefaultLogin, pickLogin, readLogins, strongLogin } from "./cron-login.mjs";
 
 let root = "";
 let env: Record<string, string | undefined> = {};
@@ -23,6 +25,7 @@ beforeEach(async () => {
 afterEach(async () => {
   forgetDefaultLogin();
   forgetSignedOut();
+  setOneSignIn({ available: false, active: false });
   await rm(root, { recursive: true, force: true });
 });
 
@@ -114,4 +117,104 @@ describe("pickLogin", () => {
     expect(pickLogin({ picked: undefined, setting: "b", signedOut: new Set(["b"]), working: ["default", "a"] })).toBe("default");
     expect(pickLogin({ picked: undefined, setting: "b", signedOut: new Set(["b"]), working: [] })).toBe("b");
   });
+});
+
+// The one sign-in (piece S). In strong protection a run with the switch on and a mint record
+// follows the token: `claude-task --token` and login "one". The runner is a process of its own:
+// it reads the switch and the record file itself and never runs the gate (no `claude-token
+// status`, no version check). The console's side here is its real gate with helpers that answer
+// and a root Claude that is new enough, then its mode from the same record file: the switch rule
+// and "the record parses" of both sides cannot drift.
+describe("the one sign-in: the runner's choice is the console's", () => {
+  const STRONG = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "1001", AGENT_CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude" };
+  const X = { sudo: "/usr/bin/sudo", helper: "/usr/local/bin/choibot-agent-exec", uid: 1001 };
+  const TODAY = ["-n", "-u", "#1001", "/usr/local/bin/choibot-agent-exec", "claude-task", "/srv/w/repo", "30", "--", "-p", "x"];
+  const RECORD = JSON.stringify({ mintedAt: NOW, setOn: { chief: true, agent: true } });
+
+  async function layOne(sw: string | undefined, record: string | undefined): Promise<Record<string, string | undefined>> {
+    const e = { ...env, ...STRONG, CLAUDE_ONE_SIGN_IN: sw };
+    await mkdir(appDataDir(e), { recursive: true });
+    if (record !== undefined) await writeFile(mintRecordFile(resolveAppDataDir(e)), record);
+    return e;
+  }
+  // The console's boot: the gate, then its mode from the record (the wiring passes the reason).
+  // Default: available. `old`: a helper of today (a DEFINITE no); `version`: the root Claude.
+  async function consoleLogin(e: Record<string, string | undefined>, o: { old?: boolean; version?: string } = {}): Promise<string> {
+    const gate = await probeOneSignIn({
+      env: e, agentExec: X, chiefExec: { ...X, uid: 1002 },
+      run: async () => (o.old ? { code: 2, stdout: "", stderr: "unknown verb: claude-token\n" } : { code: 0, stdout: "none\n", stderr: "" }),
+      rootClaudeVersion: async () => o.version ?? ONE_SIGN_IN_MIN_CLAUDE,
+    });
+    await refreshOneSignIn(mintRecordFile(resolveAppDataDir(e)), gate.available, gate.why);
+    return oneSignInMode().active ? ONE_SIGN_IN_LOGIN : "default";
+  }
+  const recordOf = async (e: Record<string, string | undefined>): Promise<Record<string, unknown>> =>
+    JSON.parse(await readFile(mintRecordFile(resolveAppDataDir(e)), "utf8")) as Record<string, unknown>;
+  function runner(e: Record<string, string | undefined>): { login: string; args: string[] } {
+    const s = strongLogin(e);
+    return { login: s.login, args: strongTaskCall(strongTask(e)!, "/srv/w/repo", 30, ["-p", "x"], {}, s.oneSignIn).args };
+  }
+
+  it("parity: with a mint record the runner follows the token", async () => {
+    const e = await layOne("1", RECORD);
+    const r = runner(e);
+    expect([r.login, await consoleLogin(e)]).toEqual(["one", "one"]);
+    expect(r.args).toEqual(["-n", "-u", "#1001", "/usr/local/bin/choibot-agent-exec", "claude-task", "--token", "/srv/w/repo", "30", "--", "-p", "x"]);
+  });
+
+  it("parity: a record with off gives today's choice; the console writes off and takes it out (R33)", async () => {
+    // A DEFINITE no of the console (an old helper, an old root Claude): `off` in the record, and
+    // the runner takes today's login, as the console does.
+    for (const [o, word] of [[{ old: true }, "old-helper"], [{ version: "2.1.300" }, "old-claude"]] as const) {
+      const e = await layOne("1", RECORD);
+      expect(await consoleLogin(e, o)).toBe("default");
+      expect(await recordOf(e)).toEqual({ mintedAt: NOW, setOn: { chief: true, agent: true }, off: word });
+      const r = runner(e);
+      expect(r.login).toBe("default");
+      expect(r.args).toEqual(TODAY);
+      // Then the console is available again: `off` is gone, both take the token.
+      expect(await consoleLogin(e)).toBe("one");
+      expect(await recordOf(e)).toEqual({ mintedAt: NOW, setOn: { chief: true, agent: true } });
+      expect(runner(e).args).toEqual([...TODAY.slice(0, 5), "--token", ...TODAY.slice(5)]);
+    }
+    // A record that has `off` (any value) is no record for the runner; with no `off`, the token.
+    for (const off of ["switch", "", null, 0]) {
+      const e = await layOne("1", JSON.stringify({ mintedAt: NOW, setOn: { chief: true, agent: true }, off }));
+      expect(runner(e)).toEqual({ login: "default", args: TODAY });
+    }
+    const e = await layOne("1", RECORD);
+    expect(runner(e).login).toBe("one");
+  });
+
+  it("runner: no record keeps today's argv", async () => {
+    const e = await layOne("1", undefined);
+    const r = runner(e);
+    expect([r.login, await consoleLogin(e)]).toEqual(["default", "default"]);
+    expect(r.args).toEqual(TODAY);
+  });
+
+  const SAME: [string, string | undefined, string | undefined, string][] = [
+    ["a sign-out keeps the record with both false: the token still", "1", JSON.stringify({ mintedAt: NOW, setOn: { chief: false, agent: false } }), "one"],
+    ["a setOn of another shape still parses", "1", JSON.stringify({ mintedAt: NOW, setOn: 1 }), "one"],
+    ["the switch off", undefined, RECORD, "default"],
+    ...["", "0", "true", "yes", " 1", "1 ", "01"].map((sw): [string, string, string, string] => [`the switch ${JSON.stringify(sw)} is not on`, sw, RECORD, "default"]),
+    ["a broken record", "1", "{not json", "default"],
+    ["an empty record file", "1", "", "default"],
+    ["a record with no mintedAt", "1", JSON.stringify({ setOn: {} }), "default"],
+    ["a mintedAt that is not a number", "1", JSON.stringify({ mintedAt: String(NOW), setOn: {} }), "default"],
+    ["a record with no setOn", "1", JSON.stringify({ mintedAt: NOW }), "default"],
+    ["a setOn of null", "1", JSON.stringify({ mintedAt: NOW, setOn: null }), "default"],
+    ["a setOn of false", "1", JSON.stringify({ mintedAt: NOW, setOn: false }), "default"],
+    ["a record that is null", "1", "null", "default"],
+    ["a record that is a list", "1", "[]", "default"],
+    ["a record that is a number", "1", "5", "default"],
+  ];
+  for (const [what, sw, record, want] of SAME) {
+    it(what, async () => {
+      const e = await layOne(sw, record);
+      const r = runner(e);
+      expect([r.login, await consoleLogin(e)]).toEqual([want, want]);
+      expect(r.args).toEqual(want === "one" ? [...TODAY.slice(0, 5), "--token", ...TODAY.slice(5)] : TODAY);
+    });
+  }
 });

@@ -20,12 +20,18 @@
 // sent again: the program can have run it with no line about it, and a "/clear" or "/compact"
 // that runs twice is worse than one that is lost. The next start closes it and gives it back to
 // its caller (closePassedCommands).
+// An entry keeps the msgId of the page's line (the composer's), open and taken: the page's outbox
+// gives the same msgId again when the console restarted before its answer, and the host then adds
+// nothing (hasMsgId). Only a msgId of the strict form (MSG_ID_RE) is kept; another gets none.
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 
 // text: "" when taken (the log keeps only the ids of the entries that Claude took).
 // passed: the relay gave it to a program once (marked at the next start).
-export type SendEntry = { uuid: string; text: string; at: number; acked: boolean; slash: boolean; passed?: boolean };
+export type SendEntry = { uuid: string; text: string; at: number; acked: boolean; slash: boolean; passed?: boolean; msgId?: string };
+
+// The msgId of a line of the page: it comes from the browser, so only this form is a key.
+export const MSG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 // The taken entries that the log keeps (for a repeat of their replay): ids only, no text.
 const KEEP_ACKED = 200;
@@ -53,11 +59,17 @@ export class SendLog {
   }
 
   // Logs a message before its write: a console that stops after this line sends it again.
-  add(text: string, o: { uuid?: string; now?: number } = {}): SendEntry {
+  add(text: string, o: { uuid?: string; now?: number; msgId?: string } = {}): SendEntry {
     const e: SendEntry = { uuid: o.uuid ?? randomUUID(), text, at: o.now ?? Date.now(), acked: false, slash: text.trimStart().startsWith("/") };
+    if (o.msgId !== undefined && MSG_ID_RE.test(o.msgId)) e.msgId = o.msgId;
     this.entries.push(e);
     this.save();
     return e;
+  }
+
+  // An entry (open, or taken and still kept) has this msgId.
+  hasMsgId(msgId: string): boolean {
+    return MSG_ID_RE.test(msgId) && this.entries.some((e) => e.msgId === msgId);
   }
 
   // A replay: the entry that it belongs to, or null (a message from another source, or an entry
@@ -124,5 +136,6 @@ function isEntry(v: unknown): v is SendEntry {
   if (typeof v !== "object" || v === null) return false;
   const e = v as Record<string, unknown>;
   return typeof e.uuid === "string" && typeof e.text === "string" && typeof e.at === "number"
-    && typeof e.acked === "boolean" && typeof e.slash === "boolean" && (e.passed === undefined || typeof e.passed === "boolean");
+    && typeof e.acked === "boolean" && typeof e.slash === "boolean" && (e.passed === undefined || typeof e.passed === "boolean")
+    && (e.msgId === undefined || typeof e.msgId === "string");
 }

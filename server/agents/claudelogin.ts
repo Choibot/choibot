@@ -49,15 +49,19 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const URL_RE = /visit:\s*(https:\/\/[^\s]+)/;
 const LINK_HOSTS = /^(claude\.com|claude\.ai|[a-z0-9-]+\.claude\.com|[a-z0-9-]+\.claude\.ai|[a-z0-9-]+\.anthropic\.com)$/;
 
-export function parseLink(text: string): string | null {
-  const raw = URL_RE.exec(text.replace(ANSI, ""))?.[1];
-  if (!raw) return null;
+// One address as a link for the user, or null. Also the rule of the one sign-in (claudemint.ts).
+export function safeLink(url: string): string | null {
   try {
-    const u = new URL(raw);
+    const u = new URL(url);
     return u.protocol === "https:" && LINK_HOSTS.test(u.hostname) && !u.username && !u.password ? u.toString() : null;
   } catch {
     return null;
   }
+}
+
+export function parseLink(text: string): string | null {
+  const raw = URL_RE.exec(text.replace(ANSI, ""))?.[1];
+  return raw ? safeLink(raw) : null;
 }
 
 // What the page of Claude shows to paste: one word of letters, digits and a few marks.

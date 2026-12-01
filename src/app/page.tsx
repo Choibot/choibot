@@ -39,7 +39,7 @@ import { roomAt } from "../lib/tour";
 import { SHELL_HOLD_MS, SHELL_WAIT_ATTR, leadComposerHint, leadToOpen, runMove, stageChange, stageFull, stageKnown } from "../lib/stageMove";
 const flushSync = flushNow as (f: () => void) => void;
 import { fetchLeadsState, useLeadsOn } from "../lib/leads";
-import { useLiveLead } from "../lib/useLiveLead";
+import { leadHeadless, useLiveLead } from "../lib/useLiveLead";
 import { ExampleTask } from "../components/setup/ExampleTask";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
 import { deviceCodeForward, parseHashRoute } from "../lib/hashRoute";
@@ -227,7 +227,8 @@ export default function Page() {
         ? <CoordinatorPane key={leadSel.id} queue={queue} onBack={onBack} />
         : leadSel.waits ? <WaitsForSignIn who="Your lead" login={leadSel.waitsLogin === true} onBack={onBack} />
         : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />} work={{ area: leadSel.area, openAgent: openTicketAgent, openTicket: (id) => { queue.dispatch({ t: "focus", id }); openQueue(); } }}
-                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)}
+                headless={leadHeadless(leadSel)} leadHost={leadSel.noTerminal ? { noTerminal: leadSel.noTerminal } : {}}
+                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id, leadSel.host === "headless")}
                 aboveComposer={<ExampleTask area={leadSel.area} />} />}
     </div></div>
   );

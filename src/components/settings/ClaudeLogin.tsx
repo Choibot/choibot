@@ -2,45 +2,59 @@
 // console runs the login of Claude Code on your server (server/agents/claudelogin.ts): this
 // card shows the sign-in link, takes the code that the page of Claude gives, and says who is
 // logged in. No terminal. The code goes to your server one time and is not kept.
+// The wait: two rows with a numeral mark (open the page; paste the code), and one state line.
 //
 // The Claude accounts section of Settings and the "Log in to Claude" row of the Set-up list
 // both draw this one part.
+//
+// The one sign-in of the lead and the helpers (piece S): the server answers each account with the
+// same sign-in (`one: true` on the view). Then the card has its own first line and step, the done
+// line names the account, and "Not my account" signs that one sign-in out (with a confirm).
 "use client";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  cancelClaudeLogin, claudeLoginDone, claudeLoginProblem, fetchClaudeLogin, sendClaudeLoginCode, startClaudeLogin,
-  type ClaudeLoginView,
+  cancelClaudeLogin, claudeLoginProblem, fetchClaudeLogin, fetchNotMine, loginName, sendClaudeLoginCode, signedOutText, signOutFacts, signOutLogin,
+  signOutWord, startClaudeLogin,
+  DEFAULT_ACCOUNT, type ClaudeLoginView, type SignOutFacts,
 } from "../../lib/accounts";
-import { minutesLeft } from "../../lib/setupActions";
+import { cardView, doneCard, failedPress, ONE_TOP, signOutWords } from "../../lib/oneSignIn";
 import { ExternalIcon } from "../SideIcons";
-import { cx as k, Dot } from "./kit";
+import { StateLine } from "../StateLine";
+import { cx as k } from "./kit";
 import c from "./TelegramConnect.module.css";
 
 const POLL_MS = 2500;
 
+// The confirm of "Not my account": what the sign-out of the one sign-in does, with its date.
+type NotMine = { name: string; facts: Pick<SignOutFacts, "n" | "mode">; endsAt: number | null };
+
 // `account`: the login to log in to. `auto`: start at once (the user pressed the button that
 // opened this card). `onDone`: a login ended well. `onClose`: the user closes the card.
-export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Claude", onDone, onClose }: {
-  account: string; auto?: boolean; startLabel?: string; onDone?: () => void | Promise<void>; onClose?: () => void;
+// `onSignedOut`: "Not my account" signed the one sign-in out.
+export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Claude", onDone, onClose, onSignedOut }: {
+  account: string; auto?: boolean; startLabel?: string; onDone?: () => void | Promise<void>; onClose?: () => void; onSignedOut?: () => void | Promise<void>;
 }) {
   const [view, setView] = useState<ClaudeLoginView | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [code, setCode] = useState("");
+  const [notMine, setNotMine] = useState<NotMine | null>(null);
+  const [said, setSaid] = useState("");
   const done = useRef(onDone);
   done.current = onDone;
   // The caller hears one time of each login that ends well.
   const told = useRef(false);
-  // The state of the server is for this card only when it is of this account.
+  // The state of the server is for this card only when it is of this account, or of the one
+  // sign-in (lib/oneSignIn.ts cardView).
   const take = useCallback((next: ClaudeLoginView) => {
-    const mine = next.state === "idle" || next.account === account ? next : ({ state: "idle" } as const);
+    const mine = cardView(next, account);
     setView(mine);
     if (mine.state !== "done") { told.current = false; return; }
     if (!told.current) { told.current = true; void done.current?.(); }
   }, [account]);
 
   const start = useCallback(async (fresh: boolean) => {
-    setBusy(true); setErr(""); setCode("");
+    setBusy(true); setErr(""); setCode(""); setSaid("");
     try { take(await startClaudeLogin(account, fresh)); } catch (e) { setErr((e as Error).message); setView((v) => v ?? { state: "idle" }); } finally { setBusy(false); }
   }, [account, take]);
 
@@ -49,8 +63,10 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
     let live = true;
     void fetchClaudeLogin(undefined, account).then((v) => {
       if (!live) return;
-      // A result of an earlier login is old news. A login of this account that waits is shown.
-      const waits = v.state !== "idle" && v.account === account && (v.state === "waiting" || v.state === "starting" || v.state === "checking");
+      // A result of an earlier login is old news. A login of this account (or the one sign-in)
+      // that waits is shown.
+      const mine = cardView(v, account);
+      const waits = mine.state === "waiting" || mine.state === "starting" || mine.state === "checking";
       if (waits) take(v);
       else if (auto && !started.current) { started.current = true; void start(false); }
       else setView({ state: "idle" });
@@ -74,73 +90,108 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
   };
   const close = async () => {
     await cancelClaudeLogin(undefined, account).catch(() => {});
-    setView({ state: "idle" }); setErr(""); setCode("");
+    setView({ state: "idle" }); setErr(""); setCode(""); setNotMine(null);
     onClose?.();
+  };
+  // "Not my account": read the one row (its agents) and the end of its token for the confirm.
+  const askNotMine = async () => {
+    setBusy(true); setErr("");
+    try {
+      const st = await fetchNotMine();
+      const row = st.accounts.find((a) => a.one) ?? st.accounts.find((a) => a.id === DEFAULT_ACCOUNT) ?? null;
+      setNotMine({
+        name: row ? loginName(row) : "Main login",
+        facts: row ? signOutFacts(row, st.accounts, undefined, Date.now()) : { n: 0, mode: "none" },
+        endsAt: st.oneSignIn?.endsAt ?? null,
+      });
+    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+  };
+  // The sign-out of the one row (POST /api/accounts/default/logout): the server signs out both
+  // accounts of the one sign-in. Then the card can start a new sign-in.
+  const signOutOne = async (m: NotMine) => {
+    setBusy(true); setErr("");
+    const r = await signOutLogin(DEFAULT_ACCOUNT, undefined);
+    setBusy(false);
+    if (!r.ok) { setErr(r.error); return; }
+    setSaid(signedOutText(r, m.name));
+    if (!r.signedOut) return;
+    setNotMine(null); told.current = false; setView({ state: "idle" });
+    await onSignedOut?.();
   };
 
   if (view === null) return <p className={c.quiet}>Reading the state of the login…</p>;
 
   if (view.state === "waiting" || view.state === "checking") {
     const checking = view.state === "checking";
+    // The main action moves with the person: open the page first, then finish with the code.
+    const typed = code.trim() !== "";
     return (
-      <div className={c.card} data-part="claude-login">
-        <div className={c.cardHead}>
-          <span>Sign in to Claude</span>
-          <span className={c.waiting}><i className={c.pulse} aria-hidden />{checking ? "Claude checks the code" : "Waiting for your code"}</span>
+      <div className={c.card} data-box="" data-part="claude-login">
+        {view.one && <p className={c.line}>{ONE_TOP}</p>}
+        <div className={c.row}>
+          <span className={c.mark} aria-hidden>1</span>
+          <div className={c.rowBody}>
+            <a className={`${k.btn} ${typed ? "" : k.primary}`} href={view.state === "waiting" ? view.url : undefined} target="_blank" rel="noopener noreferrer"
+              aria-disabled={checking || undefined}>Open the sign-in page<ExternalIcon /></a>
+            <span className={c.hint}>Sign in, then copy the code.</span>
+          </div>
         </div>
-        {view.state === "waiting" && (
-          <>
-            <ol className={c.steps}>
-              <li>Open the sign-in page of Claude. Sign in with the account you want here, and approve.</li>
-              <li>The page shows a code. Copy it.</li>
-              <li>Paste the code here.</li>
-            </ol>
-            <div className={c.acts}>
-              <a className={`${k.btn} ${k.primary}`} href={view.url} target="_blank" rel="noopener noreferrer">Open the sign-in page<ExternalIcon /></a>
-            </div>
-          </>
-        )}
-        <form className={c.codeLine} onSubmit={(e) => void send(e)} aria-label="Finish the login">
-          <input className={k.input} style={{ flex: 1, minWidth: 0 }} type="password" value={code} placeholder="Paste the code of the Claude page" aria-label="Code of the Claude page"
-            autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={busy || checking}
-            onChange={(e) => { setCode(e.target.value); setErr(""); }} />
-          <button type="submit" className={`${k.btn} ${k.primary}`} disabled={busy || checking || !code.trim()}>{checking ? "Checking…" : "Finish the login"}</button>
+        <form className={c.row} onSubmit={(e) => void send(e)} aria-label="Finish the login">
+          <span className={c.mark} aria-hidden>2</span>
+          <div className={c.rowBody}>
+            <input className={`${k.input} ${c.codeInput}`} type="password" value={code} placeholder="Paste the code" aria-label="Code of the Claude page"
+              autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={busy || checking}
+              onChange={(e) => { setCode(e.target.value); setErr(""); }} />
+            <button type="submit" className={`${k.btn} ${typed || checking ? k.primary : ""}`} disabled={busy || checking || !typed}>{checking ? "Checking…" : "Finish"}</button>
+          </div>
         </form>
         {err && <p className={c.bad} role="alert">{err}</p>}
-        <div className={c.acts}>
-          <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy || checking} onClick={() => void start(true)}>New link</button>
-          <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => void close()}>Cancel</button>
-        </div>
-        {view.state === "waiting" && (
-          <p className={c.quiet}>The link works for {minutesLeft(view.leftMs)}, and its code works one time. The code goes to your server and is not kept. A paid Claude plan is needed: Pro, Max, Team or Enterprise.</p>
-        )}
+        <StateLine wait text={checking ? "Claude checks the code" : "Waiting for your code"} acts={[
+          ...(checking ? [] : [{ label: "New link", disabled: busy, onClick: () => void start(true) }]),
+          { label: "Cancel", disabled: busy, onClick: () => void close() },
+        ]} />
       </div>
     );
   }
 
   if (view.state === "done") {
+    const d = doneCard(view);
     return (
-      <div className={c.card} data-part="claude-login" role="status">
-        <p className={c.line}><Dot tone="ok" /><span>{claudeLoginDone(view)}</span></p>
-        <p className={c.quiet}>Not the right account? Press Log in again, and sign in with the other account on the page of Claude.</p>
-        <div className={c.acts}>
-          <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => void start(true)}>Log in again</button>
-          {onClose && <button type="button" className={k.btn} onClick={() => void close()}>Done</button>}
-        </div>
+      <div className={c.card} data-box="" data-part="claude-login">
+        <StateLine tone="ok" text={d.line} acts={notMine ? [] : [
+          { label: d.press, disabled: busy, onClick: () => void (view.one ? askNotMine() : start(true)) },
+          ...(onClose ? [{ label: "Done", onClick: () => void close() }] : []),
+        ]} />
+        {notMine && (
+          <div className={c.confirm} data-box="" role="group" aria-label="Confirm" data-part="not-my-account">
+            <p className={c.line}>{signOutWords(notMine.endsAt)}</p>
+            <div className={c.acts}>
+              <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy} onClick={() => void signOutOne(notMine)}>
+                {busy ? "Signing out…" : signOutWord(notMine.facts)}
+              </button>
+              <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => { setNotMine(null); setErr(""); setSaid(""); }}>Cancel</button>
+            </div>
+          </div>
+        )}
+        {/* Only the one sign-in's card (Not my account): with no one sign-in, today's done card. */}
+        {view.one && err && <p className={c.bad} role="alert">{err}</p>}
+        {view.one && said && <p className={c.quiet}>{said}</p>}
       </div>
     );
   }
 
   const failed = view.state === "failed" ? view.reason : null;
+  const one = view.state === "failed" && view.one === true;
   const starting = busy || view.state === "starting";
   return (
     <>
-      {failed && <p className={c.bad} role="alert">{claudeLoginProblem(failed)}</p>}
+      {said && <p className={c.good} role="status">{said}</p>}
+      {failed && <p className={c.bad} role="alert">{claudeLoginProblem(failed, one)}</p>}
       {err && <p className={c.bad} role="alert">{err}</p>}
       {failed !== "no-claude" && (
         <div className={c.acts}>
           <button type="button" className={`${k.btn} ${k.primary}`} disabled={starting} onClick={() => void start(failed !== null)}>
-            {starting ? "Getting the sign-in link…" : failed ? "New link" : startLabel}
+            {starting ? "Getting the sign-in link…" : failed ? failedPress(failed, one) : startLabel}
           </button>
           {onClose && <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => void close()}>Cancel</button>}
         </div>

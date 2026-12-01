@@ -114,5 +114,6 @@ describe("basic mode: the page's Open PR works as before", () => {
     expect(calls).toEqual([{ args: ["pr", "create", "--base", "main", "--head", "agent/w9", "--title", "T", "--body", "B"], cwd: repo }]);
     expect(g(origin, "ls-tree", "--name-only", "agent/w9")).toContain("work.txt");
     expect((await store.load("w9"))?.prNumber).toBe(5);
+    expect((await store.load("w9"))?.prAt).toBeTypeOf("number");
   });
 });

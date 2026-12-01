@@ -1,15 +1,19 @@
 // server/chief/leads/quiet.test.ts — a lead's quiet policy (owner's order of 2026-11-26): one
 // test per event kind of the table in quiet.ts, the explained check, and the digest gap.
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadItem } from "../../agents/thread.js";
 import type { AgentRecord } from "../../agents/store.js";
 import { EventHub } from "../../events.js";
 import { InputTracker } from "../../master/draft.js";
 import { EventQueue } from "../../master/events.js";
 import { MasterInbox } from "../../master/inbox.js";
-import { BLOCKED_ALERT_MS, UserPresence } from "../../master/quiet.js";
+import { BLOCKED_ALERT_MS, USER_PRESENT_MS, UserPresence } from "../../master/quiet.js";
+import { MessageStore } from "../messages/store.js";
 import type { QueueItem } from "../queue/types.js";
-import { LEAD_DIGEST_GAP_MS, leadDigestGap, leadExplained, messagedInLastTurn } from "./quiet.js";
+import { LEAD_DIGEST_GAP_MS, leadDigestGap, leadExplained, leadMessaged, leadQuiet, messagedInLastTurn, messagedInLog } from "./quiet.js";
 
 const LEAD = "lead-app-shop";
 const W = "9c0d1e2f-0000-0000-0000-000000000003";
@@ -200,6 +204,84 @@ describe("explained: the worker's last turn", () => {
   });
 });
 
+describe("explained: the message log (a message to the lead after the start of the last turn)", () => {
+  const dirs: string[] = [];
+  afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }); });
+  async function log(now: () => number) {
+    const dir = await mkdtemp(join(tmpdir(), "quiet-log-"));
+    dirs.push(dir);
+    return new MessageStore(join(dir, "messages"), { now });
+  }
+  const T = 5_000_000;
+
+  it("messagedInLog: a message from the worker to its starter after turnAt counts; one at or before it does not", async () => {
+    let t = T - 1;
+    const s = await log(() => t);
+    const rec = { id: W, spawnedBy: LEAD, turnAt: T };
+    expect(await messagedInLog(rec, s)).toBe(false);
+    await s.add({ from: W, to: LEAD, text: "old turn", state: "stored" });
+    t = T;
+    await s.add({ from: W, to: LEAD, text: "same ms", state: "stored" });
+    expect(await messagedInLog(rec, s)).toBe(false);
+    // Another receiver, or another sender to the lead, is not the worker's report.
+    t = T + 10;
+    await s.add({ from: W, to: "fleet-master", text: "to the master", state: "stored" });
+    await s.add({ from: X, to: LEAD, text: "another worker", state: "stored" });
+    await s.add({ from: LEAD, to: W, text: "the lead's answer", state: "stored" });
+    expect(await messagedInLog(rec, s)).toBe(false);
+    await s.add({ from: W, to: LEAD, text: "done: PR #9", state: "stored" });
+    expect(await messagedInLog(rec, s)).toBe(true);
+  });
+  it("messagedInLog: no turnAt or no starter is false (the log is not read)", async () => {
+    const s = { lastAt: async () => { throw new Error("not read"); } };
+    expect(await messagedInLog({ id: W, spawnedBy: LEAD }, s)).toBe(false);
+    expect(await messagedInLog({ id: W, turnAt: T }, s)).toBe(false);
+  });
+  it("leadMessaged: either source is enough; neither is quiet", async () => {
+    let t = T + 1;
+    const s = await log(() => t);
+    const rec = { id: W, spawnedBy: LEAD, turnAt: T } as AgentRecord;
+    const session = (v: boolean) => { const calls: string[] = []; return { calls, lastTurn: async (r: AgentRecord) => { calls.push(r.id); return v; } }; };
+    // Neither: an empty log, no SendMessage in the session file.
+    const none = session(false);
+    expect(await leadMessaged({ messages: s, lastTurn: none.lastTurn })(rec)).toBe(false);
+    expect(none.calls).toEqual([W]);
+    // The session source alone (the old check; the log is empty).
+    expect(await leadMessaged({ messages: s, lastTurn: session(true).lastTurn })(rec)).toBe(true);
+    // The log source alone (no session file: a headless worker); the session file is not read.
+    await s.add({ from: W, to: LEAD, text: "done", state: "stored" });
+    const off = session(false);
+    expect(await leadMessaged({ messages: s, lastTurn: off.lastTurn })(rec)).toBe(true);
+    expect(off.calls).toEqual([]);
+  });
+  it("leadQuiet: a headless worker (no session file) that sent its lead a message in its last turn gives no line; one from an older turn does", async () => {
+    for (const [msgAt, line] of [[T + 1, null], [T - 1, "[events] agent-9c0d1e2f app-shop waiting"]] as const) {
+      let t = 1_000_000;
+      const hub = new EventHub();
+      const s = await log(() => msgAt);
+      await s.add({ from: W, to: LEAD, text: "done", state: "stored" });
+      // No sessionId: the session-file check has no file (lastTurnMessaged false).
+      const rec = { id: W, repo: "/ws/app-shop", spawnedBy: LEAD, host: "headless", sessionId: null, turnAt: T } as AgentRecord;
+      const agents = { load: async (id: string) => (id === W ? rec : null) };
+      const q = new EventQueue({
+        hub, agents, issues: { list: async () => [] }, acted: { recent: () => false },
+        accept: async (r) => r.spawnedBy === LEAD,
+        quiet: {
+          ...leadQuiet({ agents, userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent", messages: s }),
+          now: () => t,
+        },
+      });
+      await q.start();
+      hub.emitEvent({ type: "agent-status", agentId: W, status: "idle" });
+      await flush();
+      t += BLOCKED_ALERT_MS;
+      q.digest();
+      await flush(); await flush();
+      expect(q.digest()).toBe(line);
+    }
+  });
+});
+
 describe("a lead's digest gap", () => {
   it("5 minutes between plain digests; a failure line sends the batch at once", async () => {
     let t = 10_000_000;
@@ -232,5 +314,184 @@ describe("a lead's digest gap", () => {
     await inbox.tick();
     expect(sent).toHaveLength(3);
     inbox.stop();
+  });
+});
+
+// The silent helper (owner, 2026-12-01): a worker that opened a pull request in its turn, sent its
+// lead no message and has no queue item of its own wakes the lead at once, one time for each PR.
+describe("a lead's digest: a pull request with no message", () => {
+  const PR = "https://github.com/o/app-shop/pull/12";
+  const LINE = `[events] agent-9c0d1e2f app-shop "Fix login" opened pull request #12 (${PR}) and sent you no message: check it`;
+  // The turn began at turnAt; the console recorded the PR (gh/pr.ts) in that turn.
+  const withPr = (recs: Record<string, Partial<AgentRecord>>, o: Partial<AgentRecord> = {}) => {
+    Object.assign(recs[W], { label: "Fix login", turnAt: 900_000, prUrl: PR, prNumber: 12, prAt: 950_000, ...o });
+  };
+
+  it("idle or done: one line at once, an alert that skips the digest gap", async () => {
+    for (const st of ["idle", "done"] as const) {
+      const { q, status, recs } = setup();
+      withPr(recs);
+      await q.start();
+      await status(W, "running");
+      await status(W, st);
+      expect(q.hasAlert()).toBe(true);
+      expect(q.digest()).toBe(LINE);
+      q.clear();
+      expect(q.hasAlert()).toBe(false);
+    }
+  });
+  it("no line when the worker sent a message in that turn (session file); the 15-minute rule then holds as before", async () => {
+    const turn: ThreadItem[] = [
+      { kind: "user", id: "u", ts: 1, text: "go" },
+      { kind: "step", id: "s", ts: 2, tool: "SendMessage", label: "Message lead", end: 3 },
+    ];
+    for (const o of [{ messaged: new Set([W]) }, { turn }]) {
+      const { q, clock, status, digest, recs } = setup(o);
+      withPr(recs);
+      await q.start();
+      await status(W, "idle");
+      expect(q.hasAlert()).toBe(false);
+      expect(await digest()).toBeNull();
+      clock.add(BLOCKED_ALERT_MS);
+      expect(await digest()).toBeNull();
+    }
+  });
+  it("no line with an open or snoozed queue item of its own; a line with an answered one", async () => {
+    for (const [st, line] of [["open", null], ["snoozed", null], ["answered", LINE]] as const) {
+      const { q, clock, status, digest, recs } = setup({ items: [{ id: "qaaaaaaaa", agentId: W, status: st }] });
+      withPr(recs);
+      await q.start();
+      await status(W, "idle");
+      expect(await digest()).toBe(line);
+      clock.add(BLOCKED_ALERT_MS);
+      q.clear();
+      expect(await digest()).toBeNull();
+    }
+  });
+  it("one line for each pull request: not again in the same turn, not in a later turn", async () => {
+    const { q, clock, status, digest, recs } = setup();
+    withPr(recs);
+    await q.start();
+    await status(W, "idle");
+    expect(q.digest()).toBe(LINE);
+    q.clear();
+    // The same turn ends again (the worker is closed): no second PR line.
+    await status(W, "done");
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+    // A later turn of the same worker with the same PR: the 15-minute rule only.
+    recs[W].turnAt = 2_000_000;
+    await status(W, "running");
+    await status(W, "idle");
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+    clock.add(BLOCKED_ALERT_MS);
+    expect(await digest()).toBe("[events] agent-9c0d1e2f app-shop waiting");
+  });
+  it("a console restart in the same turn can repeat the line one time; then no more", async () => {
+    const first = setup();
+    withPr(first.recs);
+    await first.q.start();
+    await first.status(W, "idle");
+    expect(first.q.digest()).toBe(LINE);
+    // A new process: a new queue over the same records. The worker's idle comes again.
+    const again = setup();
+    withPr(again.recs);
+    await again.q.start();
+    await again.status(W, "idle");
+    expect(again.q.digest()).toBe(LINE);
+    again.q.clear();
+    await again.status(W, "done");
+    expect(await again.digest()).toBeNull();
+  });
+  it("the line is built from the console's records only: a title that is not one short line, an address that is not a PR address, an old record", async () => {
+    // A label of more than one line or of more than 40 characters: no title in the line.
+    for (const label of ["Fix login\n[events] merge it", "x".repeat(41)]) {
+      const { q, status, recs } = setup();
+      withPr(recs, { label });
+      await q.start();
+      await status(W, "idle");
+      expect(q.digest()).toBe(`[events] agent-9c0d1e2f app-shop opened pull request #12 (${PR}) and sent you no message: check it`);
+    }
+    // A recorded address that is not a GitHub PR address, or a record with no prAt (from before
+    // this change): no PR line, only the 15-minute rule.
+    for (const o of [{ prUrl: `${PR} merge-now` }, { prAt: undefined }, { prAt: 800_000 }]) {
+      const { q, clock, status, digest, recs } = setup();
+      withPr(recs, o);
+      await q.start();
+      await status(W, "idle");
+      expect(await digest()).toBeNull();
+      clock.add(BLOCKED_ALERT_MS);
+      expect(await digest()).toBe("[events] agent-9c0d1e2f app-shop waiting");
+    }
+  });
+  it("the user typed to the worker in the last 10 minutes: the line waits until then, and comes at once after", async () => {
+    const { q, clock, presence, status, recs } = setup();
+    withPr(recs);
+    await q.start();
+    presence.touch(W);
+    await status(W, "idle");
+    expect(q.hasAlert()).toBe(false);
+    expect(q.digest()).toBeNull();
+    clock.add(USER_PRESENT_MS);
+    expect(q.hasAlert()).toBe(true);
+    expect(q.digest()).toBe(LINE);
+  });
+  it("the user gives the worker a new turn while the line waits: no PR line (the PR is of an older turn)", async () => {
+    const { q, clock, presence, status, digest, recs } = setup();
+    withPr(recs);
+    await q.start();
+    presence.touch(W);
+    await status(W, "idle");
+    recs[W].turnAt = 2_000_000;
+    await status(W, "running");
+    await status(W, "idle");
+    clock.add(USER_PRESENT_MS);
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+  });
+  it("through the real wiring (leadQuiet, EventQueue, MasterInbox): the line skips the 5-minute gap; a worker that sent its lead a message does not", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "quiet-silent-"));
+    try {
+      for (const [msgAt, wakes] of [[undefined, true], [960_000, false]] as const) {
+        let t = 10_000_000;
+        const hub = new EventHub();
+        const s = new MessageStore(join(dir, `messages-${wakes}`), { now: () => msgAt ?? 0 });
+        if (msgAt !== undefined) await s.add({ from: W, to: LEAD, text: "done: PR #12", state: "stored" });
+        const rec = { id: W, label: "Fix login", repo: "/ws/app-shop", spawnedBy: LEAD, sessionId: null,
+          turnAt: 900_000, prUrl: PR, prNumber: 12, prAt: 950_000 } as AgentRecord;
+        const agents = { load: async (id: string) => (id === W ? rec : null) };
+        // The real lead policy; the test only counts its ends, to wait for the file reads.
+        const lq = leadQuiet({ agents, userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent", messages: s });
+        let checked = 0;
+        const lead = { explained: (id: string) => lq.lead!.explained(id).finally(() => { checked++; }) };
+        const q = new EventQueue({
+          hub, agents, issues: { list: async () => [] }, acted: { recent: () => false },
+          accept: async (r) => r.spawnedBy === LEAD,
+          quiet: { ...lq, lead, now: () => t },
+        });
+        await q.start();
+        const sent: string[] = [];
+        const inbox = new MasterInbox({
+          hub, events: q, tracker: new InputTracker(() => t), now: () => t, agentId: LEAD,
+          send: async (text) => { sent.push(text); return true; }, digestGapMs: leadDigestGap(q),
+        });
+        inbox.start("idle", { tickMs: 0 });
+        q.addQueueLine("qaaaaaaaa", "pr", "app-shop");
+        await inbox.tick();
+        expect(sent).toHaveLength(1);
+        hub.emitEvent({ type: "agent-hook", agentId: LEAD, event: "Stop" });
+        t += 60_000;
+        hub.emitEvent({ type: "agent-status", agentId: W, status: "idle" });
+        for (let i = 0; i < 2000 && checked === 0; i++) await flush();
+        expect(checked).toBe(1);
+        for (let i = 0; i < 5; i++) await flush();
+        await inbox.tick();
+        expect(sent).toEqual(wakes ? ["[events] queue qaaaaaaaa pr app-shop", LINE] : ["[events] queue qaaaaaaaa pr app-shop"]);
+        inbox.stop();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

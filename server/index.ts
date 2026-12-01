@@ -26,11 +26,12 @@ import { resolveWidgetsDataDir, widgetDir } from "./widgets/paths.js";
 import { PinStore } from "./pages/store.js";
 import { pinAnswer, pinAskCheck } from "./pages/pin.js";
 import { registerPagesApi } from "./pages/api.js";
-import { reconcileAgents, resumeAgent } from "./agents/recovery.js";
+import { noTerminalLeadsOn, noTerminalOffer, reconcileAgents, resumeAgent, type RecoveryCtx } from "./agents/recovery.js";
 import { startDeadAgentSweep } from "./agents/sweep.js";
 import { hostOf } from "./agents/host.js";
 import { agentExitHandler } from "./agents/exit.js";
-import { headless, headlessWanted, hookPoster, initHeadless, startHeadless } from "./agents/headless/wiring.js";
+import { bootOneSignIn, reattachSignCheck, startHeldOne } from "./agents/onesignin-wiring.js";
+import { headless, hookPoster, setupHeadless, startHeadless } from "./agents/headless/wiring.js";
 import { reopenIfClosed, resumeClosedWithPrompt, startClosedPurge } from "./agents/closed.js";
 import { getUsage, peekUsage, registerUsageApi, usageWithin } from "./usage.js";
 import { fixedPlaces, makeHealth, registerHealthApi } from "./health/api.js";
@@ -104,7 +105,7 @@ import { IssueRelay } from "./issues/relay.js";
 import { IssuePoller, linkOnlyPoller } from "./issues/poller.js";
 import { Coalescer } from "./issues/coalesce.js";
 import { handleReply, typeIntoAgent, withTypingLock } from "./issues/reply.js";
-import { ComposerGate, registerComposerApi } from "./agents/composer.js";
+import { ComposerGate, leadStartComes, registerComposerApi } from "./agents/composer.js";
 import { PromptWatcher } from "./agents/prompt-watch.js";
 import { livePromptKind, registerPromptApi } from "./agents/prompt-api.js";
 import { makeDispatcher } from "./issues/dispatch.js";
@@ -162,9 +163,9 @@ import { CardIndex } from "./chief/cards.js";
 import { claudeRuntime } from "./agents/runtimes/claude.js";
 import { bootRelaunch, busyNow, registerRelaunchRoute, relaunchForChief, restartSession, RelaunchRetry, type ChiefRelaunchCtx } from "./chief/relaunch.js";
 import { ChiefTelegram } from "./chief/telegram.js";
-import { HardenedMonitor, codeRouteGate, hardenedDeployment, parseAgentUid, setAgentHelper } from "./chief/hardened.js";
+import { HardenedMonitor, codeRouteGate, hardenedDeployment, helperSpawn, parseAgentUid, setAgentHelper } from "./chief/hardened.js";
 import { accountUnmanagedLine, chiefAccount, chiefFacts, chiefMisconfigured, chiefWanted, chiefTestSwitch } from "./chief/chiefaccount.js";
-import { ChiefWait, startWaited } from "./chief/chiefwait.js";
+import { ChiefWait, leadGone, startWaited } from "./chief/chiefwait.js";
 import { filesGuard, registerCodeRouteGate } from "./chief/coderoutes.js";
 import { wsUserOk, armCodeRouteGate, echoFirstProtocol, terminalWsGate } from "./chief/wsgate.js";
 import { agentHomeRoot, homesLayoutNow, leadHomeRemove, persistentHome, writeHomeFile, setChiefGitSafe, setLeadHomeRemove } from "./chief/homes.js";
@@ -175,6 +176,7 @@ import { registerQueueApi } from "./chief/queue/api.js";
 import { Deliverer } from "./chief/queue/deliver.js";
 import { resumeClosedFor, resumeFor } from "./chief/remind/deliver.js";
 import { setupReminders } from "./chief/remind/setup.js";
+import { setupMessages, startMessagePurge } from "./chief/messages/setup.js";
 import type { CardPoster } from "./chief/queue/poster.js";
 import { PrWatch } from "./chief/queue/prwatch.js";
 import { QueueMerge } from "./chief/queue/merge.js";
@@ -256,6 +258,9 @@ async function main() {
   // the unit sets none: hold it here.
   if (execUid !== null) process.umask(process.umask() | 0o022);
   let agentExec: AgentExec | undefined;
+  // A probe of the helper failed (the agents' or the second account's): for the one sign-in's
+  // gate (R30), a missing exec object is then not known, not a part of the config.
+  let helperProbeFailed = false;
   if (execUid !== null) {
     agentExec = await probedAgentExec({
       sudo: process.env.AGENT_SUDO_BIN ?? "/usr/bin/sudo",
@@ -263,6 +268,7 @@ async function main() {
       uid: execUid,
     });
     setAgentHelper(agentExec !== undefined);
+    if (agentExec === undefined) helperProbeFailed = true;
   }
   // The second account of strong protection (chief/chiefaccount.ts): the persistent agents run
   // as their own uid, through the same helper, probed as that uid. Asked for but broken, or its
@@ -276,6 +282,7 @@ async function main() {
       chiefExec = await probedAgentExec({ ...agentExec, uid: persistentAccount.uid }, {
         log: (s) => console.warn(s.replace("agent exec unavailable", "the persistent agents' exec unavailable")),
       });
+      if (chiefExec === undefined) helperProbeFailed = true;
     }
   }
   // The second account set and the chief core not active: no helper runs, so the console does not
@@ -304,6 +311,13 @@ async function main() {
   const chiefStatus = chiefAuth ? new AgentLoginStatus(() => agentLoginStatus(chiefAuth)) : null;
   // Why the server cannot make the second sign-in (null: it can): its settings, or its helper.
   const chiefProblem = (): string | null => chiefMisconfigured() ?? (chiefAuth ? null : "the helper of the second account did not answer its probe");
+  // The one Claude sign-in (piece S, agents/onesignin-wiring.ts): its gate after the helper
+  // probes, one boot line, the sweep of old mint folders. Off: each value below is today's.
+  const oneSign = await bootOneSignIn({
+    env: process.env, dataDir: resolveAppDataDir(), pairing: chief !== undefined,
+    helper: { configured: execUid !== null, probeFailed: helperProbeFailed },
+    agentExec, chiefExec, agentAuth, chiefAuth, agentStatus, chiefStatus, store, hub,
+  });
   // The test switch of the real proof (chief/chiefaccount.ts chiefTestSwitch): only on a test
   // instance, and loud while it is on.
   const testSwitch = chiefTestSwitch();
@@ -311,8 +325,10 @@ async function main() {
   if (testSwitch === "on" && chiefWanted()) {
     console.warn("[chief] TEST SWITCH ON (CHIEF_TEST_START_UNSIGNED=1): the fleet master, the leads and the Coordinator start WITHOUT the second sign-in. Never on a real install.");
   }
+  // While the one sign-in is active: the chief account's token (ChiefWait does not ask).
+  const chiefSignedIn = oneSign.chiefSignedIn(async () => (chiefStatus ? (await chiefStatus.read()).loggedIn : false));
   const chiefWait = chiefWanted() && hardenedDeployment()
-    ? new ChiefWait({ signedIn: async () => testSwitch === "on" || (chiefStatus ? (await chiefStatus.read()).loggedIn : false), cause: chiefProblem })
+    ? new ChiefWait({ signedIn: async () => testSwitch === "on" || (await chiefSignedIn()), cause: chiefProblem })
     : undefined;
   // The persistent agents that a "Sign out" stopped wait for a login (agents/loginhold.ts): the
   // login is signed in again, or (basic protection) another login works that they move to.
@@ -323,7 +339,8 @@ async function main() {
   });
   await loginHold.load();
   // A persistent agent waits for a login: the second sign-in (chiefWait) or a sign-out's hold.
-  const waitsForLogin = (id: string): boolean => chiefWait?.waitsFor(id) === true || loginHold.waitsFor(id);
+  // While the one sign-in is active: its account has no token (claudehold.ts), an R7 hold, or a sign-out's hold.
+  const waitsForLogin = oneSign.waitsForLogin((id) => chiefWait?.waitsFor(id) === true || loginHold.waitsFor(id));
   // That wait is for a login that was signed out on the page (the page says so), not the second sign-in.
   const waitsLogin = (id: string): boolean => loginHold.waitsFor(id) && chiefWait?.waitsFor(id) !== true;
   // The agents that a sign-out ends in silence (agents/exit.ts `quiet`, agents/api.ts).
@@ -346,6 +363,8 @@ async function main() {
   // PTY exit → terminal forgotten by the manager; reflect it as status + persist.
   const exitHandler = agentExitHandler({
     services: () => services, store, hub, relaunching, quiet: quietExits, refused: refusedExits,
+    // Exit 78 of a Claude agent while the one sign-in is active: a hold (agents/exit.ts).
+    ...oneSign.exit({ chiefWait, start: (id) => startHeldOne(id, waitedStarts()) }),
   });
   const terminals = new TerminalManager({
     onExit: exitHandler,
@@ -357,6 +376,8 @@ async function main() {
     // never in the group-writable dtach dir. Otherwise undefined (as before).
     scrollbackDir: scrollbackDirFor(),
     observer: promptWatch ? promptWatcher : undefined,
+    // A helper reattach maps the sign line to 78 only for a Claude agent while the one sign-in is active.
+    signCheckOf: reattachSignCheck(store),
   });
   const serviceStore = new ServiceStore(servicesDataDir(process.env, process.cwd()));
   const telegram = (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID)
@@ -373,21 +394,32 @@ async function main() {
 
   const app = Fastify();
 
-  // Headless workers (AGENT_HEADLESS=1; off by default): a new worker runs as `claude -p` with a
-  // stream, in its own scope, not in a terminal. Never in a hardened deployment.
-  if (headlessWanted()) {
-    if (hardenedDeployment()) console.warn("[headless] AGENT_HEADLESS=1 is ignored: the deployment is hardened");
-    else {
-      initHeadless({
-        agentEnv: (id, extra) => terminals.agentEnvOf(id, extra),
-        onExit: exitHandler,
-        load: (id) => store.load(id),
-        postHook: hookPoster(app),
-        tellUser: (id, text) => hub.emitEvent({ type: "agent-error", agentId: id, message: text }),
-      });
-      console.log("[headless] on: new workers start headless (AGENT_HEADLESS=1)");
-    }
-  }
+  // Agents with no terminal (AGENT_HEADLESS=1: workers; AGENT_HEADLESS_LEADS=1: leads; off by
+  // default): a new agent runs as `claude -p` with a stream, in its own scope. Strong protection:
+  // through the helper of each account whose caps has the h-verbs; else that account's agents
+  // start in a terminal, with one log line and a warning of the Server page.
+  const { warning: headlessWarning } = await setupHeadless({
+    agentExec, chiefExec,
+    deps: {
+      agentEnv: (id, extra) => terminals.agentEnvOf(id, extra),
+      onExit: exitHandler,
+      held: exitHandler.held,
+      load: (id) => store.load(id),
+      postHook: hookPoster(app),
+      tellUser: (id, text) => hub.emitEvent({ type: "agent-error", agentId: id, message: text }),
+      // The end of a lead with no terminal: a limit (or a model that does not work) is its stop
+      // reason, as the idle hook writes it; a sign-out before its start holds it (loginhold.ts).
+      leadStop: async (id, stop) => {
+        await store.patch(id, { stop: { ...stop, at: Date.now() } });
+        hub.emitEvent({ type: "agent-stop", agentId: id, why: stop.why });
+      },
+      holdLogin: (id, login) => loginHold.hold([id], login),
+    },
+  });
+  // The move of a live lead to its other host: the relaunch of the chief of staff (its inbox is
+  // held), with the last check of the move in its lock. No chief of staff: no lead to move.
+  const relaunchLead: NonNullable<RecoveryCtx["relaunchLead"]> = (id, when) =>
+    chiefRelaunch ? restartSession(id, chiefRelaunch.ctx, { when }) : Promise.resolve({ outcome: "failed", error: "the chief of staff is not ready" });
   let stopHeadlessContinue: (() => void) | undefined;
   const routes = seams.routeDump !== null ? collectRoutes(app) : null;
   // The front proxy (a hosted console, server/frontproxy.ts): the gate runs on the HTTP server's
@@ -516,6 +548,7 @@ async function main() {
       if (r.outcome !== "relaunched" && r.outcome !== "gone") console.warn(`[accounts] relaunch of ${id} after a login move: ${r.outcome}${r.error ? ` (${r.error})` : ""}`);
       return r.outcome === "relaunched" ? "relaunched" : r.outcome === "gone" ? "gone" : "failed";
     },
+    relaunchLead,
     // "Sign out" of a login: a relaunch that waits (its agent still runs on the old login), the
     // busy check of the relaunch, and the Recurring runs in progress.
     relaunchWaits: () => chiefRelaunch?.retry.armed() ?? [],
@@ -524,6 +557,8 @@ async function main() {
     quietExits,
     // The starts of what waited (chief/chiefwait.ts), the same as after the second sign-in.
     startPersistent: (ids) => startWaited(ids, waitedStarts()),
+    // The one sign-in: its routes and the token hold of a worker (off: nothing).
+    ...oneSign.agentApi,
   });
   registerWidgetsApi(app, {
     agents: store, widgets, typer: new AgentTyper({ terminals, checkReady: chief?.active }),
@@ -575,6 +610,7 @@ async function main() {
     terminals,
     agentExists: async (id) => (await store.load(id)) !== null,
     isBusy: async (id) => (await store.load(id))?.status === "running",
+    startComes: async (id) => leadStartComes(await store.load(id)),
     // The user's own line only (never a queue answer or a reminder the console types).
     onUserLine: (id) => presence?.touch(id),
     onTyped: (id, data) => {
@@ -593,7 +629,7 @@ async function main() {
   const recoveryCtx = makeRecoveryCtx({
     terminals, store,
     workspaceDir: resolveWorkspaceDir(),
-    chiefWait, loginHold, refusedExits,
+    chiefWait, loginHold, refusedExits, relaunchLead,
   });
   // The cron spool (Task 2c-8, rulings P4 and P11): hardened only. Agents
   // queue cron changes in <AGENT_HOME_ROOT>/cron-spool, made here at boot (by the root step when the second account is set);
@@ -630,6 +666,7 @@ async function main() {
       worktreeDir: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
       fixed: fixedPlaces({ env: process.env, checkout: process.cwd(), dataDirs: [resolveAppDataDir(), AGENT_DTACH_DIR_RESOLVED] }),
       homes: () => homesLayoutNow(),
+      extraWarnings: () => (headlessWarning ? [headlessWarning] : []),
       pages: async () => (await pages.list()).map((p) => widgetDir(widgets.root, p.agentId, p.widgetId)),
     }),
   });
@@ -776,6 +813,7 @@ async function main() {
     chief: chief && { problem: chief.misconfigured, devices: chief.devices, queue: chief.queue },
     areas, bot: (token) => setupBot.info(token), leadWaits: waitsForLogin,
     link: settings.link ? async () => (await settings.link!.view()).account : undefined,
+    ...oneSign.setup,
   });
   // The tour of the rooms (setup/tour.ts, design C2–C5): a new install where leads run, once the
   // switch is on (T3). A console with an agent record or a merged pull request gets every room (C5).
@@ -817,9 +855,10 @@ async function main() {
   const issuesTg = tgToken && issuesUserId ? createTelegramClient({ token: tgToken, baseUrl: tgApiBase }) : undefined;
   // The first agent and an issue agent wait for the agents' sign-in too, as a worker (agents/api.ts
   // signedOut): the same hold. The minute's check of the agents' API starts them (one store).
+  const issueHold = oneSign.workerHold(agentStatus ? signinHold(() => agentStatus.read()) : undefined);
   const spawnDeps = makeSpawnDeps({
     terminals, store, hub, workspaceDir: issuesWorkspace, usage: () => usageWithin(4_000),
-    ...(agentStatus ? { hold: signinHold(() => agentStatus.read()) } : {}),
+    ...(issueHold ? { hold: issueHold } : {}),
   });
   // The actions of the Set-up page (USER only). Nothing of them runs until the user presses.
   const setupRepos = new RepoPick({
@@ -851,6 +890,7 @@ async function main() {
   // Once at start, for a name that the console had before (no log line when it has none yet).
   if (agentIdentity) void shareCommitName(agentIdentity).catch(() => false);
   app.addHook("onClose", async () => setupLogin.stop());
+  app.addHook("onClose", async () => oneSign.stop());
   // The guide of a new install (guide/guide.ts): a model with no tool that works on the list
   // with the paired user. An install with the old names has no guide: no route, no model.
   if (guideOn({ newInstall: newInstall(), gate: chief?.gate })) {
@@ -955,6 +995,7 @@ async function main() {
           userPresent: (id: string) => presence.recent(id, quietMs.presentMs),
           queue: chief.queue,
           workspaceDir: resolveWorkspaceDir(),
+          messages: chief.messages,
         },
       } : {}),
     });
@@ -1052,6 +1093,7 @@ async function main() {
   let stopWorkSweep: (() => void) | undefined;
   let stopCardPoster: (() => void) | undefined;
   let stopReminders: (() => void) | undefined;
+  let stopMessages: (() => void) | undefined;
   // The console's own deploy ticket (spec §5.7): with the chief flag on only. A release or an
   // archive install gets the Update ticket of root's updater in its place (server/update).
   let deploy: DeployService | UpdateService | undefined;
@@ -1142,12 +1184,12 @@ async function main() {
     // A console-made agent whose session shows the trust dialog of its own home, or the login
     // picker: the console ends that dialog itself (chief/hometrust.ts).
     const stopHomeDialogs = watchHomeDialogs({
-      hub, agents: store, hardened: hardenedDeployment(), workspaceDir: recoveryCtx.workspaceDir,
+      hub, agents: store, hardened: hardenedDeployment(), launcherMarks: () => helperSpawn(), workspaceDir: recoveryCtx.workspaceDir,
       prompt: (id) => promptWatcher.state(id),
       trust: (rec, home) => trustClaudeDir(claudeJsonPath(rec.account, accountPaths()), home),
       signedOut: (rec) => markSignedOut(rec.account, Date.now()),
-      restart: async (rec) => {
-        const r = await restartSession(rec.id, ctx);
+      restart: async (rec, when) => {
+        const r = await restartSession(rec.id, ctx, { when: () => when() });
         if (r.outcome !== "relaunched") console.warn(`[chief] ${rec.id} was not started again: ${r.outcome}${r.error ? ` (${r.error})` : ""}`);
       },
     });
@@ -1231,6 +1273,7 @@ async function main() {
       gate: chief.gate, agents: store, leadsDir: chief.paths.leadsDir, events: fleetEvents,
       waits: (id) => waitsForLogin(id),
       waitsLogin: (id) => waitsLogin(id),
+      noTerminal: noTerminalOffer, leadsOn: noTerminalLeadsOn,
       areas: leadDeps?.areas ?? { read: unreachable, setRole: unreachable, setRepos: unreachable, setAvatar: unreachable, nameError: unreachable },
       runtimes: leads ?? { ensure: unreachable },
       ensureLead: (area) => (leadDeps ? ensureLead(leadDeps, area) : unreachable()),
@@ -1304,6 +1347,18 @@ async function main() {
       reopen: (id) => reopenIfClosed({ store, emit: (e) => hub.emitEvent(e) }, id),
       io: terminals, hub,
     },
+  });
+  // The messages between agents (piece 2): with a chief core the /api/messages routes (503 while
+  // misconfigured) and the deliverer; flag off nothing. A message goes to a worker through the
+  // composer gate and to the master, a lead or the Coordinator through its inbox, as a reminder
+  // does. The deliverer's boot scan, its tick and the hourly purge start in the chief boot below,
+  // on an active core only.
+  const msgDeliverer = setupMessages(app, chief, {
+    agents: store,
+    composer: composerGate,
+    inboxFor: (id) => (id === FLEET_MASTER_ID ? inbox : id === COORDINATOR_ID ? coordinatorFeed?.inbox : leads?.get(id)?.inbox),
+    isLive: isLiveAgent,
+    areaKnown: async (area) => !!areas && Object.hasOwn(await areas.read(), area),
   });
   let issuePoller: IssuePoller | undefined;
   let linkPoller: IssuePoller | undefined;
@@ -1414,6 +1469,7 @@ async function main() {
     try { stopSuggester?.(); } catch { /* best effort */ }
     try { stopDeliverer?.(); } catch { /* best effort */ }
     try { stopReminders?.(); } catch { /* best effort */ }
+    try { stopMessages?.(); } catch { /* best effort */ }
     try { stopPrWatch?.(); } catch { /* best effort */ }
     try { stopWorkWatch?.(); } catch { /* best effort */ }
     try { stopWorkSweep?.(); } catch { /* best effort */ }
@@ -1558,7 +1614,7 @@ async function main() {
     return {
       master: ensureFleet, masterKnown: async () => (await store.load(FLEET_MASTER_ID)) !== null,
       ...(coordinatorFeed ? { coordinator: ensureCoord } : {}), coordinatorKnown: async () => (await store.load(COORDINATOR_ID)) !== null,
-      ...(leadDeps ? { lead: (area: string) => ensureLead(leadDeps, area) } : {}),
+      ...(leadDeps ? { lead: (area: string) => ensureLead(leadDeps, area), leadGone: (id: string) => leadGone((x) => store.load(x), id) } : {}),
     };
   }
   // After the second sign-in, what waited starts, each by its own start: the fleet master (when
@@ -1608,6 +1664,15 @@ async function main() {
           if (!remindDeliverer) return;
           await remindDeliverer.bootScan();
           stopReminders = remindDeliverer.start();
+        },
+        // The same for the messages: what a restart left `delivering` goes out again, then the
+        // tick and the hourly purge of old month files.
+        messages: async () => {
+          if (!msgDeliverer) return;
+          await msgDeliverer.bootScan();
+          const stopTick = msgDeliverer.start();
+          const stopPurge = startMessagePurge(chief.messages);
+          stopMessages = () => { stopTick(); stopPurge(); };
         },
         // Spec §5.6: open items without a recommendation go back in the digest.
         // A failed read is logged; the boot relaunch still runs.

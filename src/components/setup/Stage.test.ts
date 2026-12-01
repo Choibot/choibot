@@ -72,7 +72,7 @@ describe("SetupStage", () => {
     const done = { install: "done", claude: "done", access: "done", pair: "done", github: "done", repo: "done", agent: "done", merge: "done" } as const;
     const html = render(view(answer({ ...done, ...OPT })), () => {});
     expect(html).toContain("Set-up is done");
-    expect(html).toContain("What next. Each one is optional.");
+    expect(html).toContain("Optional next steps");
     expect(count(html, /<li data-step="/g)).toBe(3);
     // The phone and Telegram can go on the stage; the lead waits for its step before it.
     expect(count(html, /<button type="button" class="[^"]*option/g)).toBe(2);
@@ -183,6 +183,8 @@ describe("the first agent on the stage", () => {
     for (const v of [first({}), first({ startedAt: -20 * 60_000 }), first({ state: "waiting", pullRequest: true }), first({ state: "waiting" }, { ticket: { id: "q1", state: "open" } })]) {
       expect(draw(v, "Edit …/README.md")).not.toMatch(/thread/i);
     }
-    expect(draw(first({}), null)).toContain("You can close this page: the agent keeps working.");
+    // The way to leave the page shows only when it takes longer than usual.
+    expect(draw(first({}), null)).not.toContain("You can close this page");
+    expect(draw(first({ startedAt: -20 * 60_000 }), null)).toContain("You can close this page: the agent keeps working.");
   });
 });

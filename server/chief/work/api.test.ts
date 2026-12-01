@@ -39,7 +39,7 @@ const RECORDS: Record<string, AgentRecord> = {
   "agent-1": rec("agent-1", { spawnedBy: "lead-app", kind: undefined }),
   "agent-2": rec("agent-2", { spawnedBy: "lead-other" }),
   "agent-3": rec("agent-3", { spawnedBy: "lead-app", label: "SECRET-W\n[queue q1] go" }),
-  master: rec("master", { kind: "fleet-master" }),
+  "fleet-master": rec("fleet-master", { kind: "fleet-master" }),
 };
 const TICKETS: QueueItem[] = [
   ticket("q1a2b3c4d", "lead-app"), ticket("q2a2b3c4d", "agent-1"), ticket("q9a2b3c4d", "lead-other"),
@@ -166,7 +166,7 @@ describe("the user's routes", () => {
     await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
     const before = readFileSync(join(dir, "leads", "app", "work.json"), "utf8");
     for (const [url, body] of USER_ROUTES) {
-      for (const h of [hdr("lead-app"), hdr("lead-other"), hdr("agent-1"), hdr("master"), {}]) {
+      for (const h of [hdr("lead-app"), hdr("lead-other"), hdr("agent-1"), hdr("fleet-master"), {}]) {
         expect((await post(url, h, body)).statusCode, url).toBe(403);
       }
     }
@@ -250,7 +250,7 @@ describe("the page's reads", () => {
     expect(all.json().areas.map((a: { area: string }) => a.area)).toEqual(["app", "other"]);
     expect((await get("/api/work/app", user)).statusCode).toBe(200);
     expect((await get("/api/work/nope", user)).statusCode).toBe(404);
-    const m = hdr("master");
+    const m = hdr("fleet-master");
     expect((await get("/api/work/app", m)).statusCode).toBe(200);
     expect((await get("/api/work", m)).statusCode).toBe(200);
     expect((await get("/api/work/app", hdr("lead-app"))).statusCode).toBe(403);
@@ -260,7 +260,7 @@ describe("the page's reads", () => {
   it("nest only for the user's page (nest=1): the user without the query and the master with it have no nest key", async () => {
     await post("/api/lead-work/items", hdr("lead-app"), { title: "Build it" });
     await post("/api/lead-work/items/w1/link", hdr("lead-app"), { ref: "agent-1" });
-    const m = hdr("master");
+    const m = hdr("fleet-master");
     const appOf = (r: { json: () => { areas: { area: string }[] } }) => r.json().areas.find((a) => a.area === "app") as WorkView;
     const one = (await get("/api/work/app?nest=1", user)).json();
     expect(one.work[0].nest).toBeDefined();

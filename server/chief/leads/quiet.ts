@@ -8,8 +8,17 @@
 //   finished (status done)                    BLOCKED_ALERT_MS with no status change, the user
 //                                             did not type to it within USER_PRESENT_MS, it has
 //                                             no open or snoozed queue item of its own, and its
-//                                             last turn sent no message (SendMessage)
+//                                             last turn sent no message (SendMessage, or a
+//                                             message to its lead in the log)
 //   pr-opened                                 no line: its message or its pr item carries it
+//   pr-silent (status idle or done, the       a line, at once: it skips the digest gap. One
+//     worker opened a PR in that turn: the    line for each PR (in memory: a restart in that
+//     console recorded prAt after turnAt)     turn can give it one more time). Not when the
+//                                             worker sent its lead a message in that turn, or
+//                                             has an open or snoozed queue item of its own;
+//                                             then the held line above. While the user typed
+//                                             to the worker within USER_PRESENT_MS it waits,
+//                                             and a new turn drops it (the user saw the PR)
 //   errored, at-limit, model-error, login-out a line, at once: it skips the digest gap
 //   queue pr | preview | choice | question |  a line (the lead reads them and may recommend)
 //     doc
@@ -20,6 +29,7 @@ import type { ThreadItem } from "../../agents/thread.js";
 import type { AgentRecord, SessionStore } from "../../agents/store.js";
 import type { EventQueue } from "../../master/events.js";
 import type { QuietPolicy } from "../../master/quiet.js";
+import type { MessageStore } from "../messages/store.js";
 import type { QueueItem } from "../queue/types.js";
 
 // Of the lead's 192 event turns on 2026-11-26, 135 came within 5 min of the one before.
@@ -49,11 +59,32 @@ export async function lastTurnMessaged(rec: AgentRecord, ctx: { workspaceDir: st
   return page !== null && messagedInLastTurn(page.items);
 }
 
+// The message log: the worker's newest message to its starter (`<cli> msg send --to lead`) is
+// after the start of its last turn (turnAt, the UserPromptSubmit hook). A headless worker has
+// no session file: this is its source. No starter or no turnAt: false (the log is not read).
+export async function messagedInLog(
+  rec: Pick<AgentRecord, "id" | "spawnedBy" | "turnAt">, store: Pick<MessageStore, "lastAt">,
+): Promise<boolean> {
+  if (!rec.spawnedBy || rec.turnAt === undefined) return false;
+  const at = await store.lastAt(rec.id, rec.spawnedBy);
+  return at !== undefined && at > rec.turnAt;
+}
+
+// Either source is enough: the log first (in memory), then the session file (one tail read).
+export function leadMessaged(d: {
+  messages: Pick<MessageStore, "lastAt">;
+  lastTurn: (rec: AgentRecord) => Promise<boolean>;
+}): (rec: AgentRecord) => Promise<boolean> {
+  return async (rec) => (await messagedInLog(rec, d.messages)) || d.lastTurn(rec);
+}
+
 export type LeadQuietDeps = {
   userPresent(agentId: string): boolean;
   blockedMs?: number;
   queue: { list(): Promise<QueueItem[]> };
   workspaceDir: string;
+  // The chief core's message log (boot.ts): the quiet deps exist only with an active core.
+  messages: Pick<MessageStore, "lastAt">;
 };
 
 // A held line is explained when the worker waits on someone who knows: it holds an open or
@@ -80,7 +111,7 @@ export function leadQuiet(d: LeadQuietDeps & { agents: Pick<SessionStore, "load"
     lead: {
       explained: leadExplained({
         agents: d.agents, queue: d.queue,
-        messaged: (rec) => lastTurnMessaged(rec, { workspaceDir: d.workspaceDir }),
+        messaged: leadMessaged({ messages: d.messages, lastTurn: (rec) => lastTurnMessaged(rec, { workspaceDir: d.workspaceDir }) }),
       }),
     },
   };

@@ -1,13 +1,14 @@
 // The wait of the persistent agents for the second sign-in (chiefwait.ts): no session starts
 // before it, by any path; a waiting agent keeps its status (never "error"); one log line per agent;
 // after the sign-in, what waits starts.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { reconcileAgents, resumeAgent, type RecoveryCtx } from "../agents/recovery.js";
-import type { AgentRecord } from "../agents/store.js";
-import { ChiefWait, startWaited } from "./chiefwait.js";
+import { SessionStore, type AgentRecord } from "../agents/store.js";
+import { ChiefWait, leadGone, startWaited } from "./chiefwait.js";
 
 const SELF = process.getuid?.() ?? 1000;
 const ON = {
@@ -62,6 +63,83 @@ describe("ChiefWait", () => {
     w.onSignedIn((ids) => { got.push([...ids, "second"]); });
     await w.signedInNow();
     expect(got).toEqual([["coordinator", "fleet-master"], ["coordinator", "fleet-master", "second"]]);
+    expect(w.waits()).toEqual([]);
+  });
+});
+
+describe("ChiefWait.hold (one sign-in, ruling R7)", () => {
+  it("ChiefWait.hold: waits without a status read, and signedInNow starts it", async () => {
+    stub(ON);
+    let reads = 0;
+    const log: string[] = [];
+    const w = new ChiefWait({ signedIn: async () => { reads++; return true; }, log: (s) => log.push(s), now: () => 7 });
+    w.hold("lead-app");
+    w.hold("lead-app");
+    expect(reads).toBe(0);
+    expect(w.waits()).toEqual(["lead-app"]);
+    expect(w.waitsFor("lead-app")).toBe(true);
+    expect(w.hasWaited("lead-app")).toBe(true);
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatch(/lead-app waits for the second sign-in/);
+    const got: string[][] = [];
+    w.onSignedIn((ids) => { got.push(ids); });
+    await w.signedInNow();
+    expect(got).toEqual([["lead-app"]]);
+    expect(w.waits()).toEqual([]);
+    expect(reads).toBe(0);
+  });
+
+  // Lead change (d): the waited lead is removed (remove.ts: removedAt + closedAt in one patch) or
+  // deleted (purge.ts: no record); the release after the sign-in starts neither, only the live one.
+  it("a removed lead in the wait is never started by signedInNow", async () => {
+    stub(ON);
+    const dir = mkdtempSync(join(tmpdir(), "chiefwait-removed-"));
+    try {
+      const store = new SessionStore(dir);
+      for (const area of ["gone", "purged", "live"]) await store.save({ ...rec(`lead-${area}`, "lead"), area });
+      const w = new ChiefWait({ signedIn: async () => false, log: () => {} });
+      const started: string[] = [];
+      const log: string[] = [];
+      w.onSignedIn((ids) => startWaited(ids, {
+        master: async () => { started.push("master"); }, masterKnown: async () => false, coordinatorKnown: async () => false,
+        lead: async (area) => { started.push(area); }, leadGone: (id) => leadGone((x) => store.load(x), id),
+        log: (s) => log.push(s),
+      }));
+      w.hold("lead-gone");
+      expect(await w.mayStart("lead-purged")).toBe(false);
+      w.hold("lead-live");
+      await store.patch("lead-gone", { removedAt: 9, closedAt: 9, status: "done" });
+      await store.delete("lead-purged");
+      await w.signedInNow();
+      expect(started).toEqual(["live"]);
+      expect(log).toEqual([]);
+      expect(w.waits()).toEqual([]);
+      // Brought back (remove.ts clearNow drops removedAt): its next wait starts it again.
+      await store.patch("lead-gone", { removedAt: undefined, closedAt: undefined });
+      w.hold("lead-gone");
+      await w.signedInNow();
+      expect(started).toEqual(["live", "gone"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leadGone: a failed read is no answer, the lead start runs (ensureLead refuses a removed lead)", async () => {
+    const started: string[] = [];
+    await startWaited(["lead-app"], {
+      master: async () => {}, masterKnown: async () => false, coordinatorKnown: async () => false,
+      lead: async (area) => { started.push(area); }, leadGone: async () => { throw new Error("read failed"); },
+    });
+    expect(started).toEqual(["app"]);
+  });
+
+  it("a worker, or no second account: hold puts nothing in the wait", () => {
+    stub(ON);
+    const w = new ChiefWait({ signedIn: async () => false, log: () => {} });
+    w.hold(WORKER);
+    expect(w.waits()).toEqual([]);
+    stub({ ...ON, CHIEF_PERSISTENT_UID: "" });
+    w.hold("lead-app");
     expect(w.waits()).toEqual([]);
   });
 });

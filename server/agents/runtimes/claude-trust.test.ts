@@ -193,8 +193,8 @@ describe("onboardedLaunch (a spawn through the helper)", () => {
   const ARGV_PRINTER = "console.log(JSON.stringify(process.argv.slice(1))); process.exit(7)";
   const ARGS = ["--flag", "a prompt with 'quotes', \"double\", $HOME and `ticks`"];
   const NODE_PATH = `${dirname(process.execPath)}:/usr/bin:/bin`;
-  function launch(env: Record<string, string>, o: { cwd?: string; clone?: string } = {}) {
-    const l = onboardedLaunch(process.execPath, ["-e", ARGV_PRINTER, "--", ...ARGS], o.clone);
+  function launch(env: Record<string, string>, o: { cwd?: string; clone?: string; home?: string } = {}) {
+    const l = onboardedLaunch(process.execPath, ["-e", ARGV_PRINTER, "--", ...ARGS], o.clone, o.home);
     const r = spawnSync(l.command, l.args, { env: env as NodeJS.ProcessEnv, encoding: "utf8", cwd: o.cwd });
     return { status: r.status, argv: JSON.parse(r.stdout.trim() || "null"), stderr: r.stderr };
   }
@@ -210,9 +210,10 @@ describe("onboardedLaunch (a spawn through the helper)", () => {
     const d = await dirs();
     const l = onboardedLaunch("/opt/claude", ["--x"]);
     expect(l.command).toBe("/bin/sh");
-    expect(l.args.slice(0, 2)).toEqual(["-c", 'node -e "$0" -- "$1" </dev/null >/dev/null 2>&1; shift; exec "$@"']);
-    expect(l.args.slice(3)).toEqual(["", "/opt/claude", "--x"]);
-    expect(onboardedLaunch("/opt/claude", ["--x"], "/srv/clones/a1").args.slice(3)).toEqual(["/srv/clones/a1", "/opt/claude", "--x"]);
+    expect(l.args.slice(0, 2)).toEqual(["-c", 'node -e "$0" -- "$1" "$2" </dev/null >/dev/null 2>&1; shift 2; exec "$@"']);
+    expect(l.args.slice(3)).toEqual(["", "", "/opt/claude", "--x"]);
+    expect(onboardedLaunch("/opt/claude", ["--x"], "/srv/clones/a1").args.slice(3)).toEqual(["/srv/clones/a1", "", "/opt/claude", "--x"]);
+    expect(onboardedLaunch("/opt/claude", ["--x"], undefined, "/srv/h/leads/app/agent").args.slice(3)).toEqual(["", "/srv/h/leads/app/agent", "/opt/claude", "--x"]);
     const r = launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg });
     expect(r).toEqual({ status: 7, argv: ARGS, stderr: "" });
   });
@@ -304,6 +305,88 @@ describe("onboardedLaunch (a spawn through the helper)", () => {
     const c = await clone(d);
     launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: c.dir, clone: c.dir });
     expect(await read(d.file)).toEqual({ hasCompletedOnboarding: true });
+  });
+
+  // Strong protection: the home that the console made for a lead, the Coordinator or the fleet
+  // master is a git repo root (git init), and nobody else marks it there (the console writes
+  // nothing in the agent's config). On a fresh server Claude asked its folder question at the
+  // first start (hosted, release 905). The launcher marks the home that the console named.
+  async function home(d: { base: string }) {
+    const dir = join(d.base, "agent-homes", "chief", "leads", "app", "agent");
+    await mkdir(dir, { recursive: true });
+    return dir;
+  }
+
+  it("a fresh config dir with no file and the console's home: the mark and the home's own trust key, no other key", async () => {
+    const d = await dirs();
+    const h = await home(d);
+    const r = launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: h, home: h });
+    expect(r).toEqual({ status: 7, argv: ARGS, stderr: "" });
+    expect(await read(d.file)).toEqual({ hasCompletedOnboarding: true, projects: { [h]: HELPER_ENTRY } });
+    expect((await stat(d.file)).mode & 0o777).toBe(0o600);
+    expect(await readdir(d.cfg)).toEqual([".claude.json"]);
+  });
+
+  it("the home's key: other keys and entries kept, a key that is true already: no write", async () => {
+    const d = await dirs();
+    const h = await home(d);
+    const cfg = { numStartups: 3, projects: { "/srv/other": { hasTrustDialogAccepted: false }, [h]: { allowedTools: ["Bash"], hasTrustDialogAccepted: false } } };
+    await writeFile(d.file, JSON.stringify(cfg));
+    launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: h, home: h });
+    expect(await read(d.file)).toEqual({ ...cfg, hasCompletedOnboarding: true, projects: { "/srv/other": { hasTrustDialogAccepted: false }, [h]: { ...HELPER_ENTRY, allowedTools: ["Bash"] } } });
+    const before = await stat(d.file);
+    launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: h, home: h });
+    const after = await stat(d.file);
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  });
+
+  it("no home key when the home is not the cwd, is missing, or projects is not an object; never a parent; a link gets the real path", async () => {
+    const d = await dirs();
+    const h = await home(d);
+    const sub = join(h, "sub");
+    await mkdir(sub);
+    const cases: { cwd: string; home?: string; projects?: unknown }[] = [
+      { cwd: h }, // no home named (a worker)
+      { cwd: sub, home: h }, // Claude starts in another folder (below the home)
+      { cwd: dirname(h), home: h }, // Claude starts in a parent of the home
+      { cwd: h, home: join(d.base, "nowhere") },
+      { cwd: h, home: h, projects: [1] },
+      { cwd: h, home: h, projects: "x" },
+      { cwd: h, home: "." }, // a relative path: never
+      { cwd: "/", home: "/" }, // never the root folder
+      { cwd: "/", home: "//" },
+    ];
+    for (const k of cases) {
+      const cfg = k.projects === undefined ? {} : { projects: k.projects };
+      await writeFile(d.file, JSON.stringify(cfg));
+      expect(launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: k.cwd, home: k.home }).argv).toEqual(ARGS);
+      expect(await read(d.file), JSON.stringify(k)).toEqual({ ...cfg, hasCompletedOnboarding: true });
+    }
+    const link = join(d.base, "link-to-home");
+    await symlink(h, link);
+    await writeFile(d.file, "{}");
+    launch({ HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg }, { cwd: link, home: link });
+    expect(Object.keys((await read(d.file)).projects)).toEqual([h]);
+  });
+
+  it("one real path for the check and the key: a link that moves after the check gives no other key", async () => {
+    const d = await dirs();
+    const h = await home(d);
+    const other = join(d.base, "other");
+    await mkdir(other);
+    const link = join(d.base, "moving-link");
+    await symlink(h, link);
+    // After the first real path of the link, the link is made to point at another folder.
+    const hook = join(d.base, "swap.cjs");
+    await writeFile(hook, `const fs = require("fs"); const real = fs.realpathSync; let n = 0;
+fs.realpathSync = function (p, ...r) { const out = real.call(this, p, ...r);
+  if (p === process.env.SWAP_LINK && ++n === 1) { fs.unlinkSync(p); fs.symlinkSync(process.env.SWAP_TO, p); }
+  return out; };`);
+    await writeFile(d.file, "{}");
+    const env = { HOME: d.home, PATH: NODE_PATH, CLAUDE_CONFIG_DIR: d.cfg, NODE_OPTIONS: `--require ${hook}`, SWAP_LINK: link, SWAP_TO: other };
+    expect(launch(env, { cwd: h, home: link }).argv).toEqual(ARGS);
+    expect(await realpath(link)).toBe(other);
+    expect(Object.keys((await read(d.file)).projects)).toEqual([h]);
   });
 
   it("no CLAUDE_CONFIG_DIR: $HOME/.claude.json, as Claude reads it", async () => {

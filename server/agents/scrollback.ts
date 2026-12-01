@@ -49,6 +49,18 @@ export class Scrollback {
     return this.snapshot().slice(from - (this.total - this.bytes));
   }
 
+  // The last `n` chars (all of the ring when it holds fewer), with no join of the whole ring.
+  tail(n: number): string {
+    if (!(n > 0)) return "";
+    const parts: string[] = [];
+    let len = 0;
+    for (let i = this.chunks.length - 1; i >= 0 && len < n; i--) {
+      parts.push(this.chunks[i]);
+      len += this.chunks[i].length;
+    }
+    return parts.reverse().join("").slice(-n);
+  }
+
   get byteLength(): number {
     return this.bytes;
   }

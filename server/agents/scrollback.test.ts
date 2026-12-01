@@ -46,3 +46,19 @@ describe("Scrollback", () => {
     expect(b.since(1.5)).toBeNull();
   });
 });
+
+describe("Scrollback.tail", () => {
+  it("gives the last n chars, across chunks, with no more than the ring holds", () => {
+    const sb = new Scrollback(10);
+    expect(sb.tail(4)).toBe("");
+    sb.push("abc");
+    sb.push("defg");
+    sb.push("hi");
+    expect(sb.tail(4)).toBe("ghi".padStart(4, "f"));
+    expect(sb.tail(2)).toBe("hi");
+    expect(sb.tail(100)).toBe("abcdefghi");
+    sb.push("jklm"); // trims to "defghijklm"
+    expect(sb.tail(100)).toBe("defghijklm");
+    expect(sb.tail(0)).toBe("");
+  });
+});

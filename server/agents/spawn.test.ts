@@ -13,10 +13,12 @@ import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { codexRuntime } from "./runtimes/codex.js";
 import { claudeRuntime } from "./runtimes/claude.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
+import type { HelperLaunch } from "./launch.js";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, BRAIN_PROMPT_HEAD } from "../chief/brain/prompt.js";
 import { AreaStore } from "../chief/leads/areas.js";
 import { roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, ensureAreaWorkDir } from "../chief/leads/workdir.js";
+import { msgPrompt, workerMsgLine } from "../chief/messages/prompt.js";
 import { queueAgentPrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { RuleStore } from "../chief/brain/store.js";
@@ -36,7 +38,7 @@ async function setup() {
   const hub = new EventHub();
   const events: ConsoleEvent[] = [];
   hub.subscribe((e) => events.push(e));
-  type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string>; command?: string; helperLaunch?: { command: string; args: string[] } };
+  type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string>; command?: string; helperLaunch?: HelperLaunch };
   const spawned: Spawned[] = [];
   const terminals = { spawn: (o: Spawned) => { spawned.push(o); }, kill: () => {} };
   const deps: SpawnDeps = {
@@ -60,7 +62,7 @@ describe("spawnAgent", () => {
       if (!r.ok) throw new Error("spawn failed");
       const s = t.spawned[0];
       expect(s.command).toBe(claudeRuntime.bin());
-      expect(s.helperLaunch).toEqual(onboardedLaunch(claudeRuntime.bin(), s.args));
+      expect(s.helperLaunch).toEqual({ verb: "spawn", ...onboardedLaunch(claudeRuntime.bin(), s.args) });
       expect(s.args).toContain("the task");
       expect(codexRuntime.helperLaunch).toBeUndefined();
     } finally { await t.cleanup(); }
@@ -311,11 +313,14 @@ describe("spawnAgent chief identity", () => {
       expect(sp).toContain(roleById("research")!.workerRules);
       expect(sp).toContain(NO_OUTWARD_RULE);
       expect(sp).not.toContain(NO_MERGE_RULE);
-      // A worker of the user with no repo keeps the code prompt.
+      // The record's spawnedBy reaches the prompt: the report line to the lead.
+      expect(sp).toContain(`## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n${workerMsgLine(chiefCli(process.cwd()), false)}`);
+      // A worker of the user with no repo keeps the code prompt, with no report line.
       const u = await spawnAgent(t.deps, { repo: "", prompt: "do it" });
       if (!u.ok) throw new Error(u.error);
       const b = t.spawned[1].args;
       expect(b[b.indexOf("--append-system-prompt") + 1]).toContain(NO_MERGE_RULE);
+      expect(b[b.indexOf("--append-system-prompt") + 1]).not.toContain("Report to the agent that started you");
       await rm(chiefPaths(data).areas);
       mkdirSync(chiefPaths(data).areas); // EISDIR on read
       const f = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
@@ -418,7 +423,7 @@ describe("spawnAgent chief identity", () => {
     } finally { await t.cleanup(); await rm(dir, { recursive: true, force: true }); }
   });
 
-  it("flag on: a codex agent's AGENTS.md has the queue and reminder paragraphs, the build method, then the brain, after the merge rule", async () => {
+  it("flag on: a codex agent's AGENTS.md has the queue, reminder and messages paragraphs, the build method, then the brain, after the merge rule", async () => {
     chiefOn();
     const dir = await brainDir();
     const t = await setup();
@@ -428,7 +433,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x", runtime: "codex" });
       if (!r.ok) throw new Error(r.error);
       const md = await readFile(`${t.spawned[0].env?.CODEX_HOME}/AGENTS.md`, "utf8");
-      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
+      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
       expect(md).toContain("WORKERLINE");
     } finally {
       if (prev === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = prev;

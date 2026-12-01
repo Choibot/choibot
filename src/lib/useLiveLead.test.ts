@@ -6,7 +6,7 @@ import type { Lead } from "./agentGroups";
 import type { LeadRow } from "./leads";
 import { agentsCenter } from "./queueRow";
 import { COORDINATOR_ID } from "./coordinator";
-import { liveLead, readsLive } from "./useLiveLead";
+import { leadHeadless, liveLead, readsLive } from "./useLiveLead";
 
 const snap = (o: Partial<Lead> = {}): Lead => ({ id: "lead-app", area: "app", status: "", ...o });
 const row = (o: Partial<LeadRow> = {}): LeadRow => ({ area: "app", repos: ["app"], leadId: "lead-app", status: "running", ...o });
@@ -21,10 +21,36 @@ describe("liveLead", () => {
     expect(l.waits).toBeUndefined();
     expect(l.waitsLogin).toBeUndefined();
   });
-  it("keeps the snapshot until a row of that lead is known", () => {
+  it("the host and the move to no terminal come from the live row; a row without them drops them", () => {
+    expect(liveLead(snap(), [row({ host: "headless" })])).toMatchObject({ host: "headless" });
+    expect(liveLead(snap(), [row({ noTerminal: { why: "x" } })])).toMatchObject({ noTerminal: { why: "x" } });
+    const moved = liveLead(snap({ host: "headless", noTerminal: {} }), [row()]);
+    expect(moved.host).toBeUndefined();
+    expect(moved.noTerminal).toBeUndefined();
+  });
+  it("keeps the snapshot until a good read; a good read with no row of that lead: its host is known, none (M5)", () => {
     const s = snap({ waits: true });
     expect(liveLead(s, null)).toBe(s);
-    expect(liveLead(s, [row({ leadId: "lead-other" })])).toBe(s);
+    expect(liveLead(snap({ waits: true, host: "headless", noTerminal: {} }), [row({ leadId: "lead-other" })]))
+      .toEqual({ ...s, hostKnown: true });
+  });
+  it("leadHeadless: not known (null: no terminal mounts) until a good read, then the row's host", () => {
+    expect(leadHeadless(liveLead(snap(), null))).toBeNull();
+    expect(leadHeadless(liveLead(snap(), [row()]))).toBe(false);
+    expect(leadHeadless(liveLead(snap(), [row({ host: "headless" })]))).toBe(true);
+  });
+  it("leadHeadless: a good read with no row of the lead (a lead opened from a ticket as lead-<area>, M5) mounts its terminal (false), not null", () => {
+    expect(leadHeadless(liveLead(snap(), []), true)).toBe(false);
+    expect(leadHeadless(liveLead(snap({ host: "headless" }), [row({ leadId: "lead-other" })]), true)).toBe(false);
+    expect(leadHeadless(liveLead(snap(), null), true)).toBeNull();
+  });
+  it("leadHeadless: with no lead that may run with no terminal (the switch is off), a snapshot mounts its terminal at once", () => {
+    expect(leadHeadless(snap(), false)).toBe(false);
+    expect(leadHeadless(snap(), null)).toBeNull();
+    expect(leadHeadless(snap(), true)).toBeNull();
+    // The live row still decides.
+    expect(leadHeadless(liveLead(snap(), [row({ host: "headless" })]), false)).toBe(true);
+    expect(leadHeadless(liveLead(snap(), [row()]), true)).toBe(false);
   });
 });
 
@@ -40,5 +66,10 @@ describe("the lead view", () => {
     const src = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
     expect(src.match(/<ExampleTask /g)).toHaveLength(1);
     expect(src).toContain("aboveComposer={<ExampleTask area={leadSel.area} />}");
+  });
+  it("the lead pane's host is not known until the live row: page.tsx passes leadHeadless, MasterView null for no row", () => {
+    expect(readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8")).toContain("headless={leadHeadless(leadSel)}");
+    expect(readFileSync(new URL("../components/MasterView.tsx", import.meta.url), "utf8"))
+      .toContain('headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : false}');
   });
 });

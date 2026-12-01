@@ -17,6 +17,8 @@ import { claudeJsonPath } from "./accounts.js";
 import { continueText } from "./consoleline.js";
 import { pasteOf } from "../issues/reply.js";
 import { endHeadless, initHeadless } from "./headless/wiring.js";
+import { setOneSignIn, type TokenAccount } from "./onesignin.js";
+import { LocalTransport } from "./headless/local.js";
 
 type SpawnCall = { id: string; cwd: string; args: string[]; command?: string; env?: Record<string, string> };
 
@@ -48,7 +50,8 @@ beforeEach(async () => {
   await writeFile(paths.defaultClaudeJson, JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: { emailAddress: "me@x.io" } }));
   store = new SessionStore(join(base, "store"));
 });
-afterEach(() => rm(base, { recursive: true, force: true }));
+// A worker that starts at the end of a sign-in can still write its record after close (under load): rm tries again.
+afterEach(() => rm(base, { recursive: true, force: true, maxRetries: 5 }));
 
 function app(terminals = fakeTerminals()) {
   const a = Fastify();
@@ -558,7 +561,7 @@ describe("an agent and a Claude login at its limit", () => {
     };
   }
 
-  async function setUp(o: { usage?: () => unknown; usageNow?: () => Promise<unknown>; waitsForUser?: (id: string) => Promise<boolean>; agentStatus?: AgentLoginStatus; holdReadMs?: number } = {}) {
+  async function setUp(o: { usage?: () => unknown; usageNow?: () => Promise<unknown>; waitsForUser?: (id: string) => Promise<boolean>; agentStatus?: AgentLoginStatus; holdReadMs?: number; claudeHold?: { tokenSet: (a: TokenAccount) => Promise<boolean>; signedOut: (a: TokenAccount) => Promise<boolean> } } = {}) {
     const state = { usage: o.usage ?? ONE_FULL };
     const t = terminals();
     const hub = new EventHub();
@@ -570,6 +573,7 @@ describe("an agent and a Claude login at its limit", () => {
       usage: () => state.usage() as never, defaultLoginFile: join(base, "data", "default-login.json"),
       waitsForUser: o.waitsForUser, sleep: async () => {}, ...(o.usageNow ? { usageNow: o.usageNow as never } : {}),
       ...(o.agentStatus ? { agentStatus: o.agentStatus } : {}), ...(o.holdReadMs ? { holdReadMs: o.holdReadMs } : {}),
+      ...(o.claudeHold ? { claudeHold: o.claudeHold } : {}),
     });
     await mkdir(join(base, "ws"), { recursive: true });
     await mkdir(join(base, "projects", "p"), { recursive: true });
@@ -854,6 +858,46 @@ describe("an agent and a Claude login at its limit", () => {
     expect(t.spawned[2].args.join(" ")).toContain("the first task");
     expect((await store.load(id))?.waitsLogin).toBeUndefined();
     await a.close();
+  });
+
+  // Piece S ruling R14 (task 9 note 14): while the one sign-in is active, the hold of a new worker
+  // and the start of a waiting one read the token of the workers' account, not the login status.
+  it("one sign-in active: a new worker waits on the workers' token, and starts on a known token", async () => {
+    const login: { read: LoginRead } = { read: { loggedIn: true, email: null, plan: null } };
+    const token: { agent: boolean | null } = { agent: false };
+    const asked: TokenAccount[] = [];
+    const claudeHold = {
+      tokenSet: async (x: TokenAccount) => { asked.push(x); return token.agent === true; },
+      signedOut: async (x: TokenAccount) => { asked.push(x); return token.agent === false; },
+    };
+    const { a, t, api } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }), claudeHold });
+    setOneSignIn({ available: true, active: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "the first task" } });
+      expect(res.json().waitsLogin).toEqual({ until: null, signin: true });
+      expect(t.spawned).toEqual([]);
+      // No answer is neither: the worker keeps waiting.
+      token.agent = null;
+      await api.checkWaiting();
+      expect(t.spawned).toEqual([]);
+      token.agent = true;
+      await api.checkWaiting();
+      expect(t.spawned).toHaveLength(1);
+      expect(t.spawned[0].args.join(" ")).toContain("the first task");
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/waited for a login and starts now on default$/));
+      expect(new Set(asked)).toEqual(new Set(["agent"]));
+      // Not active: today's read of the login status, the hold is not asked.
+      setOneSignIn({ available: true, active: false });
+      asked.length = 0;
+      token.agent = false;
+      expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } })).json().waitsLogin).toBeUndefined();
+      expect(asked).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      setOneSignIn({ available: false, active: false });
+      await a.close();
+    }
   });
 
   it("a worker that waited for room and now waits for the sign-in: its record says so", async () => {
@@ -1144,6 +1188,8 @@ describe("an agent and a Claude login at its limit", () => {
     const hw = initHeadless({
       agentEnv: () => ({}), onExit: () => {}, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
       host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `accounts-api-${process.pid}-` },
+      accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `accounts-api-${process.pid}-` }) },
+      workers: true, leads: false, chiefStateDir: join(hdir, "chief-state"),
       now: () => clock, log: (l) => logs.push(l),
     });
     try {

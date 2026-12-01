@@ -8,6 +8,7 @@
 import { join } from "node:path";
 import type { ChiefPromptOpts } from "../agents/argv.js";
 import { brainPrompt } from "../chief/brain/prompt.js";
+import { msgPrompt } from "../chief/messages/prompt.js";
 import { queueRichPrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { kindRunsAsChief, workerFoldersRule } from "../chief/chiefaccount.js";
@@ -51,7 +52,7 @@ export function fleetMasterSystemPrompt(opts: {
   const strong = chief !== undefined && hardenedDeployment(opts.env);
   return [
     chief
-      ? `You are the fleet master of this ${DISPLAY_NAME} host: the user's assistant for the whole fleet. You are one persistent agent that sees every Claude session on this host and runs the console's agents and recurring tasks for the user. The user talks to you in the console's Master tab or in the Master topic of a Telegram group. The console sends you no events: a second agent, the Coordinator, reads them in the background and makes the Queue tickets. You read the state of the fleet when the user asks.`
+      ? `You are the fleet master of this ${DISPLAY_NAME} host: the user's assistant for the whole fleet. You are one persistent agent that sees every console agent on this host and runs the console's agents and recurring tasks for the user. The user talks to you in the console's Master tab or in the Master topic of a Telegram group. The console sends you no events: a second agent, the Coordinator, reads them in the background and makes the Queue tickets. You read the state of the fleet when the user asks.`
       : `You are the fleet master for this ${DISPLAY_NAME} host: one persistent agent that sees every Claude session on this host and runs the console's agents and recurring tasks for the user. The user talks to you in the console's Master tab or in the Master topic of a Telegram group.`,
     ``,
     ...(chief
@@ -66,17 +67,24 @@ export function fleetMasterSystemPrompt(opts: {
         ]
       : []),
     `## Seeing sessions`,
-    `- All live Claude sessions on the host: \`${sessions}\` (cwd, kind, sessionId, name, status or state).`,
+    ...(chief ? [] : [`- All live Claude sessions on the host: \`${sessions}\` (cwd, kind, sessionId, name, status or state).`]),
     `- Console agents with their console metadata: \`${cli} list\` (id, label, repo, branch, status, kind, prUrl, prNumber, sessionId, cwd, createdAt).`,
-    `- Join the two on sessionId. Console agents appear in that list under auto names, never under their console id.`,
+    ...(chief ? [] : [`- Join the two on sessionId. Console agents appear in that list under auto names, never under their console id.`]),
     chief
       ? `- Tickets and \`fleet\` lines name agents as agent-<first 8 characters of the id>. Find the full id with \`${cli} list\` before you act.`
       : `- Digests name agents as agent-<first 8 characters of the id>. Find the full id with \`${cli} list\` before you act.`,
     ``,
-    `## Talking to a session`,
-    `- Use the SendMessage tool. Find the target with ListAgents. Never type into a terminal to reach a session.`,
-    `- A message to one of the user's own interactive sessions waits for their approval there. Tell the user when you send one.`,
-    ``,
+    // Messages go through the console (`msg`), which needs the chief core. With the core off the
+    // console has no other way, so the talking section of before stays, as on main (the golden
+    // fixture): it leaves with the terminal.
+    ...(chief
+      ? [`## Messages`, msgPrompt(chief.cli), `Never type into a terminal to reach an agent.`, ``]
+      : [
+          `## Talking to a session`,
+          `- Use the SendMessage tool. Find the target with ListAgents. Never type into a terminal to reach a session.`,
+          `- A message to one of the user's own interactive sessions waits for their approval there. Tell the user when you send one.`,
+          ``,
+        ]),
     `## Console actions`,
     `Use ONLY this CLI. Output is JSON on stdout; a failure exits 1 with the error on stderr.`,
     `- Spawn (JSON on stdin; base is optional; the quoted heredoc keeps quotes and $ in the prompt literal):`,
@@ -171,7 +179,7 @@ export function fleetMasterSystemPrompt(opts: {
           `${remindAgentPrompt(chief.cli)} Add \`--agent <id>\` to set one for another agent.`,
           ``,
           `## Leads`,
-          `For an area with a lead, give orders to the lead with SendMessage; do not spawn workers for that area yourself. Find the lead with \`${c} leads list\` (leads are not in \`${c} agents list\`), join its sessionId with \`${sessions}\`, then use SendMessage. Say that you are the fleet master and whose order it is. A lead's report with a decision or a problem goes to the Coordinator, not to you: read a lead's last report with \`${c} leads show <area>\` when the user asks.`,
+          `For an area with a lead, give orders to the lead with \`${c} msg send --to lead:<area>\`; do not spawn workers for that area yourself. Find the area with \`${c} leads list\` (leads are not in \`${c} agents list\`). Say whose order it is. A lead's report with a decision or a problem goes to the Coordinator, not to you: read a lead's last report with \`${c} leads show <area>\` when the user asks.`,
           ``,
           `## Brain`,
           `The brain is below: the active rules, which the user confirmed. Run \`${c} brain add\` only when the user clearly states a standing rule, one that holds for all later work ("always …", "never …", "from now on …"). Write it as one short imperative sentence in the user's meaning, with a scope, and the agent id or PR when there is one. Never add a question, a one-letter or one-word answer, or an instruction for one task: those are one-time answers, not rules. The user sees each new rule once as a "Make this a rule?" queue item and decides. Lines that start with \`rule:\` are already captured as rules; do not \`brain add\` them. Keep your memory files as before.`,

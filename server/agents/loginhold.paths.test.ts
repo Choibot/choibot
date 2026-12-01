@@ -229,7 +229,10 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
     // index.ts makes one set of spawn deps, with the shared hold (agentlogin.ts signinHold).
     expect(index.match(/makeSpawnDeps\(/g)).toHaveLength(1);
     const made = index.slice(index.indexOf("const spawnDeps = makeSpawnDeps({"), index.indexOf("});", index.indexOf("const spawnDeps = makeSpawnDeps({")));
-    expect(made).toMatch(/\.\.\.\(agentStatus \? \{ hold: signinHold\(\(\) => agentStatus\.read\(\)\) \} : \{\}\)/);
+    // The hold is today's signinHold; while the one sign-in is active, the wiring gives the token
+    // read of the workers' account (onesignin-wiring.ts workerHold, ruling R14).
+    expect(index).toMatch(/const issueHold = oneSign\.workerHold\(agentStatus \? signinHold\(\(\) => agentStatus\.read\(\)\) : undefined\);/);
+    expect(made).toMatch(/\.\.\.\(issueHold \? \{ hold: issueHold \} : \{\}\)/);
     // Every agent that index.ts starts goes through those deps: the first agent and the dispatcher of issues.
     const spawns = index.match(/spawnAgent\([^,)]*/g) ?? [];
     expect(spawns).toEqual(["spawnAgent(spawnDeps", "spawnAgent(spawnDeps"]);
@@ -239,7 +242,7 @@ describe("a quiet stop comes only from the exit handler's own set", () => {
     expect(dispatch.indexOf("spawn: (req) => spawnAgent(spawnDeps, req)")).toBeLessThan(dispatch.indexOf("}),"));
     // The agents' API uses the same hold.
     const api = await readFile(join(root, "agents/api.ts"), "utf8");
-    expect(api).toMatch(/const signedOut = [^\n]*signinHold\(/);
+    expect(api).toMatch(/const signedOut = [^;]*signinHold\(/);
     expect(api).toMatch(/makeSpawnDeps\(\{[^\n]*hold: signedOut \}\)/);
   });
 

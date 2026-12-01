@@ -23,7 +23,12 @@
 //   - an interrupt: control_response success, "[Request interrupted by user]", then a result
 //     error_during_execution with no "result" key.
 // Knobs at the start of a message: "[fake sleep=<ms> split=<ms>]": the turn takes <ms>; the
-// result line is written in two parts, <ms> apart.
+// result line is written in two parts, <ms> apart. "[fake limit]": the plan is at its limit: init,
+// the replay, an error result with claude's limit words, then exit 1.
+// FAKE_SIGNED_OUT=1: the login is signed out: claude's sign-out words on stderr about 300 ms after
+// the start, before any init, then exit (FAKE_EXIT, else 1).
+// FAKE_EXIT=<code>: exit with that code about 300 ms after the start, with no output (with
+// FAKE_STDERR_JSON=<a JSON string>: that text on stderr just before the exit).
 // FAKE_LOG: each input line that it read, appended as one JSON line (for the tests).
 // FAKE_ENV_LOG: at start, {env, umask} of this process, as one JSON line.
 import { appendFileSync, readFileSync, writeSync } from "node:fs";
@@ -41,6 +46,18 @@ let turn = null;
 if (process.env.FAKE_ENV_LOG) {
   const umask = /^Umask:\s*(\d+)/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1] ?? null;
   appendFileSync(process.env.FAKE_ENV_LOG, `${JSON.stringify({ env: process.env, umask })}\n`);
+}
+
+if (process.env.FAKE_SIGNED_OUT === "1") {
+  setTimeout(() => {
+    process.stderr.write("Not logged in · Please run /login\n");
+    process.exit(Number(process.env.FAKE_EXIT || 1));
+  }, 300);
+} else if (process.env.FAKE_EXIT) {
+  setTimeout(() => {
+    if (process.env.FAKE_STDERR_JSON) writeSync(2, JSON.parse(process.env.FAKE_STDERR_JSON));
+    process.exit(Number(process.env.FAKE_EXIT));
+  }, 300);
 }
 
 const out = (v) => writeSync(1, `${JSON.stringify(v)}\n`);
@@ -76,7 +93,7 @@ const command = (name, a) => `<command-name>${name}</command-name>\n            
 function knobs(text) {
   const m = /^\[fake([^\]]*)\]/.exec(text);
   const get = (k) => Number((new RegExp(`${k}=(\\d+)`).exec(m?.[1] ?? "") ?? [])[1] ?? 0);
-  return { sleep: get("sleep"), split: get("split") };
+  return { sleep: get("sleep"), split: get("split"), limit: /(^|\s)limit(\s|$)/.test(m?.[1] ?? "") };
 }
 
 // The end of a turn: completed of the joined messages, the result line (whole or in two parts: a
@@ -135,6 +152,10 @@ function next() {
   lifecycle(uuid, "started");
   init();
   replay(msg.message, uuid);
+  if (k.limit) {
+    out({ ...result("success", "", 1), is_error: true, result: "You've hit your limit · resets 5pm" });
+    process.exit(1);
+  }
   assistant(`echo: ${text.slice(0, 40)}`);
   turn = { uuids: [uuid], turns: 1, text: `echo: ${text.slice(0, 40)}`, split: k.split, joinable: true };
   turn.timer = setTimeout(() => end(turn.uuids, result("success", turn.text, turn.turns), turn.split), k.sleep);

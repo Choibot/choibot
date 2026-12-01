@@ -68,6 +68,8 @@ export const ENV_SCHEMA: EnvKey[] = [
     comment: "The client id of the ChoiBot GitHub app (a public value, not a secret). Needed with GITHUB_APP_LOGIN=1." },
   { key: "GITHUB_APP_URL", group: "core", placeholders: [], example: "https://github.com/apps/choibot", commentedInExample: true,
     comment: "The public page of the ChoiBot GitHub app. The Set-up page links to it, to install the app on the repos that you pick." },
+  { key: "AGENT_HEADLESS_LEADS", group: "core", placeholders: [], example: "1", commentedInExample: true,
+    comment: "1 = new leads start with no terminal (a message stream). Strong protection needs a helper with the h-verbs; with an older one the Server page warns and leads start in a terminal. Unset: leads start in a terminal." },
   { key: "AGENT_DTACH_BIN", group: "resolved", placeholders: [], example: "/usr/bin/dtach",
     commentedInExample: true, comment: "Written by setup with the resolved dtach path." },
   { key: "CLAUDE_CODE_EXECUTABLE", group: "resolved", placeholders: [], example: "/home/you/.local/bin/claude",

@@ -86,6 +86,9 @@ export class HealthMonitor {
     // The layout of the agents' homes folder (chief/homes.ts homesLayoutNow), read with each
     // sample. Absent: not checked.
     homes?: () => HomesProblem | null;
+    // Warnings of other parts of the console (agents/headless/wiring.ts: an old helper), read with
+    // each view. Absent: none.
+    extraWarnings?: () => Warning[];
   }) {
     this.scan = d.scan ?? new ProcScan({ procRoot: d.procRoot });
     this.facts = d.facts ?? readFacts();
@@ -154,13 +157,15 @@ export class HealthMonitor {
     const known = onWork.reduce((sum, r) => sum + (r.bytes as number), 0);
     const mostOutside = places.checkedAt !== null && used > 0 && known < used * OUTSIDE_SHARE;
     const place = onWork.find((r) => (r.bytes as number) >= used * CAUSE_SHARE);
-    return warningsOf({
+    let extra: Warning[] = [];
+    try { extra = this.d.extraWarnings?.() ?? []; } catch { /* a source that throws is no warning */ }
+    return [...warningsOf({
       mostOutside, homes,
       disks, memory: sys.memory,
       held: { cpuMs: this.history.heldMs(1, CPU_WARN), memoryMs: this.history.heldMs(2, MEMORY_WARN), swapMs: this.history.heldMs(3, SWAP_WARN) },
       topCpu: first("cpu"), topMemory: first("mem"),
       topPlace: place ? { name: placeTitle(place), amount: size(place.bytes as number) } : null,
-    });
+    }), ...extra];
   }
 
   level(): Level {

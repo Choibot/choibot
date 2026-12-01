@@ -79,9 +79,11 @@ export class Root {
   }
 
   // The env of the console (the fake systemctl adds it to the unit's own).
+  // `o.env`: more settings of the console, as a person sets them in its .env (a switch).
   serviceEnv(o) {
     const guard = [`PATH_TEST_PORTS=${[this.port, ...(o.ports ?? [])].join(",")}`, `PATH_TEST_NET_LOG=${join(this.state, "net.log")}`, `NODE_OPTIONS=--import=${join(this.dir, "fakes/preload.mjs")}`];
-    writeFileSync(join(this.state, "service-env"), [`CHIEF_TEST=1`, `CHIEF_TEST_TELEGRAM_API=${o.telegramApi}`, `PATH_TEST_UNIT=choibot.service`, ...guard].join("\n") + "\n");
+    const more = Object.entries(o.env ?? {}).map(([k, v]) => `${k}=${v}`);
+    writeFileSync(join(this.state, "service-env"), [`CHIEF_TEST=1`, `CHIEF_TEST_TELEGRAM_API=${o.telegramApi}`, `PATH_TEST_UNIT=choibot.service`, ...more, ...guard].join("\n") + "\n");
     this.guard = guard;
   }
 

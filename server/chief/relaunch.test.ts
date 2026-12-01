@@ -134,6 +134,37 @@ describe("restartSession (a session that sits at a dialog of its start)", () => 
     expect(await restartSession("nobody", ctx)).toEqual({ outcome: "gone" });
     expect(log).toEqual([]);
   });
+  it("after a kill (a move), afterRelaunch runs once, after the typing lock; a when that says no kills nothing and calls none", async () => {
+    const lead = { ...worker(), id: "lead-app", kind: "lead" as const, repo: "" };
+    const { ctx, log, relaunching } = await setup([lead]);
+    const done = deferred();
+    ctx.afterRelaunch = async (id) => {
+      log.push(`after:${id}:${relaunching.has(id) ? "in" : "out"}`);
+      // Would never finish if restartSession awaited this inside its lock.
+      await withTypingLock(id, async () => { log.push("after-lock"); });
+      done.resolve();
+    };
+    expect(await restartSession("lead-app", ctx, { when: async () => false })).toEqual({ outcome: "retry-on-idle" });
+    await pause(10);
+    expect(log).toEqual([]);
+    expect(await restartSession("lead-app", ctx, { when: async () => true })).toEqual({ outcome: "relaunched" });
+    await done.promise;
+    expect(log.filter((l) => l.startsWith("after"))).toEqual(["after:lead-app:out", "after-lock"]);
+    ctx.waitGone = async () => false;
+    log.length = 0;
+    expect(await restartSession("lead-app", ctx, { when: async () => true })).toEqual({ outcome: "failed", error: "the running session did not end" });
+    await pause(10);
+    expect(log.filter((l) => l.startsWith("after"))).toEqual(["after:lead-app:out", "after-lock"]); // a kill that did not end: the retry runs too
+  });
+  it("a restart with no when (a session at a dialog of its start) does not call afterRelaunch, as on main", async () => {
+    const lead = { ...worker(), id: "lead-app", kind: "lead" as const, repo: "" };
+    const { ctx, log } = await setup([lead]);
+    expect(await restartSession("lead-app", ctx)).toEqual({ outcome: "relaunched" });
+    ctx.waitGone = async () => false;
+    expect(await restartSession("lead-app", ctx)).toEqual({ outcome: "failed", error: "the running session did not end" });
+    await pause(10);
+    expect(log.filter((l) => l.startsWith("after"))).toEqual([]);
+  });
 });
 
 describe("relaunchForChief", () => {

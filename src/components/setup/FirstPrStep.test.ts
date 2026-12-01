@@ -88,7 +88,7 @@ describe("FirstPrStep: merge on the set-up card", () => {
   ])("checks %s: one short line, and Merge stays live (the Queue asks first, as on the ticket)", (checks, line) => {
     const html = draw(view({ ticket: { id: "qfirst001", state: "open" } }), [ticket("qfirst001", "a1", { checks })]);
     expect(count(html, /data-part="checks"/g)).toBe(1);
-    expect(html).toContain(`>${line}</p>`);
+    expect(html).toContain(`>${line}</span></p>`);
     expect(mergeButton(html)).not.toBe("");
     expect(mergeButton(html)).not.toContain("disabled");
     expect(text(html)).not.toMatch(/queue|thread/i);

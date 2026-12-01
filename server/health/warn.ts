@@ -24,6 +24,16 @@ export type Top = { name: string; amount: string } | null;
 // The set-up step of the homes folder (bin/lib/strong-root.ts --homes; deploy/RUNBOOK.md).
 export const HOMES_TODO = "As root on your server, run the homes step of the set-up from a root copy: strong-root.ts --homes --user <console user> --app <its running code folder> (deploy/RUNBOOK.md, \"Close the agents' homes folder\").";
 
+// The helper of strong protection has no h-verbs (or its caps failed) while a switch of the agents
+// with no terminal is on (agents/headless/wiring.ts setupHeadless): those agents start in a terminal.
+export const HEADLESS_HELPER_OLD: Warning = {
+  id: "headless-helper-old",
+  level: "warn",
+  title: "This server's helper is too old for agents with no terminal.",
+  text: "Agents start in a terminal until it is updated.",
+  todo: "Update your server's helper, then restart the console.",
+};
+
 export function warningsOf(s: {
   disks: Disk[];
   memory: Memory | null;

@@ -372,6 +372,20 @@ describe("resumeClosedWithPrompt (a new prompt for a closed agent)", () => {
     expect(emitted.filter((e) => e.type === "agent-status")).toEqual([]);
   });
 
+  // The helper's 78 at the start (recovery.ts "waits"): the hold keeps the line; the answer is "kept"
+  // and no "idle" comes after the hold's "done".
+  it("a closed worker whose start finds no Claude sign-in: \"kept\", reopened, no status event here", async () => {
+    const { store, emitted, deps } = await setup();
+    const asked: Array<string | undefined> = [];
+    const waits = { ...deps, resume: async (_r: AgentRecord, o: { prompt?: string }) => { asked.push(o.prompt); return "waits" as const; } };
+    await store.save(rec("w", { closedAt: 5, status: "done", sessionId: "sess-w" }));
+    expect(await resumeClosedWithPrompt(waits, "w", "fix the test")).toBe("kept");
+    expect(asked).toEqual(["fix the test"]);
+    expect((await store.load("w"))?.closedAt).toBeUndefined();
+    expect(emitted).toContainEqual({ type: "agent-reopened", agentId: "w" });
+    expect(emitted.filter((e) => e.type === "agent-status")).toEqual([]);
+  });
+
   it("a line that the start cannot take is not kept: false, and nothing changes", async () => {
     const { store, deps } = await setup();
     const prompt = "x".repeat(WAIT_PROMPT_MAX_BYTES - 10);

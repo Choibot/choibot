@@ -80,12 +80,6 @@ button.head:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: -
 .pending { animation: setupPendingIn 180ms ease-out 400ms both; }
 @keyframes setupPendingIn { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .pending { animation-duration: 1ms; } }
-.codeLine { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.code {
-  font-family: var(--font-mono); font-size: 22px; font-weight: var(--weight-semibold); letter-spacing: 0.08em; line-height: 1;
-  padding: 9px 12px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: var(--bg-1); color: var(--ink-0);
-  user-select: all; -webkit-user-select: all;
-}
 .steps { margin: 0; padding-left: 18px; display: grid; gap: 2px; color: var(--ink-1); }
 .steps b { color: var(--ink-0); font-weight: var(--weight-medium); }
 .card a { text-decoration: none; }
@@ -101,6 +95,10 @@ button.head:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: -
 .listNote { margin: 0; padding: 12px; color: var(--ink-2); }
 .card[data-part="repos"] > .error { padding: 10px 12px 0; }
 .repos { display: grid; max-height: 296px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+/* On the stage (a frame), the list keeps the left edge of the card: no inset. */
+[data-flat] .card[data-part="repos"] .search { padding: 0 0 8px; }
+[data-flat] .card[data-part="repos"] .repo, [data-flat] .card[data-part="repos"] .moreRow,
+[data-flat] .card[data-part="repos"] .listNote, [data-flat] .card[data-part="repos"] > .error { padding-left: 0; padding-right: 0; }
 .repo {
   display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 12px; border: 0; background: none;
   color: inherit; font: inherit; text-align: left; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
@@ -168,7 +166,9 @@ button.head:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: -
 .wrap .foot button { height: auto; font-size: inherit; }
 .wrap[data-phone] .heroTitle { font-size: 20px; }
 .wrap[data-phone] .foot { font-size: var(--text-phone-sm); }
-.repoPick { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+/* The task and its repo read as one group: a small gap, like a title and its line. */
+.card[data-part="task"] { gap: 4px; }
+.repoPick { display: inline-flex; align-items: center; gap: 8px; min-width: 0; margin: 0; color: var(--ink-1); }
 .repoPick select { max-width: 220px; }
 .wrap .repoPick button { height: auto; font-size: inherit; }
 

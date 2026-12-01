@@ -68,6 +68,8 @@ let waiting: Set<string>;
 let removedFns: Set<(id: string) => void>;
 let goOns: string[];
 let goOnResult: Map<string, GoOnResult>;
+// The move refusal of the agents' side (the one sign-in active); null: moves as the logins allow.
+let refusal: string | null;
 let fresh: string[];
 let svc: LimitTicket;
 let app: FastifyInstance;
@@ -104,6 +106,7 @@ const agents: LimitAgents = {
   waitsToMove: (id) => waiting.has(id),
   goOn: async (id) => { goOns.push(id); return goOnResult.get(id) ?? "sent"; },
   onRemoved: (fn) => { removedFns.add(fn); return () => { removedFns.delete(fn); }; },
+  moveRefusal: () => refusal,
 };
 
 async function build(): Promise<void> {
@@ -123,6 +126,7 @@ async function build(): Promise<void> {
   ]);
   logins = [login("default", "Main login", full(T0 + 2 * H)), login("ops", "ops", roomy(70)), login("spare", "spare", roomy(20))];
   tails = new Map(); moved = []; moveOutcome = new Map(); afterMove = null; waiting = new Set(); removedFns = new Set(); goOns = []; goOnResult = new Map();
+  refusal = null;
   svc = new LimitTicket({ store, agents, now: () => now, log: () => {} });
   const devices = new DeviceStore(join(dir, "user-devices.json"));
   userHdr = { [USER_HEADER]: await devices.add("laptop") };
@@ -734,6 +738,32 @@ describe("a press: the server checks it again at press time", () => {
     expect((await press(t.id, { row: tag, act: "continue" })).statusCode).toBe(409);
     expect(moved).toEqual([]);
     expect(goOns).toEqual([]);
+  });
+
+  it("no move now (the one sign-in): no target though a login has room, a move press is refused, Continue stays", async () => {
+    const ONE = "This server has one Claude sign-in for your lead and your helpers.";
+    refusal = ONE;
+    block("w1");
+    block("w2", { account: "ops" });
+    await svc.sync();
+    const t = await ticket();
+    expect(t.limit?.to).toBeUndefined();
+    const [w1, w2] = [await row("w1"), await row("w2")];
+    expect([w1, w2].some((r) => rowCanMove(r, t.limit?.to))).toBe(false);
+    for (const body of [{ row: w1.tag, act: "move", to: "spare" }, { row: "all", act: "move", to: "spare" }]) {
+      const r = await press(t.id, body);
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toMatchObject({ error: ONE });
+    }
+    expect(moved).toEqual([]);
+    // Continue: as before, for a row whose login has room.
+    expect(rowCanContinue(w2)).toBe(true);
+    expect((await press(t.id, { row: w2.tag, act: "continue" })).json()).toMatchObject({ text: "The agent goes on." });
+    expect(goOns).toEqual(["w2"]);
+    // Off: the same rows have their target again.
+    refusal = null;
+    await svc.sync();
+    expect((await ticket()).limit?.to).toEqual({ id: "spare", name: "spare" });
   });
 });
 

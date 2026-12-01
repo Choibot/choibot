@@ -15,6 +15,8 @@ import {
   codeTimeLeft, disconnectTelegram, sendTelegramTest, startTelegramLink,
   type LinkCode, type LinkKind, type LinkView, type TelegramView,
 } from "../../lib/settings";
+import { CopyCode } from "../CopyCode";
+import { StateLine } from "../StateLine";
 import { CheckIcon, ExternalIcon } from "../SideIcons";
 import { cx as k, Dot } from "./kit";
 import c from "./TelegramConnect.module.css";
@@ -30,14 +32,6 @@ const ENDED: Record<Exclude<NonNullable<LinkView["last"]>["end"], "ok">, string>
 };
 
 type Ask = { act: "replace" | "disconnect"; kind: LinkKind };
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { /* the text can be selected by hand */ }
-  };
-  return <button type="button" className={k.btn} onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>;
-}
 
 function Waiting({ children }: { children: string }) {
   return <span className={c.waiting}><i className={c.pulse} aria-hidden />{children}</span>;
@@ -58,8 +52,10 @@ function Step({ n, title, tag, state, children }: { n: number; title: string; ta
 }
 
 // `reload`: read the status again (the parent keeps the last good answer while the console
-// restarts). `onChange`: a connection changed (the step list checks again).
-export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; reload: () => Promise<void>; onChange?: () => void }) {
+// restarts). `onChange`: a connection changed (the step list checks again). `stage`: the step
+// card of the Set-up stage: step 1 only, with no step head (the card title says it); the fleet
+// master chat is in Settings.
+export function TelegramConnect({ v, reload, onChange, stage = false }: { v: TelegramView; reload: () => Promise<void>; onChange?: () => void; stage?: boolean }) {
   const link = v.link ?? null;
   const [code, setCode] = useState<LinkCode | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -145,7 +141,7 @@ export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; relo
         ? "The bot stops answering your account, no ticket comes to Telegram, and the fleet master chat is disconnected with it. The bot itself stays."
         : "The fleet master does not read this chat any more. Your account stays connected, and your tickets come to your own chat with the bot.");
     return (
-      <div className={c.confirm} role="group" aria-label="Confirm">
+      <div className={c.confirm} data-box="" role="group" aria-label="Confirm">
         <p className={c.line}>{text}</p>
         <div className={c.acts}>
           <button type="button" className={`${k.btn} ${k.primary}`} disabled={!!busy}
@@ -180,24 +176,18 @@ export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; relo
     );
   } else if (link.pending?.kind === "account") {
     account = accCode ? (
-      <div className={c.card} data-part="code">
-        <div className={c.cardHead}><span>Your code</span><Waiting>Waiting for your message</Waiting></div>
-        <div className={c.codeLine}>
-          <output className={c.code} aria-label="One-time code">{accCode.code}</output>
-          <CopyButton text={accCode.send} />
-        </div>
+      <div className={c.card} data-box="" data-part="code">
+        <CopyCode code={accCode.code} />
         <div className={c.acts}>
           <a className={`${k.btn} ${k.primary}`} href={accCode.url} target="_blank" rel="noopener noreferrer">Open Telegram<ExternalIcon /></a>
-          <button type="button" className={`${k.btn} ${k.quiet}`} disabled={!!busy || !canAct} onClick={() => void start("account", acc.connected)}>New code</button>
         </div>
-        <p className={c.line}>Press Start in Telegram. Or send <code>{accCode.send}</code> to {botName}.</p>
-        <p className={c.quiet}>The code works one time, for {codeTimeLeft(accCode.expiresAt, Date.now())}. The account that sends it becomes yours: the bot answers only that account.</p>
+        <p className={c.line}>Press Start there. Or send <code>{accCode.send}</code> to {botName}.</p>
+        <StateLine wait text="Waiting for your message" acts={[{ label: "New code", disabled: !!busy || !canAct, onClick: () => void start("account", acc.connected) }]} />
       </div>
     ) : (
       <>
-        <p className={c.line}><Waiting>A code waits for its message.</Waiting></p>
-        <p className={c.quiet}>A code shows one time, on the device that asked for it. Get a new one here.</p>
         <div className={c.acts}><button type="button" className={k.btn} disabled={!!busy || !canAct} onClick={() => void start("account", acc.connected)}>New code</button></div>
+        <StateLine wait text="A code waits for its message on the device that asked for it." />
       </>
     );
   } else if (acc.connected) {
@@ -218,7 +208,7 @@ export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; relo
   } else {
     account = (
       <>
-        <p className={c.line}>The bot must know which Telegram account is yours. You get a one-time code and send it to {botName}. No id to type.</p>
+        {!stage && <p className={c.line}>The bot must know which Telegram account is yours. You get a one-time code and send it to {botName}. No id to type.</p>}
         {accLast && accLast.end !== "ok" && <p className={c.bad} role="status">{ENDED[accLast.end]}</p>}
         {link.waitsRestart && !v.setup?.restarting && <p className={c.quiet}>A change is saved. Start the console again to use it.</p>}
         <div className={c.acts}>
@@ -250,17 +240,13 @@ export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; relo
     );
   } else if (link.pending?.kind === "chat") {
     master = chatCode ? (
-      <div className={c.card} data-part="code">
+      <div className={c.card} data-box="" data-part="code">
         <ol className={c.steps}>
           <li>In Telegram, make a group and turn on <b>Topics</b> in its settings. Make a topic for the fleet master.</li>
           <li>Add <b>{botName}</b> to the group and make it an admin.</li>
           <li>Open the topic and send this message:</li>
         </ol>
-        <div className={c.codeLine}>
-          {/* On a narrow screen the line breaks before the code, never inside it. */}
-          <output className={c.code} data-long="" aria-label="Message to send">{chatCode.send.slice(0, chatCode.send.lastIndexOf(" ") + 1)}<span className={c.nb}>{chatCode.code}</span></output>
-          <CopyButton text={chatCode.send} />
-        </div>
+        <CopyCode code={chatCode.send} name="Message to send" long />
         <div className={c.cardHead}><Waiting>Waiting for your message in the topic</Waiting>
           <button type="button" className={`${k.btn} ${k.quiet}`} disabled={!!busy || !canAct} onClick={() => void start("chat", chat.connected)}>New code</button>
         </div>
@@ -303,8 +289,18 @@ export function TelegramConnect({ v, reload, onChange }: { v: TelegramView; relo
     );
   }
 
+  if (stage) {
+    return (
+      <div className={c.flow} data-part="telegram-connect">
+        {account}
+        {confirm("account")}
+        {notes("account")}
+        {!canAct && v.setup?.why && <p className={c.quiet}>{v.setup.why}.</p>}
+      </div>
+    );
+  }
   return (
-    <div className={c.wrap}>
+    <div className={c.wrap} data-flat="" data-box="">
       <Step n={1} title="Connect your chat" state={accDone ? "done" : "turn"}>
         {account}
         {confirm("account")}

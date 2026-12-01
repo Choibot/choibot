@@ -1,0 +1,31 @@
+/* src/components/StateLine.module.css — the small state line on the left edge, under its action.
+   Tokens only (globals.css). The pulse is the one of the set-up and Telegram cards. */
+/* A "·" that starts a wrapped line is cut off: the line starts 13 px (a dot of 6 px + the gap of
+   7 px) to the left and hides its first 6 px. The first part moves back by the same 13 px. */
+.line {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; margin: 0 0 0 -13px; min-width: 0;
+  clip-path: inset(-8px -8px -8px 6px);
+  color: var(--ink-1); font-size: var(--text-xs); line-height: 1.45;
+}
+.line > :first-child { margin-left: 13px; }
+.pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--run); animation: linePulse 1.6s ease-in-out infinite; }
+@keyframes linePulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+.sep { flex: none; width: 6px; text-align: center; color: var(--ink-2); }
+/* A "·" and its link wrap as one: the dot never ends a line alone. */
+.pair { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.line time { color: var(--ink-0); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.act {
+  height: auto; padding: 0; border: 0; background: none; color: var(--ink-1); font: inherit; cursor: pointer;
+  text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+@media (hover: hover) { .act:hover:not(:disabled) { color: var(--ink-0); text-decoration-color: currentColor; } }
+.act:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: 2px; border-radius: 3px; }
+.act:disabled { opacity: 0.45; cursor: default; }
+
+/* Phone: the phone size of small text, and a taller target for a finger. */
+@media (max-width: 640px) {
+  .line { font-size: var(--text-phone-sm); }
+  .act { min-height: 32px; }
+}

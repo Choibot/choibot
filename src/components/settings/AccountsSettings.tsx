@@ -3,13 +3,17 @@
 // login on this page (ClaudeLogin: the sign-in link and the code, no terminal). "Add a login"
 // makes a new login and starts its sign-in at once. "Sign out" makes your server forget a login
 // (its agents move or stop first; a confirm block says which). With chief on, the paired user only.
+// The one sign-in of the lead and the helpers (GET /api/accounts `oneSignIn`, lib/oneSignIn.ts):
+// active, the list is its one row (no Add a login, no Move, no Make default); available but not
+// made, a line offers it ("Sign in once"). No `oneSignIn`: today's section.
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import {
-  createAccount, deleteAccount, fetchAccountsState, freeLoginName, loginMeta, loginName, makeDefaultLogin, moveAllAgents, moveFacts, movedText, waitersText,
-  signOutFacts, signOutLogin, signOutNote, signedOutText,
-  DEFAULT_ACCOUNT, type AccountInfo, type MoveChoice,
+  createAccount, deleteAccount, fetchAccountsState, freeLoginName, loginName, makeDefaultLogin, moveAllAgents, moveFacts, movedText, waitersText,
+  signOutFacts, signOutLogin, signOutWord, signedOutText,
+  DEFAULT_ACCOUNT, type AccountInfo, type MoveChoice, type OneSignInState,
 } from "../../lib/accounts";
+import { confirmNote, loginRowParts, oneMode, ONE_OFFER, rowMeta, rowName, SIGN_IN_ONCE, signOutTitle } from "../../lib/oneSignIn";
 import { Dropdown } from "../Dropdown";
 import { accountsStatus, type Read } from "../../lib/settings";
 import { useRemembered, viewMemory } from "../../lib/viewCache";
@@ -19,7 +23,7 @@ import { Block, cx as s, Empty, ErrorLine, Note, Row, StatusLine, type SectionPr
 import b from "./Brain.module.css";
 import m from "../LoginLimitLine.module.css";
 
-type Seen = { read: Read<AccountInfo>; preferred: string };
+type Seen = { read: Read<AccountInfo>; preferred: string; oneSignIn?: OneSignInState | null };
 const seen = viewMemory<Seen>(1);
 const NONE: Seen = { read: null, preferred: DEFAULT_ACCOUNT };
 
@@ -31,8 +35,8 @@ export function AccountsSettings(_: SectionProps) {
   const [st, setSt] = useRemembered(seen, "accounts", NONE);
   const load = useCallback(async () => {
     try {
-      const { accounts, preferred } = await fetchAccountsState();
-      setSt({ read: { rows: accounts }, preferred });
+      const { accounts, preferred, oneSignIn } = await fetchAccountsState();
+      setSt({ read: { rows: accounts }, preferred, oneSignIn: oneSignIn ?? null });
     } catch {
       setSt((p) => (p.read && "rows" in p.read ? p : { ...p, read: { error: "the console did not answer" } }));
     }
@@ -45,6 +49,7 @@ export function AccountsSettings(_: SectionProps) {
 
   const rows = st.read && "rows" in st.read ? st.read.rows : [];
   const now = Date.now();
+  const mode = oneMode(st.oneSignIn);
   const [said, setSaid] = useState("");
   // "Make default": new agents start on this login. Agents that run keep theirs.
   const makeDefault = async (id: string) => {
@@ -119,18 +124,19 @@ export function AccountsSettings(_: SectionProps) {
   return (
     <>
       <StatusLine status={accountsStatus(st.read, st.preferred)} />
-      <Block title="Logins" right={(
+      <Block title="Logins" right={mode === "active" ? undefined : (
         <button type="button" className={s.btn} disabled={busy} onClick={() => void add()}><PlusIcon size={14} />Add a login</button>
       )}>
         {rows.length === 0 && <Empty>{st.read === null ? "Reading the logins…" : "No logins found."}</Empty>}
         {rows.map((a) => {
           const { n, choices, to } = factsOf(a);
-          const meta = loginMeta(a, now);
+          const meta = rowMeta(a, now);
+          const parts = loginRowParts(a, st.preferred);
           const moveWord = n === 1 ? "Move its agent" : `Move its ${n} agents`;
           return (
-          <Row key={a.id} title={nameOf(a)} className={s.loginRow}>
-            <span className={s.rowName}>{nameOf(a)}</span>
-            {a.id === st.preferred && <span className={s.tag}>Default for new agents</span>}
+          <Row key={a.id} title={rowName(a)} className={s.loginRow}>
+            <span className={s.rowName}>{rowName(a)}</span>
+            {parts.defaultTag && <span className={s.tag}>Default for new agents</span>}
             {!a.loggedIn && <span className={s.tag} title={a.signedOut ? "Claude said that this login is signed out. No agent starts on it until you log in again." : undefined}>{a.signedOut ? "Signed out" : "Not logged in"}</span>}
             {a.persistent && !a.loggedIn && (a.waits?.length ?? 0) > 0 && <span className={s.rowMeta} data-part="waits">{waitersText(a.waits!)}</span>}
             {meta && <span className={s.rowMeta} data-part="use">{meta}</span>}
@@ -148,19 +154,19 @@ export function AccountsSettings(_: SectionProps) {
                 <button type="button" className={`${s.btn} ${b.small}`} disabled={busy} onClick={() => { setMoving(a.id); setOpen(null); setSigning(null); }}
                   title="Pick the login that the agents of this login move to">{moveWord}…</button>
               )}
-              {a.loggedIn && a.id !== st.preferred && !a.persistent && (
+              {parts.makeDefault && (
                 <button type="button" className={`${s.btn} ${s.quiet} ${b.small}`} disabled={busy} onClick={() => void makeDefault(a.id)}
                   title="New agents start on this login">Make default</button>
               )}
-              {open !== a.id && (
+              {open !== a.id && parts.logIn && (
                 <button type="button" className={`${s.btn} ${a.loggedIn ? s.quiet : ""} ${b.small}`} disabled={busy} onClick={() => { setOpen(a.id); setSigning(null); }}>
-                  {a.loggedIn ? "Log in again" : "Log in"}
+                  {parts.logIn}
                 </button>
               )}
-              {!a.isDefault && !a.loggedIn && !a.persistent && (
+              {parts.remove && (
                 <button type="button" className={`${s.btn} ${s.quiet} ${b.small}`} disabled={busy} onClick={() => void remove(a.id)}>Remove</button>
               )}
-              {a.loggedIn && signing !== a.id && (
+              {parts.signOut && signing !== a.id && (
                 <button type="button" className={`${s.btn} ${s.quiet} ${b.small}`} disabled={busy} data-part="sign-out"
                   onClick={() => { setSigning(a.id); setMoving(null); setOpen(null); setSaid(""); }}
                   title="Your server forgets this login. The page says first what happens to its agents.">Sign out</button>
@@ -169,6 +175,18 @@ export function AccountsSettings(_: SectionProps) {
           </Row>
           );
         })}
+        {mode === "offer" && (
+          <Row title={ONE_OFFER} className={s.loginRow}>
+            <span className={s.rowMeta} data-part="one-offer">{ONE_OFFER}</span>
+            <span className={b.act} data-part="acts">
+              {open !== DEFAULT_ACCOUNT && (
+                <button type="button" className={`${s.btn} ${b.small}`} disabled={busy} onClick={() => { setOpen(DEFAULT_ACCOUNT); setSigning(null); setMoving(null); }}>
+                  {SIGN_IN_ONCE}
+                </button>
+              )}
+            </span>
+          </Row>
+        )}
       </Block>
       <ErrorLine text={err} />
       {said && <Note>{said}</Note>}
@@ -201,11 +219,10 @@ export function AccountsSettings(_: SectionProps) {
         );
       })()}
       {out && outFacts && (() => {
-        const { n, mode, choices, to } = outFacts;
-        const word = mode === "move" ? `Move ${n === 1 ? "1 agent" : `${n} agents`} and sign out`
-          : mode === "stop" ? `Stop ${n === 1 ? "1 agent" : `${n} agents`} and sign out` : "Sign out";
+        const { mode, choices, to } = outFacts;
+        const word = signOutWord(outFacts);
         return (
-          <Block title={`Sign out of ${nameOf(out)}`}>
+          <Block title={signOutTitle(out)}>
             <div className={s.form} data-part="sign-out-form">
               {mode === "move" && choices.length > 1 && (
                 <span className={m.pickRow}>
@@ -220,7 +237,7 @@ export function AccountsSettings(_: SectionProps) {
                   </span>
                 </span>
               )}
-              <Note>{signOutNote(out, outFacts, to?.name)}</Note>
+              <Note>{confirmNote(out, outFacts, to?.name, st.oneSignIn?.endsAt ?? null)}</Note>
               <div className={s.actions}>
                 <button type="button" className={`${s.btn} ${s.primary}`} disabled={busy || (mode === "move" && !to)}
                   onClick={() => void signOut(out, mode === "move" ? to : null)}>
@@ -233,17 +250,17 @@ export function AccountsSettings(_: SectionProps) {
         );
       })()}
       {opened && (
-        <Block title={`Claude login: ${nameOf(opened)}`}>
+        <Block title={`Claude login: ${rowName(opened)}`}>
           <div className={s.form}>
             {/* key: a card for each login, so the state of one never shows for another. */}
-            <ClaudeLogin key={opened.id} account={opened.id} auto onDone={load} onClose={() => { setOpen(null); void load(); }} />
+            <ClaudeLogin key={opened.id} account={opened.id} auto onDone={load} onSignedOut={load} onClose={() => { setOpen(null); void load(); }} />
           </div>
         </Block>
       )}
       {rows.some((a) => a.persistent) && (
         <Note>Your assistant (the fleet master), the leads and the helper that turns events into tickets have a sign-in of their own. Use the same Claude account and plan: this is a second sign-in, not a second plan. Then your agents cannot act as them.</Note>
       )}
-      <Note>You log in on this page: the console shows the sign-in page of Claude and takes its code. New agents start on the default login. When that login is at its limit, a new agent starts on a login with room. When a login is signed out or at its limit, its row has a button that moves all its agents to another login. Sign out makes your server forget a login: the page says first what happens to its agents.</Note>
+      {mode !== "active" && <Note>You log in on this page: the console shows the sign-in page of Claude and takes its code. New agents start on the default login. When that login is at its limit, a new agent starts on a login with room. When a login is signed out or at its limit, its row has a button that moves all its agents to another login. Sign out makes your server forget a login: the page says first what happens to its agents.</Note>}
     </>
   );
 }

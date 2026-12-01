@@ -30,7 +30,7 @@ const ADA = { connected: true, name: "@ada", tested: true };
 const PRIVATE_QUEUE = { id: "queue", label: "Queue cards", what: "", keys: [], missing: [], chatId: "1", threadId: null, testable: false } as TelegramView["targets"][number];
 const STATES: Array<[string, TelegramView, RegExp]> = [
   ["no account yet", view({}), /Connect your chat .*one-time code and send it to @acme_choibot.*No id to type.*Connect your chat.*Fleet master chat Optional A topic of a Telegram group where you write to the fleet master\. Your tickets then come there, not to your own chat\. Connect your chat first/],
-  ["a code waits (asked on another device)", view({ pending: { kind: "account", expiresAt: 9e12, problem: null } }), /A code waits for its message\..*shows one time.*New code/],
+  ["a code waits (asked on another device)", view({ pending: { kind: "account", expiresAt: 9e12, problem: null } }), /New code.*A code waits for its message on the device that asked for it\./],
   ["the code ran out", view({ last: { kind: "account", end: "expired", who: null, test: false, restart: null } }), /No message came in 10 minutes.*New code/],
   ["too many wrong codes", view({ last: { kind: "account", end: "spent", who: null, test: false, restart: null } }), /Too many wrong codes came in.*New code/],
   ["not saved", view({ last: { kind: "account", end: "not-saved", who: null, test: false, restart: null } }), /Your server could not save it\. Nothing changed/],

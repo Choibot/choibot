@@ -4,11 +4,12 @@
 // release (Node runs TypeScript that has types only: the release's Node is 24):
 //
 //   cd <copy> && env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin <copy>/node/bin/node \
-//     <copy>/app/bin/lib/strong-root.ts --user <console user> --app <its running code folder> [--dry-run]
+//     <copy>/app/bin/lib/strong-root.ts --user <console user> --app <its running code folder> [--dry-run | --write-list]
 //
 // With --homes it runs only the set-up step of the agents' homes folder (homesPlan; deploy/RUNBOOK.md,
 // "Close the agents' homes folder"), on a server that already runs strong protection with the
-// second account.
+// second account. With --write-list (in place of --dry-run) it prints what the plan writes, as one
+// JSON line (planWrites), and changes nothing: the updater records these paths before the run.
 //
 // This is the update of the root parts (H4). Root's updater has verified the release, extracted it
 // a second time into a folder of its own (<copy>), and stopped the console. Then this file:
@@ -194,9 +195,9 @@ export type LayoutAction = { layout: string; consoleUser: string; chiefUser: str
 // changes: when it runs (not skipped by `unless`), the console's process must start again (a new
 // group of the console user). say: its output is printed. sessions: when it runs (a write: when its
 // text differs from the file's, by cmp), the helper or its config changes, and SESSIONS_MARK is "1"
-// in each later action.
+// in each later action. writes: what it writes (planWrites).
 export type Action =
-  | { run: string[]; as?: string; unless?: string[]; fail?: string; say?: true; changes?: true; sessions?: true }
+  | { run: string[]; as?: string; unless?: string[]; fail?: string; say?: true; changes?: true; sessions?: true; writes?: readonly Write[] }
   | { write: string; text: string; mode: number; owner: string; group: string; check?: string[]; sessions?: true }
   | DirAction
   | StraysAction
@@ -206,6 +207,48 @@ export type Action =
   // (settingsText), before any change. Nothing is written.
   | { settingsCheck: Record<string, string>; as: string };
 export type Step = { id: string; why: string; actions: Action[] };
+
+// What an action writes: the list that an update records before a run, and puts back on its way
+// back (--write-list). The kinds: whole (a file written in full), folder (a folder made), meta (an
+// owner, a group or a mode), keys (keys of a settings file or a git file), acl (the access lists of
+// a tree), tree (a folder or file that the plan puts in place by a rename), strays (the entries
+// that move out of a folder), effect (a command whose result is outside the files of the plan: a
+// unit, a folder that systemd makes), lines (lines added to a system file), backup (a copy of an
+// old file, which stays; a later copy gets the next free number, `.1` to `.999`, and stays too),
+// temp (a name that an action makes next to its target and removes or renames before it ends: a
+// stop of the run can leave it there); account and package only in a first set-up. as: the account
+// that writes (root, or the account the action runs as). path: absolute, or `unit:<name>`,
+// `user:<name>`, `group:<name>`, `package:<name>`; a temp path is a pattern: its last part may hold
+// one `*` (any text with no "/": the random part of a mktemp name).
+export type WriteKind = "whole" | "folder" | "meta" | "keys" | "acl" | "tree" | "strays" | "effect" | "lines" | "backup" | "temp" | "account" | "package";
+// The kinds of a plan from a root copy (and of --homes): it changes no account and no package.
+export const COPY_KINDS: readonly WriteKind[] = ["whole", "folder", "meta", "keys", "acl", "tree", "strays", "effect", "lines", "backup", "temp"];
+export type Write = { path: string; kind: WriteKind; as: string };
+// The commands of a run action that need no declaration: they only read.
+export const READ_ONLY_RUNS: readonly string[] = ["test", "getent", "id", "stat"];
+type RunAction = Extract<Action, { run: string[] }>;
+const wr = (path: string, kind: WriteKind, as = "root"): Write => Object.freeze({ path, kind, as });
+// The writes of a run action. They are not an enumerable key: the other keys of the action (its
+// command, unless, fail, ...) stay as they are for each reader and each test of whole actions.
+// The list and each row are frozen: some actions share one list (the git file, the Node tree).
+function writes<A extends RunAction>(a: A, w: readonly Write[]): A {
+  w.forEach((x) => Object.freeze(x));
+  return Object.defineProperty(a, "writes", { value: Object.freeze(w), enumerable: false, writable: true, configurable: true });
+}
+// The same writes for each action of a list (a copy of one file is a few run actions).
+function writesAll(acts: Action[], w: readonly Write[]): Action[] {
+  for (const a of acts) {
+    if (!("run" in a)) throw new Error("Only a run action declares its writes.");
+    writes(a, w);
+  }
+  return acts;
+}
+// A check: a run action that writes nothing.
+const check = <A extends RunAction>(a: A): A => writes(a, []);
+// A file that a copy puts in place (copyAsUser, fromRootCopy): the file, and its new name next to it.
+const placed = (dest: string, kind: WriteKind): Write[] => [wr(dest, kind), wr(`${dest}.new`, "temp")];
+// The temp name of a shell script ($d/.strong-*): the folder of a path as the shell cuts it (${p%/*}).
+const shellDir = (p: string): string => p.slice(0, p.lastIndexOf("/"));
 
 // The settings keys the plan writes. The agent uid is known only after the account exists: the
 // plan gives this mark, and `apply` puts the number in.
@@ -508,10 +551,10 @@ export const JOBS_DENY = [
 const jobsStep = (o: StrongOpts): Step => ({
   id: "jobs",
   why: `${o.agentUser} and ${o.chiefUser} cannot add cron or at jobs: both accounts go in /etc/cron.deny and /etc/at.deny (crontab and at read them; with no at file only root may use at, and that stays). This changes system files outside the console's folders; their other lines stay. A last line with no new line gets one (crontab drops the last character of each line). The deny lines come first; then an allow file that lists one of the accounts, a crontab file or an at job of one of them, or lingering of one of them, stops the set-up, with the deny lines in place; the step removes no job.`,
-  actions: [{
+  actions: [writes({
     run: ["sh", "-c", JOBS_DENY, "sh", o.agentUser, o.chiefUser, "/etc", "/var/lib/systemd/linger", "/var/spool"],
     fail: `The cron and at files, a job, or the lingering of ${o.agentUser} or ${o.chiefUser} stop the set-up (the lines above say what changed).`, say: true,
-  }],
+  }, [wr("/etc/cron.deny", "lines"), wr("/etc/cron.deny.strong-*", "temp"), wr("/etc/at.deny", "lines"), wr("/etc/at.deny.strong-*", "temp")])],
 });
 
 // The two agent accounts cannot log in by SSH (a login runs outside the console's helper). Its
@@ -684,23 +727,30 @@ export const SSH_DENY = [
 const sshStep = (o: StrongOpts): Step => ({
   id: "ssh",
   why: `${o.agentUser} and ${o.chiefUser} cannot log in by SSH: ${o.sshDropin} holds only "DenyUsers ${o.agentUser} ${o.chiefUser}". This changes a system file outside the console's folders. An old file with another text gets a copy in ${o.sshdBackup} (or the next free number). sshd -t checks the config before and after the change, sshd -T proves the file for each account, no DenyUsers line may come after a Match line, then sshd reloads (in each run); a failure, or a signal before the reload, puts back the file from before the run. With no sshd nothing changes.`,
-  actions: [{
+  // Its writes: the drop-in, and its temp names in its folder (.strong-* and .strong-old-*); the
+  // copy of an old one, and its temp name (.<name of the copy>.*); sshd's own folder in /run when
+  // sshd -t asks for it; the reload of the unit that systemd has of the two that SSH_DENY tries.
+  actions: [writes({
     run: ["sh", "-c", SSH_DENY, "sh", o.agentUser, o.chiefUser, o.sshDropin, o.sshdDirs, o.sshdConfig, o.sshdPrivsep, o.sshdBackup],
     fail: `sshd does not deny ${o.agentUser} and ${o.chiefUser} (the lines above say what changed).`, say: true,
-  }],
+  }, [
+    wr(o.sshDropin, "whole"), wr(`${shellDir(o.sshDropin)}/.strong-*`, "temp"),
+    wr(o.sshdBackup, "backup"), wr(`${shellDir(o.sshdBackup)}/.${o.sshdBackup.slice(o.sshdBackup.lastIndexOf("/") + 1)}.*`, "temp"),
+    wr(o.sshdPrivsep, "effect"), wr("unit:ssh.service", "effect"), wr("unit:sshd.service", "effect"),
+  ])],
 });
 
 // The second account's temp folder: made by that account, 0700, never a link.
 const chiefTmpActions = (o: StrongOpts): Action[] => {
   const d = chiefTmpDir(o);
   return [
-    { run: ["install", "-d", "-m", "0700", d], as: o.chiefUser },
+    writes({ run: ["install", "-d", "-m", "0700", d], as: o.chiefUser }, [wr(d, "folder", o.chiefUser)]),
     { run: ["test", "!", "-L", d], as: o.chiefUser, fail: `${d} is a symbolic link.` },
-    { run: ["chmod", "0700", d], as: o.chiefUser },
-    {
+    writes({ run: ["chmod", "0700", d], as: o.chiefUser }, [wr(d, "meta", o.chiefUser)]),
+    check({
       run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U %a" -- "$1")" = "$2 700"', "sh", d, o.chiefUser],
       as: o.chiefUser, fail: `${d} is not a real folder of ${o.chiefUser} with mode 700.`,
-    },
+    }),
   ];
 };
 
@@ -728,6 +778,9 @@ export function accountsRefusal(o: StrongOpts): string | null {
   return bad === undefined ? null : `The account name ${JSON.stringify(bad)} is not a plain user name. Nothing was changed.`;
 }
 
+// The packages that a first set-up installs (apt-get).
+const PACKAGES = ["acl", "sudo"];
+
 export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: RootFacts = { oldHomes: [] }, from?: RootCopy): Step[] {
   const names = accountsRefusal(o);
   if (names) throw new Error(names);
@@ -737,7 +790,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
   const why = strongRefusal(f, copy !== undefined) ?? oldLayoutRefusal(f, o, r);
   if (why) throw new Error(why);
   const u = f.user;
-  const asU = (run: string[], fail?: string): Action => ({ run, as: u, ...(fail ? { fail } : {}) });
+  const asU = (run: string[], fail?: string): RunAction => ({ run, as: u, ...(fail ? { fail } : {}) });
   const agentHome = `/home/${o.agentUser}`;
   const agentClaude = `${agentHome}/.claude`;
   const chiefHome = `/home/${o.chiefUser}`;
@@ -745,16 +798,24 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
   const homes = chiefHomes(o);
   const bin = `${o.toolsDir}/bin`;
   const node = `${o.toolsDir}/node`;
+  const toolsDirs = [wr(o.toolsDir, "folder"), wr(bin, "folder")];
+  // The Node folder, and its new name next to it (a first set-up); a copy also moves the old one aside.
+  const nodeTree = [wr(node, "tree"), wr(`${node}.new`, "temp")];
+  const newAccount = (n: string, home: string): Write[] => [wr(`user:${n}`, "account"), wr(`group:${n}`, "account"), wr(home, "folder")];
+  // The git file of each agent account: git config --global, as that account (its HOME), and the
+  // lock file that git makes next to it for each change.
+  const agentGit = [wr(`${agentHome}/.gitconfig`, "keys", o.agentUser), wr(`${agentHome}/.gitconfig.lock`, "temp", o.agentUser)];
+  const chiefGit = [wr(`${chiefHome}/.gitconfig`, "keys", o.chiefUser), wr(`${chiefHome}/.gitconfig.lock`, "temp", o.chiefUser)];
   // The two accounts stay apart: checked by both plans.
   const apart: Action[] = [
-    {
+    check({
       run: ["sh", "-c", '! id -nG -- "$1" | tr " " "\\n" | grep -qx -- "$2"', "sh", o.agentUser, o.chiefUser],
       fail: `${o.agentUser} is in the group ${o.chiefUser}: a worker could read the tokens of the fleet master, the leads and the Coordinator. Remove it (gpasswd -d ${o.agentUser} ${o.chiefUser}), then run the set-up again.`,
-    },
-    {
+    }),
+    check({
       run: ["sh", "-c", 'g=$(id -gn -- "$2") && ! id -nG -- "$1" | tr " " "\\n" | grep -qx -- "$g"', "sh", o.chiefUser, u],
       fail: `${o.chiefUser} is in the group of ${u}: it could read the console's own files. Remove it from that group (gpasswd -d), then run the set-up again.`,
-    },
+    }),
   ];
   // From a root copy: the accounts and groups of the first set-up, checked only.
   const notMade = (what: string) => `${what} is not as the first set-up made it. An update changes no account and no group.`;
@@ -762,7 +823,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     { run: ["getent", "group", o.group], fail: notMade(`The group ${o.group}`) },
     { run: ["id", "-u", "--", o.agentUser], fail: notMade(`The account ${o.agentUser}`) },
     { run: ["id", "-u", "--", o.chiefUser], fail: notMade(`The account ${o.chiefUser}`) },
-    ...([[o.agentUser, o.group], [u, o.group], [o.chiefUser, o.group], [u, o.chiefUser]] as const).map(([who, g]): Action => ({ run: inGroup(who, g), fail: notMade(`The group ${g} of ${who}`) })),
+    ...([[o.agentUser, o.group], [u, o.group], [o.chiefUser, o.group], [u, o.chiefUser]] as const).map(([who, g]): Action => check({ run: inGroup(who, g), fail: notMade(`The group ${g} of ${who}`) })),
     ...apart,
   ];
   const settingsEnv: Record<string, string> = {
@@ -776,11 +837,11 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     steps.push({
       id: "stopped",
       why: `The console does not run: the update stopped it, and starts it after this set-up. An agent that runs keeps its session.`,
-      actions: [{
+      actions: [check({
         // Root's own name of the unit, never the fact (factRefusal refuses another one).
         run: ["bash", "-c", CONSOLE_STOPPED_CHECK, "bash", String(f.uid), NAMES.unit, "/sys/fs/cgroup"],
         fail: `The console (${NAMES.unit}) runs. The update stops it before this set-up.`, say: true,
-      }],
+      })],
     }, {
       id: "settings-check",
       why: `The console's settings file: the keys of this set-up can be written into it so that systemd reads them. Checked before any change.`,
@@ -790,10 +851,10 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     steps.push({
       id: "fresh",
       why: `This server is new: no agent ran as ${u} (no agent record, no Claude session).`,
-      actions: [asU(
+      actions: [check(asU(
         ["sh", "-c", 'for d in "$1" "$2"; do if [ -d "$d" ] && [ -n "$(ls -A -- "$d")" ]; then echo "$d is not empty"; exit 1; fi; done', "sh", f.agentDataDir, join(f.claudeDir, "projects")],
         `Agents already ran on this server as ${u}. This set-up runs as root and trusts the code and the folders of ${u}, which those agents could change. Read "Strong protection on a used server" in deploy/RUNBOOK.md; to go on anyway, add --accept-used-server.`,
-      )],
+      ))],
     });
   }
   steps.push(
@@ -801,28 +862,29 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
       id: "packages",
       why: "Hard links are protected (no account can link a file it does not own), and the tools of this set-up: access lists (acl) and sudo.",
       actions: [
-        { run: ["sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"], fail: "fs.protected_hardlinks is not 1: an account could hard-link a file that it does not own." },
+        check({ run: ["sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"], fail: "fs.protected_hardlinks is not 1: an account could hard-link a file that it does not own." }),
         copy
-          ? { run: ["sh", "-c", "command -v setfacl && command -v visudo"], fail: "acl or sudo is not installed. The first set-up installs them; an update installs no package." }
-          : { run: ["apt-get", "install", "-y", "--no-install-recommends", "acl", "sudo"], unless: ["sh", "-c", "command -v setfacl && command -v visudo"] },
+          ? check({ run: ["sh", "-c", "command -v setfacl && command -v visudo"], fail: "acl or sudo is not installed. The first set-up installs them; an update installs no package." })
+          : writes({ run: ["apt-get", "install", "-y", "--no-install-recommends", ...PACKAGES], unless: ["sh", "-c", "command -v setfacl && command -v visudo"] }, PACKAGES.map((n) => wr(`package:${n}`, "package"))),
       ],
     },
     {
       id: "accounts",
       why: `The agents' own account (${o.agentUser}, no sudo) and the group it shares with ${u}. The second account (${o.chiefUser}, no sudo) for the fleet master, the leads and the Coordinator: its own group, which ${u} is in and ${o.agentUser} is not.`,
       actions: copy ? accountChecks : [
-        { run: ["groupadd", "--system", o.group], unless: ["getent", "group", o.group] },
-        { run: ["useradd", "--create-home", "--home-dir", agentHome, "--shell", "/bin/bash", "--user-group", o.agentUser], unless: ["id", "-u", o.agentUser] },
-        { run: ["usermod", "-aG", o.group, o.agentUser] },
-        { run: ["usermod", "-aG", o.group, u], unless: inGroup(u, o.group), changes: true },
-        { run: ["chmod", "0700", agentHome], as: o.agentUser },
-        { run: ["install", "-d", "-m", "0700", agentClaude], as: o.agentUser },
-        { run: ["useradd", "--create-home", "--home-dir", chiefHome, "--shell", "/bin/bash", "--user-group", o.chiefUser], unless: ["id", "-u", o.chiefUser] },
+        writes({ run: ["groupadd", "--system", o.group], unless: ["getent", "group", o.group] }, [wr(`group:${o.group}`, "account")]),
+        // useradd makes the account, its own group (--user-group) and its home.
+        writes({ run: ["useradd", "--create-home", "--home-dir", agentHome, "--shell", "/bin/bash", "--user-group", o.agentUser], unless: ["id", "-u", o.agentUser] }, newAccount(o.agentUser, agentHome)),
+        writes({ run: ["usermod", "-aG", o.group, o.agentUser] }, [wr(`user:${o.agentUser}`, "account")]),
+        writes({ run: ["usermod", "-aG", o.group, u], unless: inGroup(u, o.group), changes: true }, [wr(`user:${u}`, "account")]),
+        writes({ run: ["chmod", "0700", agentHome], as: o.agentUser }, [wr(agentHome, "meta", o.agentUser)]),
+        writes({ run: ["install", "-d", "-m", "0700", agentClaude], as: o.agentUser }, [wr(agentClaude, "folder", o.agentUser)]),
+        writes({ run: ["useradd", "--create-home", "--home-dir", chiefHome, "--shell", "/bin/bash", "--user-group", o.chiefUser], unless: ["id", "-u", o.chiefUser] }, newAccount(o.chiefUser, chiefHome)),
         // It reads the workspace and the widgets, as the workers do; the console writes its homes.
-        { run: ["usermod", "-aG", o.group, o.chiefUser] },
-        { run: ["usermod", "-aG", o.chiefUser, u], unless: inGroup(u, o.chiefUser), changes: true },
-        { run: ["chmod", "0700", chiefHome], as: o.chiefUser },
-        { run: ["install", "-d", "-m", "0700", chiefClaude], as: o.chiefUser },
+        writes({ run: ["usermod", "-aG", o.group, o.chiefUser] }, [wr(`user:${o.chiefUser}`, "account")]),
+        writes({ run: ["usermod", "-aG", o.chiefUser, u], unless: inGroup(u, o.chiefUser), changes: true }, [wr(`user:${u}`, "account")]),
+        writes({ run: ["chmod", "0700", chiefHome], as: o.chiefUser }, [wr(chiefHome, "meta", o.chiefUser)]),
+        writes({ run: ["install", "-d", "-m", "0700", chiefClaude], as: o.chiefUser }, [wr(chiefClaude, "folder", o.chiefUser)]),
         ...apart,
       ],
     },
@@ -832,45 +894,45 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         ? `Node and gh from the release (root's copy) in ${o.toolsDir}, owned by root: both accounts run them, and neither can change them. Claude Code and dtach stay as they are.`
         : `Node, Claude Code${f.gh ? ", gh" : ""} and dtach in ${o.toolsDir}, owned by root: both accounts run them, and neither can change them. ${u} reads each source.`,
       actions: copy ? [
-        { run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", o.toolsDir, bin] },
-        { run: ["bash", "-c", NODE_FROM_COPY, "bash", join(copy, "node"), node], fail: `The Node folder of the release could not be put in ${node}.`, say: true },
-        ...fromRootCopy(join(copy, "gh", "bin", "gh"), `${bin}/gh`, "0755"),
+        writes({ run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", o.toolsDir, bin] }, toolsDirs),
+        writes({ run: ["bash", "-c", NODE_FROM_COPY, "bash", join(copy, "node"), node], fail: `The Node folder of the release could not be put in ${node}.`, say: true }, [...nodeTree, wr(`${node}.old`, "temp")]),
+        ...writesAll(fromRootCopy(join(copy, "gh", "bin", "gh"), `${bin}/gh`, "0755"), placed(`${bin}/gh`, "tree")),
         { run: ["test", "-x", `${bin}/claude`], fail: `Claude Code is not in ${bin}: the first set-up puts it there. An update does not change it.` },
         { run: ["test", "-x", `${bin}/dtach`], fail: `dtach is not in ${bin}: the first set-up puts it there. An update does not change it.` },
       ] : [
-        { run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", o.toolsDir, bin] },
+        writes({ run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", o.toolsDir, bin] }, toolsDirs),
         // The user reads the Node folder into a stream; root writes it, in a folder of root that
         // no other account can enter. So the user never holds a tree that root walks. Root
         // extracts a stream that the user wrote: it is safe because GNU tar (Ubuntu's; the image
         // must use it) strips a leading "/", refuses a member with "..", and makes a link that
         // points outside only at the end of the extraction. The setuid and device check stays.
-        { run: ["rm", "-rf", `${node}.new`] },
-        { run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0700", `${node}.new`] },
-        {
+        writes({ run: ["rm", "-rf", `${node}.new`] }, nodeTree),
+        writes({ run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0700", `${node}.new`] }, nodeTree),
+        writes({
           run: ["bash", "-c", 'set -o pipefail; runuser -u "$1" -- tar -C "$2" -cf - . | tar -C "$3" -xf - --no-same-owner --no-same-permissions', "bash", u, f.nodeDir, `${node}.new`],
           fail: `${u} cannot read ${f.nodeDir}, or it is not a folder.`,
-        },
-        { run: ["chmod", "-R", "u-s,g-s,go-w", `${node}.new`] },
-        {
+        }, nodeTree),
+        writes({ run: ["chmod", "-R", "u-s,g-s,go-w", `${node}.new`] }, nodeTree),
+        check({
           run: ["sh", "-c", 'test -z "$(find "$1" \\( -type b -o -type c -o -type p -o -type s -o -perm /6000 \\) -print -quit)"', "sh", `${node}.new`],
           fail: `The Node folder ${f.nodeDir} holds a device, a pipe, a socket or a setuid file: it is not a copy of Node.`,
-        },
-        { run: ["chmod", "0755", `${node}.new`] },
-        { run: ["rm", "-rf", node] },
-        { run: ["mv", `${node}.new`, node] },
-        ...copyAsUser(u, f.claude!, `${bin}/claude`),
-        ...copyAsUser(u, f.dtach!, `${bin}/dtach`),
-        ...(f.gh ? copyAsUser(u, f.gh, `${bin}/gh`) : []),
+        }),
+        writes({ run: ["chmod", "0755", `${node}.new`] }, nodeTree),
+        writes({ run: ["rm", "-rf", node] }, nodeTree),
+        writes({ run: ["mv", `${node}.new`, node] }, nodeTree),
+        ...writesAll(copyAsUser(u, f.claude!, `${bin}/claude`), placed(`${bin}/claude`, "tree")),
+        ...writesAll(copyAsUser(u, f.dtach!, `${bin}/dtach`), placed(`${bin}/dtach`, "tree")),
+        ...(f.gh ? writesAll(copyAsUser(u, f.gh, `${bin}/gh`), placed(`${bin}/gh`, "tree")) : []),
       ],
     },
     {
       id: "private",
       why: `The console's data and settings: only ${u} reads them. ${u} does it itself.`,
       actions: [
-        ...f.privateDirs.flatMap((d): Action[] => [asU(["install", "-d", "-m", "0700", d]), asU(["chmod", "0700", d])]),
+        ...f.privateDirs.flatMap((d): Action[] => [writes(asU(["install", "-d", "-m", "0700", d]), [wr(d, "folder", u)]), writes(asU(["chmod", "0700", d]), [wr(d, "meta", u)])]),
         asU(["test", "-O", f.envFile], `The settings file ${f.envFile} is not of ${u}.`),
-        asU(["chmod", "0600", f.envFile]),
-        ...f.privateFiles.map((p) => asU(["chmod", "0600", p])),
+        writes(asU(["chmod", "0600", f.envFile]), [wr(f.envFile, "meta", u)]),
+        ...f.privateFiles.map((p) => writes(asU(["chmod", "0600", p]), [wr(p, "meta", u)])),
       ],
     },
     {
@@ -878,15 +940,15 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
       why: "The folders the console and its agents share: the agents' homes, the session sockets, the widgets, the workspace.",
       actions: [
         // The parent of the homes becomes root's first; then a test of the homes path holds.
-        { run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", dirname(o.homesRoot)] },
-        { run: ["chown", "root:root", dirname(o.homesRoot)] },
-        { run: ["chmod", "0755", dirname(o.homesRoot)] },
+        writes({ run: ["install", "-d", "-o", "root", "-g", "root", "-m", "0755", dirname(o.homesRoot)] }, [wr(dirname(o.homesRoot), "folder")]),
+        writes({ run: ["chown", "root:root", dirname(o.homesRoot)] }, [wr(dirname(o.homesRoot), "meta")]),
+        writes({ run: ["chmod", "0755", dirname(o.homesRoot)] }, [wr(dirname(o.homesRoot), "meta")]),
         { run: ["test", "!", "-L", o.homesRoot], fail: `${o.homesRoot} is a symbolic link.` },
         // The homes folder: root's, the shared group, 2750. Only root adds an entry; then each entry
         // that the set-up does not make moves out (moveStrays).
-        { run: ["install", "-d", "-o", "root", "-g", o.group, "-m", "2750", o.homesRoot] },
-        { run: ["chown", `root:${o.group}`, o.homesRoot] },
-        { run: ["chmod", "2750", o.homesRoot] },
+        writes({ run: ["install", "-d", "-o", "root", "-g", o.group, "-m", "2750", o.homesRoot] }, [wr(o.homesRoot, "folder")]),
+        writes({ run: ["chown", `root:${o.group}`, o.homesRoot] }, [wr(o.homesRoot, "meta")]),
+        writes({ run: ["chmod", "2750", o.homesRoot] }, [wr(o.homesRoot, "meta")]),
         { strays: o.homesRoot, owner: u },
         // Design B (server/agents/agentclone.ts): clones/, root's 3770, each agent makes its own clone
         // there; uploads/ and settings/, the console's, the agents may read; cron-spool/, the
@@ -894,20 +956,21 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         // through a path: ensureSharedDir.
         ...homesDirs(o, u),
         { write: o.tmpfiles, text: `d ${o.dtachDir} 3770 ${u} ${o.group} -\n`, mode: 0o644, owner: "root", group: "root" },
-        { run: ["systemd-tmpfiles", "--create", o.tmpfiles] },
+        // systemd makes the socket folder of the file now (and at each boot).
+        writes({ run: ["systemd-tmpfiles", "--create", o.tmpfiles] }, [wr(o.dtachDir, "effect")]),
         // The second account's homes (root's, its group, 3770: the workers cannot enter it; the
         // console never makes it) and its socket folder (the console's, its group, 3770), made
         // now and at each boot (/run is new at each boot).
         { dir: homes, owner: "root", group: o.chiefUser, mode: 0o3770 },
         { write: o.chiefTmpfiles, text: `d ${o.chiefDtachDir} 3770 ${u} ${o.chiefUser} -\n`, mode: 0o644, owner: "root", group: "root" },
-        { run: ["systemd-tmpfiles", "--create", o.chiefTmpfiles] },
-        asU(["install", "-d", "-m", "2770", f.widgetsDir]),
-        asU(["chgrp", o.group, f.widgetsDir]),
-        asU(["chmod", "2770", f.widgetsDir]),
-        asU(["setfacl", "-R", "-m", `g:${o.group}:rwX`, "-m", `d:g:${o.group}:rwX`, f.widgetsDir]),
+        writes({ run: ["systemd-tmpfiles", "--create", o.chiefTmpfiles] }, [wr(o.chiefDtachDir, "effect")]),
+        writes(asU(["install", "-d", "-m", "2770", f.widgetsDir]), [wr(f.widgetsDir, "folder", u)]),
+        writes(asU(["chgrp", o.group, f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
+        writes(asU(["chmod", "2770", f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
+        writes(asU(["setfacl", "-R", "-m", `g:${o.group}:rwX`, "-m", `d:g:${o.group}:rwX`, f.widgetsDir]), [wr(f.widgetsDir, "acl", u)]),
         asU(["test", "-d", f.workspace, "-a", "-O", f.workspace], `The workspace ${f.workspace} is not a folder of ${u}.`),
-        asU(["chgrp", o.group, f.workspace]),
-        asU(["chmod", "2750", f.workspace]),
+        writes(asU(["chgrp", o.group, f.workspace]), [wr(f.workspace, "meta", u)]),
+        writes(asU(["chmod", "2750", f.workspace]), [wr(f.workspace, "meta", u)]),
       ],
     },
     {
@@ -918,7 +981,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
       actions: [
         { write: o.helperConf, text: helperConfText(f, o), mode: 0o644, owner: "root", group: "root", sessions: true },
         ...chiefTmpActions(o),
-        ...(copy ? fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) : copyAsUser(u, join(f.app, "deploy", "choibot-agent-exec"), o.helper, "0755", true)),
+        ...writesAll(copy ? fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) : copyAsUser(u, join(f.app, "deploy", "choibot-agent-exec"), o.helper, "0755", true), placed(o.helper, "whole")),
         { write: o.sudoers, text: sudoersText(u, o), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"] },
       ],
     },
@@ -926,18 +989,19 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
       id: "agent-git",
       why: `The git settings of ${o.agentUser}: the repos belong to ${u}, and an automatic clean-up would write where agents cannot.`,
       actions: [
-        { run: ["git", "config", "--global", "--replace-all", "safe.directory", "*"], as: o.agentUser },
-        { run: ["git", "config", "--global", "gc.auto", "0"], as: o.agentUser },
-        { run: ["git", "config", "--global", "maintenance.auto", "false"], as: o.agentUser },
+        writes({ run: ["git", "config", "--global", "--replace-all", "safe.directory", "*"], as: o.agentUser }, agentGit),
+        writes({ run: ["git", "config", "--global", "gc.auto", "0"], as: o.agentUser }, agentGit),
+        writes({ run: ["git", "config", "--global", "maintenance.auto", "false"], as: o.agentUser }, agentGit),
       ],
     },
     {
       id: "chief-git",
       why: `The git settings of ${o.chiefUser}: no automatic clean-up, and no folder that git takes as safe but the agent folders of its own homes, which the console names one exact path at a time (the helper's git-safe). Any other entry ("*", a worker's clone) is removed; those stay, so its git there keeps working.`,
       actions: [
-        { run: ["git", "config", "--global", "gc.auto", "0"], as: o.chiefUser },
-        { run: ["git", "config", "--global", "maintenance.auto", "false"], as: o.chiefUser },
-        { run: ["sh", "-c", CHIEF_SAFE_PRUNE, "sh", homes], as: o.chiefUser, say: true },
+        writes({ run: ["git", "config", "--global", "gc.auto", "0"], as: o.chiefUser }, chiefGit),
+        writes({ run: ["git", "config", "--global", "maintenance.auto", "false"], as: o.chiefUser }, chiefGit),
+        // It removes entries from the same git file (git config --unset-all).
+        writes({ run: ["sh", "-c", CHIEF_SAFE_PRUNE, "sh", homes], as: o.chiefUser, say: true }, chiefGit),
       ],
     },
     jobsStep(o),
@@ -950,26 +1014,29 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     {
       id: "restart",
       why: `The console starts again ONLY when this run changed its settings or the groups of ${u}, when the user manager of ${u} lacks the group ${o.chiefUser} (a group reaches a process only at its start), when the console does not run, or when the settings file is newer than the console's process. Then the user manager of ${u} starts again, and before it starts again every agent that runs stops (the console starts them again). Else: no restart. Where it does not run (an image build), its first start does it.`,
-      actions: [{
+      // It restarts the user manager of the console user (RESTART_STEP), which starts the console.
+      actions: [writes({
         run: ["sh", "-c", RESTART_STEP, "sh", String(f.uid), u, CHANGED_MARK, o.chiefUser, "/proc", f.envFile, f.unit, "/sys/fs/cgroup"],
         fail: `The restart of the user manager of ${u} (user@${f.uid}.service) failed.`, say: true,
-      }],
+      }, [wr(`unit:user@${f.uid}.service`, "effect")])],
     },
     {
       id: "check",
       why: `Check, after the start: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder; the console's process has the group.`,
       actions: [
-        asU(["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], `${u} cannot start the helper as ${o.agentUser}.`),
-        asU(["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], `${u} cannot start the helper as ${o.chiefUser}.`),
-        ...([[o.homesRoot, `root:${o.group} 2750`], [homes, `root:${o.chiefUser} 3770`], [o.chiefDtachDir, `${u}:${o.chiefUser} 3770`]] as const).map(([d, want]): Action => ({
+        check(asU(["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], `${u} cannot start the helper as ${o.agentUser}.`)),
+        check(asU(["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], `${u} cannot start the helper as ${o.chiefUser}.`)),
+        ...([[o.homesRoot, `root:${o.group} 2750`], [homes, `root:${o.chiefUser} 3770`], [o.chiefDtachDir, `${u}:${o.chiefUser} 3770`]] as const).map(([d, want]): Action => check({
           run: ["sh", "-c", 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"', "sh", d, want], fail: `${d} is not ${want} (or it is a link).`,
         })),
-        { run: ["sh", "-c", HOMES_FILE_CHECK, "sh", homes, u, o.chiefUser, o.agentUser], fail: `A file of ${u} in the homes of ${o.chiefUser} is not as it must be.`, say: true },
+        // It writes a test file as ${u} (mktemp in the homes), which goes again before it ends: a stop
+        // can leave it, so it is a temp row of that account, not a check.
+        writes({ run: ["sh", "-c", HOMES_FILE_CHECK, "sh", homes, u, o.chiefUser, o.agentUser], fail: `A file of ${u} in the homes of ${o.chiefUser} is not as it must be.`, say: true }, [wr(`${homes}/.strong-check.*`, "temp", u)]),
         layoutAction(o, u),
-        {
+        check({
           run: ["sh", "-c", CONSOLE_GROUP_CHECK, "sh", String(f.uid), f.unit, o.chiefUser, "/sys/fs/cgroup", "/proc"],
           fail: `The console's process does not have the group ${o.chiefUser}.`, say: true,
-        },
+        }),
       ],
     },
     sessionsStep(o, copy ? "" : " After a restart above, the console already started every agent again."),
@@ -1006,6 +1073,42 @@ export function planText(steps: Step[]): string {
     out.push("");
   }
   return out.join("\n");
+}
+
+// What the plan writes (--write-list): each row once, in plan order. A run action has its own
+// declared writes; a run action with none stops the list, unless its command only reads
+// (READ_ONLY_RUNS). A write is a whole file and its temp name (applyPlan: <file>.tmp-strong), a dir
+// a folder and strays the strays of root; env: the keys of the settings file and its temp name
+// (<file>.strong-new), as its account. The layout check and the settings check: none.
+export function planWrites(steps: Step[], envFile: string): Write[] {
+  const out: Write[] = [];
+  const seen = new Set<string>();
+  const add = (w: Write): void => {
+    const k = JSON.stringify([w.path, w.kind, w.as]);
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push({ path: w.path, kind: w.kind, as: w.as });
+  };
+  for (const s of steps) {
+    for (const a of s.actions) {
+      if ("run" in a) {
+        if (a.writes === undefined) {
+          if (READ_ONLY_RUNS.includes(a.run[0])) continue;
+          throw new Error(`The step ${s.id} has a command that declares no writes: ${line(a.run)}`);
+        }
+        a.writes.forEach(add);
+      } else if ("write" in a) {
+        add(wr(a.write, "whole"));
+        add(wr(`${a.write}.tmp-strong`, "temp"));
+      } else if ("dir" in a) add(wr(a.dir, "folder"));
+      else if ("strays" in a) add(wr(a.strays, "strays"));
+      else if ("env" in a) {
+        add(wr(envFile, "keys", a.as));
+        add(wr(`${envFile}.strong-new`, "temp", a.as));
+      }
+    }
+  }
+  return out;
 }
 
 export type Exec = (argv: string[], o?: { as?: string; input?: string }) => { code: number; out: string };
@@ -1073,7 +1176,7 @@ function sessionsStep(o: StrongOpts, note: string): Step {
   return {
     id: "sessions",
     why: `A session of ${o.chiefUser} that runs keeps the TMPDIR and TSX_TSCONFIG_PATH of its start: when this run changed the helper or its config, one line says to start the fleet master, the leads and the Coordinator again.${note}`,
-    actions: [{ run: ["sh", "-c", HELPER_SESSIONS_SH, "sh", SESSIONS_MARK, HELPER_SESSIONS_LINE], say: true }],
+    actions: [check({ run: ["sh", "-c", HELPER_SESSIONS_SH, "sh", SESSIONS_MARK, HELPER_SESSIONS_LINE], say: true })],
   };
 }
 export const HELPER_SESSIONS_SH = 'if [ "$1" = 1 ]; then printf "%s\\n" "$2"; else echo "This run did not change the helper or its config."; fi';
@@ -1861,8 +1964,9 @@ export const CONSOLE_STOPPED_CHECK = [
 
 // ------------------------------------------------------------------ the run from a root copy
 
-const USAGE = `strong-root.ts --user <console user> --app <its running code folder> [--dry-run]
+const USAGE = `strong-root.ts --user <console user> --app <its running code folder> [--dry-run | --write-list]
   Root's set-up of strong protection from a root copy of a release (see the head of this file).
+  --write-list: what the run writes, as one JSON line {"v":1,"writes":[{"path","kind","as"}, ...]}; nothing changes.
 strong-root.ts --homes --user <console user> --app <its running code folder> [--dry-run]
   The set-up step of the agents' homes folder only, on a server with the second account (homesPlan).`;
 
@@ -1892,13 +1996,13 @@ export function homesPlan(o: StrongOpts, app: string, u: string, copy: string, c
       actions: [{ write: o.helperConf, text: nextConf, mode: 0o644, owner: "root", group: "root", sessions: true }],
     },
     { id: "chief-tmp", why: `The temp folder of ${o.chiefUser}: ${chiefTmpDir(o)}, its own, 0700.`, actions: chiefTmpActions(o) },
-    { id: "helper", why: `The helper of the release: ${o.helper}.`, actions: fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) },
+    { id: "helper", why: `The helper of the release: ${o.helper}.`, actions: writesAll(fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true), placed(o.helper, "whole")) },
     {
       id: "homes",
       why: `The homes folder: root's, ${o.group}, 2750 (only root adds an entry); each entry that the set-up does not make moves out; its folders as the set-up makes them.`,
       actions: [
-        { run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U:%G" -- "$1")" = "$2"', "sh", o.homesRoot, `root:${o.group}`], fail: `${o.homesRoot} is not a real folder of root:${o.group}.` },
-        { run: ["chmod", "2750", o.homesRoot] },
+        check({ run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U:%G" -- "$1")" = "$2"', "sh", o.homesRoot, `root:${o.group}`], fail: `${o.homesRoot} is not a real folder of root:${o.group}.` }),
+        writes({ run: ["chmod", "2750", o.homesRoot] }, [wr(o.homesRoot, "meta")]),
         { strays: o.homesRoot, owner: u },
         ...homesDirs(o, u),
         { dir: homes, owner: "root", group: o.chiefUser, mode: 0o3770 },
@@ -1908,8 +2012,8 @@ export function homesPlan(o: StrongOpts, app: string, u: string, copy: string, c
       id: "check",
       why: `Check: ${u} can start the helper as both accounts; the layout of the homes folder.`,
       actions: [
-        { run: ["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.agentUser}.` },
-        { run: ["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.chiefUser}.` },
+        check({ run: ["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.agentUser}.` }),
+        check({ run: ["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.chiefUser}.` }),
         layoutAction(o, u),
       ],
     },
@@ -1963,16 +2067,18 @@ export type RootCopyDeps = {
 };
 
 export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<number> {
-  let user: string | undefined, app: string | undefined, dryRun = false, homesOnly = false;
+  let user: string | undefined, app: string | undefined, dryRun = false, homesOnly = false, writeList = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") { d.out(USAGE); return 0; }
     if (a === "--dry-run") dryRun = true;
     else if (a === "--homes") homesOnly = true;
+    else if (a === "--write-list") writeList = true;
     else if (a === "--user" && i + 1 < argv.length) user = argv[++i];
     else if (a === "--app" && i + 1 < argv.length) app = argv[++i];
     else { d.err(`✖ Unknown: ${a}\n${USAGE}`); return 2; }
   }
+  if (writeList && (dryRun || homesOnly)) { d.err(`✖ --write-list goes with no --dry-run and no --homes.\n${USAGE}`); return 2; }
   if (!user || !USER_RE.test(user)) { d.err("✖ --user is not a user name."); return 2; }
   if (!okPath(app)) { d.err("✖ --app is not a plain full path."); return 2; }
   const copy = copyOf(d.proc.self);
@@ -2008,6 +2114,7 @@ export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<numb
     if ("refused" in facts) { d.err(`✖ The facts are refused: ${facts.refused}.`); return 1; }
     if (facts.app !== app) { d.err("✖ The facts are refused: app: the facts are of another code folder."); return 1; }
     const steps = strongPlan(facts, STRONG_DEFAULTS, { oldHomes: (d.findOldHomes ?? findOldHomes)(STRONG_DEFAULTS, who.uid) }, { copy });
+    if (writeList) { d.out(JSON.stringify({ v: 1, writes: planWrites(steps, facts.envFile) })); return 0; }
     if (dryRun) { d.out(planText(steps)); return 0; }
     return applyPlan(steps, { exec, envFile: facts.envFile, log: d.out, opts: STRONG_DEFAULTS, dir: d.dir, writeFile: d.writeFile });
   } catch (e) {

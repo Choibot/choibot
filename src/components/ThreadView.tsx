@@ -18,7 +18,7 @@ import {
 import { threadRows, type Row } from "../lib/threadTickets";
 import { hideActivity as withoutActivity } from "../lib/quietChecks";
 import { speakerHeads, speakerOf, type SpeakerHead } from "../lib/threadWho";
-import { outLabel, type OutRow } from "../lib/outbox";
+import { ACK_TEXT, outLabel, type OutRow } from "../lib/outbox";
 import type { Outbox } from "../lib/useOutbox";
 import type { UseQueue } from "../lib/useQueue";
 import { NO_QUEUE, useThreadTickets } from "../lib/useThreadTickets";
@@ -113,14 +113,20 @@ const UNREAD: Record<string, string> = {
 // state is one line under the bubble. The line takes no room (it sits in the
 // gap between two rows), so nothing moves when it goes away. Only a message
 // that was not sent has a line with room: it has the Retry and Remove buttons.
-const MessageRow = memo(function MessageRow({ m, onToggle, out, onRetry, onRemove }: {
+// `ack`: the user's last message in the pane of a lead with no terminal (lib/outbox.ts ackLine);
+// it takes the place of the outbox's line while that is "sending" or none.
+const MessageRow = memo(function MessageRow({ m, onToggle, out, onRetry, onRemove, ack }: {
   m: Message; onToggle: () => void; out?: OutRow; onRetry?: (id: string) => void; onRemove?: (id: string) => void;
+  ack?: "sending" | "sent" | null;
 }) {
   const mine = speakerOf(m).mine;
   const acts = out && out.localId && (out.state === "failed" || out.state === "retrying") ? out.localId : null;
   const label = out ? outLabel(out) : m.kind !== "assistant" && m.q ? UNREAD[m.q] : null;
   const off = out?.state === "failed" || out?.state === "stale" || (m.kind !== "assistant" && m.q !== undefined);
-  const state = label && !acts
+  const shownAck = ack && (!out || out.state === "sending" || out.state === "sent") ? ack : null;
+  const state = shownAck
+    ? <span className={`${s.outState} ${shownAck === "sent" ? s.ackFade : ""}`} role="status" data-ack={shownAck}>{ACK_TEXT[shownAck]}</span>
+    : label && !acts
     // "Sending…" shows only when the send is slow: a normal send is over before the words can be read.
     ? <span className={`${s.outState} ${out?.state === "sending" ? s.outSlow : ""}`} role="status">{label}</span>
     : null;
@@ -366,9 +372,11 @@ function SubsLine({ text, since, skew }: { text: string; since: number; skew: nu
 // `outbox`: what was sent and is not an entry of the agent's yet (lib/useOutbox):
 // its rows come after the last row of the thread, before the live line.
 const NO_OUT: OutRow[] = [];
-export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox }: {
+export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null }: {
   state: ThreadState | null; status: string | null; skew: number; loadingOlder: boolean; onLoadOlder: () => void;
   quiet?: number | null; agentId?: string; queue?: UseQueue; hideActivity?: boolean; outbox?: Outbox;
+  // The line under the user's last message (a lead with no terminal only; lib/outbox.ts ackLine).
+  ack?: "sending" | "sent" | null;
 }) {
   const items = state?.items;
   const [fresh, setFresh] = useState(NO_FRESH);
@@ -500,6 +508,16 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   // name shows above the first one when another speaker was before it.
   const tail = useMemo((): Row[] => outRows.map((r) => ({ type: "msg", key: r.key, item: r.item })), [outRows]);
   const heads = useMemo(() => speakerHeads(tail.length ? [...rows, ...tail] : rows), [rows, tail]);
+  // The row of the user's last message, for the ack line.
+  const ackKey = useMemo(() => {
+    if (!ack) return null;
+    const all = tail.length ? [...rows, ...tail] : rows;
+    for (let i = all.length - 1; i >= 0; i--) {
+      const r = all[i];
+      if (r.type === "msg" && r.item.kind === "user" && speakerOf(r.item).mine) return r.key;
+    }
+    return null;
+  }, [ack, rows, tail]);
   // A row with its speaker's name above it when it starts a group. The open
   // rows of a folded quiet turn are their own groups.
   const withWho = (b: Row, own: Map<string, SpeakerHead>): React.ReactNode => {
@@ -521,9 +539,10 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     }
     if (b.type === "msg") {
       const out = outByKey.get(b.key);
+      const a = b.key === ackKey ? ack : null;
       return out
-        ? <MessageRow key={b.key} m={b.item} onToggle={release} out={out} onRetry={outbox?.retry} onRemove={outbox?.remove} />
-        : <MessageRow key={b.key} m={b.item} onToggle={release} />;
+        ? <MessageRow key={b.key} m={b.item} onToggle={release} out={out} onRetry={outbox?.retry} onRemove={outbox?.remove} ack={a} />
+        : <MessageRow key={b.key} m={b.item} onToggle={release} ack={a} />;
     }
     if (b.type === "note") return <div key={b.key} className={s.note}>{b.item.text}<i>{fmtClock(b.item.ts)}</i></div>;
     if (b.type === "day") return <div key={b.key} className={s.day}>{fmtDay(b.ts)}</div>;

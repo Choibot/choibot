@@ -11,11 +11,13 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { onReturn, openTrip } from "../../lib/githubTrip";
 import {
-  appApproveLine, appReachLine, oneStepCard, fetchCommitName, fetchLogin, loginProblem, minutesLeft, needsCommitName, saveCommitName, startLogin,
+  appApproveLine, appReachLine, oneStepCard, fetchCommitName, fetchLogin, loginProblem, needsCommitName, saveCommitName, startLogin,
   type CommitNameView, type LoginView,
 } from "../../lib/setupActions";
 import type { SetupRow } from "../../lib/setup";
+import { CopyCode } from "../CopyCode";
 import { ExternalIcon } from "../SideIcons";
+import { StateLine } from "../StateLine";
 import { cx as k } from "../settings/kit";
 import { Pending } from "./Fold";
 import c from "./Setup.module.css";
@@ -40,12 +42,11 @@ function CommitName({ onDone }: { onDone: () => Promise<void> }) {
   if (!view.suggest) return <p className={c.today}>GitHub gave no account to take the name from. Press Check again.</p>;
   return (
     <>
-      <p className={c.today}>Each commit of your agents carries a name and an e-mail. Your server has none yet. This takes them from your GitHub account:</p>
-      <dl className={c.facts}>
+      <p className={c.today}>Commits need a name and an e-mail. These come from GitHub.</p>
+      <dl className={c.facts} data-box="">
         {!view.name && <><dt>Name</dt><dd>{view.suggest.name}</dd></>}
         {!view.email && <><dt>E-mail</dt><dd>{view.suggest.email}</dd></>}
       </dl>
-      {!view.email && <p className={c.quiet}>This is the address GitHub gives your account for commits. It keeps your own e-mail private.</p>}
       {err && <p className={c.error} role="alert">{err}</p>}
       <div className={c.acts}>
         <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy} onClick={() => void save()}>{busy ? "Saving…" : "Use this name"}</button>
@@ -56,26 +57,14 @@ function CommitName({ onDone }: { onDone: () => Promise<void> }) {
 
 // `place`: with the ChoiBot app (the view has `app`), step 2 says what the approval gives.
 function CodeCard({ view, onFresh, busy, place }: { view: Extract<LoginView, { state: "waiting" }>; onFresh: () => void; busy: boolean; place: "setup" | "settings" }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(view.code); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { /* the code can be selected by hand */ }
-  };
   return (
-    <div className={c.card} data-part="code">
-      <div className={c.cardHead}><span>Your code</span><span className={c.waiting}><i className={c.pulse} aria-hidden />Waiting for your approval on GitHub</span></div>
-      <div className={c.codeLine}>
-        <output className={c.code} aria-label="One-time code">{view.code}</output>
-        <button type="button" className={k.btn} onClick={() => void copy()}>{copied ? "Copied" : "Copy"}</button>
-      </div>
-      <ol className={c.steps}>
-        <li>Open <b>github.com/login/device</b> on this device or on your phone.</li>
-        <li>{view.app ? appApproveLine(place) : "Type the code, then approve."}</li>
-      </ol>
+    <div className={c.card} data-box="" data-part="code">
+      <CopyCode code={view.code} />
       <div className={c.acts}>
         <a className={`${k.btn} ${k.primary}`} href={view.url} target="_blank" rel="noopener noreferrer">Open github.com/login/device<ExternalIcon /></a>
-        <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={onFresh}>New code</button>
       </div>
-      <p className={c.quiet}>The code is valid for {minutesLeft(view.leftMs)}. This page checks every few seconds. You can close it and come back.</p>
+      <p className={c.today}>{view.app ? appApproveLine(place) : "Type the code there, then approve."}</p>
+      <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }]} />
     </div>
   );
 }
@@ -111,16 +100,13 @@ function OneStepCard({ view, pressed, onPress, onFresh, busy }: {
     );
   }
   return (
-    <div className={c.card} data-part="code">
-      <div className={c.cardHead}>
-        <span>Your code <b>{card.code}</b></span>
-        {card.kind === "approve" && <span className={c.waiting}><i className={c.pulse} aria-hidden />Waiting for your approval</span>}
-      </div>
-      <p className={c.today}>{card.line}</p>
+    <div className={c.card} data-box="" data-part="code">
+      <CopyCode code={card.code} />
       <div className={c.acts}>
         <a className={`${k.btn} ${k.primary}`} href={card.href} target="_blank" rel="noopener noreferrer" onClick={(e) => onPress(e, card.code, card.href)}>{card.button}<ExternalIcon /></a>
-        {card.kind === "approve" && <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={onFresh}>New code</button>}
       </div>
+      <p className={c.today}>{card.line}</p>
+      {card.kind === "approve" && <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }]} />}
     </div>
   );
 }
@@ -206,14 +192,17 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
         ? <p className={c.error} role="alert">{loginProblem(failed)}</p>
         : view.state === "done"
           ? <p className={c.today}>GitHub approved the login. The check runs now.</p>
-          : app
-            ? (
-              <>
-                <p className={c.today}>You get a short code. You type it on github.com and approve.</p>
-                <p className={c.today}>{appReachLine(place)}</p>
-              </>
-            )
-            : <p className={c.today}>You get a short code. You type it on github.com and approve. No password and no token passes through this page: GitHub gives your server its own key.</p>}
+          // In Set-up the title and its one line say enough: the code card explains the rest.
+          : place === "setup"
+            ? null
+            : app
+              ? (
+                <>
+                  <p className={c.today}>You get a short code. You type it on github.com and approve.</p>
+                  <p className={c.today}>{appReachLine(place)}</p>
+                </>
+              )
+              : <p className={c.today}>You get a short code. You type it on github.com and approve. No password and no token passes through this page: GitHub gives your server its own key.</p>}
       {err && <p className={c.error} role="alert">{err}</p>}
       {failed !== "env-token" && (
         <div className={c.acts}>

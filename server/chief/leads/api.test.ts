@@ -40,6 +40,10 @@ let ensureLead: ReturnType<typeof vi.fn>;
 const report = () => join(dir, "leads", "app-shop", "report.md");
 
 let waiting = new Set<string>();
+// What the leads row says of a move to no terminal (index.ts: agents/recovery noTerminalOffer); null: no item.
+let offer: ((rec: AgentRecord) => { why?: string } | null) | undefined;
+// The switch of the leads (index.ts: agents/recovery noTerminalLeadsOn); undefined: no such dep.
+let leadsOn: (() => boolean) | undefined;
 // Seams of the removal: a step at the stop of the lead's runtime, and ids whose patch fails.
 let onStop: (() => void) | null = null;
 const failPatch = new Set<string>();
@@ -78,6 +82,8 @@ async function build(misconfigured: string | null = null, o: { strong?: boolean;
     gate, areas, agents, leadsDir: join(dir, "leads"), events: { addLead },
     runtimes: { ensure: ensureRt }, ensureLead,
     waits: (id) => waiting.has(id),
+    ...(offer ? { noTerminal: offer } : {}),
+    ...(leadsOn ? { leadsOn } : {}),
     removal,
   });
 }
@@ -243,6 +249,48 @@ describe("GET /api/leads", () => {
       const rows = (await app.inject({ method: "GET", url: "/api/leads", headers: hdr("w1") })).json();
       expect(rows.find((x: any) => x.area === "app-shop")).toMatchObject({ leadId: "lead-app-shop", waits: true });
     } finally { waiting = new Set(); }
+  });
+
+  it("the lead's host and terminal choice, and the move to no terminal as the server decides it", async () => {
+    await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+    const row = async () => (await app.inject({ method: "GET", url: "/api/leads", headers: hdr("w1") })).json().find((x: any) => x.area === "app-shop");
+    // No host, no choice, no offer: none of the three fields.
+    const plain = await row();
+    for (const k of ["host", "terminal", "noTerminal"]) expect(plain).not.toHaveProperty(k);
+    const saved = RECORDS["lead-app-shop"];
+    try {
+      RECORDS["lead-app-shop"] = { ...saved, host: "headless" };
+      expect(await row()).toMatchObject({ host: "headless" });
+      RECORDS["lead-app-shop"] = { ...saved, terminal: true };
+      const t = await row();
+      expect(t).toMatchObject({ terminal: true });
+      expect(t).not.toHaveProperty("host");
+      // The offer comes from the server's one reason; the page compares no text.
+      const seen: string[] = [];
+      offer = (r) => { seen.push(r.id); return r.terminal ? { why: "Leads of the second account keep their terminal for now." } : {}; };
+      await app.close(); rmSync(dir, { recursive: true, force: true }); await build();
+      await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+      expect(await row()).toMatchObject({ terminal: true, noTerminal: { why: "Leads of the second account keep their terminal for now." } });
+      RECORDS["lead-app-shop"] = { ...saved };
+      expect(await row()).toMatchObject({ noTerminal: {} });
+      expect(seen).toEqual(["lead-app-shop", "lead-app-shop"]);
+      offer = () => null;
+      await app.close(); rmSync(dir, { recursive: true, force: true }); await build();
+      await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+      expect(await row()).not.toHaveProperty("noTerminal");
+    } finally { RECORDS["lead-app-shop"] = saved; offer = undefined; }
+  });
+
+  it("the header x-leads-no-terminal: 1 only while the switch of the leads is on (else the page mounts a lead's terminal at once)", async () => {
+    const hdrOf = async () => (await app.inject({ method: "GET", url: "/api/leads", headers: hdr("w1") })).headers["x-leads-no-terminal"];
+    expect(await hdrOf()).toBeUndefined();
+    try {
+      for (const on of [false, true]) {
+        leadsOn = () => on;
+        await app.close(); rmSync(dir, { recursive: true, force: true }); await build();
+        expect(await hdrOf()).toBe(on ? "1" : undefined);
+      }
+    } finally { leadsOn = undefined; }
   });
 });
 

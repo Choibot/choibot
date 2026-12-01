@@ -4,12 +4,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { hostOf } from "../agents/host.js";
+import { endHeadless, headless, setupHeadless } from "../agents/headless/wiring.js";
+import { helperRig } from "../agents/testdata/headless/helper-rig.js";
 import { COARSE_STEP_MS, FINE_KEEP_MS, History } from "./history.js";
 import { HealthMonitor, nameOf } from "./monitor.js";
 import { Places } from "./places.js";
 import { isBuild, parseProcStat, ProcScan, programName, sessionOf } from "./procs.js";
 import { cpuPercent, diskOf, parseCpu, parseLoad, parseMeminfo, parseMounts, parseOsName, parseUptime, pickMounts, readDisks } from "./sys.js";
-import { CPU_HELD_MS, levelOf, MEMORY_HELD_MS, warningsOf } from "./warn.js";
+import { CPU_HELD_MS, HEADLESS_HELPER_OLD, levelOf, MEMORY_HELD_MS, warningsOf } from "./warn.js";
 import { diskName, percent, size, span } from "./words.js";
 
 const GB = 1024 ** 3;
@@ -266,5 +269,89 @@ describe("who uses the processor and the memory", () => {
     expect(v.agents.map((u) => [u.agentId, u.name, u.procs])).toEqual([["a1", "agent Fix the login", 2], ["lead-shop", "Lead · shop", 1]]);
     expect(v.costMs).toBeGreaterThan(0);
     expect(nameOf({ kind: "agent", agentId: "zz", name: "", cpu: 0, mem: 0, procs: 1 }, new Map())).toBe("an agent");
+  });
+});
+
+describe("the helper of the agents with no terminal", () => {
+  let tmp: string;
+  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "health-headless-")); });
+  afterEach(() => { endHeadless(); rmSync(tmp, { recursive: true, force: true }); });
+
+  // Strong protection with the second account (made-up uids; the fake helper runs as this user).
+  const strong = () => ({
+    CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242",
+    CHIEF_PERSISTENT_UID: "4243", AGENT_HEADLESS_DIR: join(tmp, "headless"),
+  });
+  const deps = (logs: string[]) => ({
+    agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {},
+    log: (l: string) => { logs.push(l); },
+  });
+
+  it("old helper keeps the terminal", async () => {
+    const hr = helperRig(tmp, { FAKE_HELPER_OLD: "1" });
+    const logs: string[] = [];
+    const r = await setupHeadless({ env: { ...strong(), AGENT_HEADLESS_LEADS: "1" }, agentExec: hr.exec, chiefExec: hr.exec, deps: deps(logs) });
+    // No headless host of either account: every agent starts in a terminal.
+    expect(r.wiring).toBeNull();
+    expect(headless()).toBeNull();
+    for (const id of ["lead-shop", "fleet-master", "w1"]) expect(hostOf(id)).toBeNull();
+    expect(r.warning).toEqual({
+      id: "headless-helper-old", level: "warn",
+      title: "This server's helper is too old for agents with no terminal.",
+      text: "Agents start in a terminal until it is updated.",
+      todo: "Update your server's helper, then restart the console.",
+    });
+    expect(r.warning).toEqual(HEADLESS_HELPER_OLD);
+    // One caps call and one log line per account.
+    expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(logs.filter((l) => /too old/.test(l))).toHaveLength(2);
+
+    // With no switch at 1: no caps call, no wiring, no warning.
+    for (const off of [{}, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "" }]) {
+      const none = await setupHeadless({ env: { ...strong(), ...off }, agentExec: hr.exec, chiefExec: hr.exec, deps: deps(logs) });
+      expect(none).toEqual({ wiring: null, warning: null });
+    }
+    expect(hr.calls()).toHaveLength(2);
+  });
+
+  it("basic protection: no helper, no caps call, no warning", async () => {
+    const hr = helperRig(tmp, { FAKE_HELPER_OLD: "1" });
+    const logs: string[] = [];
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "headless") };
+    const r = await setupHeadless({ env, agentExec: hr.exec, deps: deps(logs) });
+    expect(r.warning).toBeNull();
+    expect(r.wiring).not.toBeNull();
+    expect(headless()).toBe(r.wiring);
+    expect(hr.calls()).toEqual([]);
+  });
+
+  it("the monitor shows the extra warnings with the others, and their level", () => {
+    const p = join(tmp, "proc");
+    mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, "stat"), "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 1 1 1 1\n");
+    writeFileSync(join(p, "meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 6000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+    writeFileSync(join(p, "loadavg"), "0.10 0.20 0.30 1/5 99\n");
+    writeFileSync(join(p, "uptime"), "7200.00 1.00\n");
+    writeFileSync(join(p, "mounts"), "");
+    let extra = [HEADLESS_HELPER_OLD];
+    const make = (extraWarnings?: () => typeof extra) => new HealthMonitor({
+      workDir: tmp, procRoot: p, facts: { name: "box-1", system: "Made-up OS 1", kernel: "1.0" },
+      scan: new ProcScan({ procRoot: p, cgroupRoot: join(tmp, "cgroup"), selfPid: 50, pageSize: 4096 }),
+      places: new Places({ input: async () => ({ workDir: tmp, worktreeDir: ".agent-worktrees", agents: [], fixed: [] }) }),
+      agents: async () => [], sessionName: (id) => `choibot-${id}`,
+      ...(extraWarnings ? { extraWarnings } : {}),
+    });
+    const m = make(() => extra);
+    m.sample();
+    expect(m.view()).toMatchObject({ level: "warn", warnings: [HEADLESS_HELPER_OLD] });
+    extra = [];
+    expect(m.view()).toMatchObject({ level: "ok", warnings: [] });
+    // A source that throws is no warning; no source: none.
+    const t = make(() => { throw new Error("made-up"); });
+    t.sample();
+    expect(t.view().warnings).toEqual([]);
+    const n = make();
+    n.sample();
+    expect(n.view().warnings).toEqual([]);
   });
 });

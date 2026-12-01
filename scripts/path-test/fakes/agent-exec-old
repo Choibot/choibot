@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# scripts/path-test/fakes/agent-exec-old — a fake root helper of TODAY (before piece S), for the
+# instance proofs (scripts/path-test/onesignin.mjs): it does not know the one sign-in verbs.
+# `claude-token …`, `spawn-claude` and `hspawn-claude` say "unknown verb: <verb>" and exit 2; a
+# `--token` word exits 2. The rest is today's fake (agent-exec-onesignin without the new verbs).
+# It writes its calls to $FAKE_STATE/calls.log as that fake does.
+set -u
+state=${FAKE_STATE:-"$(cd "$(dirname "$0")" && pwd)/state"}
+uid=${FAKE_UID:-0}
+mkdir -p "$state"
+# One line per call, written under a lock: parallel calls (two leads that start at once) never mix
+# their words in one line.
+line="uid=$uid"; for w in "$@"; do printf -v q ' %q' "$w"; line+=$q; done
+{ flock 9; printf '%s\n' "$line" >&9; } 9>>"$state/calls.log"
+
+case ${1:-} in
+  claude-token | spawn-claude | hspawn-claude) echo "unknown verb: $1" >&2; exit 2 ;;
+esac
+[ "${2:-}" = --token ] && { echo "unknown flag: --token" >&2; exit 2; }
+case ${1:-} in
+  probe)
+    n=$(cat "$state/probe.count" 2>/dev/null || echo 0)
+    echo $((n + 1)) >"$state/probe.count"
+    echo ok ;;
+  env-check) env | cut -d= -f1 | grep -E "_AGENT_" ;;
+  claude-auth)
+    case ${2:-} in
+      status) if [ -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/in" ]; then echo '{"loggedIn":true,"email":"ada@example.invalid","subscriptionType":"max"}'; exit 0; fi
+        echo '{"loggedIn":false}'; exit 1 ;;
+      login) echo "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y"
+        IFS= read -r code || exit 1
+        if [ "$code" = "good-code-1234#state" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; touch "$CLAUDE_CONFIG_DIR/in"; exit 0; fi
+        echo "OAuth error: Invalid code"; exit 1 ;;
+      logout) rm -f "${CLAUDE_CONFIG_DIR:-/nonexistent}/in"; exit 0 ;;
+      *) exit 2 ;;
+    esac ;;
+  spawn | attach) exec /bin/cat ;;
+  *) exit 0 ;;
+esac

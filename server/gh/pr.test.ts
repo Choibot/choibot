@@ -1,6 +1,6 @@
 // server/gh/pr.test.ts
 import { describe, it, expect } from "vitest";
-import { suggestFromLog, createPr } from "./pr.js";
+import { suggestFromLog, createPr, prRecord } from "./pr.js";
 
 describe("suggestFromLog", () => {
   it("uses first commit line as title, rest as body", () => {
@@ -28,5 +28,13 @@ describe("createPr", () => {
     const fakeGh = async (a: string[]) => { calls.push(a); return "https://github.com/o/r/pull/1\n"; };
     await createPr({ repoPath: "/r", base: "main", head: "b", title: "T", body: "B", draft: true }, fakeGh);
     expect(calls[0]).toContain("--draft");
+  });
+});
+
+describe("prRecord", () => {
+  it("a new PR address gets the time the console recorded it (prAt); the same address again keeps the old time", () => {
+    expect(prRecord({}, { url: "https://github.com/o/r/pull/5", number: 5 }, 123)).toEqual({ prUrl: "https://github.com/o/r/pull/5", prNumber: 5, prAt: 123 });
+    expect(prRecord({ prUrl: "https://github.com/o/r/pull/4" }, { url: "https://github.com/o/r/pull/5", number: 5 }, 123)).toEqual({ prUrl: "https://github.com/o/r/pull/5", prNumber: 5, prAt: 123 });
+    expect(prRecord({ prUrl: "https://github.com/o/r/pull/5" }, { url: "https://github.com/o/r/pull/5", number: 5 }, 123)).toEqual({ prUrl: "https://github.com/o/r/pull/5", prNumber: 5 });
   });
 });

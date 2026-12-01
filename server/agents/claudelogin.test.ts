@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountPaths } from "./accounts.js";
-import { ClaudeLogin, isLoginCode, loginFailure, parseLink, type ClaudeLoginState } from "./claudelogin.js";
+import { ClaudeLogin, isLoginCode, loginFailure, parseLink, safeLink, type ClaudeLoginState } from "./claudelogin.js";
 
 let dir: string;
 let made: ClaudeLogin[];
@@ -82,6 +82,16 @@ describe("parseLink", () => {
       expect(parseLink(`visit: ${bad}`), bad).toBeNull();
     }
     expect(parseLink("no link here")).toBeNull();
+  });
+});
+
+describe("safeLink", () => {
+  it("passes an HTTPS address of Claude, and nothing else (the rule of parseLink)", () => {
+    expect(safeLink(LINK)).toBe(LINK);
+    expect(safeLink("https://claude.ai/oauth/authorize?x=1")).toBe("https://claude.ai/oauth/authorize?x=1");
+    for (const bad of ["https://claude.com.evil.test/login", "http://claude.com/login", "https://user:pw@claude.com/x", "https://evil.test/?claude.com", "javascript:alert(1)", "not a link"]) {
+      expect(safeLink(bad), bad).toBeNull();
+    }
   });
 });
 

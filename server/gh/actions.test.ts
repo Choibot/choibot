@@ -79,7 +79,7 @@ describe("/api/gh/pr/merge gate (chief)", () => {
     const storeDir = join(root, "agents");
     await mkdir(storeDir);
     const store = new SessionStore(storeDir);
-    for (const r of [rec("master", "fleet-master"), rec("w1", undefined), rec("lead1", "lead"),
+    for (const r of [rec("fleet-master", "fleet-master"), rec("w1", undefined), rec("lead1", "lead"),
       { ...rec("lead-app-shop", "lead"), area: "app-shop" }]) await store.save(r);
     const calls: Array<{ args: string[]; cwd?: string }> = [];
     const gh = async (args: string[], opts?: { cwd?: string }) => {
@@ -177,7 +177,7 @@ describe("/api/gh/pr/merge gate (chief)", () => {
 
   it("fleet-master headers → 200", async () => {
     const { merge, calls } = await setup({ chief: { misconfigured: null } });
-    const res = await merge(agent("master"));
+    const res = await merge(agent("fleet-master"));
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true });
     expect(calls).toHaveLength(1);
@@ -210,7 +210,7 @@ describe("/api/gh/pr/merge gate (chief)", () => {
 
   it("a master id with a wrong token → 403 merge is a user action", async () => {
     const { merge, calls } = await setup({ chief: { misconfigured: null } });
-    const res = await merge({ [AGENT_HEADER]: "master", [AGENT_TOKEN_HEADER]: "wrong" });
+    const res = await merge({ [AGENT_HEADER]: "fleet-master", [AGENT_TOKEN_HEADER]: "wrong" });
     expect(res.statusCode).toBe(403);
     expect(res.json()).toEqual({ error: "merge is a user action" });
     expect(calls).toEqual([]);

@@ -49,8 +49,8 @@ describe("the words", () => {
   });
 
   it("says in step 2 of the code card what the approval gives, in one short line", () => {
-    expect(appApproveLine("setup")).toBe("Type the code, then approve. ChoiBot gets access only to the repos that you pick next.");
-    expect(appApproveLine("settings")).toBe("Type the code, then approve. ChoiBot gets access only to the repos that you pick on GitHub.");
+    expect(appApproveLine("setup")).toBe("Type the code and approve. ChoiBot sees only the repos you pick next.");
+    expect(appApproveLine("settings")).toBe("Type the code and approve. ChoiBot sees only the repos you pick on GitHub.");
   });
 
   it("puts the code into GitHub's device link only in GitHub's form", () => {
@@ -67,9 +67,9 @@ describe("the words", () => {
     expect(oneStepCard({ state: "idle" }, false).kind).toBe("starting");
     expect(oneStepCard(waiting, false)).toEqual({
       kind: "connect", code: "WDJB-MJHT", href: "https://github.com/login/device?user_code=WDJB-MJHT",
-      line: "On GitHub you approve, then pick your repos. ChoiBot gets access only to those.", button: "Connect GitHub",
+      line: "On GitHub, approve and pick the repos ChoiBot may use.", button: "Connect GitHub",
     });
-    expect(oneStepCard(waiting, true)).toMatchObject({ kind: "approve", line: "Approve ChoiBot on GitHub, then pick your repos there. If it asks for the code, paste it.", button: "Open GitHub again" });
+    expect(oneStepCard(waiting, true)).toMatchObject({ kind: "approve", line: "If GitHub asks for the code, paste it. Then approve.", button: "Open GitHub again" });
     expect(oneStepCard({ state: "done" }, true)).toEqual({ kind: "approved", line: "Approved on GitHub. One moment…" });
     // A refusal and a code that ran out: the plain line with what to press.
     expect(oneStepCard({ state: "failed", reason: "denied" }, true)).toEqual({ kind: "failed", line: loginProblem("denied") });
@@ -167,12 +167,14 @@ describe("the first agent, in plain words", () => {
     ({ id: "a1", name: "First task", state, startedAt: 1_000_000 - 130_000, pullRequest: false, noSession: false, ...o });
 
   it("offers the start, with the repo", () => {
-    expect(firstSay(view())).toMatchObject({ acts: ["start"], line: "The agent works in its own copy of shop. Your main branch is not touched." });
+    expect(firstSay(view())).toMatchObject({ acts: ["start"], line: "Takes 3 to 6 minutes." });
     expect(firstSay(view({ repo: null }))).toMatchObject({ acts: [], tone: "warn" });
   });
 
   it("says that the agent works, and for how long", () => {
     expect(firstSay(view({ agent: agent("working") }))).toMatchObject({ tone: "run", line: "Working · started 2 minutes ago", acts: [] });
+    // No small print while it is on time: the line under the action says it all.
+    expect(firstSay(view({ agent: agent("working") })).hint).toBeUndefined();
     const slow = firstSay(view({ agent: agent("working", { startedAt: 1_000_000 - SLOW_MS - 60_000 }) }));
     expect(slow.line).toBe("Working for 9 minutes. This takes longer than usual.");
     expect(slow).toMatchObject({ hint: "You can close this page: the agent keeps working.", acts: [] });
@@ -208,7 +210,9 @@ describe("the first agent, in plain words", () => {
     expect(firstSay(view({ agent: agent("ended") })).acts).toEqual(["again"]);
     expect(firstSay(view({ agent: agent("closed") })).acts).toEqual(["again"]);
     expect(firstSay(view({ agent: agent("gone") }))).toMatchObject({ line: "The agent is not there any more.", acts: ["again"] });
-    for (const s of ["waiting", "ended", "closed", "gone"] as const) expect(firstSay(view({ agent: agent(s) })).hint).toMatch(/again/);
+    // The button "Try again" says what to press: no line says it a second time.
+    for (const s of ["waiting", "ended", "closed", "gone"] as const) expect(firstSay(view({ agent: agent(s) })).hint).toBeUndefined();
+    expect(firstSay(view({ agent: agent("waiting", { pullRequest: true }) })).hint).toBe("If it does not come in a few minutes, press Try again.");
   });
 
   it("an error: its line, the error's own sentence when the console has one, and Try again only", () => {

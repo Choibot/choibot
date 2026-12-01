@@ -19,6 +19,11 @@ describe("leadsOf", () => {
     expect(leadsOf([{ area: "a", repos: [], leadId: "lead-a", status: "idle", model: "opus" }])).toEqual([{ id: "lead-a", area: "a", status: "idle", model: "opus" }]);
     expect(leadsOf([{ area: "a", repos: [], leadId: "lead-a", status: "idle", model: "opus", account: "choibot" }])).toEqual([{ id: "lead-a", area: "a", status: "idle", model: "opus", account: "choibot" }]);
   });
+  it("passes the lead's host and the move to no terminal through for its pane (the page has no rule of its own)", () => {
+    expect(leadsOf([{ area: "a", repos: [], leadId: "lead-a", status: "idle", host: "headless" }])).toEqual([{ id: "lead-a", area: "a", status: "idle", host: "headless" }]);
+    expect(leadsOf([{ area: "a", repos: [], leadId: "lead-a", status: "idle", terminal: true, noTerminal: { why: "x" } }])).toEqual([{ id: "lead-a", area: "a", status: "idle", noTerminal: { why: "x" } }]);
+    expect(leadsOf([{ area: "a", repos: [], leadId: "lead-a", status: "idle", noTerminal: {} }])).toEqual([{ id: "lead-a", area: "a", status: "idle", noTerminal: {} }]);
+  });
 });
 
 const L = (id: string) => ({ id, area: id.replace(/^lead-/, ""), status: "idle" });

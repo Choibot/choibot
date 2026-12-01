@@ -8,7 +8,7 @@ import { envKey, names } from "../names.mjs";
 
 export type Env = Record<string, string | undefined>;
 
-export const CHIEF_PROMPT_REV = 19;
+export const CHIEF_PROMPT_REV = 20;
 
 export function resolveChiefDataDir(env: Env = process.env): string {
   if (env.CHIEF_DATA_DIR) return env.CHIEF_DATA_DIR;
@@ -23,6 +23,8 @@ export type ChiefPaths = {
   suggest: string;
   // The reminders agents set for themselves (one file, one lock).
   reminders: string;
+  // The messages between agents: one JSONL file per month (messages/store.ts).
+  messagesDir: string;
   // The deploy run's state file and logs (spec §5.7).
   deployDir: string;
   // The hash of the code that pairs the first device of a new install (firstrun.ts).
@@ -59,6 +61,7 @@ export function chiefPaths(root: string): ChiefPaths {
     leadsDir: join(root, "leads"),
     areas: join(root, "areas.json"),
     reminders: join(root, "reminders.json"),
+    messagesDir: join(root, "messages"),
     deployDir: join(root, "deploy"),
     pairCode: join(root, "pair-code.json"),
     addCode: join(root, "add-device-code.json"),

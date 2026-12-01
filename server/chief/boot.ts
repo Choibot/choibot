@@ -42,6 +42,7 @@ import { CardPoster, type CardPosterDeps } from "./queue/poster.js";
 import { parseAddInput } from "./queue/schema.js";
 import { QueueStore } from "./queue/store.js";
 import { isAgentItem, type QueueItem } from "./queue/types.js";
+import { MessageStore } from "./messages/store.js";
 import { ReminderStore } from "./remind/store.js";
 
 export type ChiefCore = {
@@ -52,6 +53,8 @@ export type ChiefCore = {
   queue: QueueStore;
   // The reminders agents set for themselves; every write emits hub {type: "reminders"}.
   reminders: ReminderStore;
+  // The messages between agents (piece 2); the folder is made on the first use.
+  messages: MessageStore;
   // Set by index.ts when it creates the HardenedMonitor (runChiefBoot's startMonitor).
   monitor?: Pick<HardenedMonitor, "strong">;
   // False until the monitor exists, then monitor.strong().
@@ -95,6 +98,7 @@ export function makeChiefCore(env: Env, deps: {
     queue: new QueueStore(paths.queueDir, { onChange: (item) => deps.hub?.emitEvent({ type: "queue", item }) }),
     // The Agents list re-fetches GET /api/reminders on it (no payload: the list is small).
     reminders: new ReminderStore(paths.reminders, { onChange: () => deps.hub?.emitEvent({ type: "reminders" }) }),
+    messages: new MessageStore(paths.messagesDir),
     gate: makeGate({ misconfigured, userAuth, strong: hardenedDeployment(env), deps: { devices, agents: deps.agents, ...(consoleToken ? { consoleToken } : {}) } }),
     hardened: () => core.monitor?.strong() === true,
   };
@@ -157,7 +161,7 @@ export function deleteExpiredPairMessage(
 // boot scan (then retryAgent for each id reconcile resumed or cold-started),
 // then its 5 s tick and agent-status subscription (none may run before the
 // scan; until then a kick only marks the item), then the reminders' boot scan
-// and timers, then the digest re-add of the open items, then the boot
+// and timers, then the messages' boot scan, tick and purge, then the digest re-add of the open items, then the boot
 // relaunch of the alive records.
 export async function runChiefBoot(core: ChiefCore, d: {
   alive: string[];
@@ -169,6 +173,8 @@ export async function runChiefBoot(core: ChiefCore, d: {
   startDeliverer: () => void;
   // The reminders' boot scan, then their 60 s tick (index.ts). Never rejects.
   reminders?: () => Promise<void>;
+  // The messages' boot scan, then their tick and the hourly purge (index.ts). Never rejects.
+  messages?: () => Promise<void>;
   requeueDigest: () => Promise<void>;
   bootRelaunch: (ids: string[]) => Promise<unknown>;
   startMonitor: () => void;
@@ -178,6 +184,7 @@ export async function runChiefBoot(core: ChiefCore, d: {
   await d.bootScan([...new Set([...d.resumed, ...d.cold, ...(d.leads ?? [])])]);
   d.startDeliverer();
   await d.reminders?.();
+  await d.messages?.();
   await d.requeueDigest();
   await d.bootRelaunch(d.alive);
   return { relaunched: true };

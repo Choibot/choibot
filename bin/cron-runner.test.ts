@@ -910,5 +910,62 @@ exec "${binDir}/claude" "$@"
       expect(await readLast()).toMatchObject({ ok: false, exitCode: 2, why: "exit" });
       expect((await readLast())!.outputTail).toContain("cwd outside WORKTREE_ROOT");
     }, TEST_TIMEOUT);
+
+    // The one sign-in (piece S): its switch in the settings, and the mint record in the console's
+    // data dir (server/agents/onesignin.ts). The runner reads both itself.
+    describe("the one sign-in", () => {
+      const ONE = { ...STRONG, CLAUDE_ONE_SIGN_IN: "1" };
+      async function mint(port: number, extra: Record<string, string>): Promise<void> {
+        const data = join(dir, "data", resolveNames(legacyMarkers(runnerEnv(port, extra))).dataDir);
+        await mkdir(data, { recursive: true });
+        await writeFile(join(data, "claude-token.json"), JSON.stringify({ mintedAt: Date.now(), setOn: { chief: true, agent: true } }));
+      }
+
+      it("with a record: claude-task --token; the run is on login one, a named login is not used", async () => {
+        const port = await startNotifyServer();
+        await writeJob({ account: "work" });
+        await writeFile(join(binDir, "claude"), `#!/bin/sh\ncat "${dir}/runs/j1/running.json"\n`, { mode: 0o755 });
+        const extra = { ...ONE, AGENT_SUDO_BIN: await writeFakeSudo() };
+        await mint(port, extra);
+        await runRunner("j1", port, extra);
+        expect((await sudoArgv()).slice(0, 9)).toEqual(["-n", "-u", "#4242", "/usr/local/bin/choibot-agent-exec", "claude-task", "--token", dir, "1", "--"]);
+        const last = await readLast();
+        expect(last).toMatchObject({ ok: true, exitCode: 0 });
+        expect(JSON.parse(last!.outputTail)).toEqual({ startedAt: last!.startedAt, login: "one" });
+      }, TEST_TIMEOUT);
+
+      it("no record, or the switch not on: today's argv, byte for byte", async () => {
+        const port = await startNotifyServer();
+        await writeJob({ model: "sonnet", effort: "high" });
+        await writeStub(0);
+        const sudo = await writeFakeSudo();
+        await runRunner("j1", port, { ...STRONG, AGENT_SUDO_BIN: sudo });
+        const today = await sudoArgv();
+        expect(today.slice(0, 8)).toEqual(["-n", "-u", "#4242", "/usr/local/bin/choibot-agent-exec", "claude-task", dir, "1", "--"]);
+        await runRunner("j1", port, { ...ONE, AGENT_SUDO_BIN: sudo });
+        expect(await sudoArgv()).toEqual(today);
+        await mint(port, { ...STRONG, AGENT_SUDO_BIN: sudo });
+        for (const sw of [undefined, "0", "true"]) {
+          await runRunner("j1", port, { ...STRONG, AGENT_SUDO_BIN: sudo, ...(sw === undefined ? {} : { CLAUDE_ONE_SIGN_IN: sw }) });
+          expect([sw, await sudoArgv()]).toEqual([sw, today]);
+        }
+      }, TEST_TIMEOUT);
+
+      it("the helper has no sign-in for the agents' account (exit 78): why login; with no record, exit 78 is an exit", async () => {
+        const port = await startNotifyServer();
+        await writeJob();
+        const sudo = join(binDir, "sudo");
+        await writeFile(sudo, "#!/bin/bash\necho 'choibot-agent-exec: no Claude sign-in for this account' >&2\nexit 78\n", { mode: 0o755 });
+        const extra = { ...ONE, AGENT_SUDO_BIN: sudo };
+        await runRunner("j1", port, extra);
+        expect(await readLast()).toMatchObject({ ok: false, exitCode: 78, why: "exit" });
+        await mint(port, extra);
+        posts = [];
+        await runRunner("j1", port, extra);
+        expect(await readLast()).toMatchObject({ ok: false, exitCode: 78, why: "login" });
+        expect(posts[0].body).toMatchObject({ ok: false, why: "login" });
+        expect(posts[0].body?.summary).toBe("no Claude sign-in (exit 78): choibot-agent-exec: no Claude sign-in for this account");
+      }, TEST_TIMEOUT);
+    });
   });
 });

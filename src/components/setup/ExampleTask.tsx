@@ -64,7 +64,7 @@ export function ExampleTask({ area, onWriteOwn, onSent }: { area?: string; onWri
     focusBox();
   };
   return (
-    <section className={s.card} aria-label={EXAMPLE_TITLE} data-example-task="">
+    <section className={s.card} data-box="" aria-label={EXAMPLE_TITLE} data-example-task="">
       <h4 className={s.title}>{EXAMPLE_TITLE}</h4>
       <p className={s.text}>{task.example}</p>
       {error && <p className={s.error} role="alert">{SEND_FAILED}</p>}

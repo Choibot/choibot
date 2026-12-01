@@ -29,6 +29,12 @@ describe("the Coordinator that waits for the second sign-in", () => {
   it("a wait for a login that was signed out in Settings says so, not the second sign-in", () => {
     expect(coordinatorLine(v({ waitsLogin: true }))).toBe("Waits for its sign-in · it starts again when you log in again in Settings, Claude accounts");
   });
+  it("the one sign-in: it starts by itself after your Claude sign-in, for both waits", () => {
+    expect(coordinatorLine(v({}), undefined, true)).toBe("Waits for your Claude sign-in · it starts by itself after your Claude sign-in");
+    expect(coordinatorLine(v({ waitsLogin: true }), undefined, true)).toBe("Waits for your Claude sign-in · it starts by itself after your Claude sign-in");
+    expect(coordinatorLine(v({ droppedEvents: 2 }), undefined, true)).toMatch(/^Waits for your Claude sign-in · /);
+    expect(coordinatorLine(v({ droppedEvents: 2 }), undefined, true)).toMatch(/after your Claude sign-in · 2 older events were dropped while it waited$/);
+  });
   it("names the events dropped while it waited, one time (gone when the count is 0)", () => {
     expect(coordinatorLine(v({ droppedEvents: 3 }))).toMatch(/ · 3 older events were dropped while it waited$/);
     expect(coordinatorLine(v({ droppedEvents: 1 }))).toMatch(/ · 1 older event was dropped while it waited$/);

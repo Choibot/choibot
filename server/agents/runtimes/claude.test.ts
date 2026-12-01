@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeHooksPath, claudeRuntime, claudeTranscriptPath, ensureTranscriptAt, hookSettingsJson, noProjectSources, NO_AGENTS_MD } from "./claude.js";
-import { onboardedLaunch } from "./claude-trust.js";
+import { CONSOLE_HOME_KINDS, onboardedLaunch } from "./claude-trust.js";
 import { setAgentHelper } from "../../chief/hardened.js";
 import { setTranscriptReaders } from "../sessionread.js";
 import type { AccountPaths } from "../accounts.js";
@@ -184,19 +184,53 @@ describe("hardened Claude dirs (ruling F1)", () => {
     return p;
   }
 
-  // The launch of a spawn through the helper names the folder whose trust key the agent writes
-  // (claude-trust.ts ONBOARD_JS): only the agent's own clone, AGENT_HOME_ROOT/clones/<its id>, from
-  // the id and the console's setting, never from a path of the record.
-  it("helperLaunch: an agent with its own clone names AGENT_HOME_ROOT/clones/<id>; any other agent names no folder", () => {
+  // The launch of a spawn through the helper names the folders whose trust key the agent writes
+  // (claude-trust.ts ONBOARD_JS): the agent's own clone, AGENT_HOME_ROOT/clones/<its id>, from the
+  // id, and the home that the console made for a lead, the Coordinator or the fleet master, from
+  // its kind and area. Always with the console's setting, never from a path of the record.
+  it("helperLaunch: an agent with its own clone names AGENT_HOME_ROOT/clones/<id>; a worker names no folder", () => {
     hardened();
     vi.stubEnv("AGENT_HOME_ROOT", "/srv/choibot/agent-homes");
     const r = (over: Partial<AgentRecord>) => ({ id: "a1", repo: "/ws/app", worktree: "/elsewhere", cwd: "/elsewhere", ...over }) as AgentRecord;
     expect(claudeRuntime.helperLaunch!("/bin/claude", ["--x"], r({ clone: true }))).toEqual(onboardedLaunch("/bin/claude", ["--x"], "/srv/choibot/agent-homes/clones/a1"));
-    for (const other of [r({}), r({ kind: "lead", repo: "" })]) {
-      expect(claudeRuntime.helperLaunch!("/bin/claude", ["--x"], other)).toEqual(onboardedLaunch("/bin/claude", ["--x"]));
-    }
+    expect(claudeRuntime.helperLaunch!("/bin/claude", ["--x"], r({}))).toEqual(onboardedLaunch("/bin/claude", ["--x"]));
     vi.stubEnv("AGENT_HOME_ROOT", "");
     expect(claudeRuntime.helperLaunch!("/bin/claude", ["--x"], r({ clone: true }))).toEqual(onboardedLaunch("/bin/claude", ["--x"]));
+  });
+
+  it("helperLaunch: a lead, the Coordinator and the fleet master name their home from kind and area (never their cwd); a bad area or no AGENT_HOME_ROOT: no home", () => {
+    hardened();
+    vi.stubEnv("AGENT_HOME_ROOT", "/srv/choibot/agent-homes");
+    const r = (over: Partial<AgentRecord>) => ({ id: "x", repo: "", worktree: "/elsewhere", cwd: "/elsewhere", ...over }) as AgentRecord;
+    const home = (rec: AgentRecord, dir?: string) => {
+      const l = claudeRuntime.helperLaunch!("/bin/claude", ["--x"], rec);
+      expect(l, JSON.stringify(rec)).toEqual(onboardedLaunch("/bin/claude", ["--x"], undefined, dir));
+      expect(l.args.slice(3), JSON.stringify(rec)).toEqual(["", dir ?? "", "/bin/claude", "--x"]);
+    };
+    const H = "/srv/choibot/agent-homes";
+    home(r({ id: "lead-app", kind: "lead", area: "app" }), `${H}/leads/app/agent`);
+    home(r({ id: "coordinator", kind: "coordinator" }), `${H}/coordinator/agent`);
+    home(r({ id: "fleet-master", kind: "fleet-master" }), `${H}/fleet-master/agent`);
+    // The second account: its homes are under chief/.
+    vi.stubEnv("CHIEF_PERSISTENT_UID", "1002");
+    home(r({ id: "lead-app", kind: "lead", area: "app" }), `${H}/chief/leads/app/agent`);
+    home(r({ id: "coordinator", kind: "coordinator" }), `${H}/chief/coordinator/agent`);
+    home(r({ id: "fleet-master", kind: "fleet-master" }), `${H}/chief/fleet-master/agent`);
+    for (const area of [undefined, "", "..", "a/b", "../x"]) home(r({ id: "lead-x", kind: "lead", ...(area === undefined ? {} : { area }) }));
+    home(r({ id: "i1", kind: "issue" }));
+    vi.stubEnv("AGENT_HOME_ROOT", "");
+    home(r({ id: "lead-app", kind: "lead", area: "app" }));
+  });
+
+  it("helperLaunch: a home only for the kinds of CONSOLE_HOME_KINDS, the one list of them", () => {
+    hardened();
+    vi.stubEnv("AGENT_HOME_ROOT", "/srv/choibot/agent-homes");
+    // Every kind of a record: a new kind fails the type check here until it is listed.
+    const kinds: Record<NonNullable<AgentRecord["kind"]>, true> = { issue: true, lead: true, coordinator: true, "fleet-master": true };
+    for (const kind of [undefined, ...Object.keys(kinds)] as AgentRecord["kind"][]) {
+      const l = claudeRuntime.helperLaunch!("/bin/claude", [], { id: "x", repo: "", worktree: "/e", cwd: "/e", kind, area: "app" } as AgentRecord);
+      expect(l.args[4] !== "", String(kind)).toBe(CONSOLE_HOME_KINDS.has(kind ?? ""));
+    }
   });
 
   it("the agent env's CLAUDE_CONFIG_DIR is AGENT_CLAUDE_CONFIG_DIR, also for a named account (never synced, one log line)", async () => {

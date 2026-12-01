@@ -8,7 +8,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { preferredAccountIfExists } from "../../agents/accounts.js";
 import { runGit } from "../../agents/git.js";
-import { refuseRoleAgent, resumeAgent, type RecoveryCtx } from "../../agents/recovery.js";
+import { moveLeadHost, refuseRoleAgent, resumeAgent, wantedHost, type RecoveryCtx } from "../../agents/recovery.js";
+import { hostOf } from "../../agents/host.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../../agents/store.js";
 import type { TerminalManager } from "../../agents/terminal.js";
 import type { EventHub } from "../../events.js";
@@ -86,11 +87,23 @@ export async function ensureLeadsAtBoot(d: LeadDeps): Promise<string[]> {
     try {
       const outcome = await runEnsure(d, area);
       if (outcome === "resumed" || outcome === "cold") out.push(id);
+      else if (outcome === "alive") await moveAtBoot(d, id); // after the area lock: the relaunch takes it
     } catch (e) {
       console.warn(`[chief] ${id} boot repair failed: ${errText(e)}`);
     }
   }
   return out;
+}
+
+// A live idle lead whose host is not the wanted one (AGENT_HEADLESS_LEADS changed, or the user's
+// choice) moves now; a running one moves at its next start (resumeAgent decides its host).
+async function moveAtBoot(d: LeadDeps, id: string): Promise<void> {
+  const rec = await d.store.load(id);
+  if (!rec || rec.status !== "idle") return;
+  const want = wantedHost(rec);
+  if ((hostOf(id) ? "headless" : "terminal") === want) return;
+  const r = await moveLeadHost(rec, want, d.recoveryCtx, { boot: true });
+  if (!r.ok) console.warn(`[chief] ${id}: not moved to ${want === "headless" ? "no terminal" : "its terminal"} at boot: ${r.why}`);
 }
 
 // One runtime per lead with a record, before anything can emit: a dead lead
@@ -101,7 +114,9 @@ export async function ensureLeadRuntimes(d: Pick<LeadDeps, "areas" | "store" | "
 }): Promise<string[]> {
   const ids: string[] = [];
   for (const { id, rec } of await recordedLeads(d)) {
-    const starting = (!d.terminals.has(id) && !(await d.terminals.hasSession(id))) || rec.status === "running";
+    // A lead with no terminal: its host answers (headless/wiring.ts).
+    const t = hostOf(id) ?? d.terminals;
+    const starting = (!t.has(id) && !(await t.hasSession(id))) || rec.status === "running";
     d.runtimes.ensure(id, { starting, recordExists: true });
     ids.push(id);
   }
@@ -178,8 +193,10 @@ async function doEnsure(d: LeadDeps, area: string): Promise<Outcome> {
     }
   }
   if (entry?.leadId !== id) await d.areas.set(area, { repos, leadId: id });
-  // A cold spawn: the TUI takes no paste before its SessionStart (as ensureFleet).
-  if (!d.terminals.has(id) && !(await d.terminals.hasSession(id))) d.markStarting(id);
+  // A cold spawn: the TUI takes no paste before its SessionStart (as ensureFleet). A start with no
+  // terminal too: its SessionStart hook also comes in -p mode.
+  const t = hostOf(id) ?? d.terminals;
+  if (!t.has(id) && !(await t.hasSession(id))) d.markStarting(id);
   return resumeAgent(rec, d.recoveryCtx); // "alive" (a no-op) when already live
 }
 

@@ -109,6 +109,9 @@ Prerequisites: Node ≥ 22, [pnpm](https://pnpm.io) (`corepack enable`) and git.
 pnpm install
 export CONSOLE_COOKIE_SECRET="$(openssl rand -hex 32)"   # required, 32+ chars
 pnpm server                                              # dev server, listens on PORT (default 3000)
+pnpm dev                                                 # Next.js UI dev server
+pnpm test                                                # vitest
+pnpm typecheck                                           # tsc --noEmit
 ```
 
 For production, `pnpm build && pnpm start`. The server does not read `.env` itself, so

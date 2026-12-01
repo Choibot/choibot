@@ -47,9 +47,9 @@ export function leadsStatus(r: Read<LeadRow>): SectionStatus {
 }
 
 // The word for a lead's own state (its record's status; null = no record yet).
-export function leadWord(status: string | null | undefined, waits = false): string {
-  // It waits for the second sign-in: not stopped, not an error.
-  if (waits) return "Waits for its sign-in";
+export function leadWord(status: string | null | undefined, waits = false, one = false): string {
+  // It waits for the second sign-in (the one sign-in: for that one): not stopped, not an error.
+  if (waits) return one ? "Waits for your Claude sign-in" : "Waits for its sign-in";
   switch (status) {
     case "running": return "Working";
     case "idle": return "Waiting";

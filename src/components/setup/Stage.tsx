@@ -29,7 +29,7 @@ const ENTER: Keyframe[] = [{ opacity: 0, transform: "translateY(20px)" }, { opac
 const LEAVE_EASE = "cubic-bezier(.4, 0, .6, 1)";
 const ENTER_EASE = "cubic-bezier(.2, 0, 0, 1)";
 
-export const END_LINE = "Your first agent opened a pull request, and you merged it. From now on, each decision your agents need from you comes to the Queue as a ticket.";
+export const END_LINE = "Your agents now send each decision to the Queue.";
 // The end of the tour (design C7): every room opens at the merge.
 export const TOUR_END_LINE = "All rooms are open. Explore.";
 const FOOT = "A step is done when its check passes on your server. Nothing else can mark a step done.";
@@ -93,7 +93,7 @@ function CheckAgain({ setup }: { setup: SetupView }) {
 }
 
 function Card({ phone, children, ...data }: { phone: boolean; children: ReactNode } & Record<`data-${string}`, string | undefined>) {
-  return <section className={`${c.wrap} ${s.card}`} data-phone={phone ? "" : undefined} {...data}>{children}</section>;
+  return <section className={`${c.wrap} ${s.card}`} data-flat="" data-phone={phone ? "" : undefined} {...data}>{children}</section>;
 }
 
 function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
@@ -101,14 +101,18 @@ function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
 }) {
   return (
     <Card phone={phone} data-step={row.id} data-state={row.state}>
-      <div className={s.cardHead}>
-        <h2 className={s.cardTitle}>{row.title}</h2>
-        {row.state !== "turn" && <span className={s.cardWord}>{stateWord(row)}</span>}
+      <div className={s.intro}>
+        <div className={s.cardHead}>
+          <h2 className={s.cardTitle}>{row.title}</h2>
+          {row.state !== "turn" && <span className={s.cardWord}>{stateWord(row)}</span>}
+        </div>
+        <p className={c.why}>{row.why}</p>
       </div>
-      <p className={c.why}>{row.why}</p>
-      {row.error && <p className={c.error}>{row.error}</p>}
-      <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage />
-      {picked && <div><button type="button" className={`${k.btn} ${k.link}`} onClick={onBack}>Back</button></div>}
+      <div className={s.stepMain}>
+        {row.error && <p className={c.error}>{row.error}</p>}
+        <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage />
+        {picked && <div><button type="button" className={`${k.btn} ${k.link}`} onClick={onBack}>Back</button></div>}
+      </div>
     </Card>
   );
 }
@@ -143,7 +147,7 @@ function EndCard({ rows, nav, phone, onPick }: { rows: SetupRow[]; nav: SetupNav
       <h2 className={s.endTitle}><span className={s.endMark} aria-hidden><CheckIcon size={12} /></span>Set-up is done</h2>
       <p className={c.why}>{rows.some((r) => r.tour) ? TOUR_END_LINE : END_LINE}</p>
       <div className={s.end}>
-        <h3 className={s.groupHead}>What next. Each one is optional.</h3>
+        <h3 className={s.groupHead}>Optional next steps</h3>
         <ul className={s.options}>
           {shown.map((r) => (
             <li key={r.id} data-step={r.id}>

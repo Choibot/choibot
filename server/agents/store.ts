@@ -17,6 +17,9 @@ export type AgentRecord = {
   sessionId: string | null; hookToken: string;
   status: "running" | "idle" | "done" | "error"; createdAt: number;
   prUrl?: string; prNumber?: number;
+  // ms: when the console recorded this prUrl (its pull request route, gh/pr.ts prRecord). Absent on
+  // a record from before this field and on a PR the console found by itself (issues/relay.ts).
+  prAt?: number;
   kind?: "issue" | "fleet-master" | "lead" | "coordinator"; // absent = normal worker agent; "issue" = started from the Issues subsystem
   issueId?: string;        // kind "issue" only: the Issue (server/issues/store.ts) this agent works on
   cwd?: string;           // explicit spawn/resume dir; falls back to repo?worktree:workspaceDir
@@ -92,9 +95,16 @@ export type AgentRecord = {
   // When a start last sent firstPrompt (the set-up counts its 90 s from it, not from the press:
   // an agent can wait for a login first).
   firstPromptAt?: number;
-  // "headless": the worker runs as `claude -p` with stream-json (agents/headless/), not in a
-  // terminal. Set at spawn only, while AGENT_HEADLESS=1 (headless/wiring.ts). Absent = a terminal.
+  // ms of the last UserPromptSubmit: the start of the agent's last turn.
+  turnAt?: number;
+  // "headless": the agent runs as `claude -p` with stream-json (agents/headless/), not in a
+  // terminal. A worker: set at spawn only, while a switch of headless/wiring.ts is on. A lead:
+  // set at each start, from AGENT_HEADLESS_LEADS and its `terminal` choice (recovery.ts
+  // wantedHost). Absent = a terminal.
   host?: "headless";
+  // The agent keeps its terminal (the user's choice): never a headless start (headless/wiring.ts
+  // eligible). Absent = no choice.
+  terminal?: true;
 };
 
 // The fleet master is an agent record but not a worker: no repo, no disposable

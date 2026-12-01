@@ -1,7 +1,7 @@
 // server/agents/api.test.ts
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify from "fastify";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -14,6 +14,10 @@ import { makeGate } from "../chief/gate.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER, type CallerDeps } from "../chief/auth.js";
 import { AreaStore } from "../chief/leads/areas.js";
 import { WORK_FOLDER, areaWorkDir } from "../chief/leads/workdir.js";
+import { MOVE_IDLE_ERR } from "./recovery.js";
+import { WHY_TERMINAL, endHeadless, setHeadlessOffHost } from "./headless/wiring.js";
+import { HelperTransport } from "./headless/helper.js";
+import { helperRig } from "./testdata/headless/helper-rig.js";
 
 const run = promisify(execFile);
 
@@ -955,6 +959,35 @@ describe("agents api", () => {
     ]);
   });
 
+  // The quiet rule of a lead (chief/leads/quiet.ts messagedInLog): the start of the last turn.
+  it("POST /api/agents/:id/hook sets turnAt on UserPromptSubmit only, in the same write as running", async () => {
+    const app = Fastify();
+    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
+    await store.save({
+      id: "ta1", label: "G", repo: "/tmp", worktree: "/tmp/w",
+      branch: "agent/ta1", baseBranch: "main", sessionId: null, hookToken: "sekret",
+      status: "idle", createdAt: 1,
+    });
+    const hook = (payload: object) =>
+      app.inject({ method: "POST", url: "/api/agents/ta1/hook?token=sekret", payload });
+    const patches = vi.spyOn(store, "patch");
+    for (const ev of ["SessionStart", "Notification", "Stop"]) await hook({ hook_event_name: ev, session_id: "s1" });
+    expect((await store.load("ta1"))!.turnAt).toBeUndefined();
+    patches.mockClear();
+    const t0 = Date.now();
+    await hook({ hook_event_name: "UserPromptSubmit", session_id: "s1" });
+    const t1 = Date.now();
+    expect(patches).toHaveBeenCalledTimes(1);
+    expect(patches.mock.calls[0][1]).toMatchObject({ status: "running", turnAt: expect.any(Number) });
+    const at = (await store.load("ta1"))!.turnAt!;
+    expect(at).toBeGreaterThanOrEqual(t0);
+    expect(at).toBeLessThanOrEqual(t1);
+    // The other hooks of the turn keep it.
+    for (const ev of ["Notification", "Stop", "SessionStart"]) await hook({ hook_event_name: ev, session_id: "s1" });
+    expect((await store.load("ta1"))!.turnAt).toBe(at);
+    patches.mockRestore();
+  });
+
   it("marks stop/resume/delete as acted BEFORE the status event, only with the fleet-master header", async () => {
     const app = Fastify();
     const hub = new EventHub();
@@ -1068,7 +1101,7 @@ describe("POST /api/agents/:id/merge gate (chief)", () => {
     await store.save(rec({ id: "w2" }));
     // "lead" joins AgentRecord's kind union in Phase 3; callerOf reads it already.
     await store.save(rec({ id: "lead1", kind: "lead" }));
-    await store.save(rec({ id: "master", kind: "fleet-master" }));
+    await store.save(rec({ id: "fleet-master", kind: "fleet-master" }));
     const terminals = fakeTerminals();
     if (o.live) terminals.spawn({ id: "m1", cwd: wt, args: [] });
     const app = Fastify();
@@ -1099,7 +1132,7 @@ describe("POST /api/agents/:id/merge gate (chief)", () => {
 
   it("fleet-master headers → ok and the branch is merged", async () => {
     const { merge, merged } = await setup({ chief: { misconfigured: null } });
-    const res = await merge(agent("master"));
+    const res = await merge(agent("fleet-master"));
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true });
     expect(await merged()).toBe(true);
@@ -1170,10 +1203,10 @@ describe("persistent agent delete/resume gate (chief)", () => {
     const dir = await mkdtemp(join(tmpdir(), "chief-persist-"));
     dirs.push(dir);
     const store = new SessionStore(dir);
-    await store.save(rec({ id: "master", kind: "fleet-master" }));
+    await store.save(rec({ id: "fleet-master", kind: "fleet-master" }));
     await store.save(rec({ id: "w1" }));
     const terminals = fakeTerminals();
-    terminals.spawn({ id: "master", cwd: dir, args: [] }); // live: resume returns early
+    terminals.spawn({ id: "fleet-master", cwd: dir, args: [] }); // live: resume returns early
     const app = Fastify();
     registerAgentApi(app, { terminals: terminals as any, store, hub: new EventHub(), workspaceDir: dir, chief: chief && chiefGate(chief.misconfigured, store) });
     const post = (id: string, action: string, headers: Record<string, string> = {}) =>
@@ -1183,29 +1216,29 @@ describe("persistent agent delete/resume gate (chief)", () => {
 
   it("headerless delete of the master -> 403, record kept", async () => {
     const { post, store } = await setup({ misconfigured: null });
-    const res = await post("master", "delete");
+    const res = await post("fleet-master", "delete");
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toBe("pair-required");
-    expect(await store.load("master")).not.toBeNull();
+    expect(await store.load("fleet-master")).not.toBeNull();
   });
 
   it("the fleet-master actor header is not an identity", async () => {
     const { post, store } = await setup({ misconfigured: null });
-    const res = await post("master", "delete", { "x-choibot-actor": "fleet-master" });
+    const res = await post("fleet-master", "delete", { "x-choibot-actor": "fleet-master" });
     expect(res.statusCode).toBe(403);
-    expect(await store.load("master")).not.toBeNull();
+    expect(await store.load("fleet-master")).not.toBeNull();
   });
 
   it("USER delete of the master -> 202, record gone", async () => {
     const { post, store } = await setup({ misconfigured: null });
-    expect((await post("master", "delete", user)).statusCode).toBe(202);
-    expect(await store.load("master")).toBeNull();
+    expect((await post("fleet-master", "delete", user)).statusCode).toBe(202);
+    expect(await store.load("fleet-master")).toBeNull();
   });
 
   it("headerless resume and reopen of the master -> 403", async () => {
     const { post } = await setup({ misconfigured: null });
     for (const action of ["resume", "reopen"]) {
-      const res = await post("master", action);
+      const res = await post("fleet-master", action);
       expect(res.statusCode).toBe(403);
       expect(res.json().error).toBe("pair-required");
     }
@@ -1225,18 +1258,18 @@ describe("persistent agent delete/resume gate (chief)", () => {
 
   it("malformed traversal id -> 404 before any store access", async () => {
     const { post, dir } = await setup({ misconfigured: null });
-    const bad = "x%2F..%2Fmaster";
+    const bad = "x%2F..%2Ffleet-master";
     for (const action of ["delete", "resume", "reopen"]) {
       const res = await post(bad, action);
       expect(res.statusCode).toBe(404);
       expect(res.json()).toEqual({ error: "not found" });
     }
-    expect(existsSync(join(dir, "master.json"))).toBe(true);
+    expect(existsSync(join(dir, "fleet-master.json"))).toBe(true);
   });
 
   it("USER resume of the master -> 202", async () => {
     const { post } = await setup({ misconfigured: null });
-    expect((await post("master", "resume", user)).statusCode).toBe(202);
+    expect((await post("fleet-master", "resume", user)).statusCode).toBe(202);
   });
 
   it("headerless delete of a worker -> 202", async () => {
@@ -1247,15 +1280,15 @@ describe("persistent agent delete/resume gate (chief)", () => {
 
   it("misconfigured chief + persistent -> 503", async () => {
     const { post, store } = await setup({ misconfigured: "bad" });
-    const res = await post("master", "delete", user);
+    const res = await post("fleet-master", "delete", user);
     expect(res.statusCode).toBe(503);
-    expect(await store.load("master")).not.toBeNull();
+    expect(await store.load("fleet-master")).not.toBeNull();
   });
 
   it("without chief the master delete -> 202 (today)", async () => {
     const { post, store } = await setup();
-    expect((await post("master", "delete")).statusCode).toBe(202);
-    expect(await store.load("master")).toBeNull();
+    expect((await post("fleet-master", "delete")).statusCode).toBe(202);
+    expect(await store.load("fleet-master")).toBeNull();
   });
 });
 
@@ -1713,5 +1746,190 @@ describe("POST /api/agents ref names, hardened (final review C1)", () => {
     const res2 = await spawn({ branch: "w2$(true)" });
     expect(res2.statusCode).toBe(202);
     expect((await store.load(res2.json().id))?.branch).toBe("w2$(true)");
+  });
+});
+
+// A lead's move between its terminal and no terminal (recovery.ts moveLeadHost). The move itself,
+// with the real feed and hosts, is in headless/wiring.test.ts ("move keeps messages").
+describe("POST /api/agents/:id/host", () => {
+  const rec = (over: Partial<AgentRecord> & { id: string }): AgentRecord => ({
+    label: over.id, repo: "", worktree: "", branch: "", baseBranch: "", sessionId: null,
+    hookToken: `tok-${over.id}`, status: "idle", createdAt: 1, ...over,
+  });
+  const user = { [USER_HEADER]: CHIEF_UT };
+  const agent = (id: string) => ({ [AGENT_HEADER]: id, [AGENT_TOKEN_HEADER]: `tok-${id}` });
+  let cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const c of cleanups) await c();
+    cleanups = [];
+  });
+
+  async function setup() {
+    const dir = await mkdtemp(join(tmpdir(), "agents-host-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const store = new SessionStore(dir);
+    await store.save(rec({ id: "lead-a", kind: "lead", area: "a", status: "running" }));
+    await store.save(rec({ id: "lead-b", kind: "lead", area: "b" }));
+    await store.save(rec({ id: "fleet-master", kind: "fleet-master" }));
+    await store.save(rec({ id: "w1" }));
+    const terminals = fakeTerminals();
+    // lead-a and lead-b run in a terminal.
+    for (const id of ["lead-a", "lead-b"]) terminals.spawn({ id, cwd: dir, args: [] });
+    const moves: string[] = [];
+    const app = Fastify();
+    cleanups.push(() => app.close());
+    registerAgentApi(app, {
+      terminals: terminals as any, store, hub: new EventHub(), workspaceDir: dir, chief: chiefGate(null, store),
+      relaunchLead: async (id) => { moves.push(id); return { outcome: "relaunched" }; },
+    });
+    const post = (id: string, payload: unknown, headers: Record<string, string> = user) =>
+      app.inject({ method: "POST", url: `/api/agents/${id}/host`, payload: payload as object, headers });
+    return { post, moves, store, terminals };
+  }
+
+  it("409 while running: nothing moves and the record keeps its choice", async () => {
+    const { post, moves, store } = await setup();
+    const res = await post("lead-a", { to: "terminal" });
+    expect([res.statusCode, res.json()]).toEqual([409, { error: MOVE_IDLE_ERR }]);
+    expect(MOVE_IDLE_ERR).toBe("Possible when the lead is idle.");
+    expect(moves).toEqual([]);
+    expect((await store.load("lead-a"))?.terminal).toBeUndefined();
+  });
+
+  it("USER-only: no pairing, a lead or the master → 403 and nothing moves; the user → the move", async () => {
+    const { post, moves, store } = await setup();
+    for (const headers of [{}, agent("lead-b"), agent("fleet-master")]) {
+      const res = await post("lead-b", { to: "terminal" }, headers);
+      expect(res.statusCode).toBe(403);
+    }
+    expect(moves).toEqual([]);
+    expect((await store.load("lead-b"))?.terminal).toBeUndefined();
+    const res = await post("lead-b", { to: "terminal" });
+    expect([res.statusCode, res.json()]).toEqual([200, { ok: true }]);
+    // It runs in a terminal already: no relaunch, and the choice is kept for its next starts.
+    expect(moves).toEqual([]);
+    expect((await store.load("lead-b"))?.terminal).toBe(true);
+    // No wiring of the leads: no move to headless, with the reason.
+    const off = await post("lead-b", { to: "headless" });
+    expect([off.statusCode, off.json()]).toEqual([409, { error: WHY_TERMINAL.leadsOff }]);
+    expect((await store.load("lead-b"))?.terminal).toBe(true);
+  });
+
+  it("a lead that does not live: the choice is for its next start, and the answer says so (next)", async () => {
+    const { post, moves, store } = await setup();
+    await store.save(rec({ id: "lead-c", kind: "lead", area: "c", status: "done" }));
+    const res = await post("lead-c", { to: "terminal" });
+    expect([res.statusCode, res.json()]).toEqual([200, { ok: true, next: true }]);
+    expect(moves).toEqual([]);
+    expect((await store.load("lead-c"))?.terminal).toBe(true);
+  });
+
+  it("400 for a non-lead or a bad target; 404 for an unknown id", async () => {
+    const { post, moves } = await setup();
+    for (const [id, body] of [["w1", { to: "terminal" }], ["fleet-master", { to: "headless" }], ["lead-b", { to: "tmux" }], ["lead-b", {}]] as const) {
+      const res = await post(id, body);
+      expect([id, res.statusCode]).toEqual([id, 400]);
+    }
+    expect((await post("lead-zz", { to: "terminal" })).statusCode).toBe(404);
+    expect(moves).toEqual([]);
+  });
+});
+
+// The pane's log of a lead with no terminal: the end of its err.log, from the host that owns its
+// folder (headless/wiring.ts headlessLog), each line clean. The page shows it as text.
+describe("GET /api/agents/:id/log", () => {
+  const rec = (over: Partial<AgentRecord> & { id: string }): AgentRecord => ({
+    label: over.id, repo: "", worktree: "", branch: "", baseBranch: "", sessionId: null,
+    hookToken: `tok-${over.id}`, status: "idle", createdAt: 1, ...over,
+  });
+  const user = { [USER_HEADER]: CHIEF_UT };
+  const agent = (id: string) => ({ [AGENT_HEADER]: id, [AGENT_TOKEN_HEADER]: `tok-${id}` });
+  let cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    endHeadless();
+    vi.restoreAllMocks();
+    for (const c of cleanups) await c();
+    cleanups = [];
+  });
+
+  async function setup() {
+    const dir = await mkdtemp(join(tmpdir(), "agents-log-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const store = new SessionStore(join(dir, "store"));
+    await store.save(rec({ id: "lead-a", kind: "lead", area: "a", host: "headless" }));
+    await store.save(rec({ id: "lead-b", kind: "lead", area: "b" }));
+    await store.save(rec({ id: "fleet-master", kind: "fleet-master" }));
+    const dirs = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-log-" };
+    setHeadlessOffHost(dirs);
+    const errLog = async (id: string, text: string) => {
+      await mkdir(join(dirs.runDir, id), { recursive: true });
+      await writeFile(join(dirs.runDir, id, "err.log"), text);
+    };
+    const app = Fastify();
+    cleanups.push(() => app.close());
+    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: dir, chief: chiefGate(null, store) });
+    const get = (id: string, headers: Record<string, string> = user) => app.inject({ method: "GET", url: `/api/agents/${id}/log`, headers });
+    return { get, errLog, dirs };
+  }
+
+  it("200: the last 200 lines, each with no control character, no bidi control and no separator", async () => {
+    const { get, errLog } = await setup();
+    await errLog("lead-a", [
+      ...Array.from({ length: 205 }, (_, i) => `line ${i}`),
+      "bell\u0007 esc\u001b[31m tab\t c1\u0085\u009b del\u007f cr\r",
+      "bidi \u202aa\u202bb\u202cc\u202dd\u202ee \u2066f\u2067g\u2068h\u2069 \u200ei\u200fj \u061ck",
+      "sep p\u2028q\u2029r",
+    ].join("\n") + "\n");
+    const res = await get("lead-a");
+    expect(res.statusCode).toBe(200);
+    const { lines } = res.json() as { lines: string[] };
+    expect(lines).toHaveLength(200);
+    expect(lines[0]).toBe("line 8");
+    expect(lines.slice(-3)).toEqual(["bell esc[31m tab c1 del cr", "bidi abcde fgh ij k", "sep pqr"]);
+  });
+
+  it("200 with no lines when the folder has no err.log yet", async () => {
+    const { get, dirs } = await setup();
+    await mkdir(join(dirs.runDir, "lead-a"), { recursive: true });
+    const res = await get("lead-a");
+    expect([res.statusCode, res.json()]).toEqual([200, { lines: [] }]);
+  });
+
+  it("404: an agent with no folder of no terminal, or an unknown id", async () => {
+    const { get } = await setup();
+    for (const id of ["lead-b", "lead-zz", "..%2Fx"]) expect([id, (await get(id)).statusCode]).toEqual([id, 404]);
+  });
+
+  // Root reads a file of mode 000: no failure to see.
+  it.skipIf(process.getuid?.() === 0)("500 with the page's sentence when the read fails (the local transport: an err.log that cannot be read)", async () => {
+    const { get, errLog, dirs } = await setup();
+    await errLog("lead-a", "x\n");
+    await chmod(join(dirs.runDir, "lead-a", "err.log"), 0o000);
+    const res = await get("lead-a");
+    expect([res.statusCode, res.json()]).toEqual([500, { error: "The log could not be read." }]);
+  });
+
+  it("the helper transport (the fake helper): no file → 200 with no lines; a failed hread → 500 with the page's sentence", async () => {
+    const { get, dirs } = await setup();
+    const hr = helperRig(dirname(dirs.runDir));
+    const t = new HelperTransport({ exec: hr.exec, stateDir: dirs.stateDir, unitPrefix: "choibot-test-log-headless-", onData: () => {}, log: () => {} });
+    setHeadlessOffHost({ ...dirs, transport: t });
+    await mkdir(join(dirs.stateDir, "lead-a"), { recursive: true });
+    await writeFile(join(dirs.stateDir, "lead-a", "run.json"), "{}");     // the mark: the host owns the id
+    const none = await get("lead-a");
+    expect([none.statusCode, none.json()]).toEqual([200, { lines: [] }]);
+    hr.fault("hread", "fail");
+    const res = await get("lead-a");
+    expect([res.statusCode, res.json()]).toEqual([500, { error: "The log could not be read." }]);
+  });
+
+  it("USER-only: no pairing, a lead or the master → 403 and no line", async () => {
+    const { get, errLog } = await setup();
+    await errLog("lead-a", "only for the user\n");
+    for (const headers of [{}, agent("lead-a"), agent("fleet-master")]) {
+      const res = await get("lead-a", headers);
+      expect(res.statusCode).toBe(403);
+      expect(res.body).not.toContain("only for the user");
+    }
   });
 });

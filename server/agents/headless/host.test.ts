@@ -1,6 +1,9 @@
 // server/agents/headless/host.test.ts — the contract of the headless host, with the fake stream
 // claude (../testdata/headless/fake-stream-claude.mjs) in real systemd user scopes. Each test has
-// its own temp folder (FIFOs, out.jsonl, state) and its own unit names.
+// its own temp folder (FIFOs, out.jsonl, state) and its own unit names. Each test runs on both
+// transports: local (the console's own user runs the holder) and helper (the fake helper behind the
+// fake sudo, ../testdata/headless/helper-rig.ts); a test of a local file or of a local fault runs on
+// local only.
 // After each test (also after a failing one): a new host closes every worker of the test with
 // remove() (the product's close), then the test fails if a unit of this file is left. A last
 // sweep stops what is left, so a leak fails one test and never reaches the next one.
@@ -18,6 +21,8 @@ import { addHost, hostOf } from "../host.js";
 import { typeIntoAgentWhy, type ReplyTerminals } from "../../issues/reply.js";
 import { HEADLESS_MAX_BYTES, HOLDER_SCRIPT, HeadlessHost, type HeadlessOpts } from "./host.js";
 import { SendLog } from "./sendlog.js";
+import { HelperTransport } from "./helper.js";
+import { helperRig, type HelperRig } from "../testdata/headless/helper-rig.js";
 import { frame, userLine, type StreamEvent } from "./stream.js";
 
 const FAKE = fileURLToPath(new URL("../testdata/headless/fake-stream-claude.mjs", import.meta.url));
@@ -75,7 +80,7 @@ async function until<T>(what: string, f: () => T | undefined | null | false, ms 
 function scopePids(h: HeadlessHost, id: string): { all: number[]; program: number; holder: number; relay: number[] } {
   const cg = execFileSync(SYSTEMCTL, ["--user", "show", "-p", "ControlGroup", "--value", h.unit(id)], { encoding: "utf8" }).trim();
   const all = readFileSync(`/sys/fs/cgroup${cg}/cgroup.procs`, "utf8").split("\n").filter(Boolean).map(Number);
-  const program = Number(readFileSync(join(tmp, "run", id, "pid"), "utf8").split(" ")[0]);
+  const program = Number(readFileSync(fileOf(id, "pid"), "utf8").split(" ")[0]);
   const holder = Number(/^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${program}/status`, "utf8"))?.[1]);
   return { all, program, holder, relay: all.filter((p) => p !== program && p !== holder) };
 }
@@ -107,6 +112,20 @@ let hosts: HeadlessHost[] = [];
 let removeHost: (() => void) | null = null;
 let children: ChildProcess[] = [];
 let stopped: number[] = [];
+let hrig: HelperRig | null = null;               // the fake helper of a helper test
+
+// A file of a worker's session folder (local: <tmp>/run/<id>; helper: the fake helper's HEADLESS_DIR).
+const runOf = (id: string) => (hrig ? join(hrig.runDir, id) : join(tmp, "run", id));
+const fileOf = (id: string, f: string) => join(runOf(id), f);
+// The console's writer lock of a worker (local: in its session folder; helper: in the state folder).
+const lockOf = (id: string) => (hrig ? join(tmp, "state", id, "writer.lock") : join(tmp, "run", id, "writer.lock"));
+// node as a program's command (helper: the node on the fake helper's AGENT_PATH).
+const NODE = () => hrig?.node ?? process.execPath;
+// The helper's unit names end in "headless-<id>.scope" (its cgroup sweep checks that).
+const unitPrefix = () => (hrig ? `${PREFIX}h-headless-` : PREFIX);
+const helperTransport = (stateDir = join(tmp, "state")) => new HelperTransport({
+  exec: hrig!.exec, stateDir, unitPrefix: unitPrefix(), onData: () => {},
+});
 
 beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "headless-host-")); });
 afterEach(async () => {
@@ -125,9 +144,13 @@ afterEach(async () => {
   hosts = [];
   let leaked: string[] = [];
   if (userSystemd()) {
-    const closer = new HeadlessHost({ runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: PREFIX });
-    let ids: string[] = [];
-    try { ids = readdirSync(join(tmp, "run")); } catch { /* no worker */ }
+    const closer = new HeadlessHost({
+      runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: unitPrefix(), ...(hrig ? { transport: helperTransport() } : {}),
+    });
+    const ids = new Set<string>();
+    for (const d of hrig ? [join(tmp, "state"), hrig.runDir] : [join(tmp, "run")]) {
+      try { for (const id of readdirSync(d)) ids.add(id); } catch { /* no worker */ }
+    }
     for (const id of ids) await closer.remove(id);
     closer.shutdown();
     const end = Date.now() + 3_000;
@@ -135,6 +158,7 @@ afterEach(async () => {
     stopOurUnits();
   }
   rmSync(tmp, { recursive: true, force: true });
+  hrig = null;
   expect(leaked).toEqual([]); // remove() left no unit
 }, 30_000);
 
@@ -143,9 +167,12 @@ type Rig = { h: HeadlessHost; events: StreamEvent[]; exits: Array<[number | null
 function rig(extra: Partial<HeadlessOpts> = {}): Rig {
   const events: StreamEvent[] = [];
   const exits: Array<[number | null, boolean]> = [];
+  // helper: its own transport; writeStallMs is the fake helper's hsend limit.
+  if (hrig && extra.writeStallMs !== undefined) hrig.conf({ HSEND_LIMIT_MS: String(extra.writeStallMs) });
   const h = new HeadlessHost({
-    runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: PREFIX, tickMs: 30,
+    runDir: join(tmp, "run"), stateDir: join(tmp, "state"), unitPrefix: unitPrefix(), tickMs: 30,
     onEvent: (_id, e) => events.push(e), onExit: (_id, code, killed) => exits.push([code, killed]), ...extra,
+    ...(hrig && !extra.transport ? { transport: helperTransport(extra.stateDir ?? join(tmp, "state")) } : {}),
   });
   hosts.push(h);
   return { h, events, exits };
@@ -153,7 +180,7 @@ function rig(extra: Partial<HeadlessOpts> = {}): Rig {
 
 const env = (id: string) => ({ PATH: process.env.PATH, HOME: process.env.HOME, FAKE_LOG: join(tmp, `${id}.fake.log`) });
 const spawnFake = (h: HeadlessHost, id: string) => h.spawn({
-  id, cwd: tmp, command: process.execPath,
+  id, cwd: tmp, command: NODE(),
   args: [FAKE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages"],
   env: env(id),
 });
@@ -178,13 +205,13 @@ const count = (xs: string[], x: string) => xs.filter((y) => y === x).length;
 const results = (r: Rig) => r.events.filter((e): e is Extract<StreamEvent, { kind: "result" }> => e.kind === "result");
 const acks = (r: Rig, text: string) => r.events.filter((e) => e.kind === "ack" && e.text === text).length;
 const openTexts = (h: HeadlessHost, id: string) => h.pending(id).map((e) => e.text);
-const errLog = (id: string) => { try { return readFileSync(join(tmp, "run", id, "err.log"), "utf8"); } catch { return ""; } };
+const errLog = (id: string) => { try { return readFileSync(fileOf(id, "err.log"), "utf8"); } catch { return ""; } };
 const hits = (s: string, re: RegExp) => (s.match(re) ?? []).length;
 
 // Bytes into the FIFO, as a writer that is not the host (latin1: one byte per char).
 async function rawWrite(id: string, bytes: string | Buffer): Promise<void> {
   const buf = typeof bytes === "string" ? Buffer.from(bytes, "latin1") : bytes;
-  const fd = openSync(join(tmp, "run", id, "in.fifo"), constants.O_WRONLY | constants.O_NONBLOCK);
+  const fd = openSync(fileOf(id, "in.fifo"), constants.O_WRONLY | constants.O_NONBLOCK);
   try {
     let done = 0;
     while (done < buf.length) {
@@ -201,7 +228,12 @@ const rawFrame = (id: string, json: string) => Buffer.concat([
 ]);
 const userJson = (text: string) => `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"${text}"}]},"uuid":"u"}`;
 
-describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { timeout: 40_000 }, () => {
+describe.skipIf(!userSystemd()).each(["local", "helper"] as const)("HeadlessHost (%s transport) with the fake stream claude", { timeout: 40_000 }, (k) => {
+  beforeEach(() => {
+    hrig = k === "helper" ? helperRig(tmp) : null;
+  });
+  const localOnly = it.skipIf(k === "helper");
+
   it("a send through the seam: typeIntoAgentWhy goes to the host; Claude takes it; the log closes it", async () => {
     const r = rig();
     removeHost = addHost(r.h); // only here: the product registers no headless host
@@ -237,6 +269,39 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(fakeGot("w1")).toEqual(["[fake sleep=1500] long", "after"]);
     expect(b.h.pending("w1")).toEqual([]);
     expect(b.exits).toEqual([]);
+  });
+
+  it("restart mid-turn: over both consoles no event comes twice (by uuid) and no ack is lost", async () => {
+    const a = rig();
+    await startFake(a.h, "w1");
+    await a.h.send("w1", "[fake sleep=1500] long");
+    await until("the ack of long", () => acks(a, "[fake sleep=1500] long") === 1);
+    await a.h.send("w1", "after");
+    await until("the relay passed it", () => fakeGot("w1").includes("after"));
+    a.h.shutdown();
+    const b = rig();
+    expect(await b.h.reattach("w1")).toBe(true);
+    await until("the result", () => results(b).length === 1);
+    await sleep(300);
+    const all = [...a.events, ...b.events];
+    const ackIds = all.flatMap((e) => (e.kind === "ack" && e.uuid ? [e.uuid] : []));
+    expect(new Set(ackIds).size).toBe(ackIds.length);
+    const steps = all.flatMap((e) => (e.kind === "lifecycle" && e.commandUuid ? [`${e.commandUuid} ${e.state}`] : []));
+    expect(new Set(steps).size).toBe(steps.length);
+    expect(["[fake sleep=1500] long", "after"].map((t) => acks(a, t) + acks(b, t))).toEqual([1, 1]);
+    expect(b.h.pending("w1")).toEqual([]);
+    expect(results(b).map((e) => e.text)).toEqual(["echo: after"]);
+  });
+
+  it("a message that is not ASCII arrives byte-equal after the JSON decode", async () => {
+    const r = rig();
+    await startFake(r.h, "w1");
+    const text = "café ✓ 🚀";
+    expect(await r.h.send("w1", text)).toBe("sent");
+    await until("its result", () => results(r).length === 1);
+    expect(fakeGot("w1")).toEqual([text]);
+    expect(Buffer.from(fakeGot("w1")[0]!)).toEqual(Buffer.from(text));
+    expect(results(r)[0]!.text).toBe(`echo: ${text}`);
   });
 
   it("SIGKILL mid-turn: onExit with no code, no process or scope left; the next start sends again only the messages that Claude did not take, never a passed command (round 3, 1)", async () => {
@@ -300,7 +365,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const r = rig();
     await startFake(r.h, "w1");
     await r.h.send("w1", "[fake split=600] é cut");
-    const out = join(tmp, "run", "w1", "out.jsonl");
+    const out = fileOf("w1", "out.jsonl");
     await until("a cut last line", () => { const b = readFileSync(out); return b.length > 0 && b[b.length - 1] !== 0x0a; });
     await sleep(150); // a few ticks of the reader
     expect(results(r)).toEqual([]);
@@ -313,7 +378,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const r = rig();
     await startFake(r.h, "w1");
     await r.h.send("w1", "[fake split=8000] cut");
-    const out = join(tmp, "run", "w1", "out.jsonl");
+    const out = fileOf("w1", "out.jsonl");
     await until("a cut last line", () => { const b = readFileSync(out); return b.length > 0 && b[b.length - 1] !== 0x0a; });
     await r.h.stop("w1");
     await until("onExit", () => r.exits.length === 1);
@@ -321,7 +386,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
 
     const before = r.events.length;
     await startFake(r.h, "w1");
-    const old = readFileSync(join(tmp, "run", "w1", "out.1.jsonl"));
+    const old = readFileSync(fileOf("w1", "out.1.jsonl"));
     expect(old[old.length - 1]).not.toBe(0x0a);           // the cut line stays in the last file
     await r.h.send("w1", "after");
     await until("its result", () => results(r).length === 1);
@@ -354,13 +419,13 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     ]).toEqual([2, 1, 2, 3, 1]);
   });
 
-  it("(control) with no relay, the program ends at the half line, as claude does", () => {
+  localOnly("(control) with no relay, the program ends at the half line, as claude does", () => {
     const p = spawnSync(process.execPath, [FAKE], { input: `{"type":"user","message":{"role":"us\n`, encoding: "utf8", timeout: 10_000 });
     expect(p.status).toBe(1);
     expect(p.stderr).toMatch(/^Error parsing streaming input line/);
   });
 
-  it("(control) the fake splits input lines at \"\\n\" only, as claude; not at U+2028 or U+2029", () => {
+  localOnly("(control) the fake splits input lines at \"\\n\" only, as claude; not at U+2028 or U+2029", () => {
     const line = JSON.stringify({ type: "user", message: { role: "user", content: "a\u2028b\u2029c" }, uuid: "u-1" }).replace(/\\u202[89]/g, (m) => JSON.parse(`"${m}"`) as string);
     expect(line).toContain("\u2028");
     const log = join(tmp, "control.log");
@@ -370,7 +435,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
       .toEqual(["a\u2028b\u2029c"]);
   });
 
-  it("the holder refuses a relative folder, an in.fifo that is not a FIFO, and a link (finding 14)", () => {
+  localOnly("the holder refuses a relative folder, an in.fifo that is not a FIFO, and a link (finding 14)", () => {
     const d = join(tmp, "h1");
     mkdirSync(d);
     writeFileSync(join(d, "env"), "");
@@ -442,6 +507,9 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     await sleep(1_500);                                 // writes stall; the timer gives the frame again
     expect(fakeGot("w1")).toEqual([]);
     expect(openTexts(r.h, "w1")).toEqual([big]);
+    // helper: hsend's limit is on the whole write (the contract: 30 s), not on a write with no
+    // progress; 200 ms is too short for 300 kB on a loaded machine, so the resend gets the real limit.
+    hrig?.conf({ HSEND_LIMIT_MS: "30000" });
     process.kill(relay[0]!, "SIGCONT");
     await until("its result", () => results(r).some((e) => e.text === "echo: big xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), 20_000);
     await sleep(600);
@@ -449,6 +517,43 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(r.h.pending("w1")).toEqual([]);
     expect(errLog("w1")).toMatch(/relay: dropped a cut line/); // the stalled write's part
     expect(fakeControls("w1")).toBe(0);
+  });
+
+  // The send log is host.ts's part, the same for both transports: the local transport shows it.
+  localOnly("a msgId again after a console restart (I3): the log has it, so it adds nothing; the line arrives once, while its first write stalls (open) and after Claude took it", async () => {
+    const a = rig({ sendWaitMs: 100, writeStallMs: 200, resendMs: 500 });
+    await startFake(a.h, "w1");
+    const { relay } = scopePids(a.h, "w1");
+    process.kill(relay[0]!, "SIGSTOP");                 // the write stalls
+    stopped.push(relay[0]!);
+    const big = `big ${"x".repeat(300_000)}`;
+    expect(await a.h.send("w1", big, "msg-open-1")).toBe("sent");
+    a.h.shutdown();                                     // the console restarts before its answer
+    const b = rig({ sendWaitMs: 100, writeStallMs: 200, resendMs: 500 });
+    expect(await b.h.reattach("w1")).toBe(true);       // it gives the open entry again
+    expect(await b.h.send("w1", big, "msg-open-1")).toBe("sent"); // the outbox gives the same msgId again
+    expect(openTexts(b.h, "w1")).toEqual([big]);
+    process.kill(relay[0]!, "SIGCONT");
+    await until("its result", () => results(b).length >= 1, 20_000);
+    await sleep(1_500);
+    expect(fakeGot("w1")).toEqual([big]);
+    expect(b.h.pending("w1")).toEqual([]);
+    // Taken by Claude, then a console restart, then the same msgId again: nothing goes.
+    expect(await b.h.send("w1", "short", "msg-done-1")).toBe("sent");
+    await until("its result", () => results(b).length >= 2);
+    expect(await b.h.send("w1", "short", "msg-done-1")).toBe("sent");
+    b.h.shutdown();
+    const c = rig();
+    expect(await c.h.reattach("w1")).toBe(true);
+    expect(await c.h.send("w1", "short", "msg-done-1")).toBe("sent");
+    expect(c.h.pending("w1")).toEqual([]);
+    // A msgId out of the strict form is no key (a new entry each time, as with none).
+    expect(await c.h.send("w1", "free", "bad id")).toBe("sent");
+    await until("its result", () => results(c).length >= 1);
+    expect(await c.h.send("w1", "free", "bad id")).toBe("sent");
+    await until("its result", () => results(c).length >= 2);
+    await sleep(300);
+    expect(fakeGot("w1")).toEqual([big, "short", "free", "free"]);
   });
 
   it("an interrupt behind a stalled write: false in time, and never written after its wait ended (round 3, 6)", async () => {
@@ -479,7 +584,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(ourUnits()).toEqual([r.h.unit("w1")]);
     const { all } = scopePids(r.h, "w1");
     expect(await r.h.remove("w1")).toBe("removed");
-    expect(existsSync(join(tmp, "run", "w1"))).toBe(false);
+    expect(existsSync(runOf("w1"))).toBe(false);
     expect(existsSync(join(tmp, "state", "w1"))).toBe(false);
     await until("no unit", () => ourUnits().length === 0, 3_000);
     expect(all.filter((p) => !gone(p))).toEqual([]);
@@ -527,7 +632,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, num_turns: 1, result: "the last words", session_id: "s-1" });
     expect(await bashProgram(a.h, "w1", `sleep 0.5; printf '%s\\n' '${line}'; exit 5`)).toEqual(OK);
     a.h.shutdown();
-    await until("the exit file", () => existsSync(join(tmp, "run", "w1", "exit")));
+    await until("the exit file", () => existsSync(fileOf("w1", "exit")));
     expect(a.exits).toEqual([]);
 
     const b = rig();
@@ -637,7 +742,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(fakeGot("w1")).toEqual(["[fake sleep=800] during", "next"]);
   });
 
-  it("SIGKILL of the console process: no other console writes while it lives; then its lock is taken over and the reply arrives (finding 11)", async () => {
+  localOnly("SIGKILL of the console process: no other console writes while it lives; then its lock is taken over and the reply arrives (finding 11)", async () => {
     const msg = "[fake sleep=1500] from the child console";
     const child = spawnChild(process.execPath, [
       "--import", "tsx", CHILD_CONSOLE, join(tmp, "run"), join(tmp, "state"), PREFIX, "w1", tmp, join(tmp, "w1.fake.log"),
@@ -651,7 +756,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const b = rig();
     expect(await b.h.reattach("w1")).toBe(false);       // the child console holds the worker
     expect(await b.h.send("w1", "x")).toBe("not-live");
-    expect(await b.h.spawn({ id: "w1", cwd: tmp, command: process.execPath, args: [FAKE], env: env("w1") })).toMatchObject({ ok: false });
+    expect(await b.h.spawn({ id: "w1", cwd: tmp, command: NODE(), args: [FAKE], env: env("w1") })).toMatchObject({ ok: false });
     const exited = new Promise((r) => child.once("exit", r));
     child.kill("SIGKILL");
     await exited;
@@ -668,10 +773,10 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const b = rig();
     expect(await b.h.reattach("w1")).toBe(false);
     expect(await b.h.send("w1", "x")).toBe("not-live");
-    expect(await b.h.spawn({ id: "w1", cwd: tmp, command: process.execPath, args: [FAKE], env: env("w1") }))
+    expect(await b.h.spawn({ id: "w1", cwd: tmp, command: NODE(), args: [FAKE], env: env("w1") }))
       .toEqual({ ok: false, why: "another console holds the worker w1" });
     expect(await b.h.remove("w1")).toBe("held");        // refused: the worker stays
-    expect(existsSync(join(tmp, "run", "w1"))).toBe(true);
+    expect(existsSync(runOf("w1"))).toBe(true);
     expect(a.h.has("w1")).toBe(true);
     await a.h.send("w1", "still here");
     await until("its result", () => results(a).length === 1);
@@ -700,7 +805,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
   it("hostile ids: refused or not live; nothing outside the folders (finding 8)", async () => {
     const r = rig();
     for (const id of ["", ".", "..", "../x", "a/b", "a b", "a\nb", "é", "x".repeat(65), "w1.scope", "-v\u0000"]) {
-      expect(await r.h.spawn({ id, cwd: tmp, command: process.execPath, args: [FAKE], env: env("x") })).toMatchObject({ ok: false });
+      expect(await r.h.spawn({ id, cwd: tmp, command: NODE(), args: [FAKE], env: env("x") })).toMatchObject({ ok: false });
       expect(await r.h.send(id, "x")).toBe("not-live");
       expect(await r.h.reattach(id)).toBe(false);
       expect(await r.h.hasSession(id)).toBe(false);
@@ -712,9 +817,14 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     }
     expect(existsSync(join(tmp, "x"))).toBe(false);
     expect(existsSync(join(tmp, "run"))).toBe(false);
+    if (hrig) {
+      expect(existsSync(join(tmp, "state"))).toBe(false);
+      expect(readdirSync(hrig.runDir)).toEqual([]);
+      expect(hrig.calls()).toEqual([]);
+    }
   });
 
-  it("a hostile environment: refused for the program; the console's own reaches neither the holder nor the program (findings 2, 3)", async () => {
+  localOnly("a hostile environment: refused for the program; the console's own reaches neither the holder nor the program (findings 2, 3)", async () => {
     const r = rig();
     const bad: Array<[string, string]> = [
       ["BASH_ENV", "/x"], ["ENV", "/x"], ["SHELLOPTS", "xtrace"], ["BASHOPTS", "extdebug"], ["PS4", "$(id)"],
@@ -765,7 +875,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(fakeGot("w1")).toEqual(["hi"]);
   });
 
-  it("the folders are 0700 and the files 0600; relative folders work; the env file is gone after the start (finding 14)", async () => {
+  localOnly("the folders are 0700 and the files 0600; relative folders work; the env file is gone after the start (finding 14)", async () => {
     const r = rig({ runDir: relative(process.cwd(), join(tmp, "run")), stateDir: relative(process.cwd(), join(tmp, "state")) });
     await startFake(r.h, "w1");
     await r.h.send("w1", "x");
@@ -787,7 +897,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(existsSync(join(run, "env"))).toBe(false);
   });
 
-  it("no call of the seam rejects for an I/O fault (finding 8)", async () => {
+  localOnly("no call of the seam rejects for an I/O fault (finding 8)", async () => {
     const a = rig();
     await startFake(a.h, "w1");
     a.h.shutdown();
@@ -813,7 +923,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(await b.h.send("w4", "x")).toBe("not-live"); // the send log cannot be written
   });
 
-  it("out.jsonl: a truncate reads again from 0; a line above 16 MiB and lines that are not events are skipped (finding 6)", async () => {
+  localOnly("out.jsonl: a truncate reads again from 0; a line above 16 MiB and lines that are not events are skipped (finding 6)", async () => {
     const r = rig();
     await startFake(r.h, "w1");
     await r.h.send("w1", "one");
@@ -860,7 +970,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const a = rig();
     await startFake(a.h, "w1");
     a.h.shutdown();
-    const lock = join(tmp, "run", "w1", "writer.lock");
+    const lock = lockOf("w1");
     expect(existsSync(lock)).toBe(false);               // the shutdown let it go
     writeFileSync(lock, `${BOOT_ID} ${process.pid} ${SELF_START} other\n`); // the control
     const b = rig();
@@ -878,7 +988,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     const a = rig();
     expect(await bashProgram(a.h, "w1", "sleep 30")).toEqual(OK);
     a.h.shutdown();
-    const file = join(tmp, "run", "w1", "pid");
+    const file = fileOf("w1", "pid");
     const [pid, start, boot] = readFileSync(file, "utf8").trim().split(" ");
     expect(boot).toBe(BOOT_ID);
     const b = rig();
@@ -891,7 +1001,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(gone(Number(pid))).toBe(true);
   });
 
-  it("a start that fails after the env file is written: the file is gone, the lock too; the next start works (round 3, 5)", async () => {
+  localOnly("a start that fails after the env file is written: the file is gone, the lock too; the next start works (round 3, 5)", async () => {
     const r = rig();
     await startFake(r.h, "w1");
     r.h.kill("w1");
@@ -907,7 +1017,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(existsSync(join(run, "env"))).toBe(false);
   });
 
-  it("a left env file goes when a host is made; one under a live lock stays (round 3, 5)", async () => {
+  localOnly("a left env file goes when a host is made; one under a live lock stays (round 3, 5)", async () => {
     const a = rig();
     await startFake(a.h, "w1");
     await startFake(a.h, "w2");
@@ -925,7 +1035,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     rmSync(run("w3", "writer.lock"));                   // so that the close after the test can take it
   });
 
-  it.skipIf(!PUNCH)("one long run: the read part of out.jsonl is freed each outTrimBytes; every line arrives once; a new console goes on at its place (round 3, 7; round 4, 7)", async () => {
+  it.skipIf(k === "helper" || !PUNCH)("one long run: the read part of out.jsonl is freed each outTrimBytes; every line arrives once; a new console goes on at its place (round 3, 7; round 4, 7)", async () => {
     const a = rig({ outTrimBytes: 256 << 10 });
     const prog = join(tmp, "many.cjs");
     writeFileSync(prog, [
@@ -992,7 +1102,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     expect(fakeGot("w1")).toEqual(["after"]);           // neither command went to the program
   });
 
-  it.skipIf(!PUNCH)("a failed trim stops the trim of that worker only, until its next start (round 4, 2)", async () => {
+  it.skipIf(k === "helper" || !PUNCH)("a failed trim stops the trim of that worker only, until its next start (round 4, 2)", async () => {
     const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const n = new Map<string, number>();
@@ -1038,8 +1148,8 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     await startFake(a.h, "w1");
     a.h.kill("w1");
     await until("onExit", () => a.exits.length === 1);
-    const run = join(tmp, "run", "w1");
-    const lock = join(run, "writer.lock");
+    const run = runOf("w1");
+    const lock = lockOf("w1");
     const read = join(tmp, "state", "w1", "read.json");
     // Many lines that the next start reads first: its drain takes many turns of the event loop.
     appendFileSync(join(run, "out.jsonl"), `${JSON.stringify({ type: "x" })}\n`.repeat(3_000_000));
@@ -1067,7 +1177,7 @@ describe.skipIf(!userSystemd())("HeadlessHost with the fake stream claude", { ti
     await until("its result", () => results(e).length === 1);
   });
 
-  it("a read from 0 through the freed part: its NULs are skipped with no warning; the line after them arrives (round 4, 6)", async () => {
+  localOnly("a read from 0 through the freed part: its NULs are skipped with no warning; the line after them arrives (round 4, 6)", async () => {
     const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const a = rig();

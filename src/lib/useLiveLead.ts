@@ -4,22 +4,47 @@
 import { useEffect, useState } from "react";
 import type { Lead } from "./agentGroups";
 import { COORDINATOR_ID } from "./coordinator";
-import { fetchLeadsState, type LeadRow } from "./leads";
+import { fetchLeadsState, noTerminalLeads, type LeadRow } from "./leads";
 
 export const LIVE_LEAD_POLL_MS = 5000;
 
-// The snapshot with the facts of its row (by lead id). No row (not read yet, or no such lead):
-// the snapshot as it is.
+// The snapshot with the facts of its row (by lead id; the wait, the host, the move to no
+// terminal come only from the row). Not read yet: the snapshot as it is. A good read with no row
+// of it (a lead opened from a ticket as lead-<area>): its host is known, none (its terminal).
 export function liveLead(lead: Lead, rows: LeadRow[] | null): Lead {
   const row = rows?.find((r) => r.leadId === lead.id);
-  if (!row) return lead;
-  const { waits: _w, waitsLogin: _l, ...rest } = lead;
+  if (!row) {
+    if (!rows) return lead;
+    const { host: _h, noTerminal: _n, ...kept } = lead;
+    return { ...kept, hostKnown: true };
+  }
+  const { waits: _w, waitsLogin: _l, host: _h, noTerminal: _n, ...rest } = lead;
   return {
-    ...rest, status: row.status ?? lead.status,
+    ...rest, status: row.status ?? lead.status, hostKnown: true,
     ...(row.waits ? { waits: true, ...(row.waitsLogin ? { waitsLogin: true } : {}) } : {}),
+    ...(row.host ? { host: row.host } : {}),
+    ...(row.noTerminal ? { noTerminal: row.noTerminal } : {}),
     ...(row.model ? { model: row.model } : lead.model ? { model: lead.model } : {}),
     ...(row.account ? { account: row.account } : lead.account ? { account: lead.account } : {}),
   };
+}
+
+// The pane's `headless`: from the live row (a good read with no row: false); until a good read,
+// false (its terminal mounts at once, as with no switch) when no lead may run with no terminal on
+// this server, else null (not known yet: no terminal mounts). A snapshot (a ticket, the next line)
+// has no host.
+export const leadHeadless = (lead: Lead, may: boolean | null = noTerminalLeads()): boolean | null =>
+  (lead.hostKnown ? lead.host === "headless" : may === false ? false : null);
+
+// A read of the leads now (a good move of a lead: its new host and items at once, not after up to
+// 5 s): each open lead pane's reader reads again. onReadLeadsNow gives the call that removes it.
+const readers = new Set<() => void>();
+export function onReadLeadsNow(read: () => void): () => void {
+  readers.add(read);
+  return () => { readers.delete(read); };
+}
+export function readLeadsNow(): void {
+  for (const read of [...readers]) read();
 }
 
 // The Coordinator has no lead row, and its pane polls for itself: no read for it.
@@ -41,7 +66,8 @@ export function useLiveLead(lead: Lead | null): Lead | null {
     };
     load();
     t = setInterval(load, LIVE_LEAD_POLL_MS);
-    return () => { live = false; if (t) clearInterval(t); };
+    const off = onReadLeadsNow(load);
+    return () => { live = false; off(); if (t) clearInterval(t); };
   }, [id]);
   if (!lead) return null;
   return liveLead(lead, read && read.id === lead.id ? read.rows : null);

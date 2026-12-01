@@ -48,12 +48,18 @@ export function MergeCard({ item, merged = false, stage = false, onMerged }: {
   const readOnly = cs.pairRequired || !hasUserToken();
   // The same element while the text stays: a poll that draws the card again does not set the
   // markdown of the body again (React sets innerHTML on each new prop object).
-  const body = useMemo(() => <div className={c.ticketBody}><Md text={item.body} /></div>, [item.body]);
+  const body = useMemo(() => <div className={c.ticketBody} data-box=""><Md text={item.body} /></div>, [item.body]);
   return (
-    <div className={c.card} data-part="ticket" data-merged={merged ? "" : undefined}>
-      <div className={c.cardHead}><span>Pull request</span>{pr && <span>{prSlug(pr.url) ?? item.repo} #{pr.number}</span>}</div>
+    <div className={c.card} data-box="" data-part="ticket" data-merged={merged ? "" : undefined}>
       <p className={c.task}>{item.title}</p>
-      {line && <p className={c.quiet} data-tone={line.tone} data-part="checks">{line.text}</p>}
+      {/* One small line under the title: where the pull request is, and its checks. */}
+      {(pr || line) && (
+        <p className={c.quiet}>
+          {pr && <span>{prSlug(pr.url) ?? item.repo} #{pr.number}</span>}
+          {pr && line && <span aria-hidden> · </span>}
+          {line && <span className={c.quiet} data-tone={line.tone} data-part="checks">{line.text}</span>}
+        </p>
+      )}
       <MergeHooksContext.Provider value={hooks}>
         <div className={c.ticketFoot}>
           {merged ? <span className={c.nextDone} role="status"><CheckIcon size={12} />Merged</span> : (

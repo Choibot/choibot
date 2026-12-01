@@ -32,6 +32,7 @@ import { registerQueueApi } from "./queue/api.js";
 import { acceptMedia } from "./queue/media.js";
 import { EventHub, type ConsoleEvent } from "../events.js";
 import { CardIndex } from "./cards.js";
+import { MessageStore } from "./messages/store.js";
 import { AuditLog } from "./queue/auto.js";
 import { cardRenderHash } from "./queue/poster.js";
 import { registerRelaunchRoute, type ChiefRelaunchCtx } from "./relaunch.js";
@@ -141,6 +142,15 @@ describe("makeChiefCore", () => {
     expect(events).toEqual([{ type: "reminders" }]);
   });
 
+  it("the message store lives at <root>/messages (made on the first use, not by the core)", async () => {
+    const root = await dataDir();
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root }, { agents });
+    expect(core.messages).toBeInstanceOf(MessageStore);
+    expect(existsSync(join(root, "messages"))).toBe(false);
+    await core.messages.add({ from: "user", to: "a1", text: "t", state: "stored" });
+    expect(existsSync(join(root, "messages"))).toBe(true);
+  });
+
   it("an expired pairing code deletes its private message through the Telegram client", async () => {
     vi.useFakeTimers();
     const deleteMessage = vi.fn(async (_chatId: number, _messageId: number) => {});
@@ -245,6 +255,24 @@ describe("runChiefBoot", () => {
     const r2 = vi.fn(async () => {});
     await runChiefBoot(off, { ...steps(true).d, reminders: r2 });
     expect(r2).not.toHaveBeenCalled();
+  });
+
+  it("the messages' boot (scan, then their tick and purge) runs after the reminders and before the digest re-add; misconfigured: never", async () => {
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: await dataDir() }, { agents });
+    const { order, d } = steps(true);
+    const msg = deferred();
+    const reminders = vi.fn(async () => { order.push("reminders"); });
+    const messages = vi.fn(() => { order.push("messages"); return msg.promise; });
+    const done = runChiefBoot(core, { ...d, reminders, messages });
+    await flush();
+    expect(order).toEqual(["monitor", "scan r1,r2,c1", "deliverer", "reminders", "messages"]);
+    msg.resolve();
+    await done;
+    expect(order).toEqual(["monitor", "scan r1,r2,c1", "deliverer", "reminders", "messages", "digest", "relaunch a1,fleet-master"]);
+    const off = makeChiefCore({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_DATA_DIR: await dataDir() }, { agents, log: vi.fn() });
+    const m2 = vi.fn(async () => {});
+    await runChiefBoot(off, { ...steps(true).d, messages: m2 });
+    expect(m2).not.toHaveBeenCalled();
   });
 });
 

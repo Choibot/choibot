@@ -4,7 +4,7 @@
 // optional steps, and says pass or fail for each step. README.md next to this file says what
 // it proves, what it cannot prove, and the checks a person does on the first real server.
 //
-//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>]
+//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--headless-leads]
 //
 // It runs two installs, each in a throwaway folder with its own HOME, an empty environment and
 // a PATH of fakes (scripts/install-test/run.sh):
@@ -16,9 +16,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   Fail, PRIVATE_NAME, Root, Steps, findPlaywright, freePort, haveOpenssl, listenersOf, must, mustBePlain, mustHave,
-  notPlain, portDiff, sha256, sleep, snapshot, snapshotDiff, stopCommands,
+  notPlain, portDiff, run, sha256, sleep, snapshot, snapshotDiff, stopCommands,
 } from "./lib/harness.mjs";
 import { TG_USER, fakePrivateAddress, fakeTelegram } from "./lib/net.mjs";
 
@@ -26,6 +27,27 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const KEEP = flag("--keep");
+// --headless-leads: the lead of install A runs with no terminal (AGENT_HEADLESS_LEADS=1). The tour
+// then also checks that its pane has no terminal, that its first message goes through the message
+// stream, and that no dialog of a terminal shows. Install B keeps its lead in a terminal.
+const HEADLESS_LEADS = flag("--headless-leads");
+// The lead of the tour (the area "hello" of the repo hello).
+const LEAD = "lead-hello";
+// The systemd scope of that lead: a real transient scope of this user (headless/local.ts runs the
+// real systemd-run). Its name is the product's rule: DEFAULT_UNIT_PREFIX + the id + ".scope". A
+// transient unit leaves no file; the run checks that the scope is there while the lead runs and
+// that it is gone at the end.
+const LOCAL_TS = fileURLToPath(new URL("../../server/agents/headless/local.ts", import.meta.url));
+const unitPrefix = HEADLESS_LEADS ? /^export const DEFAULT_UNIT_PREFIX = "([A-Za-z0-9_-]+)";$/m.exec(readFileSync(LOCAL_TS, "utf8"))?.[1] : undefined;
+if (HEADLESS_LEADS && !unitPrefix) { console.error(`--headless-leads: no DEFAULT_UNIT_PREFIX in ${LOCAL_TS}.`); process.exit(2); }
+const LEAD_SCOPE = `${unitPrefix}${LEAD}.scope`;
+const STOP_SCOPE = `systemctl --user stop ${LEAD_SCOPE}`;
+// true or false; an error of systemctl (no user manager, no bus) throws with its text.
+async function scopeLive() {
+  const r = await run("systemctl", ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager", LEAD_SCOPE]);
+  if (r.code !== 0) throw new Error(`systemctl --user list-units ${LEAD_SCOPE} failed (exit ${r.code}): ${r.out.trim().slice(0, 300)}`);
+  return r.out.split("\n").some((l) => l.trim().split(/\s+/)[0] === LEAD_SCOPE);
+}
 const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
 const OUT = value("--out") ?? join(tmpdir(), `choibot-path-test-${stamp}`);
 const tag = Math.random().toString(36).slice(2, 8);
@@ -57,6 +79,10 @@ if (!chromium) {
   process.exit(2);
 }
 if (!haveOpenssl()) { console.error("The path test needs `openssl` for the certificate of its fake private address."); process.exit(2); }
+if (HEADLESS_LEADS) {
+  const live = await scopeLive().catch((e) => { console.error(`--headless-leads: ${e.message}`); process.exit(2); });
+  if (live) { console.error(`--headless-leads: the unit ${LEAD_SCOPE} is there already (another run?). Stop it first: ${STOP_SCOPE}`); process.exit(2); }
+}
 
 const S = new Steps(OUT, { until: value("--until") });
 const A = new Root(`/tmp/choibot-it-pa${tag}`, await freePort());
@@ -177,7 +203,7 @@ function rows(pg) {
 }
 
 // The steps of the Set-up list that both installs do. Each one acts as a person does.
-function flows(root, pg) {
+function flows(root, pg, { headlessLead = false } = {}) {
   const { row, open, state, recheck, seeStep } = rows(pg);
 
   async function githubCode() {
@@ -254,6 +280,51 @@ function flows(root, pg) {
     await until(async () => (await steps(pg)).lead?.state === "done", "The step Make your lead is not done after “Make my lead”", 60_000, 500);
     // The page goes into the lead's view, with the first task to send.
     await see(pg.locator("[data-example-task]").first(), "Send", "The lead's view does not show the first task", 30_000);
+    if (headlessLead) await leadHasNoTerminal();
+  }
+  // --headless-leads. The lead runs as `claude -p` with a message stream: the fake agent is that
+  // session (fakes/agent). The fake TUI (scripts/chief-fake-claude.sh) never starts for it, and it
+  // gets no key of a terminal (a dialog's key would be one).
+  const claudeLog = () => { try { return readdirSync(join(root.state, "claude-log")); } catch { return []; } };
+  const leadLines = (name) => root.read(`state/claude-log/${LEAD}.${name}`).split("\n").filter(Boolean);
+  async function noDialog(where) {
+    must((await pg.locator('section[aria-label="The agent waits on a prompt"]').count()) === 0, `${where}: a dialog of the agent shows (the folder trust or the Claude login).`);
+    const tui = claudeLog().filter((n) => n.startsWith(`${LEAD}.argv.`) || n.startsWith(`${LEAD}.env.`) || n === `${LEAD}.input`);
+    must(tui.length === 0, `${where}: the lead started in a terminal, or keys of a terminal came to it (${tui.join(", ")}).`);
+  }
+  async function leadHasNoTerminal() {
+    await until(async () => (await api(pg, `/api/agents/${LEAD}`)).body?.host === "headless", "The record of the lead does not say that it has no terminal (host “headless”)", 30_000, 500);
+    await until(() => new RegExp(`^\\[${LEAD}\\] stream mode started`, "m").test(root.read("state/agent.log")), `The lead did not start with a message stream${agentLog()}`, 30_000, 500);
+    const argv = JSON.parse(leadLines("stream-argv").at(-1) ?? "[]");
+    must(argv.includes("-p") && argv[argv.indexOf("--input-format") + 1] === "stream-json", `The lead's Claude has no message stream: ${argv.join(" ").slice(0, 300)}`);
+    must(argv[argv.indexOf("--disallowedTools") + 1] === "AskUserQuestion", "The lead's Claude can ask a question that nobody sees (no --disallowedTools AskUserQuestion).");
+    // The scope is there while the lead runs: so the name that the start and z3 check is the right one.
+    must(await scopeLive(), `The lead runs, but the systemd scope ${LEAD_SCOPE} is not there (a wrong unit name?).`);
+    // The pane knows the host when its ⋯ menu has the items of a lead with no terminal.
+    await until(async () => {
+      for (const more of await pg.getByRole("button", { name: "More", exact: true }).all()) {
+        if (!(await more.isVisible())) continue;
+        await more.click({ timeout: 3000 }).catch(() => {});
+        const menu = pg.getByRole("menu", { name: "Agent actions" });
+        const items = (await menu.count()) ? await menu.innerText({ timeout: 3000 }).catch(() => "") : "";
+        if ((await more.getAttribute("aria-expanded")) === "true") await more.click({ timeout: 3000 }).catch(() => {});
+        if (items.includes("Show its log")) return true;
+      }
+      return false;
+    }, "The ⋯ menu of the lead's view has no “Show its log” (the item of a lead with no terminal)", 30_000, 500);
+    must((await pg.getByRole("group", { name: "Agent view" }).count()) === 0, "The lead's view has the switch Thread / Terminal.");
+    must((await pg.getByRole("button", { name: "Terminal", exact: true }).count()) === 0, "The lead's view has a Terminal tab.");
+    must((await pg.locator(".xterm").count()) === 0, "The lead's view shows a terminal.");
+    await noDialog("The lead's view");
+  }
+  // The first message came to the lead's session through the stream, whole.
+  function sentByStream(example) {
+    const want = example.replace(/\s+/g, " ").trim();
+    must(want.length > 0, "The card of the first task has no text.");
+    const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.filter((b) => b?.type === "text").map((b) => b.text).join("\n") : "");
+    const got = leadLines("stream").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((m) => m?.type === "user").map((m) => textOf(m.message).replace(/\s+/g, " ").trim());
+    must(got.some((t) => t.includes(want)), `The lead's stream did not get the first task.\n--- the task: ${want.slice(0, 200)}\n--- the stream had: ${got.map((t) => t.slice(0, 120)).join(" | ") || "(no message)"}`);
+    must(!/not a stream line/.test(root.read("state/agent.log")), `The lead's stream got a line that is not JSON${agentLog()}`);
   }
   // "Send" goes to the lead's view. The Set-up page comes back with its button in the sidebar.
   async function setupPage() {
@@ -267,9 +338,16 @@ function flows(root, pg) {
     if ((await card.count()) === 0) { await setupPage(); card = (await open("agent")).locator("[data-example-task]"); }
     const send = card.getByRole("button", { name: "Send", exact: true });
     await send.waitFor({ timeout: 20_000 });
+    const example = headlessLead ? await card.locator("p").first().innerText() : "";
     await send.click();
     await until(() => helpers() > n, `The lead did not start a helper for the task${agentLog()}`, 40_000);
+    if (headlessLead) {
+      sentByStream(example);
+      must(new RegExp(`^\\[${LEAD}\\] helper started \\(stream\\): `, "m").test(root.read("state/agent.log")), `The helper was not started by the lead's stream session${agentLog()}`);
+      await noDialog("After the first task");
+    }
     await setupPage();
+    if (headlessLead) await noDialog("The Set-up page after the first task");
   }
   async function agentStops() {
     root.set("agent-mode", "stop");
@@ -402,7 +480,7 @@ async function main() {
 // ---------------------------------------------------------------- install A
 
 async function pathA() {
-  const f = flows(A, page);
+  const f = flows(A, page, { headlessLead: HEADLESS_LEADS });
   // The end card of the stage, and the card of one step on the stage (not the guide's).
   const done = page.locator("[data-end]");
   const onStage = (id) => page.locator(`section[data-step=${id}]:not(section[aria-label=Guide] *)`).first();
@@ -419,7 +497,7 @@ async function pathA() {
 
   await S.step("a1", "A · The install line: one script, no question, no sudo", async () => {
     await A.make();
-    A.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())] });
+    A.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())], env: HEADLESS_LEADS ? { AGENT_HEADLESS_LEADS: "1" } : {} });
     await A.tool("tailscale", "no-address");   // Tailscale is on the server and signed in
     const r = await A.install();
     out = r.out;
@@ -511,12 +589,12 @@ async function pathA() {
     must(typeof href === "string" && href.startsWith("https://claude.com/"), `The sign-in link of the card is “${href}”.`);
     // A wrong code: Claude refuses it, and the card says what to press.
     await card.locator("input").fill("a-wrong-code-0000");
-    await r.getByRole("button", { name: "Finish the login" }).click();
+    await r.getByRole("button", { name: "Finish", exact: true }).click();
     await see(r, "Claude did not accept the code.", "The row does not say that the code was refused");
     await r.getByRole("button", { name: "New link" }).click();
     await card.locator("input").waitFor({ timeout: 20_000 });
     await card.locator("input").fill("good-code-1234#state");
-    await r.getByRole("button", { name: "Finish the login" }).click();
+    await r.getByRole("button", { name: "Finish", exact: true }).click();
     await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
     must(A.has("home/.claude/.credentials.json"), "No Claude login is on the server after the login on the page.");
     const log = A.read("state/choibot.log");
@@ -593,7 +671,7 @@ async function pathA() {
     }, "No done screen after the merge, also not after “Check again”", 40_000, 200);
     const said = await text(done);
     mustHave(said, "Set-up is done", "The done screen");
-    for (const part of ["All rooms are open. Explore.", "What next. Each one is optional.", "Add your phone", "Telegram", "Open the console"]) mustHave(said, part, "The done screen");
+    for (const part of ["All rooms are open. Explore.", "Optional next steps", "Add your phone", "Telegram", "Open the console"]) mustHave(said, part, "The done screen");
     mustBePlain(said, "The done screen");
   }, { needs: ["a16"] });
 
@@ -1113,6 +1191,8 @@ if (KEEP) {
     const left = [...A.pids(), ...B.pids()];
     must(left.length === 0, `Processes of the test are left: ${left.join(", ")}`);
     must(!A.has("") && !B.has(""), "A folder of the test is left.");
+    // The holder of the lead with no terminal ends with its program; systemd then drops the scope.
+    if (HEADLESS_LEADS) await until(async () => !(await scopeLive()), `The systemd scope of the lead is left: ${LEAD_SCOPE}. Stop it: ${STOP_SCOPE}`, 20_000, 500);
   });
   await S.step("z4", "The system of the real user is as before: units, services, data folders, crontab, ports", async () => {
     const after = await snapshot();

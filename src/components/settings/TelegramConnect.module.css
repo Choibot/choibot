@@ -4,6 +4,8 @@
 .wrap { display: grid; gap: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-1); overflow: hidden; font-size: var(--text-sm); line-height: 1.45; color: var(--ink-0); }
 .wrap > .quiet { padding: 0 14px 12px; }
 .step { display: grid; gap: 8px; padding: 12px 14px; }
+/* The step card of the Set-up stage: step 1 alone, one column, the gap of the stage. */
+.flow { display: grid; gap: 10px; min-width: 0; font-size: var(--text-sm); line-height: 1.45; color: var(--ink-1); }
 .step + .step { border-top: 1px solid var(--line); }
 .head { display: flex; align-items: center; gap: 10px; }
 .mark {
@@ -38,14 +40,15 @@ p.line:has(> i) { display: flex; }
 @keyframes tgPulse { 50% { opacity: 0.3; } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
 .codeLine { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
-.code {
-  min-width: 0; font-family: var(--font-mono); font-size: 22px; font-weight: var(--weight-semibold); letter-spacing: 0.08em; line-height: 1;
-  padding: 9px 12px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: var(--bg-1); color: var(--ink-0);
-  user-select: all; -webkit-user-select: all;
-}
-/* A whole message to send (a command, the bot's name, the code): smaller, and it may wrap. */
-.code[data-long] { font-size: 14px; letter-spacing: 0; line-height: 1.35; overflow-wrap: anywhere; }
-.nb { white-space: nowrap; }
+/* A row with a numeral mark (the Claude sign-in): the mark, then the control and a short hint. */
+.row { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: start; column-gap: 10px; margin: 0; min-width: 0; }
+/* The mark sits in the middle of the first control (28 px; 36 px on a phone), also when the hint wraps. */
+.row > .mark { margin-top: 5px; }
+.rowBody { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.rowBody a { text-decoration: none; }
+.rowBody a[aria-disabled] { opacity: 0.45; pointer-events: none; }
+.hint { color: var(--ink-1); }
+.codeInput { flex: 1 1 200px; min-width: 0; max-width: 320px; }
 .steps { margin: 0; padding-left: 18px; display: grid; gap: 2px; color: var(--ink-1); }
 .steps b { color: var(--ink-0); font-weight: var(--weight-medium); }
 
@@ -56,4 +59,6 @@ p.line:has(> i) { display: flex; }
   .bad, .good { font-size: var(--text-phone-body); }
   .body { padding-left: 0; }
   .wrap :global(button), .wrap .acts a { height: 36px; font-size: 16px; }
+  .codeInput, .rowBody > a, .rowBody > button { height: 36px; font-size: 16px; }
+  .row > .mark { margin-top: 9px; }
 }

@@ -7,6 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { pasteOf, typeIntoAgentWhy, withTypingLock, type ReplyTerminals } from "../issues/reply.js";
 import type { CaptureLine } from "../chief/brain/capture.js";
 import { hostOf, TOO_LARGE_TEXT } from "./host.js";
+import type { AgentRecord } from "./store.js";
 
 export const MAX_TEXT = 32_000;
 // The page's one line when a line is kept for the start of a worker that waits for a login.
@@ -36,7 +37,17 @@ export type ComposerDeps = {
   // reminder): the console typed those.
   onUserLine?: (agentId: string) => void;
   sleep?: (ms: number) => Promise<void>;
+  // The start of this agent comes (index.ts: leadStartComes of its record): a line that finds no
+  // live agent waits for it ("starting"), not "not-live".
+  startComes?: (id: string) => Promise<boolean>;
 };
+
+// A lead with no terminal that is not stopped, not in error and not closed: the boot (or its
+// move) starts it, so a line before it is up waits for the start (M3).
+export function leadStartComes(rec: AgentRecord | null): boolean {
+  return !!rec && rec.kind === "lead" && rec.host === "headless" && rec.closedAt === undefined
+    && rec.removedAt === undefined && rec.status !== "done" && rec.status !== "error";
+}
 
 export type InputResult =
   | { code: 200; body: { delivered: true; duplicate?: true; busy?: true } }
@@ -74,6 +85,12 @@ export class ComposerGate {
     this.delivered.set(id, list);
   }
 
+  // No live agent: "starting" when its start comes (startComes), else "not-live".
+  private async notLive(id: string): Promise<InputResult> {
+    const comes = (await this.d.startComes?.(id).catch(() => false)) === true;
+    return { code: 409, body: { reason: comes ? "starting" : "not-live" } };
+  }
+
   async input(id: string, body: unknown): Promise<InputResult> {
     return this.deliver(id, body, {}, true);
   }
@@ -95,7 +112,14 @@ export class ComposerGate {
     // msgId waits here and then sees the first one's result.
     return withTypingLock(id, async (): Promise<InputResult> => {
       if (this.seen(id, msgId)) return { code: 200, body: { delivered: true, duplicate: true } };
-      const t = hostOf(id) ?? this.d.terminals;
+      // A host that logs its lines has this one already: the page sends it again after a console
+      // restart (`delivered` is in memory only). The same answer, so nothing is captured twice.
+      const host = hostOf(id);
+      if (host?.hasLine?.(id, msgId)) {
+        this.remember(id, msgId);
+        return { code: 200, body: { delivered: true, duplicate: true } };
+      }
+      const t = host ?? this.d.terminals;
       const attached = t.has(id);
       if (!attached && !(await t.hasSession(id))) {
         const resumed = opts.noResume ? false : await this.d.resumeClosed?.(id, text);
@@ -106,7 +130,7 @@ export class ComposerGate {
           if (resumed === "kept") return { code: 200, body: { kept: true, hint: KEPT_HINT } };
           return { code: 200, body: { delivered: true } };
         }
-        return { code: 409, body: { reason: "not-live" } };
+        return this.notLive(id);
       }
       // A session not attached here survived a server restart: its TUI is up
       // (typeIntoAgent reattaches it). One spawned here must have turned on
@@ -121,11 +145,11 @@ export class ComposerGate {
       // Asked before the paste: the line itself starts a turn of an idle agent.
       const busy = fromUser && (await this.d.isBusy?.(id).catch(() => false)) === true;
       this.d.onTyped?.(id, pasteOf(text) + "\r");
-      const typed = await typeIntoAgentWhy(this.d.terminals, id, text, this.d.sleep);
+      const typed = await typeIntoAgentWhy(this.d.terminals, id, text, this.d.sleep, { msgId });
       // A dialog of Claude is on its screen: the line would answer it. As a TUI that is not ready.
       if (typed === "dialog") return { code: 409, body: { reason: "starting", dialog: true } };
       if (typed === "too-large") return { code: 413, body: { reason: "too-large", error: TOO_LARGE_TEXT } };
-      if (typed !== "sent") return { code: 409, body: { reason: "not-live" } };
+      if (typed !== "sent") return this.notLive(id);
       if (fromUser) this.d.onUserLine?.(id);
       this.remember(id, msgId);
       return { code: 200, body: { delivered: true, ...(busy ? { busy: true as const } : {}) } };

@@ -24,7 +24,7 @@
 // credential is that gate's answer (401 "pair-required" for the API, 404 for a page), so the page
 // opens its pairing screen in the same way.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { isPersistentKind, type AgentRecord, type SessionStore } from "../agents/store.js";
+import { isMasterKind, isPersistentKind, type AgentRecord, type SessionStore } from "../agents/store.js";
 import { coordinatorMay } from "../coordinator/gate.js";
 import { COORDINATOR_ID } from "../coordinator/paths.js";
 import { isAgentId } from "../ids.js";
@@ -88,6 +88,11 @@ export const WORKER_RULES: readonly Rule[] = [
   { route: "POST /api/agents/:id/fetch-base", target: "self" },
   { route: "GET /api/cron/jobs" },
   { route: "GET /api/cron/jobs/:name/runs" },
+  // `msg`: the route takes the sender from the credential and checks messageMay; a list shows only
+  // the caller's own messages (messages/api.ts).
+  { route: "POST /api/messages" },
+  { route: "GET /api/messages" },
+  { route: "GET /api/messages/peers" },
 ];
 
 // A lead: a worker's list, plus its workers (its prompt, server/chief/leads/prompt.ts: agents
@@ -183,6 +188,10 @@ export const MASTER_RULES: readonly Rule[] = [
   { route: "GET /api/work/:area" },
   { route: "GET /api/cron/jobs" },
   { route: "GET /api/cron/jobs/:name/runs" },
+  // `msg`, as for a worker (WORKER_RULES).
+  { route: "POST /api/messages" },
+  { route: "GET /api/messages" },
+  { route: "GET /api/messages/peers" },
 ];
 
 // The console's own account: exactly what `doctor`, `status`, `access`, `setup` and the install
@@ -266,7 +275,7 @@ export async function mayAccess(level: CallerLevel, caller: Caller, r: AccessReq
   // The page catch-all serves nothing more than its allow-list to a caller that is not the user.
   if (r.route === undefined || r.route === pageRoute || level === "none") return false;
   const key = `${method} ${r.route}`;
-  // The Coordinator keeps its own gate as it is (coordinator/gate.ts): all reads, its 4 writes.
+  // The Coordinator keeps its own gate as it is (coordinator/gate.ts): all reads, its 5 writes.
   if (level === "coordinator") return coordinatorMay(r.method, r.route);
   const rule = LEVEL_RULES[level].get(key);
   if (!rule) return false;
@@ -299,4 +308,68 @@ export function registerStrongAccess(app: FastifyInstance, d: AccessDeps & { gat
     return reply.code(403).send({ error: alone ?? ACCESS_ERR.agent });
   });
   return true;
+}
+
+// ---------------------------------------------------------------- messages between agents
+//
+// Who may write to whom through the console (POST /api/messages): one rule for both modes, the
+// table of 25 pairs in the spec (piece 2). In strong protection a worker cannot reach the chief
+// account in any case; inside one Linux account this rule is a console rule.
+
+// A party of a message. "worker": every record that is not the Coordinator, the master or a lead.
+export type MsgParty = { kind: "user" } | { kind: "master" | "lead" | "coordinator" | "worker"; id: string; spawnedBy?: string };
+
+export const MSG_REFUSED = {
+  self: "you cannot write to yourself",
+  toUser: "write to the user through the queue",
+  leadToCoordinator: "a lead reports with leads report; the Coordinator reads the reports",
+  leadNotOwnWorker: "a lead writes only to workers it started",
+  coordinatorToWorker: "the Coordinator writes to leads and the master, not to workers",
+  workerNotStarter: "a worker writes only to the agent that started it",
+} as const;
+
+export function msgPartyOf(rec: Pick<AgentRecord, "id" | "kind" | "spawnedBy">): MsgParty {
+  const kind = rec.id === COORDINATOR_ID ? "coordinator" : isMasterKind(rec.kind) ? "master" : rec.kind === "lead" ? "lead" : "worker";
+  return { kind, id: rec.id, ...(rec.spawnedBy === undefined ? {} : { spawnedBy: rec.spawnedBy }) };
+}
+
+type MsgAnswer = { ok: true } | { ok: false; reason: string };
+const MSG_OK: MsgAnswer = { ok: true };
+const refused = (reason: string): MsgAnswer => ({ ok: false, reason });
+// True when `worker` was started by `starter`: the worker's spawnedBy is the starter's id.
+const startedBy = (worker: MsgParty, starter: MsgParty): boolean =>
+  worker.kind !== "user" && starter.kind !== "user" && worker.spawnedBy !== undefined && worker.spawnedBy === starter.id;
+
+export function messageMay(sender: MsgParty, receiver: MsgParty): MsgAnswer {
+  if (sender.kind === receiver.kind && (sender.kind === "user" || sender.kind === "master" || sender.kind === "coordinator")) {
+    return refused(MSG_REFUSED.self);
+  }
+  if (sender.kind !== "user" && receiver.kind !== "user" && sender.id === receiver.id) return refused(MSG_REFUSED.self);
+  if (receiver.kind === "user") return refused(MSG_REFUSED.toUser);
+  switch (sender.kind) {
+    case "user":
+    case "master":
+      return MSG_OK;
+    case "lead":
+      if (receiver.kind === "coordinator") return refused(MSG_REFUSED.leadToCoordinator);
+      if (receiver.kind === "worker") return startedBy(receiver, sender) ? MSG_OK : refused(MSG_REFUSED.leadNotOwnWorker);
+      return MSG_OK;
+    case "coordinator":
+      return receiver.kind === "worker" ? refused(MSG_REFUSED.coordinatorToWorker) : MSG_OK;
+    case "worker":
+      return (receiver.kind === "master" || receiver.kind === "lead") && startedBy(sender, receiver)
+        ? MSG_OK : refused(MSG_REFUSED.workerNotStarter);
+  }
+}
+
+// The id of a lead record is "lead-" and its area (leads/areas.ts leadId).
+const LEAD_ID_PREFIX = "lead-";
+
+// Can this record get a message: it is not closed, not removed, and a lead's area is known. The
+// one place that decides it (the route, the peers list and the deliverer ask it). `areaKnown` is
+// sync: a caller reads areas.json first.
+export function canReceive(rec: AgentRecord, ctx: { areaKnown: (area: string) => boolean }): boolean {
+  if (rec.closedAt !== undefined || rec.removedAt !== undefined) return false;
+  if (rec.kind !== "lead") return true;
+  return rec.id.startsWith(LEAD_ID_PREFIX) && ctx.areaKnown(rec.id.slice(LEAD_ID_PREFIX.length));
 }

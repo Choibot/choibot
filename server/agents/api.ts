@@ -24,17 +24,21 @@ import { diffPatch, merge, discard } from "./reconcile.js";
 import { listRepos, listBranches, defaultBranch, normalizeCloneUrl, cloneArgv } from "./repos.js";
 import { workspaceChangedFiles, workspaceDiff, workspaceDiscardFile } from "./workspace.js";
 import { saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER } from "./upload.js";
-import { resumeAgent, switchAccount, waitUntilGone, type RecoveryCtx } from "./recovery.js";
+import { moveLeadHost, resumeAgent, switchAccount, waitUntilGone, type RecoveryCtx } from "./recovery.js";
 import { accessTokenFor, accountPaths, clearSignedOut, createAccount, deleteAccount, isAccountId, isDefaultAccount, isSignedOut, listAccounts, accountExists, loginInPlaceOf, markSignedOut, preferredAccount, setDefaultLogin, DEFAULT_ACCOUNT, type AccountInfo, type AccountPaths } from "./accounts.js";
-import { logoutCommand, runLogout, type LogoutWhy } from "./claudelogout.js";
+import { logoutCommand, runLogout, type LogoutRun, type LogoutWhy } from "./claudelogout.js";
 import { busyNow } from "../chief/relaunch.js";
 import type { RunNow } from "../cron/running.js";
 import { loginUse, type LoginUse } from "./loginuse.js";
 import type { UsageResult } from "../usage.js";
 import { resolveAppDataDir } from "../defaults.js";
 import { ClaudeLogin, type ClaudeLoginDeps, type ClaudeLoginReason, type ClaudeLoginState } from "./claudelogin.js";
+import type { ClaudeMint, MintReason, MintState } from "./claudemint.js";
+import { oneSignInMode } from "./onesignin.js";
+import { oneSignIn, ONE_BUSY, ONE_CHECK_FAILED, ONE_NOT_CHECKED, ONE_REFUSAL, ONE_SIGNING_OUT, type OneSignInDeps } from "./onesignin-api.js";
 import type { LoginHold } from "./loginhold.js";
-import { AgentLoginStatus, agentAuthCommand, agentLoginStatus, cappedRead, knownSignedIn, signinHold, type AgentAuth } from "./agentlogin.js";
+import { workerSignIn, type ClaudeHold } from "./claudehold.js";
+import { AgentLoginStatus, HOLD_READ_MS, agentAuthCommand, agentLoginStatus, cappedRead, knownSignedIn, signinHold, type AgentAuth } from "./agentlogin.js";
 import { CLONE_DIFF_TOO_LARGE, CLONE_NO_GIT, CLONE_NO_HELPER, agentClones, cloneChangedFiles, cloneDiff, cloneExecOrRefuse, cloneGitState, dropCloneReads, isClone } from "./agentclone.js";
 import { ACTOR_HEADER, FLEET_ACTOR } from "../master/acted.js";
 import { CHIEF_ERR, gateMerge, gateRoute, gateUser, type ChiefGate } from "../chief/gate.js";
@@ -54,7 +58,7 @@ import { isSubagentId } from "./thread.js";
 import { MAX_SUBAGENTS, hasLaterSubagents, newestWrite, openSubagentDir, subagentIdsOf, subagentStates } from "./subagents.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { hostOf } from "./host.js";
-import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, headless, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
+import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, headless, headlessLog, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
 import { promptKeySeq } from "./prompt.js";
 
 // Build a RecoveryCtx from the same deps registerAgentApi uses, so the boot
@@ -66,17 +70,19 @@ import { promptKeySeq } from "./prompt.js";
 // leads and the Coordinator; `waits`: the persistent agents that wait for it (chief/chiefwait.ts).
 // userLogin: basic protection's main login, the Claude login of the server's own user (also of
 // a terminal there): "Sign out" says so.
-export type LoginView = AccountInfo & { use: LoginUse | null; agents: number; persistent?: true; waits?: string[]; userLogin?: true };
+// one: the one Claude sign-in of the lead and the helpers (onesignin-api.ts), the only row then.
+export type LoginView = AccountInfo & { use: LoginUse | null; agents: number; persistent?: true; waits?: string[]; userLogin?: true; one?: true };
 // The id of the second sign-in in the login routes (an id that no login of the console has).
 export const PERSISTENT_LOGIN = "persistent";
 
 // The state of the Claude login for the page: the time that is left, not a clock value.
+// `one`: the mint of the one sign-in (claudemint.ts).
 export type ClaudeLoginView =
   | { state: "idle" }
-  | { state: "starting" | "checking"; account: string }
-  | { state: "waiting"; account: string; url: string; leftMs: number }
-  | { state: "done"; account: string; email: string | null; plan: string | null }
-  | { state: "failed"; account: string; reason: ClaudeLoginReason };
+  | { state: "starting" | "checking"; account: string; one?: true }
+  | { state: "waiting"; account: string; url: string; leftMs: number; one?: true }
+  | { state: "done"; account: string; email: string | null; plan: string | null; org?: string | null; one?: true }
+  | { state: "failed"; account: string; reason: ClaudeLoginReason | MintReason; one?: true };
 
 export function makeRecoveryCtx(deps: {
   terminals: TerminalManager;
@@ -86,6 +92,7 @@ export function makeRecoveryCtx(deps: {
   chiefWait?: RecoveryCtx["chiefWait"];
   loginHold?: RecoveryCtx["loginHold"];
   refusedExits?: Set<string>;
+  relaunchLead?: RecoveryCtx["relaunchLead"];
 }): RecoveryCtx {
   const workspaceDir = deps.workspaceDir ?? resolveWorkspaceDir();
   const port = Number(process.env.PORT ?? 3000);
@@ -93,6 +100,7 @@ export function makeRecoveryCtx(deps: {
     terminals: deps.terminals, store: deps.store, port, workspaceDir, accounts: deps.accounts,
     ...(deps.chiefWait ? { chiefWait: deps.chiefWait } : {}), ...(deps.loginHold ? { loginHold: deps.loginHold } : {}),
     ...(deps.refusedExits ? { refusedExits: deps.refusedExits } : {}),
+    ...(deps.relaunchLead ? { relaunchLead: deps.relaunchLead } : {}),
   };
 }
 
@@ -132,10 +140,20 @@ export function registerAgentApi(
     chiefAuth?: AgentAuth;
     chiefStatus?: Pick<AgentLoginStatus, "read" | "forget">;
     // `mayStart`: the sign-out of the second sign-in puts the agents it ended in the wait.
-    chiefWait?: Pick<ChiefWait, "waits"> & Partial<Pick<ChiefWait, "mayStart">>;
+    chiefWait?: Pick<ChiefWait, "waits"> & Partial<Pick<ChiefWait, "mayStart" | "signedInNow">>;
     chiefLogin?: Partial<Omit<ClaudeLoginDeps, "paths" | "onDone">>;
     // The second sign-in ended well: what waits starts (index.ts).
     onChiefLogin?: () => void;
+    // The one Claude sign-in of the lead and the helpers (onesignin-api.ts). Its mode is
+    // onesignin.ts oneSignInMode(); with it available, every login route is the mint. Absent: off.
+    oneSignIn?: OneSignInDeps;
+    // A helper probe failed at boot while a mint record of the one sign-in exists (R30): the mode
+    // is off, and a sign-in start answers 503. Never today's flow: the old sign-ins are gone.
+    oneSignInNotChecked?: true;
+    // The token status of each account (claudehold.ts). While the one sign-in is active, the
+    // hold of a new worker and the start of a waiting one read it, not the login status (R14).
+    // Absent: today's reads.
+    claudeHold?: Pick<ClaudeHold, "tokenSet" | "signedOut">;
     // The usage that the console has now (usage.ts peekUsage): the use of each login and the
     // pick of a login with room for a new agent. Absent (tests): nothing is known.
     usage?: () => UsageResult | null;
@@ -155,6 +173,10 @@ export function registerAgentApi(
     // its inbox is held, nobody types into it meanwhile). "waits": it is busy now and is
     // relaunched when it is quiet. Absent: no chief of staff, so no such agent.
     relaunchPersistent?: (id: string) => Promise<"relaunched" | "waits" | "gone" | "failed">;
+    // The move of a live lead to its other host (no terminal, or its terminal): the relaunch of
+    // the chief of staff, with a last check in its lock (recovery.ts moveLeadHost). Absent: a
+    // live lead does not move (a stopped one only gets its choice).
+    relaunchLead?: RecoveryCtx["relaunchLead"];
     // The ids whose relaunch waits for a quiet moment (chief/relaunch.ts RelaunchRetry.armed):
     // a lead or the fleet master that a move gave a new login still runs on its old one.
     relaunchWaits?: () => string[];
@@ -207,10 +229,15 @@ export function registerAgentApi(
   // `agentStatus` is made below; this runs only on a request. The read is capped (HOLD_READ_MS):
   // no answer in time is not known, so a spawn is not held.
   const holdRead = () => cappedRead(() => agentStatus!.read(), deps.holdReadMs)();
-  const signedOut = (): Promise<boolean> => (agentStatus ? signinHold(() => agentStatus!.read(), deps.holdReadMs)() : Promise.resolve(false));
+  // While the one sign-in is active, the token of the workers' account (claudehold.ts).
+  const tokenHold = deps.claudeHold ? workerSignIn(deps.claudeHold, deps.holdReadMs ?? HOLD_READ_MS) : null;
+  const byToken = (): boolean => tokenHold !== null && oneSignInMode().active;
+  const signedOut = (): Promise<boolean> => (byToken() ? tokenHold!.signedOut()
+    : agentStatus ? signinHold(() => agentStatus!.read(), deps.holdReadMs)() : Promise.resolve(false));
   // A worker that waits for the sign-in starts only on a KNOWN sign-in (one read with no answer
   // is not one).
-  const signedIn = (): Promise<boolean> => (agentStatus ? knownSignedIn(holdRead) : Promise.resolve(true));
+  const signedIn = (): Promise<boolean> => (byToken() ? tokenHold!.signedIn()
+    : agentStatus ? knownSignedIn(holdRead) : Promise.resolve(true));
   const spawnDeps = makeSpawnDeps({ terminals, store, hub, workspaceDir, worktreeRoot: deps.worktreeRoot, accounts, usage: deps.usageNow ?? deps.usage, hold: signedOut });
 
   // A workspace agent runs at the workspace root with no repo/branch/worktree.
@@ -237,6 +264,7 @@ export function registerAgentApi(
   const recoveryCtx = makeRecoveryCtx({
     terminals, store, workspaceDir, accounts,
     ...(chiefMayStart ? { chiefWait: { mayStart: chiefMayStart } } : {}), ...(deps.loginHold ? { loginHold: deps.loginHold } : {}),
+    ...(deps.relaunchLead ? { relaunchLead: deps.relaunchLead } : {}),
   });
 
   // A stop/resume/delete sent by the fleet master's CLI is marked BEFORE its
@@ -281,6 +309,10 @@ export function registerAgentApi(
   // (always hidden in misconfigured mode). Works on a copy.
   const stripToken = async (req: FastifyRequest): Promise<boolean> =>
     !!deps.chief && (deps.chief.misconfigured !== null || (await deps.chief.caller(req)).level !== "user");
+  // The mode of the one Claude sign-in (onesignin.ts): off where its deps are not given.
+  const one = (): { available: boolean; active: boolean } => (deps.oneSignIn ? oneSignInMode() : { available: false, active: false });
+  const openClaude = async (): Promise<AgentRecord[]> =>
+    (await store.list()).filter((r) => r.closedAt === undefined && r.removedAt === undefined && (r.runtime ?? "claude") === "claude");
   const withoutToken = <T extends { hookToken?: string }>(r: T): Omit<T, "hookToken"> => {
     const { hookToken: _t, ...rest } = r;
     return rest;
@@ -293,7 +325,7 @@ export function registerAgentApi(
     const { firstPrompt: _f, firstPromptAt: _fa, ...rest } = r;
     const page = rest.host === "headless" && !headless() ? { ...rest, hostOff: true } : rest;
     const w = page.waitsLogin;
-    return (w ? { ...page, waitsLogin: { until: w.until, ...(w.signin ? { signin: true } : {}) } } : page) as unknown as T;
+    return (w ? { ...page, waitsLogin: { until: w.until, ...(w.signin ? { signin: true } : {}), ...(one().active ? { one: true } : {}) } } : page) as unknown as T;
   };
 
   app.get("/api/agents", async (req: FastifyRequest) => {
@@ -388,7 +420,14 @@ export function registerAgentApi(
       ...(a.isDefault ? { userLogin: true as const } : {}),
     }));
   };
-  app.get("/api/accounts", async () => ({ accounts: await loginsView(), preferred: preferredAccount() ?? DEFAULT_ACCOUNT }));
+  app.get("/api/accounts", async (req: FastifyRequest) => {
+    const m = one();
+    if (!ones || !m.available) return { accounts: await loginsView(), preferred: preferredAccount() ?? DEFAULT_ACCOUNT };
+    // The one row: its e-mail only to the paired user (an agent never reads it).
+    const user = !!deps.chief && !(await stripToken(req));
+    const accounts = m.active ? [await ones.row(user, (await openClaude()).length)] : await loginsView();
+    return { accounts, preferred: m.active ? DEFAULT_ACCOUNT : preferredAccount() ?? DEFAULT_ACCOUNT, oneSignIn: { available: true, active: m.active, endsAt: m.active ? await ones.endsAt() : null } };
+  });
 
   // "Make default": the login that new agents start on. Kept by the console, so no setting
   // of the server is edited by hand. Agents that run keep their login.
@@ -408,6 +447,7 @@ export function registerAgentApi(
 
   app.post("/api/accounts", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!(await userOnly(req, reply))) return reply;
+    if (one().active) return reply.code(409).send({ error: ONE_REFUSAL });
     if (agentAuth) return reply.code(409).send({ error: "On this console the agents have one Claude login: the default one." });
     const want = (req.body as { id?: unknown } | null)?.id;
     const id = typeof want === "string" ? want.trim().toLowerCase() : want;
@@ -460,17 +500,36 @@ export function registerAgentApi(
     onDone: () => { deps.chiefStatus?.forget(); deps.onChiefLogin?.(); },
   }) : null;
   if (chiefLogin) app.addHook("onClose", async () => chiefLogin.stop());
+  // The one sign-in: its mint ends as a login of today ends (what waited starts), and the second
+  // sign-in's wait ends too. Never without the chief gate: no pairing, no mint.
+  const ones = deps.oneSignIn ? oneSignIn(deps.oneSignIn, () => {
+    agentStatus?.forget();
+    deps.chiefStatus?.forget();
+    deps.onClaudeLogin?.(DEFAULT_ACCOUNT);
+    void deps.chiefWait?.signedInNow?.().catch(() => {});
+    void checkWaiting().catch(() => {});
+    void startHeld();
+  }) : null;
+  if (ones) app.addHook("onClose", async () => ones.mint.stop());
+  const mint = ones?.mint ?? null;
+  // Before a login route: with the one sign-in available, the paired user only (no pairing on
+  // this console: refused); else userOnly as before.
+  const loginGate = async (req: FastifyRequest, reply: FastifyReply): Promise<boolean> => {
+    if (mint && one().available && !deps.chief) { void reply.code(403).send({ error: SIGN_IN_NO_PAIRING }); return false; }
+    return userOnly(req, reply);
+  };
   // The flow of a login: the second sign-in's for its id, else the first. The second sign-in
   // with no flow of its own (asked for, not ready): null, and the route refuses: a code or a
   // cancel for it never reaches the first login's flow.
   const NOT_READY = "The second sign-in is not ready on this console yet.";
-  const flowOf = (account: unknown): ClaudeLogin | null => (account === PERSISTENT_LOGIN ? chiefLogin : claudeLogin);
+  const flowOf = (account: unknown): ClaudeLogin | ClaudeMint | null =>
+    mint && one().available ? mint : account === PERSISTENT_LOGIN ? chiefLogin : claudeLogin;
   const accountOf = (req: FastifyRequest): unknown => (req.body as { account?: unknown } | null)?.account ?? (req.query as { account?: unknown } | null)?.account;
-  const loginView = (st: ClaudeLoginState): ClaudeLoginView =>
-    st.state === "waiting" ? { state: "waiting", account: st.account, url: st.url, leftMs: Math.max(0, st.expiresAt - Date.now()) } : st;
+  const loginView = (st: ClaudeLoginState | MintState): ClaudeLoginView =>
+    st.state === "waiting" ? { state: "waiting", account: st.account, url: st.url, leftMs: Math.max(0, st.expiresAt - Date.now()), ...("one" in st ? { one: true } : {}) } : st;
 
   app.get("/api/accounts/login", async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!(await userOnly(req, reply))) return reply;
+    if (!(await loginGate(req, reply))) return reply;
     const flow = flowOf(accountOf(req));
     if (!flow) return reply.code(409).send({ error: NOT_READY });
     return loginView(flow.state());
@@ -478,9 +537,24 @@ export function registerAgentApi(
 
   // Start the login of one account (or get the link of the one that waits). `fresh`: a new link.
   app.post("/api/accounts/:id/login", async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!(await userOnly(req, reply))) return reply;
+    if (!(await loginGate(req, reply))) return reply;
     const { id } = req.params as { id: string };
     if (!isAccountId(id)) return reply.code(400).send({ error: "invalid account" });
+    if (deps.oneSignInNotChecked) return reply.code(503).send({ error: ONE_NOT_CHECKED });
+    // The one sign-in: one mint for any id (a second device gets the same link). A new mint reads
+    // the gate again first (R28); a join of an open mint, or a start while a code is checked or
+    // stored (409 busy), does not. Not known: 503, the mode stays. Gone: the mode is off now, and
+    // today's flow below goes on. While the sign-out of the one row runs: 409, no mint (that
+    // sign-out would clear the tokens of a mint that ends before it).
+    if (mint && one().available) {
+      if (signingOut.has(DEFAULT_ACCOUNT)) return reply.code(409).send({ error: ONE_SIGNING_OUT });
+      const g = mint.busyWith() === null ? await (deps.oneSignIn?.gate?.() ?? "ok") : "ok";
+      if (g === "unknown") return reply.code(503).send({ error: ONE_CHECK_FAILED });
+      if (g === "ok") {
+        const r = await mint.start(id, { fresh: (req.body as { fresh?: unknown } | null)?.fresh === true });
+        return r.state === "refused" ? reply.code(409).send({ error: ONE_BUSY }) : loginView(r);
+      }
+    }
     // The second sign-in: its own flow, only where it is asked for and its helper is ready.
     if (id === PERSISTENT_LOGIN && hardenedDeployment()) {
       if (!chiefLogin) return reply.code(409).send({ error: NOT_READY });
@@ -498,7 +572,7 @@ export function registerAgentApi(
   });
 
   app.post("/api/accounts/login/code", async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!(await userOnly(req, reply))) return reply;
+    if (!(await loginGate(req, reply))) return reply;
     const code = (req.body as { code?: unknown } | null)?.code;
     // The code goes to the flow of ITS login only (the body names it; none: the first login).
     const target = flowOf(accountOf(req));
@@ -514,12 +588,13 @@ export function registerAgentApi(
 
   // The user closed the form, or read the result.
   app.post("/api/accounts/login/cancel", async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!(await userOnly(req, reply))) return reply;
+    if (!(await loginGate(req, reply))) return reply;
     const flow = flowOf(accountOf(req));
     if (!flow) return reply.code(409).send({ error: NOT_READY });
     flow.stop();
     flow.clear();
-    (flow === claudeLogin ? agentStatus : deps.chiefStatus)?.forget();
+    if (flow === mint) ones?.forget();
+    else (flow === claudeLogin ? agentStatus : deps.chiefStatus)?.forget();
     return loginView(flow.state());
   });
 
@@ -621,6 +696,8 @@ export function registerAgentApi(
       }
     }
     markActed(req, id);
+    // A headless launch of the id that is open now: its helper's 78 holds nothing (review M3).
+    headless()?.stopped(id);
     if (!offHeadless) (hostOf(id) ?? terminals).kill(id);
     // A worker that waits for a login (lead review N2): the user's Stop wins, so the wait ends and
     // no later sign-in starts it. Its first task stays for a Resume, as for a stopped agent.
@@ -633,8 +710,8 @@ export function registerAgentApi(
   // The pane's Interrupt of a headless worker: its host ends the current turn, and it counts as the
   // user's Esc (onTyped). A terminal agent gets Esc through the keys route (agents/prompt-api.ts),
   // whose answers this route repeats: 404 agent-gone, 409 not-live (no host here holds it live).
-  // Strong protection: USER-only (agent rules are an allow-list), but headless never runs there
-  // (index.ts: AGENT_HEADLESS is ignored in a hardened deployment). Basic protection trusts
+  // Strong protection: USER-only (agent rules are an allow-list); there headless agents run through
+  // the helper of their account (headless/wiring.ts setupHeadless). Basic protection trusts
   // loopback: a local process can call it, as it can call the keys and the stop routes.
   app.post("/api/agents/:id/interrupt", async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
@@ -762,14 +839,17 @@ export function registerAgentApi(
   // The agent starts for the first time: it waited for a login with room (spawn.ts). On the
   // login given, with the first message that was kept for it.
   async function startWaiting(rec: AgentRecord, account: string | undefined, startedOn?: AgentRecord["startedOn"]): Promise<void> {
-    const prompt = rec.waitsLogin?.prompt ?? "";
+    // A held worker (exit.ts WORKER_HOLD) has no prompt in its wait: its kept first message.
+    const prompt = rec.waitsLogin?.prompt || rec.firstPrompt || "";
     // From now on the first message is kept as for any Claude agent (store.ts): a start before
     // Claude takes it in sends it again.
     const firstPrompt = keptFirst(rec, prompt);
     const firstPromptAt = firstPrompt !== undefined ? Date.now() : undefined;
     await store.patch(rec.id, { account, waitsLogin: undefined, startedOn, firstPrompt, firstPromptAt });
     const { waitsLogin: _w, ...rest } = rec;
-    await resumeAgent({ ...rest, account, firstPrompt, firstPromptAt, ...(startedOn ? { startedOn } : {}) }, recoveryCtx, prompt.trim() ? { prompt } : {});
+    const outcome = await resumeAgent({ ...rest, account, firstPrompt, firstPromptAt, ...(startedOn ? { startedOn } : {}) }, recoveryCtx, prompt.trim() ? { prompt } : {});
+    // It waits again (the helper found no Claude sign-in; its hold keeps the task): no status step.
+    if (outcome === "waits") return;
     const status = prompt.trim() ? "running" : "idle";
     await store.patch(rec.id, { status });
     hub.emitEvent({ type: "agent-status", agentId: rec.id, status });
@@ -779,13 +859,14 @@ export function registerAgentApi(
   const checking = new Set<string>();
   async function checkWaiting(): Promise<void> {
     for (const listed of await store.list()) {
-      if (!listed.waitsLogin || listed.closedAt !== undefined || checking.has(listed.id)) continue;
+      // A closed or a removed record never starts here.
+      if (!listed.waitsLogin || listed.closedAt !== undefined || listed.removedAt !== undefined || checking.has(listed.id)) continue;
       checking.add(listed.id);
       try {
         // Read again: a check that ran at the same time (the minute's, the end of a sign-in) may
         // have started it after this list was read.
         const rec = await store.load(listed.id);
-        if (!rec?.waitsLogin || rec.closedAt !== undefined) continue;
+        if (!rec?.waitsLogin || rec.closedAt !== undefined || rec.removedAt !== undefined) continue;
         const r = await resolveAccount(undefined, rec.runtime ?? "claude", accounts, deps.usageNow ?? deps.usage, signedOut);
         if ("error" in r || r.waits) {
           const until = "error" in r ? rec.waitsLogin.until : r.waits!.until;
@@ -866,10 +947,38 @@ export function registerAgentApi(
     throw new Error(r === "gone" ? "the agent is gone" : "the relaunch did not work; try again");
   }
 
+  // A lead runs with no terminal or in its terminal (AGENT_HEADLESS_LEADS; piece 1): the user's
+  // choice, only while the lead is idle. A live lead moves through a relaunch now; its messages
+  // wait in its inbox meanwhile. A stopped one starts on its new host at its next start.
+  app.post("/api/agents/:id/host", async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    if (!isAgentId(id)) return reply.code(404).send({ error: "not found" });
+    const rec = await store.load(id);
+    if (!rec) return reply.code(404).send({ error: "not found" });
+    if (rec.kind !== "lead") return reply.code(400).send({ error: "only a lead can move" });
+    const to = (req.body as { to?: unknown } | null)?.to;
+    if (to !== "terminal" && to !== "headless") return reply.code(400).send({ error: "to: terminal or headless" });
+    const r = await moveLeadHost(rec, to, recoveryCtx);
+    return r.ok ? reply.send({ ok: true, ...(r.next ? { next: true } : {}) }) : reply.code(409).send({ error: r.why });
+  });
+
+  // The end of the err.log of an agent with no terminal, for its pane (USER-only): the last 200
+  // lines, each with no control character (headless/host.ts cleanLogLine). 404: no folder of it.
+  app.get("/api/agents/:id/log", async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    if (!isAgentId(id) || !(await store.load(id))) return reply.code(404).send({ error: "not found" });
+    let lines: string[] | null;
+    try { lines = await headlessLog(id, 200); } catch { return reply.code(500).send({ error: "The log could not be read." }); }
+    return lines ? reply.send({ lines }) : reply.code(404).send({ error: "not found" });
+  });
+
   // With chief on, the login of a lead or of the fleet master is the paired user's to change.
   app.post("/api/agents/:id/account", async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
     if (!(await gatePersistent(req, reply, id))) return reply;
+    if (one().active) return reply.code(409).send({ error: ONE_REFUSAL });
     const rec = await store.load(id);
     if (!rec) return reply.code(404).send({ error: "not found" });
     const want = (req.body as { account?: unknown } | null)?.account;
@@ -920,6 +1029,7 @@ export function registerAgentApi(
 
   app.post("/api/accounts/:id/move", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!(await userOnly(req, reply))) return reply;
+    if (one().active) return reply.code(409).send({ error: ONE_REFUSAL });
     const { id } = req.params as { id: string };
     const to = (req.body as { to?: unknown } | null)?.to;
     if (!isAccountId(id) || !isAccountId(to)) return reply.code(400).send({ error: "invalid account" });
@@ -950,6 +1060,8 @@ export function registerAgentApi(
   // Then Claude signs out. If the login is there again (a Claude wrote it back meanwhile): one
   // more sign-out, and if it is still there, the answer says so and the mark goes.
   const SIGN_OUT_NO_PAIRING = "Pair a device first. Only a paired device can sign out a Claude login.";
+  // The login routes of the one sign-in on a console with no pairing (loginGate above).
+  const SIGN_IN_NO_PAIRING = "Pair a device first. Only a paired device can sign in to Claude.";
   type SignOutWhy = "busy" | "moves" | "recurring" | "still-there" | LogoutWhy;
   // waiting: the persistent agents that it ended and that wait for a login now; restarted: those
   // that started again at once, because the login was still there.
@@ -962,26 +1074,34 @@ export function registerAgentApi(
     const { id } = req.params as { id: string };
     const to = (req.body as { to?: unknown } | null)?.to;
     if (!isAccountId(id) || (to !== undefined && to !== null && !isAccountId(to))) return reply.code(400).send({ error: "invalid account" });
-    const strong = hardenedDeployment();
-    const second = strong && id === PERSISTENT_LOGIN;
+    // The one sign-in (onesignin-api.ts): one row, the default one, on every agent; its sign-out
+    // clears the token of both accounts. As strong protection: no mark, no move.
+    const oneOut = one().active ? ones : null;
+    if (oneOut && !isDefaultAccount(id)) return reply.code(409).send({ error: ONE_REFUSAL });
+    const strong = !!oneOut || hardenedDeployment();
+    const second = !oneOut && strong && id === PERSISTENT_LOGIN;
     let auth: AgentAuth | null = null;
     let status: Pick<AgentLoginStatus, "read" | "forget"> | undefined;
     if (second) {
       if (!chiefAuth) return reply.code(409).send({ error: NOT_READY });
       auth = chiefAuth; status = deps.chiefStatus;
-    } else if (strong) {
+    } else if (strong && !oneOut) {
       if (!agentAuth) return reply.code(409).send({ error: "On this console the agents have their own Claude login. It is set up on the server, not from this page." });
       if (!isDefaultAccount(id)) return reply.code(409).send({ error: "On this console the agents have one Claude login: the default one." });
       auth = agentAuth; status = agentStatus;
     } else if (!isDefaultAccount(id) && !(await accountExists(id, accounts))) return reply.code(404).send({ error: "not found" });
     const key = second ? PERSISTENT_LOGIN : id;
     if (signingOut.has(key)) return reply.code(409).send({ error: "This login signs out now." });
-    if (flowOf(key)?.busyWith() === key) return reply.code(409).send({ error: "A sign-in of this login is open. Close it first." });
+    // The mint is one for every login: any open mint is a sign-in of this one.
+    const flow = flowOf(key);
+    const busyId = flow?.busyWith() ?? null;
+    if (busyId !== null && (flow === mint || busyId === key)) return reply.code(409).send({ error: "A sign-in of this login is open. Close it first." });
     signingOut.add(key);
     try {
       const paths = accounts ?? accountPaths();
       // Is the login on the server, as Claude Code says it (strong) or by its credentials file.
       const loggedIn = async (): Promise<boolean> => {
+        if (oneOut) return oneOut.loggedIn();
         if (auth) {
           if (status) { status.forget(); return (await status.read()).loggedIn; }
           return (await agentLoginStatus(auth)).loggedIn;
@@ -992,9 +1112,9 @@ export function registerAgentApi(
       const out: SignOut = { signedOut: false, moved: 0, waits: 0, working: 0, failed: 0, stopped: 0, notEnded: 0, waiting: [], restarted: [], recurring: [] };
       const stop = (why: SignOutWhy, code = 409) => reply.code(code).send({ ...out, why });
       // The Recurring runs that can be on this login: its own, and a run that does not know its
-      // login yet. The second sign-in runs no Recurring task.
+      // login yet. The second sign-in runs no Recurring task. The one sign-in: each run is on it.
       const runsOnIt = async (): Promise<string[]> => second ? []
-        : (await (deps.recurringRuns?.() ?? Promise.resolve([]))).filter((r) => r.login === null || r.login === (strong ? DEFAULT_ACCOUNT : id)).map((r) => r.name);
+        : (await (deps.recurringRuns?.() ?? Promise.resolve([]))).filter((r) => !!oneOut || r.login === null || r.login === (strong ? DEFAULT_ACCOUNT : id)).map((r) => r.name);
       if ((out.recurring = await runsOnIt()).length) return stop("recurring");
       // A lead or the fleet master that a move took off this login and whose Claude still runs on
       // it: its relaunch waits for a quiet moment.
@@ -1003,7 +1123,7 @@ export function registerAgentApi(
       // The agents on the login (the rule of the list of logins above).
       const open = (await store.list()).filter((r) => r.closedAt === undefined && (r.runtime ?? "claude") === "claude");
       const onIt = second ? open.filter((r) => isPersistentKind(r.kind))
-        : strong ? open.filter((r) => !deps.chiefStatus || !isPersistentKind(r.kind))
+        : strong ? open.filter((r) => !!oneOut || !deps.chiefStatus || !isPersistentKind(r.kind))
         : open.filter((r) => (r.account ?? DEFAULT_ACCOUNT) === id);
       const list = strong ? [] : await listAccounts(accounts);
       const others = list.filter((a) => a.id !== id && a.loggedIn);
@@ -1028,8 +1148,10 @@ export function registerAgentApi(
       const unmark = async () => { if (!strong && !hadMark) await clearSignedOut(id); };
       if (!strong) await markSignedOut(id, Date.now(), paths);
       if ((out.recurring = await runsOnIt()).length) { await unmark(); return stop("recurring"); }
+      // The one sign-in: `claude-token clear` on both accounts (its record stays), not a `claude auth logout`.
       const cmd = logoutCommand({ account: id, paths, env: deps.claudeLogin?.env, bin: deps.claudeLogin?.bin, auth });
-      const first = await runLogout(cmd);
+      const logout = (): Promise<LogoutRun> => (oneOut ? oneOut.signOut() : runLogout(cmd));
+      const first = await logout();
       // 500, never 502: Cloudflare (the hosted console's edge) puts its own page in place of the body of an origin 502 or 504, and the page needs this
       // answer (what ended, what waits) for its words.
       if (!first.ok) { await unmark(); return stop(first.why, 500); }
@@ -1073,7 +1195,7 @@ export function registerAgentApi(
       if (runsOn.length && !second) await deps.loginHold?.release(runsOn);
       out.waiting = waitIds.filter((x) => ended.includes(x));
       if (await loggedIn()) {
-        await runLogout(cmd);
+        await logout();
         if (await loggedIn()) {
           // The login is there: what waited for it starts again now.
           await unwait(out.waiting);
@@ -1499,6 +1621,8 @@ export function registerAgentApi(
       patch.firstPrompt = undefined;
       patch.firstPromptAt = undefined;
     }
+    // The start of the turn (a lead's quiet rule: a message in the log after it, chief/leads/quiet.ts).
+    if (body.hook_event_name === "UserPromptSubmit") patch.turnAt = Date.now();
     if (Object.keys(patch).length) await store.patch(id, patch);
     // The turn ended: the kept views of its own clone are old now (the page reads them again).
     if (body.hook_event_name === "Stop" && isClone(rec)) dropCloneReads(id);
@@ -1529,8 +1653,9 @@ export function registerAgentApi(
 
   // The logins with their use, as Settings shows them. Null with strong protection: the use of
   // its login is not known here, and the persistent agents' login is not the user's to pick.
+  // Null also with the one sign-in active: there is no other login to move to.
   const limitLogins = async (): Promise<LimitLogin[] | null> => {
-    if (agentStatus) return null;
+    if (agentStatus || one().active) return null;
     const list = await listAccounts(accounts);
     const usage = deps.usage?.() ?? null;
     const now = Date.now();
@@ -1567,7 +1692,11 @@ export function registerAgentApi(
     load: (id) => store.load(id),
     stopRead,
     logins: limitLogins,
-    move: (rec, login) => moveAgent(rec, login === DEFAULT_ACCOUNT ? undefined : login),
+    move: async (rec, login) => {
+      if (one().active) throw new Error(ONE_REFUSAL);
+      return moveAgent(rec, login === DEFAULT_ACCOUNT ? undefined : login);
+    },
+    moveRefusal: () => (one().active ? ONE_REFUSAL : null),
     waitsToMove: (id) => { pruneMoveWaits(); return moveWaits.has(id); },
     goOn: goOnAfterLimit,
     onRemoved: (fn) => { removedFns.add(fn); return () => { removedFns.delete(fn); }; },

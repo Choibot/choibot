@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { Composer, QUEUE_PREFIX, DRAFT_PREFIX, RETRY_STARTING_MS, RETRY_NOT_LIVE_MS, BACKOFF_MIN_MS, type ComposerEnv } from "./composer";
+import { Composer, QUEUE_PREFIX, DRAFT_PREFIX, RETRY_STARTING_MS, RETRY_NOT_LIVE_MS, BACKOFF_MIN_MS, SENT_KEEP, type ComposerEnv } from "./composer";
+import { newlySent } from "./outbox";
 
 class MemStorage {
   m = new Map<string, string>();
@@ -211,6 +212,19 @@ describe("Composer hint", () => {
 
 // What the thread view shows until the agent's session file has the message.
 describe("Composer sent", () => {
+  it("at SENT_KEEP items, one more send keeps the length; newlySent still sees it (the pane's \"sent\")", async () => {
+    const h = harness();
+    for (let i = 0; i < SENT_KEEP; i++) { h.c.add("a1", `m ${i}`); await h.flush(); }
+    const before = h.c.sent("a1");
+    expect(before).toHaveLength(SENT_KEEP);
+    h.c.add("a1", "one more");
+    await h.flush();
+    const after = h.c.sent("a1");
+    expect(after).toHaveLength(SENT_KEEP);
+    expect(after.at(-1)?.text).toBe("one more");
+    expect(newlySent(before, after)).toBe(true);
+  });
+
   it("keeps a message it sent until the thread says the file has it", async () => {
     const h = harness();
     h.c.add("a1", "fix the header");

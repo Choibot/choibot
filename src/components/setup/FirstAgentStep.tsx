@@ -17,7 +17,7 @@ import { fetchThread } from "../../lib/thread";
 import { cx as k, Dot } from "../settings/kit";
 import { PromptCard } from "../PromptCard";
 import { CheckIcon } from "../SideIcons";
-import { Fold, MoreToggle, Pending } from "./Fold";
+import { More, Pending } from "./Fold";
 import c from "./Setup.module.css";
 
 export const FIRST_POLL_MS = 4000;
@@ -79,14 +79,13 @@ function Marks({ view }: { view: FirstView }) {
 // `repo`: the repo of the "Change" control for the first start (a name of the list in the view;
 // the server checks it against its own list).
 // `stage`: the signs of life (`now`: the open step of its thread), and `more` in a closed fold
-// whose switch is at the right of the buttons.
+// on its own line, on the left edge of the step.
 export function AgentState({ view, set, onChange, onOpenTerminal, repo, stage, more }: {
   view: FirstView; set: (v: FirstView) => void; onChange: () => void; onOpenTerminal?: (id: string) => void; repo?: string;
   stage?: { now: string | null }; more?: { label: string; body: ReactNode };
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [moreOpen, setMoreOpen] = useState(false);
   const start = async (again: boolean) => {
     setBusy(true); setErr("");
     try { set(await startFirst(again ? { again: true } : { repo })); onChange(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
@@ -110,7 +109,7 @@ export function AgentState({ view, set, onChange, onOpenTerminal, repo, stage, m
   return (
     <>
       {agent ? (
-        <div className={c.card} data-part="agent" role="status">
+        <div className={c.card} data-box="" data-part="agent" role="status">
           <div className={c.agentLine}>
             <Dot tone={say.tone} />
             <span className={c.agentName}>{agent.name}</span>
@@ -121,12 +120,10 @@ export function AgentState({ view, set, onChange, onOpenTerminal, repo, stage, m
           {say.hint && <p className={c.quiet}>{say.hint}</p>}
           {marks && <Marks view={view} />}
         </div>
-      ) : (
-        <p className={say.tone === "warn" ? c.error : c.today}>{say.line}</p>
-      )}
+      ) : say.tone === "warn" ? <p className={c.error}>{say.line}</p> : null}
       {agent && card && <PromptCard prompt={card} who={agent.name} busy={ask.busy} note={ask.note} onPress={answer} />}
       {err && <p className={c.error} role="alert">{err}</p>}
-      {(say.acts.length > 0 || more) && (
+      {say.acts.length > 0 && (
         <div className={c.acts}>
           {say.acts.map((act) => act === "terminal"
             ? (agent && onOpenTerminal && (
@@ -137,11 +134,10 @@ export function AgentState({ view, set, onChange, onOpenTerminal, repo, stage, m
                 {busy ? "Starting…" : act === "start" ? "Start the first agent" : "Try again"}
               </button>
             ))}
-          {!agent && say.hint && <span className={c.quiet}>{say.hint}</span>}
-          {more && <MoreToggle label={more.label} open={moreOpen} onToggle={() => setMoreOpen(!moreOpen)} />}
+          {!agent && say.tone !== "warn" && <span className={c.quiet}>{say.line}</span>}
         </div>
       )}
-      {more && <Fold open={moreOpen} frame={c.moreFrame} className={c.moreBody}>{more.body}</Fold>}
+      {more && <More label={more.label}>{more.body}</More>}
     </>
   );
 }
@@ -169,32 +165,31 @@ export function FirstAgentStep({ onDone, stage = false, onOpenTerminal }: { onDo
   // The repo of the first start: the user's change while the list holds it, else the server's.
   const repo = !view.agent && picked && view.repos.includes(picked) ? picked : view.repo;
   const canChange = !view.agent && view.repos.length > 1;
+  // The task and its repo: one line each, on the left edge. The rest of the facts is in "More".
   const task = (
-      <div className={c.card} data-part="task">
-        <div className={c.cardHead}>
-          <span>The first task</span>
-          {repo && (
-            <span className={c.repoPick}>
-              {canChange && changing ? (
-                <select className={k.input} aria-label="Repo of the first task" value={repo} autoFocus
-                  onChange={(e) => { setPicked(e.target.value); setChanging(false); }} onBlur={() => setChanging(false)}>
-                  {view.repos.map((name) => <option key={name} value={name}>{name}</option>)}
-                </select>
-              ) : <span>{repo}</span>}
-              {canChange && !changing && <button type="button" className={`${k.btn} ${k.link}`} onClick={() => setChanging(true)}>Change</button>}
-            </span>
-          )}
-        </div>
+      <div className={c.card} data-box="" data-part="task">
         <p className={c.task}>{view.task}</p>
-        <p className={c.quiet}>The agent reads the repo and changes only the README. No app code changes. It ends with a pull request for you to read and merge.</p>
+        {repo && (
+          <p className={c.repoPick}>
+            {canChange && changing ? (
+              <select className={k.input} aria-label="Repo of the first task" value={repo} autoFocus
+                onChange={(e) => { setPicked(e.target.value); setChanging(false); }} onBlur={() => setChanging(false)}>
+                {view.repos.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+            ) : <span>In {repo}</span>}
+            {canChange && !changing && <button type="button" className={`${k.btn} ${k.link}`} onClick={() => setChanging(true)}>Change</button>}
+          </p>
+        )}
       </div>
   );
+  const facts = <p className={c.quiet}>The agent changes only the README, in its own copy of the repo. Your main branch is not touched. It ends with a pull request for you to merge.</p>;
   // On the stage, once the agent is there: its state is the live part, the task is in "More".
-  if (stage && view.agent) return <AgentState view={view} set={set} onChange={() => {}} onOpenTerminal={onOpenTerminal} stage={{ now }} more={{ label: "the task", body: task }} />;
+  if (stage && view.agent) return <AgentState view={view} set={set} onChange={() => {}} onOpenTerminal={onOpenTerminal} stage={{ now }} more={{ label: "the task", body: <>{task}{facts}</> }} />;
   return (
     <>
       {task}
-      <AgentState view={view} set={set} onChange={() => {}} onOpenTerminal={onOpenTerminal} repo={view.agent ? undefined : repo ?? undefined} />
+      <AgentState view={view} set={set} onChange={() => {}} onOpenTerminal={onOpenTerminal} repo={view.agent ? undefined : repo ?? undefined}
+        more={view.agent ? undefined : { label: "what the agent changes", body: facts }} />
     </>
   );
 }

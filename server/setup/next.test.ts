@@ -59,3 +59,34 @@ describe("nextLine", () => {
     expect(nextLine(steps(["merge"]), FACTS)).toMatchObject({ phase: "step", text: "Answer your first ticket", target: { kind: "stage", step: "merge" } });
   });
 });
+
+describe("one sign-in for your lead and your helpers (piece S)", () => {
+  const waits = { ...FACTS, lead: { area: "shop", waits: true } };
+
+  it("active: no Approve your lead", () => {
+    const on = { oneSignIn: true };
+    expect(nextLine(steps(["agent", "merge"]), waits, on)).toMatchObject({ phase: "first-task", text: "Give your lead a first task", target: { kind: "lead", area: "shop" } });
+    expect(nextLine(steps(["merge"]), waits, on)).toMatchObject({ phase: "step", text: "Answer your first ticket", target: { kind: "stage", step: "merge" } });
+    expect(nextLine(steps(["lead"]), waits, on)).toMatchObject({ phase: "step", text: "Make your lead", target: { kind: "stage", step: "lead" } });
+    for (const open of [["lead"], ["agent", "merge"], ["merge"]] as StepId[][]) {
+      expect(nextLine(steps(open), waits, on)?.phase, open.join()).not.toBe("approve");
+      expect(nextLine(steps(open), waits, on)?.text, open.join()).not.toBe("Approve your lead");
+    }
+  });
+
+  it("not active: today's line", () => {
+    const helper = { id: "agent-1", title: "Write a README" };
+    const facts: TourFacts[] = [
+      FACTS, waits, { ...FACTS, lead: { area: "shop", waits: false } }, { ...waits, helper }, { ...waits, helper, ticket: { id: "t1" } }, { ...waits, readme: true },
+    ];
+    const opens: StepId[][] = [[], ["claude", "lead", "agent", "merge"], ["github", "repo"], ["lead"], ["agent", "merge"], ["merge"], ["phone"]];
+    for (const f of facts) {
+      for (const open of opens) {
+        const today = nextLine(steps(open), f);
+        expect(nextLine(steps(open), f, { oneSignIn: false }), open.join()).toEqual(today);
+        expect(nextLine(steps(open), f, {}), open.join()).toEqual(today);
+      }
+    }
+    expect(nextLine(steps(["agent", "merge"]), waits, { oneSignIn: false })).toMatchObject({ phase: "approve", text: "Approve your lead" });
+  });
+});

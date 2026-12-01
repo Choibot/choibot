@@ -136,6 +136,24 @@ describe("SendLog", () => {
     expect(again.ackReplay(open.uuid, "open")).toMatchObject({ fresh: true });
   });
 
+  it("a msgId of the composer is kept with its entry, open and taken, after a reload; a msgId out of the strict form is no key (I3)", () => {
+    const l = new SendLog(file);
+    const e = l.add("hi", { msgId: "msg-00001" });
+    expect(e.msgId).toBe("msg-00001");
+    expect(new SendLog(file).hasMsgId("msg-00001")).toBe(true);   // open, after a console restart
+    l.ackReplay(e.uuid, "hi");
+    const again = new SendLog(file);
+    expect(again.hasMsgId("msg-00001")).toBe(true);               // taken: the id stays, the text goes
+    expect(readFileSync(file, "utf8")).not.toContain("\"hi\"");
+    expect(again.hasMsgId("msg-00002")).toBe(false);
+    for (const bad of ["", "a b", "x".repeat(65), "../x", "m\n1", "-é-"]) {
+      expect(l.add("x", { msgId: bad }).msgId).toBeUndefined();
+      expect(l.hasMsgId(bad)).toBe(false);
+    }
+    writeFileSync(file, JSON.stringify([{ uuid: "a", text: "ok", at: 1, acked: false, slash: false, msgId: 7 }]));
+    expect(texts(new SendLog(file))).toEqual([]);                  // a msgId that is no string: a bad entry
+  });
+
   it("starts empty on a broken file", () => {
     writeFileSync(file, "{not json");
     expect(texts(new SendLog(file))).toEqual([]);

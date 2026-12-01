@@ -11,6 +11,7 @@ import { chiefAccount } from "../chief/chiefaccount.js";
 import { hardenedDeployment, parseAgentUid } from "../chief/hardened.js";
 import { makeClaudeRun, type ClaudeRun } from "../chief/brain/distill.js";
 import { STATUS_MS } from "./claudelogin.js";
+import { oneSignInMode } from "./onesignin.js";
 import { helperArgv, helperEnv, type AgentExec } from "./terminal.js";
 
 type Env = Record<string, string | undefined>;
@@ -24,9 +25,12 @@ export type AgentAuth = { exec: AgentExec; configDir: string; env: Env };
 export const STATUS_KEEP_MS = 60_000;
 
 // The helper call of one subcommand. The env: the keys sudo keeps, with the agents' Claude
-// folder in place of the console's own (CLAUDE_CONFIG_DIR is in the env_keep list).
-export function agentAuthCommand(a: AgentAuth, sub: AuthSub): AuthCommand {
-  const argv = helperArgv(a.exec, "claude-auth", [sub]);
+// folder in place of the console's own (CLAUDE_CONFIG_DIR is in the env_keep list). While the one
+// sign-in is active (piece S), the status reads the token: `claude-auth --token status`. A sign-in
+// or a sign-out is always of the login folder: never `--token`. `token`: the status of the token
+// before the mode is active (the mint's `who`, onesignin-wiring.ts).
+export function agentAuthCommand(a: AgentAuth, sub: AuthSub, o: { token?: true } = {}): AuthCommand {
+  const argv = helperArgv(a.exec, "claude-auth", sub === "status" && (o.token === true || oneSignInMode().active) ? ["--token", sub] : [sub]);
   return { bin: argv[0], args: argv.slice(1), env: { ...helperEnv(a.env), CLAUDE_CONFIG_DIR: a.configDir, NO_COLOR: "1", TERM: "dumb" } as unknown as NodeJS.ProcessEnv };
 }
 
@@ -156,7 +160,8 @@ export class AgentLoginStatus {
 // claude-print. The caller gives the argv of today's call (GUIDE_ARGV or DISTILL_ARGV, its model,
 // maybe a system prompt); only the model and the system prompt go to the helper, which has the
 // fixed flags itself. An argv of another shape is refused, never run. The cwd and env of the
-// caller are not used: the helper makes a new folder and a fresh env.
+// caller are not used: the helper makes a new folder and a fresh env. While the one sign-in is
+// active (piece S, the mode at each call), the form `claude-print --token`: the call reads the token.
 export const PRINT_FLAGS: readonly string[] = ["-p", "--output-format", "json", "--tools", "", "--restricted", "--strict-mcp-config", "--no-session-persistence"];
 
 // The model and the system prompt of a no-tool call, or null when the argv has another shape.
@@ -180,7 +185,8 @@ export function agentClaudeRun(a: AgentAuth, o: { run?: (bin: string) => ClaudeR
   return (args, call) => {
     const p = printCall(args);
     if (!p) return Promise.reject(new Error("a model call of another shape is not run through the helper"));
-    const argv = helperArgv(a.exec, "claude-print", p.system === undefined ? [p.model] : [p.model, p.system]);
+    const rest = p.system === undefined ? [p.model] : [p.model, p.system];
+    const argv = helperArgv(a.exec, "claude-print", oneSignInMode().active ? ["--token", ...rest] : rest);
     return run(argv.slice(1), { ...call, env });
   };
 }

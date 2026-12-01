@@ -4,7 +4,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { composer, type Composer } from "./composer";
-import { outbox, type OutRow } from "./outbox";
+import { ACK_SHOW_MS, ackLine, newlySent, outbox, type OutRow } from "./outbox";
 import type { ThreadState } from "./thread";
 
 export type Outbox = {
@@ -13,6 +13,9 @@ export type Outbox = {
   lastLocal: string | null;
   retry: (localId: string) => void;
   remove: (localId: string) => void;
+  // The line under the user's last message (lib/outbox.ts ackLine); the pane shows it for a lead
+  // with no terminal only.
+  ack: "sending" | "sent" | null;
 };
 
 const NO_ROWS: OutRow[] = [];
@@ -25,17 +28,21 @@ const TICK_MS = 5_000;
 export function useOutbox(agentId: string, state: ThreadState | null, status: string | null, skew: number, kick: () => void): Outbox {
   const [c, setC] = useState<Composer | null>(null);
   const [rev, bump] = useReducer((n: number) => n + 1, 0);
+  // When the host last answered a post of this browser (a sent message more).
+  const [ackAt, setAckAt] = useState<number | null>(null);
   const kickRef = useRef(kick);
   kickRef.current = kick;
 
   useEffect(() => {
     const inst = composer();
     setC(inst);
-    let sentSeen = inst.sent(agentId).length;
+    let sentSeen = inst.sent(agentId);
+    setAckAt(null);
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const unsub = inst.subscribe(agentId, () => {
-      const n = inst.sent(agentId).length;
-      if (n > sentSeen) {
+      const n = inst.sent(agentId);
+      if (newlySent(sentSeen, n)) {
+        setAckAt(Date.now());
         for (const ms of LOOKS_MS) {
           const t = setTimeout(() => { timers.delete(t); kickRef.current(); }, ms);
           timers.add(t);
@@ -72,10 +79,18 @@ export function useOutbox(agentId: string, state: ThreadState | null, status: st
     return () => clearInterval(t);
   }, [some]);
 
+  useEffect(() => {
+    if (ackAt === null) return;
+    const t = setTimeout(() => setAckAt(null), ACK_SHOW_MS);
+    return () => clearTimeout(t);
+  }, [ackAt]);
+  const sending = !!c && c.items(agentId).some((i) => i.state === "sending");
+  const ack = ackLine({ sending, ackAt, now: Date.now() });
+
   const retry = useCallback((id: string) => c?.retry(agentId, id), [c, agentId]);
   const remove = useCallback((id: string) => c?.remove(agentId, id), [c, agentId]);
   const rows = view?.rows ?? NO_ROWS;
   let lastLocal: string | null = null;
   for (const r of rows) if (r.localId) lastLocal = r.localId;
-  return useMemo(() => ({ rows, lastLocal, retry, remove }), [rows, lastLocal, retry, remove]);
+  return useMemo(() => ({ rows, lastLocal, retry, remove, ack }), [rows, lastLocal, retry, remove, ack]);
 }

@@ -21,6 +21,7 @@ import { open, readdir, readFile, stat, unlink, type FileHandle } from "node:fs/
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { O_DIR, at, errCode, fdPath, openDirNoFollow, writeNew } from "../agents/nofollow.js";
 import type { AgentRecord } from "../agents/store.js";
+import { CONSOLE_HOME_KINDS } from "../agents/runtimes/claude-trust.js";
 import { CHIEF_HOMES, chiefWanted } from "./chiefaccount.js";
 import { hardenedDeployment, parseAgentUid } from "./hardened.js";
 import { homesLayoutProblem, noTrailingSlash, type HomesProblem, type LayoutStat } from "./homeslayout.js";
@@ -104,6 +105,20 @@ export function persistentHome(
     agentDir: join(dir, "agent"), memoryDir: join(dir, "memory"),
     ...(kind === "fleet-master" ? { inboxDir: join(dir, "inbox") } : {}),
   };
+}
+
+// The agent dir of the home that the console made for a lead, the Coordinator or the fleet
+// master, from its record's kind and area only (never its cwd): the folder whose trust mark the
+// agent's launcher writes (runtimes/claude-trust.ts onboardedLaunch). undefined for another kind,
+// outside a hardened deployment (there the console writes the mark itself) and for an area that
+// is not a home dir.
+export function consoleHomeDir(rec: Pick<AgentRecord, "kind" | "area">, env: Env = process.env): string | undefined {
+  if (!rec.kind || !CONSOLE_HOME_KINDS.has(rec.kind)) return undefined;
+  const kind = rec.kind as PersistentKind;
+  if (persistentHomeRoot(kind, env) === null) return undefined;
+  try {
+    return persistentHome(kind, { env, area: rec.area, legacy: { agentDir: "", memoryDir: "" } }).agentDir;
+  } catch { return undefined; }
 }
 
 // {cwd, worktree} when they differ from the home's agent dir, else null.

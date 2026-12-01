@@ -6,9 +6,14 @@
 #                            [--repo <choibot checkout>] [--notes-from <commit>]
 #                            [--unmerged] [--keep]
 #                            [--expires-days <n> --notes-file <file> --scan <export tool>]
+#                            [--updater-from <checkout> --updater-commit <40 hex>]
+#                            [--root-floor <n>] [--revoke <n[,n...]>] [--trust <signers file>]
 #   scripts/release/build.sh --ref <commit> --print-version [--repo <checkout>] [--unmerged]
 #
-# It writes two files into --out: choibot-<version>-<commit12>-linux-x64.tar.gz and index.json.
+# It writes three files into --out: choibot-<version>-<commit12>-linux-x64.tar.gz, index.json (v1)
+# and index-v2.json (the signed-index format with the root copy list; release.mjs index-v2). They
+# are made in the work folder and go into --out together at the end; a build that fails leaves
+# none of them there.
 #   --ref         the commit to build. It must be on the first-parent line of origin/main (fetch
 #                 first), and hold server/buildid.mjs (the build then records the commit).
 #   --repo        the checkout that holds the commit (default: the one of this script).
@@ -26,6 +31,17 @@
 #   --scan        the public export's tool of the private repo (its scan-text): the notes get the
 #                 hard checks of the public tree, with the private words of this machine. So a
 #                 published release is cut on the machine that holds those words.
+#   --updater-from, --updater-commit  (both or neither) the updater file of a hosted server,
+#                 image/update/choibot-update of a second checkout, read at that exact commit and put
+#                 into the tar at app/deploy/choibot-update (mode 0755). The commit id is pinned in
+#                 index-v2.json. It must be a commit (not a tag) on origin/main of that checkout
+#                 (fetch first; --unmerged skips this one check). A real release always gives both;
+#                 without them the file is not in the tar and index-v2.json has no updater field.
+#   --root-floor  index-v2.json rootFloor: a whole number, 0 or more (default 0).
+#   --revoke      index-v2.json rootRevoked: release numbers, 1 or more, strictly rising, no
+#                 duplicate (default none).
+#   --trust       a signers file for the trust block of index-v2.json; it is checked at once
+#                 (release.mjs signers) before anything is downloaded or built.
 #   --print-version  only the version that the commit gets, and its commit, on one line
 #                 ("842 <commit>"); nothing is built (git, and node for a public tree, only).
 #
@@ -53,6 +69,7 @@ step() { printf '\n→ %s (%ss)\n' "$*" "$((SECONDS - START))"; }
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REF= OUT= REPO= NOTES_FROM= UNMERGED=0 KEEP=0 PRINT=0 EXPIRES_DAYS= NOTES_FILE= SCAN=
+UPDATER_FROM= UPDATER_COMMIT= ROOT_FLOOR=0 REVOKE= REVOKE_GIVEN=0 TRUST=
 while [ $# -gt 0 ]; do
   case $1 in
     --ref) REF=${2:?--ref <commit>}; shift 2 ;;
@@ -65,6 +82,11 @@ while [ $# -gt 0 ]; do
     --expires-days) EXPIRES_DAYS=${2:?--expires-days <n>}; shift 2 ;;
     --notes-file) NOTES_FILE=${2:?--notes-file <file>}; shift 2 ;;
     --scan) SCAN=${2:?--scan <export tool>}; shift 2 ;;
+    --updater-from) UPDATER_FROM=${2:?--updater-from <checkout>}; shift 2 ;;
+    --updater-commit) UPDATER_COMMIT=${2:?--updater-commit <40 hex>}; shift 2 ;;
+    --root-floor) ROOT_FLOOR=${2:?--root-floor <n>}; shift 2 ;;
+    --revoke) [ $# -ge 2 ] || die "give --revoke <n[,n...]>"; REVOKE=$2; REVOKE_GIVEN=1; shift 2 ;;
+    --trust) TRUST=${2:?--trust <signers file>}; shift 2 ;;
     *) die "unknown argument: $1 (see the head of $0)" ;;
   esac
 done
@@ -96,10 +118,83 @@ if [ -n "$NOTES_FILE" ] && [ "$PRINT" = 0 ]; then
   fi
 fi
 
+# The index v2 flags, checked before anything is downloaded or built.
+[ -z "$UPDATER_FROM" ] || [ -n "$UPDATER_COMMIT" ] || die "--updater-from needs --updater-commit <40 hex>"
+[ -z "$UPDATER_COMMIT" ] || [ -n "$UPDATER_FROM" ] || die "--updater-commit needs --updater-from <checkout>"
+# A published release with no updater field is permitted (no self-update), but it is named: here,
+# and again as the last line of the build, so the person who cuts the release sees it.
+UPDATER_WARNING=
+if [ -n "$EXPIRES_DAYS" ] && [ -z "$UPDATER_FROM" ] && [ "$PRINT" = 0 ]; then
+  UPDATER_WARNING="warning: a published release without --updater-from: index-v2.json has no updater field, so no server updates its updater"
+  printf '%s\n' "$UPDATER_WARNING" >&2
+fi
+[[ $ROOT_FLOOR =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "--root-floor is not a whole number (0 or more)"
+if [ "$REVOKE_GIVEN" = 1 ]; then
+  [[ $REVOKE != *$'\n'* ]] || die "--revoke holds a line break"
+  LAST=0
+  [[ $REVOKE =~ ^[^,]+(,[^,]+)*$ ]] || die "--revoke holds no release number, or an empty item (give n,n,n)"
+  IFS=, read -ra REVOKE_ITEMS <<< "$REVOKE"
+  for n in "${REVOKE_ITEMS[@]}"; do
+    [[ $n =~ ^[1-9][0-9]{0,8}$ ]] || die "--revoke: '$n' is not a release number (a whole number, 1 or more)"
+    [ "$n" -gt "$LAST" ] || die "--revoke: the numbers must rise, with no duplicate ($n comes after $LAST)"
+    LAST=$n
+  done
+fi
+if [ "$PRINT" = 0 ]; then
+  if [ -n "$UPDATER_COMMIT" ]; then
+    [[ $UPDATER_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "--updater-commit is not a full commit id (40 lowercase hex)"
+    # The id itself must be a commit: an annotated tag is not peeled (the index pins the id given).
+    UPD_TYPE=$(git -C "$UPDATER_FROM" cat-file -t "$UPDATER_COMMIT" 2> /dev/null) || UPD_TYPE=
+    [ "$UPD_TYPE" != tag ] \
+      || die "--updater-commit ${UPDATER_COMMIT:0:12} is a tag of $UPDATER_FROM, not a commit: give the commit id (git rev-parse <tag>^{commit})"
+    [ "$UPD_TYPE" = commit ] || die "--updater-commit ${UPDATER_COMMIT:0:12} is not a commit of $UPDATER_FROM"
+    UPD_LINE=$(git -C "$UPDATER_FROM" ls-tree "$UPDATER_COMMIT" -- image/update/choibot-update 2> /dev/null)
+    [[ $UPD_LINE == "100755 blob "* || $UPD_LINE == "100644 blob "* ]] \
+      || die "commit ${UPDATER_COMMIT:0:12} of $UPDATER_FROM has no image/update/choibot-update as a plain file (mode 100755 or 100644)"
+    # Every hosted server runs this file as root: it must be on the second checkout's main, as the
+    # console commit must be on this one's. --unmerged (a proof build) skips only the ancestor check.
+    UPD_MAIN=$(git -C "$UPDATER_FROM" rev-parse --verify --quiet refs/remotes/origin/main) \
+      || die "$UPDATER_FROM has no origin/main: fetch it first (the updater commit must be on its main)"
+    UPD_RC=0
+    git -C "$UPDATER_FROM" merge-base --is-ancestor "$UPDATER_COMMIT" "$UPD_MAIN" || UPD_RC=$?
+    if [ "$UPD_RC" = 0 ]; then
+      say "  the updater commit ${UPDATER_COMMIT:0:12} is on origin/main of $UPDATER_FROM (${UPD_MAIN:0:12})"
+    elif [ "$UPD_RC" != 1 ]; then
+      die "the updater commit ${UPDATER_COMMIT:0:12} cannot be compared with origin/main of $UPDATER_FROM (git merge-base: exit $UPD_RC)"
+    elif [ "$UNMERGED" = 1 ]; then
+      say "  the updater commit ${UPDATER_COMMIT:0:12} is NOT on origin/main of $UPDATER_FROM (${UPD_MAIN:0:12}): a proof build (--unmerged)"
+    else
+      die "--updater-commit ${UPDATER_COMMIT:0:12} is not on origin/main of $UPDATER_FROM (${UPD_MAIN:0:12}): fetch, or merge it"
+    fi
+    # A later updater on main is named, not refused: the list of the later commits that change the
+    # file, and a warning here and again as the last line of the build. --unmerged skips it too.
+    if [ "$UNMERGED" = 0 ]; then
+      UPD_LATER=$(git -C "$UPDATER_FROM" log --oneline "$UPDATER_COMMIT"..refs/remotes/origin/main -- image/update/choibot-update) \
+        || die "the later commits of image/update/choibot-update on origin/main of $UPDATER_FROM cannot be listed (git log failed)"
+      if [ -n "$UPD_LATER" ]; then
+        say "  later commits on origin/main that change image/update/choibot-update (after ${UPDATER_COMMIT:0:12}):"
+        while IFS= read -r l; do say "    $l"; done <<< "$UPD_LATER"
+        LATER_WARNING="warning: origin/main of $UPDATER_FROM has later commits that change the updater (listed above); give the newest, or agree on the older one"
+        printf '%s\n' "$LATER_WARNING" >&2
+        UPDATER_WARNING=${UPDATER_WARNING:+$UPDATER_WARNING$'\n'}$LATER_WARNING
+      else
+        say "  no later commit on origin/main changes image/update/choibot-update"
+      fi
+    fi
+  fi
+  if [ -n "$TRUST" ]; then
+    [ -f "$TRUST" ] || die "--trust $TRUST is not a file"
+    command -v node > /dev/null || die "node is needed to check the signers file"
+    node "$HERE/release.mjs" signers "$TRUST" > /dev/null || die "the signers file is refused (the line above says why)"
+  fi
+fi
+
 # ------------------------------------------------------------------ the machine and the commit
 
 step "the commit"
 COMMIT=$(git -C "$REPO" rev-parse --verify --quiet "$REF^{commit}") || die "$REF is not a commit in $REPO"
+! git -C "$REPO" cat-file -e "$COMMIT:deploy/choibot-update" 2> /dev/null \
+  || die "commit ${COMMIT:0:12} already has deploy/choibot-update: the updater of a release comes from --updater-from only"
 git -C "$REPO" cat-file -e "$COMMIT:server/buildid.mjs" 2> /dev/null \
   || die "commit ${COMMIT:0:12} has no server/buildid.mjs: its build cannot record its commit (it is older than the version PR)"
 MAIN=$(git -C "$REPO" rev-parse --verify --quiet refs/remotes/origin/main) || die "$REPO has no origin/main: fetch it first"
@@ -135,6 +230,14 @@ fi
 COMMIT_TIME=$(git -C "$REPO" log -1 --format=%ct "$COMMIT")
 NAME=choibot-$VERSION-${COMMIT:0:12}-linux-x64.tar.gz
 say "  version $VERSION, commit $COMMIT"
+if [ "$PRINT" = 0 ]; then
+  # The bounds of checkIndexV2 (release.mjs), refused here before anything is downloaded.
+  [ "$ROOT_FLOOR" -le "$VERSION" ] || die "--root-floor $ROOT_FLOOR is above the version $VERSION"
+  if [ "$REVOKE_GIVEN" = 1 ]; then
+    [ "${#REVOKE_ITEMS[@]}" -le 64 ] || die "--revoke holds ${#REVOKE_ITEMS[@]} numbers (at most 64)"
+    [ "$LAST" -lt "$VERSION" ] || die "--revoke: $LAST is not below the version $VERSION"
+  fi
+fi
 if [ "$PRINT" = 1 ]; then printf '%s %s\n' "$VERSION" "$COMMIT" >&3; exit 0; fi
 
 step "the machine"
@@ -165,7 +268,9 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/choibot-release-XXXXXXXX")
 if [ "$KEEP" = 1 ]; then say "  work folder (kept): $WORK"; else trap 'rm -rf -- "$WORK"' EXIT; fi
 ! git -C "$WORK" rev-parse --is-inside-work-tree > /dev/null 2>&1 || die "the work folder $WORK is inside a git work tree"
 STAGE=$WORK/stage
-mkdir -p "$STAGE/app" "$STAGE/node" "$STAGE/gh" "$WORK/home" "$WORK/tmp"
+# The tar, index.json and index-v2.json are made here; they go into --out together at the end.
+REL=$WORK/release
+mkdir -p "$STAGE/app" "$STAGE/node" "$STAGE/gh" "$WORK/home" "$WORK/tmp" "$REL"
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/choibot-release
 mkdir -p "$CACHE"
 
@@ -182,10 +287,13 @@ fetch() {
 
 # The build's own env: no caller's setting, the release's Node first, every cache in WORK. pnpm
 # reads its store and its import method from the build's own .npmrc (pnpm prune takes no such
-# option): files are copies, so the tar holds no link into a store.
+# option): files are copies, so the tar holds no link into a store. Every step that can run Python
+# under the stage (node-gyp of pnpm in pnpm install) runs with this env: Python writes no byte code
+# (__pycache__) into node/, which a signer could not compare with a published file.
 printf 'store-dir=%s\npackage-import-method=copy\n' "$WORK/pnpm-store" > "$WORK/home/.npmrc"
 B=(env -i "HOME=$WORK/home" "PATH=$STAGE/node/bin:/usr/bin:/bin" LANG=C.UTF-8 "TMPDIR=$WORK/tmp" CI=1
-  NEXT_TELEMETRY_DISABLED=1 "npm_config_cache=$WORK/npm-cache" npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false)
+  NEXT_TELEMETRY_DISABLED=1 "npm_config_cache=$WORK/npm-cache" npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+  PYTHONDONTWRITEBYTECODE=1)
 
 # ------------------------------------------------------------------ the parts
 
@@ -227,6 +335,15 @@ step "only the production packages (pnpm prune --prod)"
 
 # ------------------------------------------------------------------ release.json, the tree, the tar
 
+if [ -n "$UPDATER_COMMIT" ]; then
+  step "the updater (choibot-update at ${UPDATER_COMMIT:0:12})"
+  [ ! -e "$STAGE/app/deploy/choibot-update" ] && [ ! -L "$STAGE/app/deploy/choibot-update" ] || die "the console commit already has app/deploy/choibot-update: the updater comes from --updater-from only"
+  mkdir -p "$STAGE/app/deploy"
+  git -C "$UPDATER_FROM" cat-file blob "$UPDATER_COMMIT:image/update/choibot-update" > "$STAGE/app/deploy/choibot-update" || die "the updater could not be read at ${UPDATER_COMMIT:0:12}"
+  # An explicit mode: a regular file, 0755, whatever the umask. (The chmod -R below keeps it.)
+  chmod 0755 "$STAGE/app/deploy/choibot-update"
+fi
+
 step "release.json and the entry rules"
 SUDOERS=$WORK/sudoers.txt
 (cd "$STAGE/app" && "${B[@]}" node_modules/.bin/tsx -e \
@@ -255,15 +372,25 @@ FACTS=$WORK/facts.json
 # Modes: folders 0755, files 0644 or 0755, no setuid, setgid or sticky bit.
 chmod -R u+rwX,go+rX,go-w,ug-s,-t "$STAGE"
 "$STAGE/node/bin/node" "$HERE/release.mjs" check "$STAGE"
+# No Python byte code in node/ or gh/: a signer compares each of their bytes with the Node and gh
+# archives and the pnpm package of the pins, and no published file gives the bytes of a .pyc. The
+# env above prevents it; a build that has one all the same stops here (nothing is removed).
+no_bytecode() {  # <folder>...
+  local first
+  first=$(find "$@" \( -name __pycache__ -o -name '*.pyc' \) -print -quit) \
+    || die "node/ and gh/ could not be searched for Python byte code"
+  [ -z "$first" ] || die "the root copy holds Python byte code: $first (no published file gives its bytes)"
+}
+no_bytecode "$STAGE/node" "$STAGE/gh"
 
 step "the tar ($NAME)"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$COMMIT_TIME" --hard-dereference --format=gnu \
-  -C "$STAGE" -cf - app node gh | gzip -n -6 > "$OUT/$NAME.part"
-mv "$OUT/$NAME.part" "$OUT/$NAME"
+  -C "$STAGE" -cf - app node gh | gzip -n -6 > "$REL/$NAME.part"
+mv "$REL/$NAME.part" "$REL/$NAME"
 # The tar itself, read back (a broken gzip or tar stops here): only app/, node/ and gh/, no "..",
 # no hard link, no other type than a file, a folder or a link.
-tar -tvzf "$OUT/$NAME" > "$WORK/list.txt" || die "the tar cannot be read back"
-tar -tzf "$OUT/$NAME" > "$WORK/names.txt" || die "the tar cannot be read back"
+tar -tvzf "$REL/$NAME" > "$WORK/list.txt" || die "the tar cannot be read back"
+tar -tzf "$REL/$NAME" > "$WORK/names.txt" || die "the tar cannot be read back"
 bad=$(awk '{ t = substr($1, 1, 1); if (t != "-" && t != "d" && t != "l" && n++ < 3) print "type " t ": " $0 }' "$WORK/list.txt")
 [ -z "$bad" ] || die "the tar has an entry of another type: $bad"
 bad=$(awk '!/^(app|node|gh)(\/|$)/ && n++ < 3' "$WORK/names.txt")
@@ -280,7 +407,39 @@ EXTRACTED=$(awk '{ s += $3 } END { printf "%d", s }' "$WORK/list.txt")
 for f in app/server/release-commit.txt node/bin/node gh/bin/gh; do grep -qx "$f" "$WORK/names.txt" || die "the tar has no $f"; done
 
 step "index.json"
-"$STAGE/node/bin/node" "$HERE/release.mjs" index "$OUT" "$FACTS" "$STAGE"
+"$STAGE/node/bin/node" "$HERE/release.mjs" index "$REL" "$FACTS" "$STAGE"
+
+step "index-v2.json"
+V2=(--root-floor "$ROOT_FLOOR")
+[ -z "$REVOKE" ] || V2+=(--revoke "$REVOKE")
+[ -z "$UPDATER_COMMIT" ] || V2+=(--updater-commit "$UPDATER_COMMIT")
+[ -z "$TRUST" ] || V2+=(--trust "$TRUST")
+"$STAGE/node/bin/node" "$HERE/release.mjs" index-v2 "$REL" "$FACTS" "$STAGE" "${V2[@]}"
+
+# No half release: the three files go into the output folder together, or none of them goes. First
+# each one to a temp name there (a copy when the work folder is on another file system), then a
+# rename of each. On a failure, what came into the output folder goes again.
+publish_release() {  # <from folder> <output folder> <tar name>
+  local f made=() moved=()
+  for f in "$3" index.json index-v2.json; do
+    [ -f "$1/$f" ] || die "the release has no $f: --out gets none of the three"
+  done
+  for f in "$3" index.json index-v2.json; do
+    if mv -T -- "$1/$f" "$2/.$f.part"; then made+=("$2/.$f.part"); else
+      # Also its own temp file, when the failed move left one (a copy that stopped half way).
+      rm -f -- "${made[@]}"; [ -d "$2/.$f.part" ] || rm -f -- "$2/.$f.part"
+      die "the release could not be moved into $2: --out gets none of the three"
+    fi
+  done
+  for f in "$3" index.json index-v2.json; do
+    if mv -T -- "$2/.$f.part" "$2/$f"; then moved+=("$2/$f"); else
+      rm -f -- "${made[@]}" "${moved[@]}"
+      die "the release could not be moved into $2: --out gets none of the three"
+    fi
+  done
+}
+step "the three files into the output folder, together"
+publish_release "$REL" "$OUT" "$NAME"
 
 SIZE=$(stat -c %s "$OUT/$NAME")
 say ""
@@ -289,3 +448,4 @@ say "  $NAME: $SIZE bytes ($((SIZE / 1048576)) MiB), sha256 $(sha256sum "$OUT/$N
 say "  $ENTRIES entries, $EXTRACTED bytes ($((EXTRACTED / 1048576)) MiB) extracted"
 say "  version $VERSION, commit $COMMIT, channel $CHANNEL; $((SECONDS - START)) s"
 if [ -n "$EXPIRES" ]; then say "  a release to publish: it ends $EXPIRES"; else say "  a local release: no end time (the updater does not download it)"; fi
+[ -z "$UPDATER_WARNING" ] || printf '%s\n' "$UPDATER_WARNING" >&2

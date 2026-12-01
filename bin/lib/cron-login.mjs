@@ -89,3 +89,30 @@ export function pickLogin({ picked, setting, signedOut, working }) {
 export function consoleDefaultLogin(env) {
   return pickLogin({ ...readLogins(env), setting: env.CLAUDE_DEFAULT_ACCOUNT });
 }
+
+/** The login of a run on the one sign-in (piece S): the token, not a login folder. */
+export const ONE_SIGN_IN_LOGIN = "one";
+
+// server/agents/onesignin.ts oneSignInSwitch(): the exact value "1" only.
+const oneSignInSwitch = (env) => env.CLAUDE_ONE_SIGN_IN === "1";
+// server/agents/onesignin.ts mintRecordFile() and readMintRecord(): the record parses. Nothing of
+// it is kept. A file that cannot be read is no record here (readMintRecord throws on EACCES).
+// A record with `off` is no record (R33): the console wrote that its mode is not active.
+const hasMintRecord = (env) => {
+  const r = readJson(join(appDataDir(env), "claude-token.json"));
+  if (!r || typeof r.mintedAt !== "number" || !r.setOn) return false;
+  return !Object.prototype.hasOwnProperty.call(r, "off");
+};
+
+/**
+ * The login of a run in strong protection: "one" when the one sign-in is on (the switch is on and
+ * the console's mint record parses, with no `off`), else the main login. The runner does not run the console's
+ * gate (no `claude-token status`, no version check): a helper that refuses `--token` fails the run
+ * as an exit. cron-login.test.ts proves parity with the console's mode.
+ * @param {Record<string, string | undefined>} env
+ * @returns {{ login: string, oneSignIn: boolean }}
+ */
+export function strongLogin(env) {
+  const one = oneSignInSwitch(env) && hasMintRecord(env);
+  return { login: one ? ONE_SIGN_IN_LOGIN : MAIN_LOGIN, oneSignIn: one };
+}

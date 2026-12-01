@@ -124,3 +124,21 @@ export function outLabel(r: Pick<OutRow, "state" | "note">): string | null {
     default: return null;
   }
 }
+
+// The line under the user's last message in the pane of a lead with no terminal: "sending" from
+// the post to the host's answer (sending: a composer item's request is open), then "sent" for
+// ACK_SHOW_MS after that answer (ackAt). The line fades after 2 s (ThreadView.module.css .ackFade).
+export const ACK_TEXT = { sending: "sending…", sent: "sent" } as const;
+export const ACK_SHOW_MS = 2_200;
+export function ackLine(o: { sending: boolean; ackAt: number | null; now: number }): "sending" | "sent" | null {
+  if (o.sending) return "sending";
+  return o.ackAt !== null && o.now - o.ackAt < ACK_SHOW_MS ? "sent" : null;
+}
+
+// The host answered a post since `before` (the composer's sent list then; `after` now): the newest
+// item of `after` is one that `before` did not have. Not the length: the list keeps at most
+// SENT_KEEP items, and a settle takes one out.
+export function newlySent(before: readonly Pick<SentItem, "id" | "sentAt">[], after: readonly Pick<SentItem, "id" | "sentAt">[]): boolean {
+  const last = after.at(-1);
+  return !!last && !before.some((x) => x.id === last.id && x.sentAt === last.sentAt);
+}

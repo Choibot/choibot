@@ -9,10 +9,13 @@ import { boxFactsOf, runChecks } from "../../bin/lib/doctor.js";
 import { deployUnit, ownUnit } from "../chief/deploy/config.js";
 import type { Env } from "../defaults.js";
 import type { LoginRead } from "../agents/agentlogin.js";
+import type { ClaudeHold } from "../agents/claudehold.js";
+import type { TokenAccount } from "../agents/onesignin.js";
+import { deadline } from "../chief/deadline.js";
 import type { AppTokenState } from "../gh/applogin.js";
 import { nextLine, type NextLine } from "./next.js";
 import { boxProbes, consoleProbes, pushRepos, type ConsoleDeps } from "./probes.js";
-import { CLAUDE_UNCHECKED, SIGNIN_UNCHECKED, runSteps, stepOf, stepsFor, type Probes, type StepId, type StepStatus } from "./steps.js";
+import { CLAUDE_UNCHECKED, SIGNIN_UNCHECKED, runSteps, stepOf, stepsFor, type OneSignInFacts, type Probes, type StepId, type StepStatus } from "./steps.js";
 
 export const STEPS_TTL_MS = 5_000;
 
@@ -108,7 +111,11 @@ export function registerSetupApi(app: FastifyInstance, d: {
       const home = d.newInstall === true && (await mergeOpenOf(probes));
       let next: NextLine | null = null;
       if (tour) {
-        try { next = nextLine(steps, await probes.tourFacts!()); } catch (e) {
+        try {
+          // The steps read it already (one read for the run). A failed read: not active.
+          const one = await probes.oneSignIn?.().catch(() => null);
+          next = nextLine(steps, await probes.tourFacts!(), { oneSignIn: one?.active === true });
+        } catch (e) {
           log(`[setup] the next line did not run: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
@@ -150,6 +157,35 @@ export function registerSetupApi(app: FastifyInstance, d: {
   return { forget, read, last: () => cache };
 }
 
+// The longest wait (ms) of one read of the one sign-in (both tokens and the chief's status).
+// Later, or a read that throws: no answer (step "claude" says it could not check).
+export const CLAUDE_STATUS_LIMIT = 15_000;
+
+type OneSignInDeps = {
+  // The one sign-in is active now (agents/onesignin.ts oneSignInMode).
+  active: () => boolean;
+  hold: Pick<ClaudeHold, "tokenSet" | "signedOut">;
+  // Claude Code's status as the chief's account (the `--token` form while active). Null: no reader.
+  chiefStatus: (() => Promise<LoginRead>) | null;
+};
+
+async function readOneSignIn(o: OneSignInDeps): Promise<OneSignInFacts> {
+  const token = async (a: TokenAccount): Promise<boolean | null> =>
+    (await o.hold.tokenSet(a)) ? true : (await o.hold.signedOut(a)) ? false : null;
+  const read = async (): Promise<OneSignInFacts> => {
+    const [agent, chief] = await Promise.all([token("agent"), token("chief")]);
+    // A token that is not set (or not read) decides the step: the status is not read.
+    if (agent !== true || chief !== true) return { active: true, agent, chief, chiefLoggedIn: null };
+    const s = o.chiefStatus ? await o.chiefStatus() : null;
+    return { active: true, agent, chief, chiefLoggedIn: s && !s.unknown ? s.loggedIn : null };
+  };
+  try {
+    return await deadline(read(), CLAUDE_STATUS_LIMIT, "the read of the Claude sign-in");
+  } catch {
+    return { active: true, agent: null, chief: null, chiefLoggedIn: null };
+  }
+}
+
 // The probes of the running console: the box under it, checked with the console's own
 // settings (the env it runs with), and its own state.
 export function consoleStepProbes(d: {
@@ -160,6 +196,8 @@ export function consoleStepProbes(d: {
   // Absent: no second account here, and the step has no row.
   // problem: why the server cannot make that sign-in (null: it can).
   persistent?: { status: (() => Promise<LoginRead>) | null; waits: () => string[]; problem: () => string | null };
+  // The one Claude sign-in (piece S). Absent: never active here.
+  oneSignIn?: OneSignInDeps;
 } & Omit<ConsoleDeps, "env">): Partial<Probes> {
   // One read of the first repo for this set of probes (a set is made per run).
   let firstRepos: Promise<{ onBox: number; names: string[] }> | undefined;
@@ -182,5 +220,6 @@ export function consoleStepProbes(d: {
       const read = ready && s.status ? await s.status() : null;
       return { wanted: true, ready, loggedIn: read?.loggedIn === true, waits: s.waits(), ...(read?.unknown ? { unknown: true } : {}) };
     },
+    oneSignIn: async () => (d.oneSignIn?.active() ? readOneSignIn(d.oneSignIn) : { active: false }),
   };
 }

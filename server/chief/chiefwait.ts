@@ -7,6 +7,7 @@
 // not there, no session starts and the agent WAITS. It is not an error: no throw, no ticket, no
 // status change, one log line per agent and process. When the sign-in ends, the console starts
 // what waits.
+import type { AgentRecord } from "../agents/store.js";
 import { runsAsChief } from "./chiefaccount.js";
 
 export type ChiefWaitDeps = {
@@ -35,6 +36,18 @@ export class ChiefWait {
       this.waiting.delete(id);
       return true;
     }
+    this.wait(id);
+    return false;
+  }
+
+  // The one sign-in (claudehold.ts, ruling R7): `id` waits, with no status read. Its launch found
+  // no sign-in soon after a start that the status allowed, so a second start now could loop.
+  // signedInNow starts it, as any agent that waits.
+  hold(id: string): void {
+    if (runsAsChief(id)) this.wait(id);
+  }
+
+  private wait(id: string): void {
     if (!this.waiting.has(id)) this.waiting.set(id, (this.d.now ?? Date.now)());
     this.waited.add(id);
     if (!this.logged.has(id)) {
@@ -42,7 +55,6 @@ export class ChiefWait {
       const cause = this.d.cause?.() ?? null;
       (this.d.log ?? ((s: string) => console.warn(s)))(`[chief] ${id} waits for the second sign-in (the login of the fleet master, the leads and the Coordinator): ${cause ? `the server is not ready for it: ${cause}` : "it is not signed in yet"}; it starts after it`);
     }
-    return false;
   }
 
   // The agents that wait now, oldest first.
@@ -86,8 +98,18 @@ export type WaitedStarts = {
   coordinator?: () => Promise<unknown>;
   coordinatorKnown: () => Promise<boolean>;
   lead?: (area: string) => Promise<unknown>;
+  // A lead that waited and is gone since (leadGone): its wait ends with no start and no line.
+  leadGone?: (id: string) => Promise<boolean>;
   log?: (s: string) => void;
 };
+
+// A lead whose wait ends with no start (lead change d): its record has removedAt (the user
+// removed it), or it has no record (the delete after the keep time, purge.ts). A waited lead
+// always had a record; for one with no record and no area, ensureLead would make a new lead.
+export async function leadGone(load: (id: string) => Promise<Pick<AgentRecord, "removedAt"> | null>, id: string): Promise<boolean> {
+  const rec = await load(id);
+  return !rec || rec.removedAt !== undefined;
+}
 
 export async function startWaited(ids: string[], s: WaitedStarts): Promise<void> {
   const log = s.log ?? ((x: string) => console.warn(x));
@@ -97,5 +119,11 @@ export async function startWaited(ids: string[], s: WaitedStarts): Promise<void>
   if (ids.includes("fleet-master") || (await s.masterKnown().catch(() => false))) await one("fleet-master", s.master);
   if (s.coordinator && (ids.includes("coordinator") || (await s.coordinatorKnown().catch(() => false)))) await one("coordinator", s.coordinator);
   const lead = s.lead;
-  if (lead) for (const id of ids.filter((x) => x.startsWith("lead-"))) await one(id, () => lead(id.slice("lead-".length)));
+  if (lead) {
+    for (const id of ids.filter((x) => x.startsWith("lead-"))) {
+      // A failed read is no answer: ensureLead then refuses a removed lead itself.
+      if (s.leadGone && (await s.leadGone(id).catch(() => false))) continue;
+      await one(id, () => lead(id.slice("lead-".length)));
+    }
+  }
 }

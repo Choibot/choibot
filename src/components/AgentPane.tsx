@@ -7,7 +7,8 @@
 // With no session file to read (a Codex agent, a new agent with no session
 // yet) the terminal shows, whatever the choice is. A headless worker has no terminal: its
 // thread only (no switch), and its Interrupt goes to its host (no Esc key).
-// A lead's header has a button for the quick view of its work list (a panel beside the chat).
+// A lead's header has a button for the quick view of its work list (a panel beside the chat), and
+// a ⋯ menu for its host: its log and the move to a terminal (no terminal), or the move to no terminal.
 // Two things the session file cannot tell come from elsewhere:
 //   - a terminal dialog the agent waits on: the prompt card above the composer
 //     (PromptCard, from the server's read of the agent's screen);
@@ -37,6 +38,9 @@ import { sendKeys } from "../lib/prompt";
 import { hasFiles } from "../lib/upload";
 import { answerImages, hasImage, ticketAt } from "../lib/answerImages";
 import { PANE_MODE_KEY, quietLabel, quietMs, readPaneMode, shownMode, subsChip, type PaneMode } from "../lib/thread";
+import { heldReason, leadActions, moveLead, moveLine, type PaneAction } from "../lib/leadHost";
+import { readLeadsNow } from "../lib/useLiveLead";
+import { LeadLog } from "./LeadLog";
 import type { UseQueue } from "../lib/useQueue";
 import s from "./AgentPane.module.css";
 
@@ -112,7 +116,10 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // `headless`: a worker with no terminal (its record's host): the thread only. null: its record is
 // not known yet, and no terminal mounts until it is (a headless worker's socket would only close).
 // `hostOff`: a headless worker that this console does not run (its flag is off here): no Interrupt.
-export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, aboveComposer, work }: {
+// `leadHost`: a lead's pane (with `headless` from its row's host): the ⋯ items of lib/leadHost.ts;
+// `noTerminal` is its row's item for the move to no terminal. A lead with no terminal also gets the
+// line under the user's last message (sending…, then sent).
+export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, aboveComposer, work, leadHost }: {
   // `stateWord`: a limit is in the way of the agent ("stopped at a limit", "waits for a login").
   agentId: string; label?: string; branch?: string | null; status?: string; stateWord?: string | null; canStop?: boolean; queue?: UseQueue; activity?: { shown: boolean; toggle: () => void }; idleText?: string;
   filesOpen?: boolean; onToggleFiles?: () => void; onBack?: () => void; headExtra?: ReactNode; metaExtra?: string; avatar?: ReactNode;
@@ -122,6 +129,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   // A card above the message box (the lead's first task in the tour).
   aboveComposer?: ReactNode;
   work?: WorkActions;
+  leadHost?: { noTerminal?: { why?: string } };
 }) {
   // A worker (canStop): not a lead and not the master. Only a worker has a
   // Changes rail and widgets.
@@ -250,11 +258,11 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   // Interrupt sends Esc, with no question first. With a dialog on screen Esc
   // would answer the dialog (in the trust dialog it exits): the card has the keys.
   // `why`: the server's line for a refused Stop (it shows longer: it is a sentence to read).
-  const [flash, setFlash] = useState<{ what: "interrupt" | "stop"; ok: boolean; why?: string | null } | null>(null);
-  const [acting, setActing] = useState<"interrupt" | "stop" | null>(null);
+  const [flash, setFlash] = useState<{ what: "interrupt" | "stop" | "move"; ok: boolean; why?: string | null } | null>(null);
+  const [acting, setActing] = useState<"interrupt" | "stop" | "move" | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(flashTimer.current), []);
-  const show = useCallback((what: "interrupt" | "stop", ok: boolean, why: string | null = null) => {
+  const show = useCallback((what: "interrupt" | "stop" | "move", ok: boolean, why: string | null = null) => {
     setActing(null);
     setFlash({ what, ok, why });
     clearTimeout(flashTimer.current);
@@ -272,7 +280,34 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     setActing("stop");
     void stopFromPane(agentId).then((r) => show("stop", r.ok, r.ok ? null : r.why));
   }, [agentId, show]);
-  const stopWhy = flash?.what === "stop" && !flash.ok ? flash.why ?? null : null;
+  // A refused Stop or move: its sentence on the status line. A move set for the next start: its line.
+  const stopWhy = flash && !flash.ok && flash.what !== "interrupt" ? flash.why ?? null : null;
+  const setLine = flash && flash.ok && flash.what === "move" ? flash.why ?? null : null;
+  // A lead's host (leadHost): the ⋯ items; a move is the lead's next start, or a relaunch now. A
+  // refused one says why on the status line; a good one says "Moved.". Both read the leads at once.
+  const [logOpen, setLogOpen] = useState(false);
+  useEffect(() => { setLogOpen(false); }, [agentId]);
+  const hostActs = leadHost && !onWork ? leadActions({ headless: headless === true, running, noTerminal: leadHost.noTerminal }) : [];
+  const onHostAct = useCallback((key: PaneAction["key"]) => {
+    if (key === "log") { setLogOpen(true); return; }
+    setActing("move");
+    void moveLead(agentId, key === "to-terminal" ? "terminal" : "headless").then((r) => {
+      const m = moveLine(r);
+      show("move", m.ok, m.line);
+      readLeadsNow();
+    });
+  }, [agentId, show]);
+  // An item that cannot run and has a reason (title) stays tappable (held): a tap shows the reason
+  // on the status line, as a refused move does; it starts no move. A mouse also has the title.
+  const hostItems: MenuItem[] = hostActs.map((a, n) => {
+    const held = heldReason(a);
+    return {
+      key: a.key, label: a.label, sep: n === 0, held: held !== null,
+      disabled: held !== null ? acting !== null : a.disabled === true || (a.key !== "log" && acting !== null),
+      ...(a.title ? { title: a.title } : {}),
+      onSelect: held !== null ? () => show("move", false, held) : () => onHostAct(a.key),
+    };
+  });
 
   const title = named ?? label;
   const rename = useCallback((raw: string) => {
@@ -311,7 +346,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     : nameErr ? "Not renamed"
     : !flash ? null
     : flash.what === "interrupt" ? (flash.ok ? "Interrupt sent" : "Interrupt not sent")
-    : flash.ok ? null : stopWhy ?? "Not stopped";
+    : flash.ok ? setLine : stopWhy ?? "Not stopped";
 
   // Under the raw terminal (no session file yet) a known dialog still gets its
   // buttons. An unknown one would only repeat the terminal and its key bar.
@@ -369,6 +404,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           loadingOlder={thread.loadingOlder} onLoadOlder={thread.loadOlder}
           quiet={quiet}
           agentId={agentId} queue={queue} hideActivity={activity ? !activity.shown : false} outbox={outbox}
+          ack={leadHost && headless === true ? outbox.ack : null}
         />
       )}
       {card && showCard && (
@@ -377,6 +413,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
         </div>
       )}
       {aboveComposer && <div className={s.prompt}>{aboveComposer}</div>}
+      {logOpen && headless === true && <div className={s.prompt}><LeadLog agentId={agentId} onClose={() => setLogOpen(false)} /></div>}
       <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint} /></div>
     </>
   );
@@ -428,6 +465,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               ...(worker ? [{ key: "rename", label: "Rename", sep: true, onSelect: () => setNaming(true) }] : []),
               ...(showInterrupt ? [{ key: "interrupt", label: "Interrupt", sep: true, disabled: acting !== null || card !== null, onSelect: interrupt }] : []),
               ...(showStop ? [{ key: "stop", label: "Stop", sep: !showInterrupt, disabled: acting !== null, onSelect: stop }] : []),
+              ...hostItems,
             ]} edge={!(worker && onToggleFiles)} />
             {/* The list of the menu's "Claude login" row, under the right end of the header. */}
             {loginOpen && phoneLogin && (
@@ -457,6 +495,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 <span className={s.dot} data-tone={nameErr || stopWhy ? "err" : st.tone} aria-hidden />
                 {nameErr ? <span className={s.state} data-tone="err" title={nameErr} role="status">Not renamed</span>
                   : stopWhy ? <span className={s.state} data-tone="err" data-why="" title={stopWhy} role="status">{stopWhy}</span>
+                  : setLine ? <span className={s.state} data-why="" title={setLine} role="status">{setLine}</span>
                   : st.text && <span className={s.state} data-tone={st.tone} title={chipTitle} role={st.tone === "warn" ? "status" : undefined}>{st.text}</span>}
                 {modelPart}
                 {branch && <><span className={s.sep} aria-hidden>·</span><span className={s.branch} title={branch}>{branch}</span></>}
@@ -499,6 +538,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               >{flash?.what === "stop" && !flash.ok ? "Not stopped" : "Stop"}</button>
             )}
             {tabSwitch}
+            {hostItems.length > 0 && <PaneMenu items={hostItems} compact />}
             {quickCtl && !onWork && (
               <button
                 type="button" ref={quickBtnRef} className={s.files} aria-pressed={quickOpen} aria-label="Quick view of the work list"
@@ -569,14 +609,16 @@ function TitleInput({ value, onSave, onLeave }: { value: string; onSave: (v: str
   );
 }
 
-type MenuItem = { key: string; label: string; checked?: boolean; disabled?: boolean; sep?: boolean; onSelect: () => void };
+// `title`: why a disabled item cannot run. `held`: an item that cannot run, still tappable for its
+// reason (aria-disabled, not disabled: a disabled button takes no tap).
+type MenuItem = { key: string; label: string; checked?: boolean; disabled?: boolean; held?: boolean; sep?: boolean; title?: string; onSelect: () => void };
 
 // The phone header's "more" menu: the view switch (a check on the one shown), then Interrupt and
 // Stop. A press runs the item and closes the menu; a tap outside or Esc closes it. The first row
 // draws no line above it.
 // `edge`: no files pill after the button (a lead, the fleet master): the menu ends at the button,
-// inside the screen, not under the pill.
-function PaneMenu({ items, edge = false }: { items: MenuItem[]; edge?: boolean }) {
+// inside the screen, not under the pill. `compact`: the desktop header's ⋯ (a lead's host items).
+function PaneMenu({ items, edge = false, compact = false }: { items: MenuItem[]; edge?: boolean; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -589,13 +631,19 @@ function PaneMenu({ items, edge = false }: { items: MenuItem[]; edge?: boolean }
   }, [open]);
   return (
     <div className={s.menuWrap} ref={ref} data-edge={edge ? "" : undefined}>
-      <PhoneIconButton label="More" expanded={open} onClick={() => setOpen((v) => !v)}><MoreIcon /></PhoneIconButton>
+      {compact ? (
+        <button
+          type="button" className={`${s.act} ${s.moreAct}`} aria-label="More" title="More"
+          aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen((v) => !v)}
+        ><MoreIcon size={16} /></button>
+      ) : <PhoneIconButton label="More" expanded={open} onClick={() => setOpen((v) => !v)}><MoreIcon /></PhoneIconButton>}
       {open && (
-        <div className={s.menu} role="menu" aria-label="Agent actions">
+        <div className={s.menu} role="menu" aria-label="Agent actions" data-compact={compact ? "" : undefined}>
           {items.map((i, n) => (
             <button
               key={i.key} type="button" role={i.checked === undefined ? "menuitem" : "menuitemradio"}
-              aria-checked={i.checked} disabled={i.disabled} className={s.menuItem} data-sep={i.sep && n > 0 ? "" : undefined}
+              aria-checked={i.checked} disabled={i.disabled} aria-disabled={i.held ? true : undefined} title={i.title}
+              className={s.menuItem} data-sep={i.sep && n > 0 ? "" : undefined}
               onClick={() => { setOpen(false); i.onSelect(); }}
             >
               <span className={s.menuCheck} aria-hidden>{i.checked && <CheckIcon />}</span>

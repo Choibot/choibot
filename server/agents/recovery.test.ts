@@ -1,9 +1,10 @@
-import { claudeRuntime, NO_AGENTS_MD } from "./runtimes/claude.js";
+import { claudeRuntime, LEAD_STREAM_FLAGS, NO_AGENTS_MD } from "./runtimes/claude.js";
 import { setAgentHelper } from "../chief/hardened.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
+import type { HelperLaunch } from "./launch.js";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, lstat, symlink } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SHARED_DOCS_PROMPT, agentPrompt, widgetsPrompt } from "./argv.js";
@@ -16,6 +17,9 @@ import {
   masterPreset,
   reconcileAgents,
   switchAccount,
+  moveLeadHost,
+  noTerminalOffer,
+  MOVE_IDLE_ERR,
   type RecoveryCtx,
 } from "./recovery.js";
 import { SessionStore, type AgentRecord } from "./store.js";
@@ -26,12 +30,18 @@ import { NO_MERGE_RULE, NO_OUTWARD_RULE } from "../chief/brain/prompt.js";
 import { queueAgentPrompt } from "../chief/queue/prompt.js";
 import { chiefCli } from "../chief/paths.js";
 import { CHIEF_PROMPT_REV } from "../chief/paths.js";
-import { bootRelaunch } from "../chief/relaunch.js";
+import { bootRelaunch, restartSession, type ChiefRelaunchCtx } from "../chief/relaunch.js";
 import { settingModel } from "./model.js";
 import { roleCharter } from "../chief/leads/charter.js";
 import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 import { ROLE_STRONG_ERR, roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, areaWorkDir, ensureAreaWorkDir } from "../chief/leads/workdir.js";
+import { WHY_TERMINAL, endHeadless, initHeadless, setHeadlessOffHost, setupHeadless } from "./headless/wiring.js";
+import { HelperTransport } from "./headless/helper.js";
+import { LocalTransport } from "./headless/local.js";
+import { HeadlessHost } from "./headless/host.js";
+import { SendLog } from "./headless/sendlog.js";
+import { setOneSignIn } from "./onesignin.js";
 
 describe("claudeTranscriptPath", () => {
   it("maps a worktree cwd + session id to the claude jsonl path", () => {
@@ -118,7 +128,7 @@ describe("shouldResume", () => {
     expect(shouldResume({ ...base, sessionId: null }, true)).toBe(false));
 });
 
-type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string>; command?: string; helperLaunch?: { command: string; args: string[] } };
+type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string>; command?: string; helperLaunch?: HelperLaunch };
 
 function fakeCtx(recs: AgentRecord[], aliveIds = new Set<string>()) {
   const spawned: Spawned[] = [];
@@ -150,7 +160,7 @@ describe("resumeAgent", () => {
     const { ctx, spawned } = fakeCtx([r1]);
     await resumeAgent(r1, ctx);
     expect(spawned[0].command).toBe(claudeRuntime.bin());
-    expect(spawned[0].helperLaunch).toEqual(onboardedLaunch(claudeRuntime.bin(), spawned[0].args));
+    expect(spawned[0].helperLaunch).toEqual({ verb: "spawn", ...onboardedLaunch(claudeRuntime.bin(), spawned[0].args) });
   });
 
   // The launcher writes the trust of the agent's own clone (claude-trust.ts): the folder comes
@@ -166,7 +176,7 @@ describe("resumeAgent", () => {
       const r1 = rec({ id: "r1", clone: true, repo: "/ws/app", worktree: "/elsewhere", cwd: "/elsewhere" });
       const { ctx, spawned } = fakeCtx([r1]);
       await resumeAgent(r1, ctx);
-      expect(spawned[0].helperLaunch).toEqual(onboardedLaunch(claudeRuntime.bin(), spawned[0].args, "/srv/choibot/agent-homes/clones/r1"));
+      expect(spawned[0].helperLaunch).toEqual({ verb: "spawn", ...onboardedLaunch(claudeRuntime.bin(), spawned[0].args, "/srv/choibot/agent-homes/clones/r1") });
     } finally { vi.unstubAllEnvs(); }
   });
 
@@ -1230,5 +1240,357 @@ describe("masterPreset: the prompt of a lead at launch", () => {
       expect(role.p).toContain("You are the lead for the research area");
       expect(role.p).not.toContain("## Build method");
     } finally { await rm(role.data, { recursive: true, force: true }); }
+  });
+});
+
+// A lead with no terminal (AGENT_HEADLESS_LEADS, headless/wiring.ts): resumeAgent decides its host
+// at each start (wantedHost). The wiring's launch is a spy: no program runs here.
+describe("resumeAgent: the host of a lead", () => {
+  let dir = "";
+  afterEach(async () => {
+    endHeadless();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = "";
+  });
+  const lead = (over: Partial<AgentRecord> = {}) =>
+    rec({ id: "lead-a", kind: "lead", area: "a", repo: "", worktree: "/d/l", cwd: "/d/l", sessionId: "SID", createdAt: 1, ...over });
+  async function folders() {
+    dir = await mkdtemp(join(tmpdir(), "recovery-headless-"));
+    return { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-rl-" };
+  }
+  async function wiring(o: { workers?: boolean; leads?: boolean; told?: Array<[string, string]> }) {
+    const host = await folders();
+    const w = initHeadless({
+      agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
+      postHook: async () => {}, tellUser: (id, text) => { o.told?.push([id, text]); }, log: () => {},
+      host, chiefStateDir: join(dir, "chief-state"),
+      accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
+      workers: o.workers ?? false, leads: o.leads ?? false,
+    });
+    const launch = vi.spyOn(w, "launch").mockResolvedValue("started");
+    vi.spyOn(w, "first").mockResolvedValue();
+    return { w, host, launch };
+  }
+  function patchesOf(ctx: RecoveryCtx): Array<Partial<AgentRecord>> {
+    const out: Array<Partial<AgentRecord>> = [];
+    (ctx.store as unknown as { patch: unknown }).patch = async (_id: string, p: Partial<AgentRecord>) => { out.push(p); };
+    return out;
+  }
+
+  it("a lead with no terminal whose start fails goes to error, unless another console holds it or the console stops; a lead that was in its terminal keeps its status", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const { launch } = await wiring({ leads: true });
+    for (const [over, why, error] of [
+      [{ host: "headless" }, "the worker lead-a did not start: refused", true],
+      [{ host: "headless" }, "another console holds the worker lead-a", false],
+      [{ host: "headless" }, "the worker lead-a did not start: the console stops", false],
+      [{}, "the worker lead-a did not start: refused", false],
+    ] as const) {
+      launch.mockRejectedValueOnce(new Error(why));
+      const t = fakeCtx([lead(over)]);
+      const patches = patchesOf(t.ctx);
+      await expect(resumeAgent(lead(over), t.ctx)).rejects.toThrow(why);
+      expect(patches.some((p) => p.status === "error")).toBe(error);
+      expect(t.spawned).toEqual([]);
+    }
+  });
+
+  it("a lead with LEADS=1 starts headless with --resume and LEAD_STREAM_FLAGS", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    // The terminal launch of the same lead (no wiring): its args are the reference.
+    const term = fakeCtx([lead()]);
+    expect(await resumeAgent(lead(), term.ctx)).toBe("resumed");
+    const terminalArgs = term.spawned[0].args;
+    expect(terminalArgs).toEqual(expect.arrayContaining(["--resume", "SID", "--settings", "/tmp/h.json"]));
+    const { launch } = await wiring({ leads: true });
+    const t = fakeCtx([lead()]);
+    const patches = patchesOf(t.ctx);
+    expect(await resumeAgent(lead(), t.ctx)).toBe("resumed");
+    expect(t.spawned).toEqual([]);
+    expect(launch).toHaveBeenCalledTimes(1);
+    const o = launch.mock.calls[0][1];
+    expect(o.args).toEqual([...terminalArgs, ...LEAD_STREAM_FLAGS]);
+    expect(o.command).toBe(claudeRuntime.bin());
+    expect(o.settingsPath).toBe("/tmp/h.json");
+    expect(o.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("1");
+    expect(patches.some((p) => p.host === "headless")).toBe(true);
+  });
+
+  it("the helper's 78 at the start (launch gives \"no-sign-in\"): \"waits\", no idle patch and no first message; held() gets the id and the task", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const { w, launch } = await wiring({ leads: true });
+    launch.mockResolvedValueOnce("no-sign-in");
+    const held = vi.spyOn(w, "held").mockImplementation(() => {});
+    const t = fakeCtx([lead({ host: "headless" })]);
+    const patches = patchesOf(t.ctx);
+    expect(await resumeAgent(lead({ host: "headless" }), t.ctx, { prompt: "the task" })).toBe("waits");
+    expect(held.mock.calls).toEqual([["lead-a", "the task"]]);
+    expect(w.first).not.toHaveBeenCalled();
+    expect(patches.some((p) => p.status === "idle" || p.status === "running")).toBe(false);
+    expect(t.spawned).toEqual([]);
+  });
+
+  it("both SessionStart commands of a lead with no terminal: the same settings file as its terminal start, its own id and pass in the env", async () => {
+    vi.stubEnv("CHIEF_ENABLED", "1");
+    vi.stubEnv("CHIEF_USER_AUTH", "log");
+    vi.stubEnv("CHIEF_CONSOLE_URL", "http://127.0.0.1:4999");
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const one = () => lead({ hookToken: "tok-lead-a", chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" });
+    const term = fakeCtx([one()]);
+    await resumeAgent(one(), term.ctx);
+    const { launch } = await wiring({ leads: true });
+    const t = fakeCtx([one()]);
+    patchesOf(t.ctx);
+    await resumeAgent(one(), t.ctx);
+    expect(launch).toHaveBeenCalledTimes(1);
+    const o = launch.mock.calls[0][1];
+    expect(o.settingsPath).toBe("/tmp/h.json");
+    expect(term.spawned[0].args).toEqual(expect.arrayContaining(["--settings", o.settingsPath]));
+    expect(o.env).toMatchObject({ CHOIBOT_AGENT_ID: "lead-a", CHOIBOT_AGENT_PASS: "tok-lead-a" });
+    expect(term.spawned[0].env).toMatchObject({ CHOIBOT_AGENT_ID: "lead-a", CHOIBOT_AGENT_PASS: "tok-lead-a" });
+  });
+
+  it("a removed lead never starts through the host: no launch, no move to no terminal, no offer of the move", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const { launch } = await wiring({ leads: true });
+    for (const host of [undefined, "headless" as const]) {
+      const gone = lead({ removedAt: 5, host });
+      const t = fakeCtx([gone]);
+      const patches = patchesOf(t.ctx);
+      await expect(resumeAgent(gone, t.ctx)).rejects.toThrow(LEAD_REMOVED_ERR);
+      expect(await moveLeadHost(gone, "headless", t.ctx)).toEqual({ ok: false, why: LEAD_REMOVED_ERR });
+      expect(t.spawned).toEqual([]);
+      expect(patches).toEqual([]);
+    }
+    expect(noTerminalOffer(lead({ removedAt: 5 }))).toEqual({ why: LEAD_REMOVED_ERR });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("LEADS=0 moves a headless lead back to the terminal with the same session", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // No wiring: the stop of the left scope goes through the host of no wiring, on test folders.
+    const host = await folders();
+    setHeadlessOffHost(host);
+    mkdirSync(join(host.runDir, "lead-a"), { recursive: true });
+    const t = fakeCtx([lead({ host: "headless" })]);
+    const patches = patchesOf(t.ctx);
+    expect(await resumeAgent(lead({ host: "headless" }), t.ctx)).toBe("resumed");
+    expect(t.spawned).toHaveLength(1);
+    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume", "SID"]));
+    expect(t.spawned[0].args).not.toContain(LEAD_STREAM_FLAGS[0]);
+    expect(patches.some((p) => "host" in p && p.host === undefined)).toBe(true);
+    expect(existsSync(join(host.runDir, "lead-a"))).toBe(false);
+    endHeadless();
+    // A wiring of the workers only (the leads' switch off): its host stops and removes the scope.
+    const { host: h2, launch } = await wiring({ workers: true });
+    mkdirSync(join(h2.runDir, "lead-a"), { recursive: true });
+    const t2 = fakeCtx([lead({ host: "headless" })]);
+    const patches2 = patchesOf(t2.ctx);
+    expect(await resumeAgent(lead({ host: "headless" }), t2.ctx)).toBe("resumed");
+    expect(launch).not.toHaveBeenCalled();
+    expect(t2.spawned.map((x) => x.args.includes("SID"))).toEqual([true]);
+    expect(patches2.some((p) => "host" in p && p.host === undefined)).toBe(true);
+    expect(existsSync(join(h2.runDir, "lead-a"))).toBe(false);
+  });
+
+  // A lead that ran with no terminal and stopped, with one message that its program did not take.
+  function leftLead(host: { runDir: string; stateDir: string }, text = "hello lead") {
+    mkdirSync(join(host.runDir, "lead-a"), { recursive: true });
+    mkdirSync(join(host.stateDir, "lead-a"), { recursive: true });
+    new SendLog(join(host.stateDir, "lead-a", "sendlog.json")).add(text);
+  }
+  const NOT_RESENT = `Not sent again after a restart: "hello lead". Send it again if it is still needed.`;
+
+  it("a stopped headless lead with an open message starts in its terminal: the user gets the notResent words for it, once (no wiring, and a wiring)", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // No wiring (both switches off): the words go through the tellUser of setupHeadless.
+    const host = await folders();
+    setHeadlessOffHost(host);
+    const told: Array<[string, string]> = [];
+    const deps = {
+      agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {},
+      tellUser: (id: string, text: string) => { told.push([id, text]); }, log: () => {}, host, chiefStateDir: join(dir, "chief-state"),
+    };
+    expect(await setupHeadless({ env: {}, deps })).toEqual({ wiring: null, warning: null });
+    leftLead(host);
+    const t = fakeCtx([lead({ host: "headless" })]);
+    expect(await resumeAgent(lead({ host: "headless" }), t.ctx)).toBe("resumed");
+    expect(t.spawned).toHaveLength(1);
+    expect(told).toEqual([["lead-a", NOT_RESENT]]);
+    expect(existsSync(join(host.stateDir, "lead-a"))).toBe(false);
+    // The next start (its record has no host now): no second report.
+    const t1 = fakeCtx([lead()]);
+    expect(await resumeAgent(lead(), t1.ctx)).toBe("resumed");
+    expect(told).toHaveLength(1);
+    endHeadless();
+    // A wiring of the workers only (the leads' switch off): the wiring's words.
+    const told2: Array<[string, string]> = [];
+    const { host: h2 } = await wiring({ workers: true, told: told2 });
+    leftLead(h2);
+    const t2 = fakeCtx([lead({ host: "headless" })]);
+    expect(await resumeAgent(lead({ host: "headless" }), t2.ctx)).toBe("resumed");
+    expect(t2.spawned).toHaveLength(1);
+    expect(told2).toEqual([["lead-a", NOT_RESENT]]);
+    const t3 = fakeCtx([lead()]);
+    expect(await resumeAgent(lead(), t3.ctx)).toBe("resumed");
+    expect(told2).toHaveLength(1);
+  });
+
+  // A stop that fails (another console holds the lead, or its program did not stop), with the
+  // wiring and with none: no terminal, the plain reason on the lead, one warn line, nothing goes.
+  for (const [result, reason] of [
+    ["held", "Another console holds this lead. Try again when that console has stopped."],
+    ["failed", "The lead's run with no terminal did not stop, so it does not start in its terminal. See the console's log."],
+  ] as const) {
+    for (const withWiring of [true, false]) {
+      it(`a stop that gives ${result} (${withWiring ? "a wiring" : "no wiring"}): no terminal starts, the plain reason, one warn line`, async () => {
+        vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const stop = vi.spyOn(HeadlessHost.prototype, "stopAsWriter").mockResolvedValue(result);
+        const told: Array<[string, string]> = [];
+        let host: { runDir: string; stateDir: string };
+        if (withWiring) host = (await wiring({ workers: true, told })).host;
+        else { host = await folders(); setHeadlessOffHost(host); }
+        leftLead(host);
+        const t = fakeCtx([lead({ host: "headless" })]);
+        const patches = patchesOf(t.ctx);
+        await expect(resumeAgent(lead({ host: "headless" }), t.ctx)).rejects.toThrow(reason);
+        expect(stop).toHaveBeenCalledTimes(1);
+        expect(t.spawned).toEqual([]);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toMatch(/^\[leads\] lead-a: not started in its terminal: its run with no terminal did not end \(/);
+        expect(patches.some((p) => "host" in p)).toBe(false);
+        expect(patches.some((p) => p.status === "error")).toBe(result === "failed");
+        expect(told).toEqual([]);
+        expect(existsSync(join(host.stateDir, "lead-a", "sendlog.json"))).toBe(true);
+      });
+    }
+  }
+
+  it("terminal:true keeps the terminal with LEADS=1", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const { launch } = await wiring({ leads: true });
+    const t = fakeCtx([lead({ terminal: true })]);
+    const patches = patchesOf(t.ctx);
+    expect(await resumeAgent(lead({ terminal: true }), t.ctx)).toBe("resumed");
+    expect(launch).not.toHaveBeenCalled();
+    expect(t.spawned).toHaveLength(1);
+    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume", "SID"]));
+    expect(patches.some((p) => p.host === "headless")).toBe(false);
+  });
+});
+
+// The item "Run with no terminal" of a lead's pane (GET /api/leads: the row's noTerminal). It comes
+// from the reason of the move itself (moveLeadHost): the page shows no move that cannot happen.
+describe("noTerminalOffer: the move to no terminal as the leads row gives it", () => {
+  let dir = "";
+  afterEach(async () => {
+    endHeadless();
+    vi.unstubAllEnvs();
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = "";
+  });
+  const lead = (over: Partial<AgentRecord> = {}) => rec({ id: "lead-a", kind: "lead", area: "a", ...over });
+  async function wiring(leads: boolean, chief?: "helper") {
+    dir = await mkdtemp(join(tmpdir(), "recovery-offer-"));
+    const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-offer-" };
+    const agent = new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix });
+    const second = chief ? new HelperTransport({
+      exec: { sudo: "/made-up/sudo", helper: "/made-up/helper", uid: 4243 }, stateDir: join(dir, "c-state"), unitPrefix: "agent-headless-", onData: () => {},
+    }) : undefined;
+    return initHeadless({
+      agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
+      postHook: async () => {}, tellUser: () => {}, log: () => {}, host, chiefStateDir: join(dir, "chief-state"),
+      accounts: { agent, ...(second ? { chief: second } : {}) }, workers: false, leads,
+    });
+  }
+  // The answer of the move itself, for the same record.
+  const moveWhy = async (r: AgentRecord) => {
+    const out = await moveLeadHost(r, "headless", fakeCtx([r]).ctx);
+    return out.ok ? null : out.why;
+  };
+
+  it("the switch of the leads off: no item, with or without a wiring, whatever the lead's state", async () => {
+    vi.stubEnv("AGENT_HEADLESS_LEADS", "");
+    for (const r of [lead(), lead({ status: "running" }), lead({ terminal: true })]) expect(noTerminalOffer(r)).toBeNull();
+    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.leadsOff);
+    await wiring(false);
+    for (const r of [lead(), lead({ status: "running" })]) expect(noTerminalOffer(r)).toBeNull();
+    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.leadsOff);
+  });
+
+  it("the switch on: an item; its reason is the move's own reason, none when the move can happen", async () => {
+    await wiring(true);
+    expect(noTerminalOffer(lead())).toEqual({});
+    expect(noTerminalOffer(lead({ terminal: true }))).toEqual({});
+    expect(await moveWhy(lead({ terminal: true }))).toBeNull();
+    for (const [r, why] of [
+      [lead({ status: "running" }), MOVE_IDLE_ERR],
+      [lead({ runtime: "codex" }), WHY_TERMINAL.notClaude],
+    ] as const) {
+      expect(noTerminalOffer(r)).toEqual({ why });
+      expect(await moveWhy(r)).toBe(why);
+    }
+    // A lead with no terminal already, a worker, the master: no item.
+    expect(noTerminalOffer(lead({ host: "headless" }))).toBeNull();
+    expect(noTerminalOffer(rec({ id: "w1" }))).toBeNull();
+    expect(noTerminalOffer(rec({ id: "fleet-master", kind: "fleet-master" }))).toBeNull();
+  });
+
+  // One idle rule: the move's (busyNow under the relaunch: input within 5 s, output within 10 s).
+  // The leads row comes each 5 s and cannot follow those windows, so the item stays on for an idle
+  // lead; a tap in such a window gets the move's 409 reason (the pane's one status line).
+  it("an idle lead with recent input or output: the item is on; the move says it waits for idle, and goes once the lead is quiet", async () => {
+    await wiring(true);
+    let now = 1_000_000;
+    const r = lead();
+    const at: { input?: number; output?: number } = { input: now - 1_000 };
+    const killed: string[] = [];
+    const ctx = {
+      ...fakeCtx([r]).ctx,
+      store: { list: async () => [r], load: async () => r, patch: async () => {} },
+      terminals: {
+        has: () => true, reattach: async () => null, spawn: () => {}, kill: (id: string) => { killed.push(id); },
+        lastInputAt: () => at.input, lastOutputAt: () => at.output,
+      },
+      hub: { subscribe: () => () => {} }, relaunching: new Set<string>(), onRelaunch: () => {}, ensureFleet: async () => "",
+      masterHasDraft: () => false, afterRelaunch: async () => {}, now: () => now, waitGone: async () => true, resume: async () => {},
+    } as unknown as ChiefRelaunchCtx;
+    ctx.relaunchLead = (id, when) => restartSession(id, ctx, { when });
+    expect(noTerminalOffer(r)).toEqual({});
+    expect(await moveLeadHost(r, "headless", ctx)).toEqual({ ok: false, why: MOVE_IDLE_ERR });
+    at.input = undefined;
+    at.output = now - 9_000;
+    expect(noTerminalOffer(r)).toEqual({});
+    expect(await moveLeadHost(r, "headless", ctx)).toEqual({ ok: false, why: MOVE_IDLE_ERR });
+    expect(killed).toEqual([]);
+    now += 2_000;
+    expect(await moveLeadHost(r, "headless", ctx)).toEqual({ ok: true });
+    expect(killed).toEqual(["lead-a"]);
+  });
+
+  it("the switch on with no wiring (no helper for the leads): the item with that reason, as the move says", async () => {
+    vi.stubEnv("AGENT_HEADLESS_LEADS", "1");
+    expect(noTerminalOffer(lead())).toEqual({ why: WHY_TERMINAL.noHelper });
+    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.noHelper);
+  });
+
+  it("a lead of the second account on its helper: the item, held by that reason while the one sign-in is not active (main's reason with its switch off); no reason while it is", async () => {
+    for (const [k, v] of Object.entries({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4243" })) vi.stubEnv(k, v);
+    await wiring(true, "helper");
+    expect(noTerminalOffer(lead())).toEqual({ why: "Leads of the second account keep their terminal for now." });
+    expect(await moveWhy(lead())).toBe("Leads of the second account keep their terminal for now.");
+    vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
+    expect(noTerminalOffer(lead())).toEqual({ why: WHY_TERMINAL.needsOneSignIn });
+    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.needsOneSignIn);
+    setOneSignIn({ available: true, active: true });
+    try {
+      expect(noTerminalOffer(lead())).toEqual({});
+      expect(await moveWhy(lead())).toBeNull();
+    } finally { setOneSignIn({ available: false, active: false }); }
   });
 });

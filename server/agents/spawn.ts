@@ -27,6 +27,7 @@ import { chiefActive, CHIEF_PROMPT_REV, agentIdentityEnv } from "../chief/paths.
 import { sessionAccount } from "../chief/chiefaccount.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { headless } from "./headless/wiring.js";
+import { helperLaunchOf } from "./launch.js";
 import { workerLaunchRole } from "../chief/leads/workdir.js";
 
 // Sentinel the launcher sends for a "no repo" agent that runs at the workspace
@@ -265,7 +266,7 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
       ...(x && folders ? { clone: true as const } : {}),
     };
   }
-  // AGENT_HEADLESS=1 (headless/wiring.ts): a worker runs as `claude -p` with a message stream.
+  // A switch of headless/wiring.ts on: an agent that eligible() takes runs as `claude -p` with a message stream.
   const hw = headless();
   // A headless worker keeps no first message (store.ts firstPrompt): undefined is not saved.
   if (hw?.eligible(record)) record = { ...record, host: "headless", firstPrompt: undefined, firstPromptAt: undefined };
@@ -296,13 +297,18 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     if (record.host === "headless" && hw) {
       // The prompt is the first message of the stream, not an arg.
       const args = runtime.buildArgs(preset, { prompt: "", settingsPath, cwd, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
-      await hw.launch(id, { cwd, args, command: runtime.bin(), env, settingsPath });
+      // The helper found no Claude sign-in (78 before any start): the hold keeps the task, and the
+      // worker waits for the sign-in as one that waited from its start (no status event here).
+      if ((await hw.launch(record, { cwd, args, command: runtime.bin(), env, settingsPath })) === "no-sign-in") {
+        hw.held(id, prompt);
+        return { ok: true, id, status: "idle", waitsLogin: { until: null, signin: true } };
+      }
       await hw.first(id, prompt);
     } else {
       const args = runtime.buildArgs(preset, { prompt: prompt ?? "", settingsPath, cwd, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
       // persist: host the CLI in a detached dtach session so it survives a restart.
       const bin = runtime.bin();
-      terminals.spawn({ id, cwd, args, command: bin, env, persist: true, helperLaunch: runtime.helperLaunch?.(bin, args, record) });
+      terminals.spawn({ id, cwd, args, command: bin, env, persist: true, helperLaunch: helperLaunchOf(record, "terminal", bin, args) });
     }
   } catch (e) {
     // A failed prepare or spawn must not become a record that boot recovery

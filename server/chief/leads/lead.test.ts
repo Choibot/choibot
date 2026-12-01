@@ -14,6 +14,9 @@ import { AREA_RE, AreaStore, LEAD_LEFT_ERR, LEAD_REMOVED_ERR } from "./areas.js"
 import { removeLead, restoreLead, type RemoveDeps } from "./remove.js";
 import { ROLE_STRONG_ERR } from "./roles.js";
 import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, LeadRuntimes, masterAccept } from "./lead.js";
+import { addHost } from "../../agents/host.js";
+import { endHeadless, initHeadless } from "../../agents/headless/wiring.js";
+import { LocalTransport } from "../../agents/headless/local.js";
 
 const tmps: string[] = [];
 afterEach(async () => {
@@ -472,7 +475,7 @@ describe("LeadRuntimes", () => {
     for (const withQuiet of [true, false]) {
       const hub = new EventHub();
       const writes: string[] = [];
-      const quiet = { userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent" };
+      const quiet = { userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent", messages: { lastAt: async () => undefined } };
       const r = runtimesOn(hub, writes, withQuiet ? quiet : undefined);
       const rt = r.ensure(LEAD, { starting: false, recordExists: true });
       rt.events.addQueueLine("qaaaaaaaa", "pr", "app-shop");
@@ -686,6 +689,56 @@ describe("bootLeads", () => {
     expect(await ensureLeadRuntimes({ ...d, runtimes })).toEqual([LEAD]);
     expect(log).toEqual([`ensure:${LEAD}:{"starting":true,"recordExists":true}`]);
     runtimes.stopAll();
+  });
+
+  // A lead with no terminal (AGENT_HEADLESS_LEADS): the host that owns it answers first.
+  it("ensureLeadRuntimes asks hostOf first", async () => {
+    const { d, runtimes, log } = await restarted({ status: "idle", survived: false });
+    const off = addHost({
+      owns: (id) => id === LEAD, has: () => true, hasSession: async () => true, reattach: async () => true,
+      inputReady: () => true, kill: () => {}, send: async () => "sent",
+    });
+    try {
+      expect(await ensureLeadRuntimes({ ...d, runtimes })).toEqual([LEAD]);
+      expect(log).toEqual([`ensure:${LEAD}:{"starting":false,"recordExists":true}`]);
+      // The ensure of a lead that its host holds: no starting mark, no terminal spawn.
+      log.length = 0;
+      await ensureLead(d, "app-shop");
+      expect(log).toEqual([]);
+    } finally { off(); runtimes.stopAll(); }
+  });
+
+  it("boot moves an idle lead whose host is not the wanted one; a running one stays", async () => {
+    for (const status of ["idle", "running"] as const) {
+      const s = await setup();
+      await ensureLead(s.d, "app-shop"); // no wiring yet: it runs in a terminal
+      await s.store.patch(LEAD, { status });
+      s.log.length = 0;
+      const dir = await tmp("lead-headless-");
+      const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-lb-" };
+      initHeadless({
+        agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
+        postHook: async () => {}, tellUser: () => {}, log: () => {},
+        host, chiefStateDir: join(dir, "chief-state"),
+        accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
+        workers: false, leads: true,
+      });
+      const moves: string[] = [];
+      Object.assign(s.d.recoveryCtx, {
+        relaunchLead: async (id: string, when: (cur: AgentRecord, busy: boolean) => Promise<boolean>) => {
+          const cur = (await s.store.load(id))!;
+          moves.push(`${id}:${await when(cur, false)}`);
+          return { outcome: "relaunched" };
+        },
+      });
+      try {
+        expect(await ensureLeadsAtBoot(s.d)).toEqual([]);
+        expect(moves, status).toEqual(status === "idle" ? [`${LEAD}:true`] : []);
+        // The boot move does not set the user's choice (terminal) either way.
+        expect((await s.store.load(LEAD))!.terminal).toBeUndefined();
+        expect(s.log).toEqual([]);
+      } finally { endHeadless(); }
+    }
   });
 });
 

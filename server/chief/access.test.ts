@@ -124,7 +124,7 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(got).not.toContain("POST /api/master");
   });
 
-  it("the Coordinator: its gate as it is (every read, its 4 writes)", async () => {
+  it("the Coordinator: its gate as it is (every read, its 5 writes)", async () => {
     const want = API.filter((k) => k.startsWith("GET ") || COORDINATOR_WRITES.has(k) || NONE_ROUTES.has(k));
     expect(await allowedFor("coordinator")).toEqual(want.sort());
   });
@@ -504,6 +504,9 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "remind add": { routes: ["POST /api/reminders"], levels: ["agent", "lead", "master"] },
   "remind list": { routes: ["GET /api/reminders"], levels: ["agent", "lead", "master"] },
   "remind cancel": { routes: ["POST /api/reminders/:id/cancel"], levels: ["agent", "lead", "master"] },
+  "msg send": { routes: ["POST /api/messages"], levels: ["user", "agent", "lead", "master", "coordinator"] },
+  "msg peers": { routes: ["GET /api/messages/peers"], levels: ["user", "agent", "lead", "master", "coordinator"] },
+  "msg log": { routes: ["GET /api/messages"], levels: ["user", "agent", "lead", "master", "coordinator"] },
 };
 // Commands that the texts name and that ask the console nothing (they write files): the Recurring
 // tasks of the fleet master go through its spool (bin/lib/cron.ts spoolAddEdit).
@@ -590,9 +593,9 @@ describe("the instruction texts: each command they name passes for that level", 
     lead: leadSystemPrompt({ area: "app-shop", charter: "", repos: ["app-shop"], cli: C, brain: "", chiefDir: tmp }),
     // The lists are the ones of strong protection: the master's text of strong protection.
     master: fleetMasterSystemPrompt({ repoDir: "/R", masterDataDir: tmp, claudeBin: "claude", cronDataDir: tmp, timeZone: "UTC", chief: { cli: C, brain: "" }, env: HARD }),
-    coordinator: coordinatorSystemPrompt({ dataDir: tmp, claudeBin: "claude", chief: { cli: C, brain: "" } }),
+    coordinator: coordinatorSystemPrompt({ dataDir: tmp, chief: { cli: C, brain: "" } }),
   };
-  const TOPS = "agents|queue|remind|leads|brain|cron|fleet|coordinator";
+  const TOPS = "agents|queue|remind|leads|brain|cron|fleet|coordinator|msg";
   function named(text: string): string[] {
     const out = new Set<string>();
     const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
@@ -612,6 +615,10 @@ describe("the instruction texts: each command they name passes for that level", 
     // (`brain decision` was named only to log a merge: the strong text has no merge.)
     expect(named(texts.master)).toEqual(expect.arrayContaining(["coordinator tell", "queue recommend", "queue show"]));
     expect(named(texts.coordinator)).toEqual(expect.arrayContaining(["cron note", "queue recommend"]));
+    // The messages text (chief/messages/prompt.ts) of each level.
+    for (const level of ["agent", "lead", "master", "coordinator"] as const) {
+      expect(named(texts[level]), level).toEqual(expect.arrayContaining(["msg send", "msg peers", "msg log"]));
+    }
   });
 
   it("strong protection: the master's text names no merge and no auto answer, and says that the user alone does them; basic mode keeps both", () => {

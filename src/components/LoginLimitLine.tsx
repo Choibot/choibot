@@ -21,6 +21,7 @@ import {
 } from "../lib/accounts";
 import { Dropdown } from "./Dropdown";
 import { fetchAgent } from "../lib/agents";
+import { hasOneSignIn, otherLogins } from "../lib/oneSignIn";
 import s from "./LoginLimitLine.module.css";
 
 // The usage of a login changes slowly, and the console reads it every 3 minutes.
@@ -58,7 +59,8 @@ export function LoginLimitLine({ agentId }: { agentId: string }) {
   const waits = !!facts.waitsLogin;
   // An agent that waits can start on each login, its own one too.
   const from = waits ? "" : current;
-  const line = limitLine({ agent: facts, login: mine, others: accounts.filter((a) => a.id !== current && a.loggedIn).length, now: Date.now() });
+  // The one sign-in: no other login and no move, also for an agent on an old login (R24).
+  const line = limitLine({ agent: facts, login: mine, others: otherLogins(accounts, current), now: Date.now(), one: hasOneSignIn(accounts) });
   if (!line) return note ? <div className={s.line} role="status"><span className={`${s.text} ${s.quiet}`}>{note}</span></div> : null;
 
   // Each other login that is logged in, the ones with room first. The user's pick while it is

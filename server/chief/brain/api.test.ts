@@ -29,9 +29,9 @@ const rec = (id: string, kind?: string): AgentRecord => ({
   hookToken: `tok-${id}`, status: "idle", createdAt: 1, ...(kind ? { kind: kind as AgentRecord["kind"] } : {}),
 });
 const RECORDS: Record<string, AgentRecord> = {
-  master: rec("master", "fleet-master"), worker: rec("worker"), cron: rec("cron", "cron-master"),
+  "fleet-master": rec("fleet-master", "fleet-master"), worker: rec("worker"), cron: rec("cron", "cron-master"),
 };
-const master = { [AGENT_HEADER]: "master", [AGENT_TOKEN_HEADER]: "tok-master" };
+const master = { [AGENT_HEADER]: "fleet-master", [AGENT_TOKEN_HEADER]: "tok-fleet-master" };
 const worker = { [AGENT_HEADER]: "worker", [AGENT_TOKEN_HEADER]: "tok-worker" };
 const cron = { [AGENT_HEADER]: "cron", [AGENT_TOKEN_HEADER]: "tok-cron" };
 const PR = "https://github.com/acme/repo/pull/12";

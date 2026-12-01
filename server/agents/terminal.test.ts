@@ -11,10 +11,11 @@ import { spawnSync } from "node:child_process";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  TerminalManager, PASTE_READY_BOUND_MS, SUDO_ENV_KEEP, agentSessionName, dtachClientPids, endConsoleChiefSessions, endConsoleChiefSessionsAtBoot, endConsoleSession, workersDtachSocket, helperAgentEnv, helperArgv,
+  TerminalManager, NO_SIGN_IN_TAIL, PASTE_READY_BOUND_MS, SUDO_ENV_KEEP, agentSessionName, dtachClientPids, endConsoleChiefSessions, endConsoleChiefSessionsAtBoot, endConsoleSession, workersDtachSocket, helperAgentEnv, helperArgv,
   helperEnv, helperSpawnCommand, liveConsoleDtach, persistCommand, pkillPattern, probeAgentExec, probedAgentExec,
-  scrollbackDirFor, sessionTreePids,
+  noSignInTail, scrollbackDirFor, sessionTreePids,
 } from "./terminal.js";
+import { Scrollback } from "./scrollback.js";
 import type { AgentExec, Attachment } from "./terminal.js";
 import { resumeAgent, switchAccount, type RecoveryCtx } from "./recovery.js";
 import type { AgentRecord } from "./store.js";
@@ -240,7 +241,7 @@ describe("TerminalManager persistence (dtach)", () => {
     const mgr = new TerminalManager();
     mgr.spawn({
       id, cwd: process.cwd(), command: "bash", args: ["-lc", "printf 'DIRECT_RUN\\n'; sleep 30"], persist: true,
-      helperLaunch: { command: "bash", args: ["-lc", "printf 'HELPER_RUN\\n'; sleep 30"] },
+      helperLaunch: { verb: "spawn", command: "bash", args: ["-lc", "printf 'HELPER_RUN\\n'; sleep 30"] },
     });
     await waitFor(() => (mgr.attach(id)?.snapshot ?? "").includes("DIRECT_RUN"), SLOW);
     expect(mgr.attach(id)!.snapshot).not.toContain("HELPER_RUN");
@@ -779,7 +780,7 @@ exec /usr/bin/env -i CHOIBOT_AGENT_EXEC_CONF=${conf} "\${kept[@]}" "$@"
 
 const STUB_HELPER = `#!/bin/bash
 # Test stand-in for choibot-agent-exec.
-case $1 in spawn|attach) exec /bin/cat ;; probe) echo ok ;; env-check) compgen -e ;; *) exit 0 ;; esac
+case $1 in spawn|spawn-claude|attach) exec /bin/cat ;; probe) echo ok ;; env-check) compgen -e ;; *) exit 0 ;; esac
 `;
 
 function helperFixture(o: { keep?: readonly string[] } = {}): Fixture {
@@ -847,11 +848,25 @@ describe("helper argv and env (Phase 2c)", () => {
 
   it("helperSpawnCommand wraps the sudo argv in the user scope, like persistCommand; bare sudo without a scope runner", () => {
     const sudoArgv = helperArgv(x, "spawn", ["/tmp/d/choibot-a.sock", "/wt/a", "--", "claude", "--flag", "a prompt"]);
-    const scoped = helperSpawnCommand(x, { systemdRun: "/usr/bin/systemd-run" }, "/tmp/d/choibot-a.sock", "/wt/a", "claude", ["--flag", "a prompt"]);
+    const scoped = helperSpawnCommand(x, { systemdRun: "/usr/bin/systemd-run" }, "/tmp/d/choibot-a.sock", "/wt/a", { verb: "spawn", command: "claude", args: ["--flag", "a prompt"] });
     expect(scoped.command).toBe("/usr/bin/systemd-run");
     expect(scoped.args).toEqual(["--user", "--scope", "--quiet", "--collect", "--", ...sudoArgv]);
-    const bare = helperSpawnCommand(x, { systemdRun: null }, "/tmp/d/choibot-a.sock", "/wt/a", "claude", ["--flag", "a prompt"]);
+    const bare = helperSpawnCommand(x, { systemdRun: null }, "/tmp/d/choibot-a.sock", "/wt/a", { verb: "spawn", command: "claude", args: ["--flag", "a prompt"] });
     expect(bare).toEqual({ command: "/usr/bin/sudo", args: sudoArgv.slice(1) });
+  });
+
+  it("spawn-claude argv: the socket, the cwd, the clone or -, then only Claude's args, in the same scope wrap", () => {
+    const sudo = ["/usr/bin/sudo", "-n", "-u", "#1001", "/usr/local/bin/choibot-agent-exec"];
+    const scoped = helperSpawnCommand(x, { systemdRun: "/usr/bin/systemd-run" }, "/tmp/d/choibot-a.sock", "/wt/a", { verb: "spawn-claude", clone: null, args: ["--model", "opus"] });
+    expect(scoped).toEqual({
+      command: "/usr/bin/systemd-run",
+      args: ["--user", "--scope", "--quiet", "--collect", "--", ...sudo, "spawn-claude", "/tmp/d/choibot-a.sock", "/wt/a", "-", "--", "--model", "opus"],
+    });
+    const clone = helperSpawnCommand(x, { systemdRun: null }, "/tmp/d/choibot-a.sock", "/wt/a", { verb: "spawn-claude", clone: "/srv/homes/clones/a1", args: ["--model", "opus"] });
+    expect(clone).toEqual({ command: "/usr/bin/sudo", args: [...sudo.slice(1), "spawn-claude", "/tmp/d/choibot-a.sock", "/wt/a", "/srv/homes/clones/a1", "--", "--model", "opus"] });
+    // The stream verbs are not terminal verbs.
+    expect(() => helperSpawnCommand(x, { systemdRun: null }, "/s", "/c", { verb: "hspawn", command: "claude", args: [] })).toThrow("not a terminal verb: hspawn");
+    expect(() => helperSpawnCommand(x, { systemdRun: null }, "/s", "/c", { verb: "hspawn-claude", clone: null, args: [] })).toThrow("not a terminal verb: hspawn-claude");
   });
 
   it("helperEnv keeps the env_keep keys and the user-manager keys, nothing else", () => {
@@ -1027,13 +1042,58 @@ describe("TerminalManager through the helper (Phase 2c)", () => {
     vi.stubEnv("AGENT_SCOPE", "0");
     const mgr = new TerminalManager({ agentExec: x });
     const id = `helper-launch-${Date.now()}`;
-    const launch = { command: "/bin/sh", args: ["-c", "node -e \"$0\"; exec \"$@\"", "/* js */", "claude-bin", "--flag", "a prompt"] };
+    const launch = { verb: "spawn" as const, command: "/bin/sh", args: ["-c", "node -e \"$0\"; exec \"$@\"", "/* js */", "claude-bin", "--flag", "a prompt"] };
     mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: ["--flag", "a prompt"], persist: true, helperLaunch: launch });
     await waitFor(() => fx.calls().length === 1);
-    const want = helperSpawnCommand(x, { systemdRun: null }, sockOf(id), process.cwd(), "/bin/sh", launch.args);
+    const want = helperSpawnCommand(x, { systemdRun: null }, sockOf(id), process.cwd(), launch);
     expect(fx.calls()[0].argv).toEqual(want.args);
     mgr.kill(id);
     await waitFor(() => !mgr.has(id));
+  });
+
+  it("a spawn-claude launch goes through the helper's spawn-claude verb, with no binary word", async () => {
+    vi.stubEnv("AGENT_SCOPE", "0");
+    const mgr = new TerminalManager({ agentExec: x });
+    const id = `helper-claude-${Date.now()}`;
+    const launch = { verb: "spawn-claude" as const, clone: null, args: ["--model", "opus", "a prompt"] };
+    mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: ["--model", "opus", "a prompt"], persist: true, helperLaunch: launch });
+    await waitFor(() => fx.calls().length === 1);
+    const [c] = fx.calls();
+    expect(c.argv).toEqual(helperSpawnCommand(x, { systemdRun: null }, sockOf(id), process.cwd(), launch).args);
+    expect(c.argv.slice(4)).toEqual(["spawn-claude", sockOf(id), process.cwd(), "-", "--", "--model", "opus", "a prompt"]);
+    expect(c.argv).not.toContain("claude-bin");
+    mgr.kill(id);
+    await waitFor(() => !mgr.has(id));
+  });
+
+  // Ruling R4: a missing token is a hold, never a fall-back. Run direct, a Claude verb would start
+  // Claude with the console's own sign-in: it fails as a refused route does (one line, exit 1).
+  it("a spawn-claude launch on the direct route is refused like a refused route: no run, one log line, exit 1", async () => {
+    vi.stubEnv("AGENT_SCOPE", "0");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const exits: [string, number, boolean][] = [];
+      const mgr = new TerminalManager({ onExit: (i, code, k) => { exits.push([i, code, k]); } });
+      const launch = { verb: "spawn-claude" as const, clone: null, args: ["--model", "opus"] };
+      const id = `direct-claude-${Date.now()}`;
+      const local = `${id}-local`;
+      mgr.spawn({ id, cwd: process.cwd(), command: "cat", args: [], persist: true, helperLaunch: launch });
+      mgr.spawn({ id: local, cwd: process.cwd(), command: "cat", args: [], helperLaunch: launch });
+      expect(mgr.has(id)).toBe(false);
+      expect(mgr.has(local)).toBe(false);
+      await waitFor(() => exits.length === 2);
+      expect(exits).toEqual([[id, 1, false], [local, 1, false]]);
+      // Only this test's lines: a kill of an earlier test can still log late under load.
+      expect(warn.mock.calls.filter(([l]) => String(l).includes(id))).toEqual([
+        [`[terminal] ${id}: spawn-claude starts only through the helper; refused`],
+        [`[terminal] ${local}: spawn-claude starts only through the helper; refused`],
+      ]);
+      await settle(150);
+      expect(existsSync(sockOf(id))).toBe(false); // no dtach ran
+      expect(fx.calls()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("a persisted agent spawn goes through the helper, with the agent env and no console secret", async () => {
@@ -1055,7 +1115,7 @@ describe("TerminalManager through the helper (Phase 2c)", () => {
     });
     await waitFor(() => fx.calls().length === 1);
     const [c] = fx.calls();
-    const want = helperSpawnCommand(x, { systemdRun: null }, sock, process.cwd(), "claude-bin", ["--flag", "a prompt"]);
+    const want = helperSpawnCommand(x, { systemdRun: null }, sock, process.cwd(), { verb: "spawn", command: "claude-bin", args: ["--flag", "a prompt"] });
     expect(want.command).toBe(fx.sudo);
     expect(c.argv).toEqual(want.args);
     expect(c.argv.join("\0")).not.toContain("pass-spawn");
@@ -1283,6 +1343,172 @@ describe("TerminalManager through the helper (Phase 2c)", () => {
       await waitFor(() => !existsSync(sock), 6000).catch(() => killSocketTree(sock));
     }
   }, 20_000);
+
+  // One sign-in (piece S): a Claude launch that finds no token ends with exit 78. Moment a: the
+  // helper verb exits 78 before dtach starts. Moment b: the launcher inside dtach prints the sign
+  // line and exits 78, but the dtach client ends with code 0, so the line is the only sign.
+  describe("exit 78 of a helper session with no sign-in", () => {
+    const SIGN = "choibot-agent-exec: no Claude sign-in for this account";
+    const EOF = "[EOF - dtach terminating]";
+    const claude = { verb: "spawn-claude" as const, clone: null, args: ["--model", "opus"] };
+    const helperWith = (name: string, verb: string, body: string): AgentExec =>
+      ({ ...x, helper: script(join(fx.root, name), STUB_HELPER.replace("case $1 in", `case $1 in ${verb}) ${body} ;;`)) });
+    async function exitOf(mgr: TerminalManager, exits: [string, number, boolean][], id: string): Promise<[string, number, boolean]> {
+      await waitFor(() => exits.some((e) => e[0] === id), 6000);
+      expect(mgr.has(id)).toBe(false);
+      return exits.find((e) => e[0] === id)!;
+    }
+
+    it("noSignInTail: a whole line in the last 2 KiB only; a line the cut starts inside is not", () => {
+      const N = NO_SIGN_IN_TAIL;
+      const ring = (...chunks: string[]) => { const b = new Scrollback(); for (const c of chunks) b.push(c); return b; };
+      const line = "no Claude sign-in for this account";
+      expect(noSignInTail(ring(`${SIGN}\r\n`))).toBe(true);
+      expect(noSignInTail(ring(line))).toBe(true); // all the output, from its start
+      // The tail starts right after a line end: its first line is whole.
+      expect(noSignInTail(ring("x".repeat(500), "\n", line, " ".repeat(N - line.length)))).toBe(true);
+      // The cut is inside "echo …": what is left of that line looks like the sign, but is not one.
+      expect(noSignInTail(ring("echo ", line, " ".repeat(N - line.length)))).toBe(false);
+      expect(noSignInTail(ring("x".repeat(5000), `\r\n${SIGN}`))).toBe(true);
+      expect(noSignInTail(ring(`${SIGN}\r\n`, "y".repeat(N)))).toBe(false); // out of the tail
+      expect(noSignInTail(ring("z".repeat(N + 10)))).toBe(false);
+      // A ring that has dropped its head: its first line is cut too.
+      const small = new Scrollback(line.length);
+      small.push(`echo ${line}`);
+      expect(small.snapshot()).toBe(line);
+      expect(noSignInTail(small)).toBe(false);
+    });
+
+    it("terminal: a helper session that exits 78 reports 78 (moment a)", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const mgr = new TerminalManager({ agentExec: helperWith("helper-78", "spawn-claude", "exit 78"), onExit: (i, c, k) => { exits.push([i, c, k]); } });
+      const id = `hold-a-${Date.now()}`;
+      mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: [], persist: true, helperLaunch: claude });
+      expect(await exitOf(mgr, exits, id)).toEqual([id, 78, false]);
+    });
+
+    it("terminal: a helper session that ends with the sign line reports 78 (moment b, PTY code 0)", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const lines = [
+        `printf '\\033[31m%s\\033[0m\\r\\n\\r\\n%s\\r\\n' '${SIGN}' '${EOF}'; exit 0`,
+        `printf '%s\\r\\n%s\\r\\n' 'the Claude sign-in of this account cannot be read' '${EOF}'; exit 0`,
+      ];
+      const ids: string[] = [];
+      for (const [n, body] of lines.entries()) {
+        const mgr = new TerminalManager({ agentExec: helperWith(`helper-sign-${n}`, "spawn-claude", body), onExit: (i, c, k) => { exits.push([i, c, k]); } });
+        const id = `hold-b${n}-${Date.now()}`;
+        ids.push(id);
+        mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: [], persist: true, helperLaunch: claude });
+        expect(await exitOf(mgr, exits, id)).toEqual([id, 78, false]);
+      }
+    });
+
+    it("terminal: the sign line in two output chunks still reports 78 (moment b)", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const body = `printf '%s' 'choibot-agent-exec: no Claude sign-'; sleep 0.3; printf '%s\\r\\n%s\\r\\n' 'in for this account' '${EOF}'; exit 0`;
+      const mgr = new TerminalManager({ agentExec: helperWith("helper-sign-split", "spawn-claude", body), onExit: (i, c, k) => { exits.push([i, c, k]); } });
+      const id = `hold-split-${Date.now()}`;
+      mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: [], persist: true, helperLaunch: claude });
+      const chunks: string[] = [];
+      mgr.attach(id)!.subscribe((c) => { chunks.push(c); });
+      expect(await exitOf(mgr, exits, id)).toEqual([id, 78, false]);
+      // The proof that the line came split: one chunk holds its start and not its end.
+      expect(chunks.some((c) => c.includes("no Claude sign-") && !c.includes("in for this account"))).toBe(true);
+    });
+
+    it("terminal: a plain spawn through the helper (a codex agent) whose last line is the sign keeps its own code", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const cases: [string, number][] = [
+        [`printf '%s\\r\\n%s\\r\\n' '${SIGN}' '${EOF}'; exit 0`, 0],
+        [`printf '%s\\r\\n' '${SIGN}'; exit 3`, 3],
+      ];
+      for (const [n, [body, code]] of cases.entries()) {
+        const mgr = new TerminalManager({ agentExec: helperWith(`helper-sign-spawn-${n}`, "spawn", body), onExit: (i, c, k) => { exits.push([i, c, k]); } });
+        const id = `hold-bs${n}-${Date.now()}`;
+        mgr.spawn({ id, cwd: process.cwd(), command: "codex", args: [], persist: true });
+        expect(await exitOf(mgr, exits, id)).toEqual([id, code, false]);
+      }
+      expect(fx.verbs()).toEqual(["spawn", "spawn"]);
+    });
+
+    it("terminal: a reattached helper session that ends with the sign line reports 78", async () => {
+      const exits: [string, number, boolean][] = [];
+      const id = `hold-re-${Date.now()}`;
+      const sock = sockOf(id);
+      const asked: string[] = [];
+      const re = helperWith("helper-sign-attach", "attach", `printf '%s\\r\\n%s\\r\\n' '${SIGN}' '${EOF}'; exit 0`);
+      const b = new TerminalManager({
+        agentExec: re, ownerOf: (p) => (p === sock ? re.uid : null), onExit: (i, c, k) => { exits.push([i, c, k]); },
+        signCheckOf: async (i) => { asked.push(i); return true; },
+      });
+      expect(await b.reattach(id)).not.toBeNull();
+      expect(await exitOf(b, exits, id)).toEqual([id, 78, false]);
+      expect(fx.verbs()).toEqual(["alive", "kill-clients", "attach"]);
+      expect(asked).toEqual([id]);
+    });
+
+    it("terminal: a reattach with the one sign-in off, of a codex agent, or with no answer keeps code 0", async () => {
+      // signCheckOf answers no (the mode is off, or the agent is not a Claude agent), throws, or
+      // is not set (today's reattach): the sign line in the tail is only output.
+      const checks: [string, NonNullable<ConstructorParameters<typeof TerminalManager>[0]>["signCheckOf"]][] = [
+        ["no", async () => false], ["throws", async () => { throw new Error("no record"); }], ["unset", undefined],
+      ];
+      for (const [n, signCheckOf] of checks) {
+        const exits: [string, number, boolean][] = [];
+        const id = `hold-re-${n}-${Date.now()}`;
+        const sock = sockOf(id);
+        const re = helperWith(`helper-sign-attach-${n}`, "attach", `printf '%s\\r\\n%s\\r\\n' '${SIGN}' '${EOF}'; exit 0`);
+        const b = new TerminalManager({ agentExec: re, ownerOf: (p) => (p === sock ? re.uid : null), onExit: (i, c, k) => { exits.push([i, c, k]); }, signCheckOf });
+        expect(await b.reattach(id), n).not.toBeNull();
+        expect(await exitOf(b, exits, id), n).toEqual([id, 0, false]);
+      }
+    });
+
+    it("terminal: the sign must be a whole line in the last 2 KiB; other helper exits keep their code", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const cases: [string, number][] = [
+        [`printf 'echo %s now\\r\\n%s\\r\\n' 'no Claude sign-in for this account' '${EOF}'; exit 0`, 0],
+        // The line, then more than 2 KiB of output: not in the tail.
+        [`printf '%s\\r\\n' '${SIGN}'; head -c 3000 /dev/zero | tr '\\0' x; printf '\\r\\n'; exit 0`, 0],
+        [`printf 'Working...\\r\\n'; exit 3`, 3],
+      ];
+      for (const [n, [body, code]] of cases.entries()) {
+        const mgr = new TerminalManager({ agentExec: helperWith(`helper-other-${n}`, "spawn-claude", body), onExit: (i, c, k) => { exits.push([i, c, k]); } });
+        const id = `hold-no${n}-${Date.now()}`;
+        mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: [], persist: true, helperLaunch: claude });
+        expect(await exitOf(mgr, exits, id)).toEqual([id, code, false]);
+      }
+    });
+
+    it("terminal: a session with no helper route keeps its code", async () => {
+      vi.stubEnv("AGENT_SCOPE", "0");
+      const exits: [string, number, boolean][] = [];
+      const print = `printf '%s\\r\\n' '${SIGN}'`;
+      // An ephemeral shell, with agentExec set: never helper-routed.
+      const mgr = new TerminalManager({ agentExec: x, onExit: (i, c, k) => { exits.push([i, c, k]); } });
+      const shell = `shell-sign-${Date.now()}`;
+      mgr.spawn({ id: shell, cwd: process.cwd(), command: "/bin/sh", args: ["-c", `${print}; exit 0`] });
+      expect(await exitOf(mgr, exits, shell)).toEqual([shell, 0, false]);
+      const three = `shell-three-${Date.now()}`;
+      mgr.spawn({ id: three, cwd: process.cwd(), command: "/bin/sh", args: ["-c", `${print}; exit 3`] });
+      expect(await exitOf(mgr, exits, three)).toEqual([three, 3, false]);
+      // A persisted session on direct dtach (no agentExec): the dtach client ends 0.
+      const direct = new TerminalManager({ onExit: (i, c, k) => { exits.push([i, c, k]); } });
+      const id = `direct-sign-${Date.now()}`;
+      direct.spawn({ id, cwd: process.cwd(), command: "/bin/sh", args: ["-c", `sleep 0.3; ${print}; exit 78`], persist: true });
+      try {
+        expect(await exitOf(direct, exits, id)).toEqual([id, 0, false]);
+      } finally {
+        killSocketTree(sockOf(id));
+      }
+      expect(fx.calls()).toEqual([]);
+    }, 20_000);
+  });
 });
 
 describe("agent sessions through the real helper, sudo faked (Phase 2c)", () => {
@@ -1558,7 +1784,7 @@ describe("TerminalManager: the persistent agents' account", () => {
     for (const id of ids) mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: ["--x"], persist: true, env: {} });
     await waitFor(() => fx.calls().length === ids.length);
     const got = fx.calls().map((k) => k.argv).sort((a, b) => a.join(" ").localeCompare(b.join(" ")));
-    const want = ids.map((id) => helperSpawnCommand(c, { systemdRun: null }, chiefSock(id), process.cwd(), "claude-bin", ["--x"]).args)
+    const want = ids.map((id) => helperSpawnCommand(c, { systemdRun: null }, chiefSock(id), process.cwd(), { verb: "spawn", command: "claude-bin", args: ["--x"] }).args)
       .sort((a, b) => a.join(" ").localeCompare(b.join(" ")));
     expect(got).toEqual(want);
     for (const a of got) expect(a.slice(0, 3)).toEqual(["-n", "-u", "#4343"]);
@@ -1572,7 +1798,7 @@ describe("TerminalManager: the persistent agents' account", () => {
     const id = `worker-${Date.now()}`;
     mgr.spawn({ id, cwd: process.cwd(), command: "claude-bin", args: [], persist: true, env: {} });
     await waitFor(() => fx.calls().length === 1);
-    expect(fx.calls()[0].argv).toEqual(helperSpawnCommand(x, { systemdRun: null }, sockOf(id), process.cwd(), "claude-bin", []).args);
+    expect(fx.calls()[0].argv).toEqual(helperSpawnCommand(x, { systemdRun: null }, sockOf(id), process.cwd(), { verb: "spawn", command: "claude-bin", args: [] }).args);
     mgr.kill(id);
     await waitFor(() => fx.calls().length === 2);
   });
@@ -1606,7 +1832,7 @@ describe("TerminalManager: the persistent agents' account", () => {
     const mgr = new TerminalManager({ agentExec: x, chiefExec: c });
     mgr.spawn({ id: "fleet-master", cwd: process.cwd(), command: "claude-bin", args: [], persist: true, env: {} });
     await waitFor(() => fx.calls().length === 1);
-    expect(fx.calls()[0].argv).toEqual(helperSpawnCommand(x, { systemdRun: null }, sockOf("fleet-master"), process.cwd(), "claude-bin", []).args);
+    expect(fx.calls()[0].argv).toEqual(helperSpawnCommand(x, { systemdRun: null }, sockOf("fleet-master"), process.cwd(), { verb: "spawn", command: "claude-bin", args: [] }).args);
     mgr.kill("fleet-master");
     await waitFor(() => fx.calls().length === 2);
   });

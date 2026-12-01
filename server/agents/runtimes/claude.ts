@@ -14,9 +14,10 @@ import { CONSOLE_HOME_KINDS, markOnboarded, onboardedLaunch, trustClaudeDir } fr
 import { writeFileNoFollow } from "../nofollow.js";
 import { runsAsChief } from "../../chief/chiefaccount.js";
 import { hardenedDeployment, helperSpawn } from "../../chief/hardened.js";
+import { consoleHomeDir } from "../../chief/homes.js";
 import { resolveClaudeBin } from "../../defaults.js";
 import { names } from "../../names.mjs";
-import { CLONE_NO_HELPER, cloneFolders, clonePath, isClone, ownFolderProblem } from "../agentclone.js";
+import { CLONE_NO_HELPER, cloneFolders, isClone, ownClonePath, ownFolderProblem } from "../agentclone.js";
 import { ensureSessionAsAgent } from "../sessionread.js";
 import { readPlanAsAgent } from "../tasksread.js";
 
@@ -38,6 +39,14 @@ export function buildClaudeArgs(preset: Preset, opts: ArgOpts = {}): string[] {
   if (opts.prompt && opts.prompt.trim()) args.push(opts.prompt);
   return args;
 }
+
+// A lead with no terminal (headless/wiring.ts, AGENT_HEADLESS_LEADS): these flags go after the
+// args of its terminal launch (--disallowedTools takes a list, so it is last). AskUserQuestion
+// waits for an answer in a terminal that the lead does not have.
+export const LEAD_STREAM_FLAGS = ["--disallowedTools", "AskUserQuestion"];
+// In -p mode Claude has no task tools (TaskCreate, TaskList) unless this key is set; the Plan rail
+// reads the lead's tasks.
+export const LEAD_STREAM_ENV: Record<string, string> = { CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" };
 
 // Worktree agents keep their settings inside the worktree (cleaned up with it);
 // workspace agents share one cwd, so each gets a private per-id file to avoid
@@ -192,11 +201,12 @@ export const claudeRuntime: AgentRuntime = {
   // Through the helper the console writes nothing into the agent's config: the agent marks its
   // first-run screens done itself (claude-trust.ts ONBOARD_JS), then Claude starts. An agent with
   // its own clone names it (AGENT_HOME_ROOT/clones/<id>, from its id only): a git repo root, where
-  // the helper's trust of the clones' folder does not count.
-  helperLaunch: (bin, args, rec) => {
-    const f = isClone(rec) ? cloneFolders() : null;
-    return onboardedLaunch(bin, args, f ? clonePath(f, rec.id) : undefined);
-  },
+  // the helper's trust of the clones' folder does not count. A lead, the Coordinator and the fleet
+  // master name the home that the console made for them (from their kind and area only), also a git
+  // repo root: no one else marks it here, so Claude would ask its folder question at the first start.
+  // The launcher of the plain verbs (launch.ts helperLaunchOf); with the one sign-in the helper runs
+  // this step itself.
+  helperLaunch: (bin, args, rec) => onboardedLaunch(bin, args, ownClonePath(rec) ?? undefined, consoleHomeDir(rec)),
 
   async prepare(rec, ctx: PrepareCtx): Promise<PrepareResult> {
     // Hardened (ruling F1): AGENT_CLAUDE_CONFIG_DIR or a refusal, before any write.
@@ -233,7 +243,8 @@ export const claudeRuntime: AgentRuntime = {
     // The same for the other homes that the console itself makes: the Coordinator's (it has no
     // tab where somebody would see the dialog) and the fleet master's (a new install).
     // A worker's folder is the user's: there the user answers the dialog in the agent's pane.
-    // Hardened (ruling 2c-7-a): no write; the console never writes into agent-owned dirs.
+    // Hardened (ruling 2c-7-a): no write; the console never writes into agent-owned dirs. Through
+    // the helper the agent's launcher writes that mark itself (helperLaunch above).
     // Never for an agent's own clone (strong protection): the console writes no trust there (its
     // launcher does, as the agent: helperLaunch above).
     if (CONSOLE_HOME_KINDS.has(rec.kind ?? "") && !hardenedDeployment() && !isClone(rec)) {

@@ -7,8 +7,9 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentLoginStatus, UNKNOWN_KEEP_MS, agentAuthCommand, agentAuthOf, agentLoginStatus, cappedRead, knownSignedIn, signinHold, knownSignedOut, type AgentAuth } from "./agentlogin.js";
+import { AgentLoginStatus, UNKNOWN_KEEP_MS, agentAuthCommand, agentAuthOf, agentClaudeRun, agentLoginStatus, cappedRead, knownSignedIn, signinHold, knownSignedOut, type AgentAuth } from "./agentlogin.js";
 import { ClaudeLogin } from "./claudelogin.js";
+import { setOneSignIn } from "./onesignin.js";
 import { SUDO_ENV_KEEP } from "./terminal.js";
 
 const HELPER = fileURLToPath(new URL("../../deploy/choibot-agent-exec", import.meta.url));
@@ -260,6 +261,56 @@ describe("the step and the command line in strong protection", () => {
     out.length = 0;
     expect(await runLogin({ repoDir: root, env, isTTY: true, out: (s) => out.push(s) })).toBe(0);
     expect(out.join("\n")).toBe("  ✔ Logged in as ada@example.invalid. Plan: Max. (the login of your agents)");
+  });
+});
+
+// The one sign-in (piece S): while it is active, the status and the console's model calls go to
+// the helper with a first word `--token` (they then read the token). The mode is read at each call.
+describe("the one sign-in: the --token form of the one-shot verbs", () => {
+  afterEach(() => setOneSignIn({ available: false, active: false }));
+  const HEAD = ["-n", "-u", "#1001", "/usr/local/bin/choibot-agent-exec"];
+
+  it("auth status: --token only while active; logout never", () => {
+    const a = agentAuthOf(STRONG, X)!;
+    const argv = (sub: "login" | "status" | "logout") => { const c = agentAuthCommand(a, sub); return [c.bin, ...c.args]; };
+    for (const m of [{ available: false, active: false }, { available: true, active: false }]) {
+      setOneSignIn(m);
+      for (const sub of ["login", "status", "logout"] as const) expect([m, argv(sub)]).toEqual([m, ["/usr/bin/sudo", ...HEAD, "claude-auth", sub]]);
+    }
+    setOneSignIn({ available: true, active: true });
+    expect(argv("status")).toEqual(["/usr/bin/sudo", ...HEAD, "claude-auth", "--token", "status"]);
+    expect(argv("login")).toEqual(["/usr/bin/sudo", ...HEAD, "claude-auth", "login"]);
+    expect(argv("logout")).toEqual(["/usr/bin/sudo", ...HEAD, "claude-auth", "logout"]);
+  });
+
+  it("the status read runs the form of the moment", async () => {
+    const a = agentAuthOf(STRONG, X)!;
+    const seen: string[][] = [];
+    const fake = ((_b: string, args: string[], _o: unknown, cb: (e: Error | null, out: string) => void) => { seen.push(args); cb(null, '{"loggedIn":true}'); }) as never;
+    await agentLoginStatus(a, fake);
+    setOneSignIn({ available: true, active: true });
+    await agentLoginStatus(a, fake);
+    expect(seen).toEqual([[...HEAD, "claude-auth", "status"], [...HEAD, "claude-auth", "--token", "status"]]);
+  });
+
+  it("print: --token only while active", async () => {
+    const { guideArgs } = await import("../guide/model.js");
+    const { DISTILL_ARGV } = await import("../chief/brain/distill.js");
+    const seen: string[][] = [];
+    const run = agentClaudeRun(agentAuthOf(STRONG, X)!, { run: () => async (args) => { seen.push(args); return { code: 0, stdout: "", stderr: "" }; } });
+    const call = { stdin: "in", cwd: "/x", env: {}, timeoutMs: 1000 };
+    await run(guideArgs("SYSTEM", "haiku"), call);
+    setOneSignIn({ available: true, active: true });
+    await run(guideArgs("SYSTEM", "haiku"), call);
+    await run([...DISTILL_ARGV], call);
+    setOneSignIn({ available: true, active: false });
+    await run(guideArgs("SYSTEM", "haiku"), call);
+    expect(seen).toEqual([
+      [...HEAD, "claude-print", "haiku", "SYSTEM"],
+      [...HEAD, "claude-print", "--token", "haiku", "SYSTEM"],
+      [...HEAD, "claude-print", "--token", "sonnet"],
+      [...HEAD, "claude-print", "haiku", "SYSTEM"],
+    ]);
   });
 });
 

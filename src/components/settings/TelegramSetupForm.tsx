@@ -51,10 +51,11 @@ function TokenInput({ inputRef, bad, disabled, tokenSet }: { inputRef: RefObject
 // `bootAt`: the server's start time now (a new value after the restart). `onDone`: read the status.
 // `tokenOnly`: the Set-up card (the token field only; it is open while there is no token).
 // `botName`: the bot that answers with the token that is set, for the row.
-export function TelegramSetupForm({ setup, bootAt, onDone, tokenOnly = false, botName }: { setup: SetupView; bootAt: number | null; onDone: () => Promise<void>; tokenOnly?: boolean; botName?: string }) {
+// `openAtStart`: the token field is open at once (the Set-up stage opens it from its own "Change").
+export function TelegramSetupForm({ setup, bootAt, onDone, tokenOnly = false, botName, openAtStart = false }: { setup: SetupView; bootAt: number | null; onDone: () => Promise<void>; tokenOnly?: boolean; botName?: string; openAtStart?: boolean }) {
   const fresh = (): Values => ({ ...setup.values });
   const tokenRef = useRef<HTMLInputElement | null>(null);
-  const [open, setOpen] = useState(tokenOnly && !setup.tokenSet && setup.canSave);
+  const [open, setOpen] = useState((openAtStart || (tokenOnly && !setup.tokenSet)) && setup.canSave);
   const [vals, setVals] = useState<Values>(fresh);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<{ field: SetupField | null; error: string } | null>(null);
