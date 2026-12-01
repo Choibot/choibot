@@ -15,7 +15,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { gitOpts, runGit } from "../agents/git.js";
 import { deadline } from "../chief/deadline.js";
 import { gh } from "../gh/exec.js";
-import type { AppRepos, ManageLink } from "../gh/apprepos.js";
+import type { AppRepos, Installation, ManageLink } from "../gh/apprepos.js";
 import { githubEnv } from "../gh/handoff.js";
 import { ghSetupGit } from "../gh/setupgit.js";
 import { listRepos } from "../gh/repos.js";
@@ -36,8 +36,14 @@ const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,9
 // The fields of a repo the list keeps (one `gh api` page, cut down with --jq).
 const JQ = "[.[] | {slug: .full_name, private: .private, archived: .archived, language: .language, pushedAt: .pushed_at, sizeKb: .size, push: (.permissions.push == true)}]";
 
+// Whose repo it is, with the ChoiBot app (gh/apprepos.ts): the signed-in person's own, an
+// organisation's, or one that another person shares with this person.
+export type Whose = "own" | "org" | "shared";
+
 export type PickRepo = {
   slug: string;
+  // With the ChoiBot app only. Absent: the list of the gh login.
+  whose?: Whose;
   private: boolean;
   // GitHub lets this login push. False: the row is off, with the reason.
   push: boolean;
@@ -51,8 +57,10 @@ export type RepoPage = {
   repos: (PickRepo & { here: boolean })[];
   // The ChoiBot GitHub app (switch on): the list holds only the repos that the app reaches.
   // manage: where the person changes them, for each installation; appUrl: the app's page (to
-  // install it on more accounts). Absent: the list of the gh login, as before.
-  app?: { manage: ManageLink[]; appUrl: string | null };
+  // install it on more accounts); login: the signed-in GitHub login; installs: the installations
+  // that the person reaches, each with `own` (on the person's own account). Absent: the list of
+  // the gh login, as before.
+  app?: { manage: ManageLink[]; appUrl: string | null; login: string | null; installs: Installation[] };
   // How many repos match the search, and how many GitHub listed in all.
   total: number;
   listed: number;
@@ -140,9 +148,11 @@ export type RepoPickDeps = {
   log?: (s: string) => void;
 };
 
+type Kept = { at: number; repos: PickRepo[]; capped: boolean; manage?: ManageLink[]; login?: string; installs?: Installation[] };
+
 export class RepoPick {
-  private kept: { at: number; repos: PickRepo[]; capped: boolean; manage?: ManageLink[] } | null = null;
-  private reading: Promise<{ repos: PickRepo[]; capped: boolean; manage?: ManageLink[] }> | null = null;
+  private kept: Kept | null = null;
+  private reading: Promise<Kept> | null = null;
   private st: CloneState = { state: "idle" };
   private busy = false;
 
@@ -164,13 +174,13 @@ export class RepoPick {
   }
 
   // Every repo of the login that GitHub lists, kept for a minute.
-  private async all(fresh = false): Promise<{ repos: PickRepo[]; capped: boolean; manage?: ManageLink[] }> {
+  private async all(fresh = false): Promise<Kept> {
     const now = (this.d.now ?? Date.now)();
     if (!fresh && this.kept && now - this.kept.at < LIST_TTL_MS) return this.kept;
     const app = this.d.app;
     if (app) {
       this.reading ??= app.repos().then((r) => {
-        this.kept = { at: (this.d.now ?? Date.now)(), repos: r.repos, capped: r.capped, manage: r.manage };
+        this.kept = { at: (this.d.now ?? Date.now)(), repos: r.repos, capped: r.capped, manage: r.manage, login: r.login, installs: r.installs };
         return this.kept;
       }).finally(() => { this.reading = null; });
       return this.reading;
@@ -192,14 +202,14 @@ export class RepoPick {
   }
 
   async page(o: { q?: string; page?: number; fresh?: boolean } = {}): Promise<RepoPage> {
-    const { repos, capped, manage } = await this.all(o.fresh);
+    const { repos, capped, manage, login, installs } = await this.all(o.fresh);
     const here = new Set((await this.onBox().catch(() => [])).map((r) => r.slug.toLowerCase()));
     const hit = searchRepos(repos, (o.q ?? "").slice(0, 100));
     const from = Math.max(0, Math.floor(o.page ?? 0)) * PAGE_SIZE;
     return {
       repos: hit.slice(from, from + PAGE_SIZE).map((r) => ({ ...r, here: here.has(r.slug.toLowerCase()) })),
       total: hit.length, listed: repos.length, more: from + PAGE_SIZE < hit.length, capped,
-      ...(this.d.app ? { app: { manage: manage ?? [], appUrl: this.d.app.appUrl } } : {}),
+      ...(this.d.app ? { app: { manage: manage ?? [], appUrl: this.d.app.appUrl, login: login ?? null, installs: installs ?? [] } } : {}),
     };
   }
 

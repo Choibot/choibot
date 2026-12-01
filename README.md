@@ -101,6 +101,22 @@ one-login console behaves exactly as before and never shows the account controls
 - **Remove** an account with `POST /api/accounts/<name>/delete` (refused while an
   agent still uses it). Deleting removes links, never the real `~/.claude` entries.
 
+## How to run
+
+Prerequisites: Node ≥ 22, [pnpm](https://pnpm.io) (`corepack enable`) and git.
+
+```bash
+pnpm install
+export CONSOLE_COOKIE_SECRET="$(openssl rand -hex 32)"   # required, 32+ chars
+pnpm server                                              # dev server, listens on PORT (default 3000)
+```
+
+For production, `pnpm build && pnpm start`. The server does not read `.env` itself, so
+export the keys of [`.env.example`](.env.example) in your shell first. Besides
+`CONSOLE_COOKIE_SECRET`, the useful ones are `PORT`, `HOST` (`127.0.0.1` keeps it
+loopback-only) and `WORKSPACE_DIR` (the folder agents work in). For a full install with the
+systemd service, see [Install](#install).
+
 ## Requirements
 
 - **Linux with systemd** — the console runs as a systemd *user* service. macOS and WSL

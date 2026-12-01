@@ -1,6 +1,6 @@
 // src/components/WorkList.test.ts — marks of the work list: "Make it an item" opens an empty
 // field (the ticket's title shows only as the quote), a dropped item in "Done this week" has a
-// grey dash, not the check, and the nest of an item (workers, robots, ticket strips, PR marks).
+// grey dash, not the check, and the nest of an item (workers, ticket strips, PR marks).
 import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
@@ -191,16 +191,16 @@ describe("WorkList nest", () => {
     for (const k of ["turn", "snoozed", "answered"]) expect(html).toContain(`data-kind="${k}"`);
     expect(count(html, "data-strip")).toBe(5);
   });
-  it("a held worker: the word has the held class; the robot is 24 px", () => {
+  it("a held worker: the word has the held class; a worker line is its plain dot with the state word, its label, its word (no avatar)", () => {
     const html = nestFull();
     expect(html).toMatch(new RegExp(`<span class="[^"]*\\b${s.held}\\b[^"]*">stopped at a limit</span>`));
     expect(html).not.toMatch(new RegExp(`<span class="[^"]*\\b${s.held}\\b[^"]*">running</span>`));
-    for (const id of ["agent-1", "agent-2"]) expect(html).toContain(`data-worker-robot="${id}"`);
-    const robot = /data-worker-robot="agent-1"[^>]*><svg[^>]*>/.exec(html)?.[0] ?? "";
-    expect(robot).toContain('width="24"');
-    expect(robot).toContain('height="24"');
-    // The corner dot says the state word.
-    expect(html).toContain('role="img" title="running" aria-label="running"');
+    // The dot says the state word (the sidebar's StatusDot), then the label and the word.
+    expect(html).toMatch(new RegExp(`<button type="button" class="${s.wBtn}" aria-label="Open [^"]*, running"><span class="[^"]*dotw[^"]*" role="img" title="running" aria-label="running"><i class="[^"]*"></i></span><span class="${s.wText}"><span class="${s.wLabel}">`));
+    for (const id of ["agent-1", "agent-2"]) expect(html).toContain(`data-worker="${id}"`);
+    expect(html).not.toContain("data-worker-robot");
+    expect(html).not.toContain("data-size");
+    expect(html).not.toContain("<svg width=\"12\"");
   });
   it("PR marks: #7 open as a link, #9 alone as text for unknown; a non-GitHub url is plain text", () => {
     const html = nestFull();
@@ -297,7 +297,11 @@ describe("WorkList nest", () => {
       for (const d of ["text-overflow: ellipsis", "overflow: hidden", "white-space: nowrap", "min-width: 0"]) expect(r, `${sel} ${d}`).toContain(d);
     }
     expect(rule(".pill")).toContain("flex: none"); // the title gives way, not the pill
-    expect(rule(".strip")).toContain("margin-left: 34px");
+    // Strips and a hand-linked PR's text sit under the worker's label: dot 16 + gap 10.
+    expect(rule(".strip")).toContain("margin-left: 26px");
+    expect(rule(".prIcon")).toContain("width: 16px");
+    expect(rule(".prLine")).toContain("gap: 10px");
+    expect(rule(".wBtn")).toContain("gap: 10px");
     expect(rule(".row[data-nested] .menuWrap")).toContain("align-self: flex-start");
     expect(rule(".dot[data-g=\"next\"]")).toMatch(/box-shadow: inset 0 0 0 1\.5px var\(--idle\)/);
     expect(rule(".dot[data-g=\"next\"]")).not.toContain("background");

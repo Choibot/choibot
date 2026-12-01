@@ -107,12 +107,13 @@ function reloadPage(): void {
 // A console behind a front proxy (a hosted console) refuses every API to a browser that is not
 // paired, with 401 "pair-required" (server/frontproxy.ts). The page then opens the pairing
 // screen, once, and never from the pairing screens themselves.
-// Not from the pairing screens, and not from a page that holds a pairing link (`#pair=`, the
-// PairCard of log or Telegram mode): that page pairs with its own code. The page clears the hash
-// at once (page.tsx), so the link is read here when this module loads, and the page tells it of
-// a later link (holdPairLink).
+// Not from the pairing screens, and not from a page that holds a pairing link: `#pair=` (the
+// PairCard of log or Telegram mode), where that page pairs with its own code, or `#code=` (the
+// code of "Add a device"), which the page takes to /pair itself. The page clears the hash at once
+// (page.tsx), so the link is read here when this module loads, and the page tells it of a later
+// link (holdPairLink).
 const PAIR_PAGES = new Set(["/pair", "/first-run"]);
-const PAIR_LINK_RE = /^#pair=/;
+const PAIR_LINK_RE = /^#(?:pair|code)=/;
 let pairLinkHeld = typeof window !== "undefined" && PAIR_LINK_RE.test(window.location?.hash ?? "");
 export function holdPairLink(on: boolean): void { pairLinkHeld = on; }
 export const opensPairPage = (pathname: string, hash: string, held: boolean): boolean =>

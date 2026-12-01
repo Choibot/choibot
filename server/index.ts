@@ -10,7 +10,7 @@ import { EventHub } from "./events.js";
 import { registerAuth } from "./auth.js";
 import { registerOriginGuard } from "./origin.js";
 import { collectRoutes, readTestSeams, writeRouteDump } from "./testseams.js";
-import { installProxyGate, listenProxy, localAddressIn, readProxySettings, registerDeviceGate, registerProxyHeaderStrip, devListenerRefusal, type ProxyListener } from "./frontproxy.js";
+import { behindChoiBotDoor, installProxyGate, listenProxy, localAddressIn, readProxySettings, registerDeviceGate, registerProxyHeaderStrip, devListenerRefusal, type ProxyListener } from "./frontproxy.js";
 import { registerApi } from "./api.js";
 import { registerFilesApi } from "./files/api.js";
 import { editorOff, startCodeServer, registerEditorProxy } from "./codeserver.js";
@@ -395,6 +395,9 @@ async function main() {
   // proxy's token header from every request.
   const proxy = readProxySettings(process.env);
   installProxyGate(app.server, proxy !== null && !("off" in proxy) ? proxy.tokenSha256 : null);
+  // Behind the ChoiBot door (server/frontproxy.ts): the account address, read once from the
+  // console's own settings. Only a paired device gets it ("Add a device").
+  const door = behindChoiBotDoor(process.env);
   registerProxyHeaderStrip(app);
   // The version for the door, on the private listener's answers only (server/release.ts).
   registerVersionHeader(app, ownVersion);
@@ -1175,7 +1178,7 @@ async function main() {
     });
     // "Add a device" (chief/adddevice.ts): a paired device makes the code for one more. Only
     // where devices pair from the box; a console that pairs through Telegram registers nothing.
-    if (addDeviceOn(chief)) registerAddDevice(app, { gate: chief.gate, devices: chief.devices, file: chief.paths.addCode, changed: () => setupSteps.forget(), address: () => consoleAddress(process.env) });
+    if (addDeviceOn(chief)) registerAddDevice(app, { gate: chief.gate, devices: chief.devices, file: chief.paths.addCode, changed: () => setupSteps.forget(), address: () => consoleAddress(process.env), account: () => door?.accountAddress ?? null });
     // The nightly distiller (spec §6.3). The child gets only distillEnv's
     // allowlist of process.env. Its notice is fire and forget, so a hung
     // Telegram call never holds a run: it goes to the Master topic (the log

@@ -1,7 +1,7 @@
 // src/lib/setupActions.test.ts — the words of the GitHub and repo rows, and the calls.
 import { describe, expect, it } from "vitest";
 import {
-  accessWord, ago, appApproveLine, appReachLine, deviceLink, oneStepCard, repoChoice, canPick, cloneLine, cloneProblem, fetchLogin, fetchRepoPage, firstSay, loginProblem, checksLine, minutesLeft, needsCommitName,
+  accessWord, ago, appApproveLine, appReachLine, deviceLink, oneStepCard, repoChoice, repoWait, canPick, cloneLine, cloneProblem, fetchLogin, fetchRepoPage, firstSay, loginProblem, checksLine, minutesLeft, needsCommitName,
   repoLine, since, sizeText, SLOW_MS, startClone, startFirst, type FirstView, type PickRow,
 } from "./setupActions";
 
@@ -28,6 +28,12 @@ describe("the words", () => {
     expect(repoLine(repo({ private: true, language: null, here: true }), NOW)).toBe("Private · pushed 2 hours ago · on your server");
     expect(repoLine(repo({ push: false }), NOW)).toBe("Agents cannot open pull requests here. Ask the owner for push access.");
     expect(repoLine(repo({ archived: true }), NOW)).toMatch(/archived/);
+    // A repo that another person shares with you says so first. An organisation's repo and the
+    // person's own repo: as before. A row that is off keeps its reason.
+    expect(repoLine(repo({ whose: "shared", private: true }), NOW)).toBe("Shared with you · Private · TypeScript · pushed 2 hours ago");
+    expect(repoLine(repo({ whose: "org" }), NOW)).toBe("TypeScript · pushed 2 hours ago");
+    expect(repoLine(repo({ whose: "own" }), NOW)).toBe("TypeScript · pushed 2 hours ago");
+    expect(repoLine(repo({ whose: "shared", push: false }), NOW)).toBe("Agents cannot open pull requests here. Ask the owner for push access.");
     expect([accessWord(repo()), accessWord(repo({ push: false })), accessWord(repo({ archived: true }))]).toEqual(["Read and push", "Read only", "Archived"]);
     expect([canPick(repo()), canPick(repo({ push: false })), canPick(repo({ archived: true }))]).toEqual([true, false, false]);
   });
@@ -71,11 +77,34 @@ describe("the words", () => {
   });
 
   it("knows the repo part's state: reading, no repo reached yet, a list", () => {
-    const page = (listed: number, app: boolean) => ({ repos: [], total: listed, listed, more: false, capped: false, ...(app ? { app: { manage: [], appUrl: null } } : {}) });
+    const page = (listed: number, app: boolean) => ({ repos: [], total: listed, listed, more: false, capped: false, ...(app ? { app: { manage: [], appUrl: null, login: "ana", installs: [] } } : {}) });
     expect(repoChoice(null)).toBe("reading");
     expect(repoChoice(page(0, true))).toBe("choose");
     expect(repoChoice(page(3, true))).toBe("list");
     expect(repoChoice(page(0, false))).toBe("list");
+  });
+
+  it("knows what the repo part waits for: repos, the person's own repos, or nothing", () => {
+    type Inst = { account: string; type: "User" | "Organization"; own: boolean };
+    const OWN: Inst = { account: "rin-dev", type: "User", own: true };
+    const SHARED: Inst = { account: "kai-lab", type: "User", own: false };
+    const ORG: Inst = { account: "orbit-co", type: "Organization", own: false };
+    const page = (listed: number, installs?: Inst[]) => ({
+      repos: [], total: listed, listed, more: false, capped: false,
+      ...(installs ? { app: { manage: [], appUrl: "https://github.com/apps/choibot", login: "rin-dev", installs } } : {}),
+    });
+    expect(repoWait(null)).toBeNull();
+    // No installation at all: the app reaches no repo (the card "Choose repos on GitHub", as before).
+    expect(repoWait(page(0, []))).toBe("repos");
+    // Only shared repos, or only an organisation's: none of the person's own account yet.
+    expect(repoWait(page(1, [SHARED]))).toBe("own");
+    expect(repoWait(page(2, [ORG]))).toBe("own");
+    // Own and shared, and own only: nothing to wait for.
+    expect(repoWait(page(3, [SHARED, OWN]))).toBeNull();
+    expect(repoWait(page(1, [OWN]))).toBeNull();
+    // The gh login's list (no ChoiBot app): as before.
+    expect(repoWait(page(0))).toBeNull();
+    expect(repoWait(page(4))).toBeNull();
   });
 
   it("has a plain line with what to press for each failure", () => {

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { AVATAR_COLOURS, AVATAR_GRID, AVATAR_VARIANTS, avatarInks, avatarPaths, avatarPixels, avatarVariant, leadAvatar, workerRobot } from "./leadAvatar";
+import { AVATAR_COLOURS, AVATAR_GRID, AVATAR_VARIANTS, avatarInks, avatarPaths, avatarPixels, avatarVariant, leadAvatar } from "./leadAvatar";
 
 // One real set of area names: the six must be easy to tell apart.
 const AREAS = ["app-shop", "indexer", "console", "sorrel", "report-app", "protocol"];
@@ -96,11 +97,14 @@ describe("avatarPixels", () => {
   });
 });
 
-describe("workerRobot", () => {
-  it("same id, same spec; two ids differ; not the lead creature of the same string", () => {
-    expect(workerRobot("agent-1")).toEqual(workerRobot("agent-1"));
-    const ids = Array.from({ length: 20 }, (_, i) => `agent-${i + 1}`);
-    expect(new Set(ids.map((id) => JSON.stringify(workerRobot(id)))).size).toBeGreaterThanOrEqual(10);
-    expect(workerRobot("console")).not.toEqual(leadAvatar("console", 0));
+describe("a lead's avatar does not change", () => {
+  it("every name of the set, in all 12 variants: the spec, the pixels and the paths are the ones of main", () => {
+    const all = NAMES.flatMap((n) => Array.from({ length: AVATAR_VARIANTS }, (_, v) => {
+      const s = leadAvatar(n, v);
+      return { n, v, s, px: avatarPixels(s), paths: avatarPaths(s) };
+    }));
+    expect(all).toHaveLength(NAMES.length * 12);
+    // Made with the code of origin/main 62bcedd (src/lib/leadAvatar.ts), for this same list.
+    expect(createHash("sha256").update(JSON.stringify(all)).digest("hex")).toBe("7cd523f543d6eda8f6db6aae0c467c4505e1fade76ea278e97c774701698900b");
   });
 });

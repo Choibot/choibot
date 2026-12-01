@@ -11,7 +11,7 @@
 // example the repo), or an optional step. "Back" gives the step to do now again.
 "use client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { canStage, endOptions, railParts, rowNote, stageKey, stageStep, type StageShown } from "../../lib/stage";
+import { canStage, endOptions, railParts, rowNote, stageKey, stageStep, startsAtOnce, type StageShown } from "../../lib/stage";
 import { headline, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import type { StepId } from "../../../server/setup/steps";
@@ -96,8 +96,8 @@ function Card({ phone, children, ...data }: { phone: boolean; children: ReactNod
   return <section className={`${c.wrap} ${s.card}`} data-phone={phone ? "" : undefined} {...data}>{children}</section>;
 }
 
-function StageCard({ row, picked, nav, phone, onDone, onBack }: {
-  row: SetupRow; picked: boolean; nav: SetupNav; phone: boolean; onDone: () => Promise<void>; onBack: () => void;
+function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
+  row: SetupRow; picked: boolean; auto: boolean; nav: SetupNav; phone: boolean; onDone: () => Promise<void>; onBack: () => void;
 }) {
   return (
     <Card phone={phone} data-step={row.id} data-state={row.state}>
@@ -107,7 +107,7 @@ function StageCard({ row, picked, nav, phone, onDone, onBack }: {
       </div>
       <p className={c.why}>{row.why}</p>
       {row.error && <p className={c.error}>{row.error}</p>}
-      <StepAction row={row} nav={nav} onDone={onDone} stage />
+      <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage />
       {picked && <div><button type="button" className={`${k.btn} ${k.link}`} onClick={onBack}>Back</button></div>}
     </Card>
   );
@@ -206,16 +206,22 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
 }) {
   const rows = setupRows(setup.answer);
   const [picked, setPicked] = useState<StepId | null>(null);
+  // The step that the user pressed on the end card: its card starts its action at once.
+  const [pressed, setPressed] = useState<StepId | null>(null);
   const [allOpen, setAllOpen] = useState(false);
   const shown: StageShown = stageStep(rows, picked);
+  const auto = startsAtOnce(shown, pressed);
+  // A press is used once: when its card leaves the stage, the press is gone.
+  useEffect(() => { if (pressed && !auto) setPressed(null); }, [pressed, auto]);
   const area = useRef<HTMLDivElement>(null);
   // The rail moves from the second answer on: the first answer draws the done parts at once.
   const answered = setup.answer !== null;
   const [seen, setSeen] = useState(answered);
   useEffect(() => { if (answered) setSeen(true); }, [answered]);
 
-  const pick = (id: StepId) => {
+  const pick = (id: StepId, fromEnd = false) => {
     setPicked(id);
+    setPressed(fromEnd ? id : null);
     setAllOpen(false);
     requestAnimationFrame(() => area.current?.scrollIntoView({ block: "start", behavior: reduced() ? "auto" : "smooth" }));
   };
@@ -225,9 +231,9 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
     await setup.refresh();
   };
   const card = shown.kind === "step"
-    ? <StageCard row={shown.row} picked={shown.picked} nav={nav} phone={phone} onDone={onDone} onBack={() => setPicked(null)} />
+    ? <StageCard row={shown.row} picked={shown.picked} auto={auto} nav={nav} phone={phone} onDone={onDone} onBack={() => { setPicked(null); setPressed(null); }} />
     : shown.kind === "end"
-      ? <EndCard rows={rows} nav={nav} phone={phone} onPick={pick} />
+      ? <EndCard rows={rows} nav={nav} phone={phone} onPick={(id) => pick(id, true)} />
       : <CheckingCard setup={setup} phone={phone} />;
   return (
     <div className={s.stage} data-phone={phone ? "" : undefined}>
@@ -246,7 +252,7 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
           <Swap k={stageKey(shown)}>{card}</Swap>
         </Fold>
       </div>
-      <AllSteps setup={setup} rows={rows} open={allOpen} onToggle={() => setAllOpen(!allOpen)} onPick={pick}
+      <AllSteps setup={setup} rows={rows} open={allOpen} onToggle={() => setAllOpen(!allOpen)} onPick={(id) => pick(id)}
         onStage={shown.kind === "step" ? shown.row.id : null} />
     </div>
   );

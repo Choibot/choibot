@@ -101,6 +101,21 @@ export function readProxySettings(env: Record<string, string | undefined>): (Pro
   return { ...s, tlsDir };
 }
 
+// Behind the ChoiBot door: the console sits behind the ChoiBot sign-in proxy, and the person's
+// account site is https://app.<base>/. The rule: the proxy settings are valid (readProxySettings
+// gives settings, not null and not off) AND CHIEF_CONSOLE_URL is exactly https://<label>.<base>
+// (lower case, no port, no path; <label> is one DNS label and not "app"; <base> has 2 or more
+// labels). Else null. The one function for this rule: the console reads it once at its start,
+// from its own settings only, so no request (Host, X-Forwarded-Host, query, body) changes it.
+const DOOR_CONSOLE_URL_RE = /^https:\/\/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/;
+export function behindChoiBotDoor(env: Record<string, string | undefined>): { accountAddress: string } | null {
+  const s = readProxySettings(env);
+  if (s === null || "off" in s) return null;
+  const m = DOOR_CONSOLE_URL_RE.exec(env.CHIEF_CONSOLE_URL ?? "");
+  if (!m || m[1] === "app") return null;
+  return { accountAddress: `https://app.${m[2]}/` };
+}
+
 // This server's one IPv4 address inside the proxy's network, or null (none, or more than one).
 export function localAddressIn(network: string, interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces()): string | null {
   const found = Object.values(interfaces).flatMap((l) => l ?? []).filter((a) => a.family === "IPv4" && !a.internal && inRange(a.address, network)).map((a) => a.address);

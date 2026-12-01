@@ -2,7 +2,7 @@
 // the tab, the tab goes on to the install page once while the person is away, and the list is
 // read again when this tab shows again.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { awayFrom, chooseCard, installUrl, moveTrip, onReturn, openTrip, resetTrip, tripMoved, tripWaits, type TripWindow } from "./githubTrip";
+import { awayFrom, chooseCard, installUrl, moveTrip, onReturn, openTrip, ownCard, readsOnReturn, resetTrip, tripMayMove, tripMoved, tripWaits, type TripWindow } from "./githubTrip";
 
 const DEVICE = "https://github.com/login/device?user_code=WDJB-MJHT";
 const APP = "https://github.com/apps/choibot";
@@ -158,5 +158,41 @@ describe("the repo part of the card while the app reaches no repo", () => {
       link: { href: `${APP}/installations/new`, text: "Open GitHub again", primary: false },
     });
     expect(chooseCard(null, true)).toEqual({ line: expect.stringContaining("no link to the ChoiBot app"), link: null });
+  });
+});
+
+describe("the app reaches only repos of other accounts", () => {
+  it("has the same link to the install page and one short line above the list", () => {
+    expect(ownCard(APP, false)).toEqual({
+      line: "ChoiBot reaches none of your own repos yet.",
+      link: { href: `${APP}/installations/new`, text: "Choose repos on GitHub", primary: true },
+    });
+    // After the trip moved (or a press of the link): the words of the GitHub tab, a quiet way back.
+    expect(ownCard(APP, true)).toEqual(chooseCard(APP, true));
+  });
+
+  it("the trip moves for no repo and for no own repo, one time only, and only while the person is away", async () => {
+    // No trip of press 1: nothing moves.
+    expect(tripMayMove("own", APP, true)).toBe(false);
+    const t = tab();
+    openTrip(DEVICE, { open: () => t.win });
+    expect(tripMayMove("repos", APP, true)).toBe(true);
+    expect(tripMayMove("own", APP, true)).toBe(true);
+    // A list with own repos, no address of the app, a person who looks at this tab: no move.
+    expect(tripMayMove(null, APP, true)).toBe(false);
+    expect(tripMayMove("own", null, true)).toBe(false);
+    expect(tripMayMove("own", APP, false)).toBe(false);
+    let at = 0;
+    expect(await moveTrip(installUrl(APP), { now: () => at, sleep: async (ms) => { at += ms; t.land(); } })).toBe(true);
+    // Never twice: a second read of the list (also in the other state) moves nothing.
+    expect(tripMayMove("own", APP, true)).toBe(false);
+    expect(tripMayMove("repos", APP, true)).toBe(false);
+  });
+
+  it("reads the list again on a return: always while no repo is reached; with shared repos only after the trip or a press", () => {
+    expect(readsOnReturn("repos", false)).toBe(true);
+    expect(readsOnReturn("own", false)).toBe(false);
+    expect(readsOnReturn("own", true)).toBe(true);
+    expect(readsOnReturn(null, true)).toBe(false);
   });
 });

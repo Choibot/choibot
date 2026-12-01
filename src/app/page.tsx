@@ -42,7 +42,7 @@ import { fetchLeadsState, useLeadsOn } from "../lib/leads";
 import { useLiveLead } from "../lib/useLiveLead";
 import { ExampleTask } from "../components/setup/ExampleTask";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
-import { parseHashRoute } from "../lib/hashRoute";
+import { deviceCodeForward, parseHashRoute } from "../lib/hashRoute";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { AccountLine } from "../components/AccountBar";
 import { UsageMeter } from "../components/UsageMeter";
@@ -242,13 +242,17 @@ export default function Page() {
   // The Server page: the dot of its sidebar row, and "open its thread" on an agent's row.
   const serverLevel = useServerLevel();
   const openFromServer = (id: string) => { setTab("agents"); openTicketAgent(id); };
-  // Hash routes (#pair=, #agent=&reconcile, #pr=, #recurring=, #page=, #brain=diff): act, then clear the hash.
+  // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #page=, #brain=diff): act, then clear the hash.
   useEffect(() => {
     const apply = () => {
       const route = parseHashRoute(location.hash);
       if (!route) return;
       history.replaceState(null, "", location.pathname + location.search);
       if (route.kind === "pair") { holdPairLink(true); setPairCode(route.code); }
+      // The code of "Add a device" (a new device that came here from the account page): the pair
+      // page takes it, with no new history entry. The hold keeps an unpaired answer of the front
+      // proxy (lib/chief openPairPage) from opening the pair page with no code in its place.
+      else if (route.kind === "device-code") { holdPairLink(true); location.replace(deviceCodeForward(route.code)); }
       else if (route.kind === "reconcile") { setTab("agents"); selectAgent(route.agentId); setReviewing(true); }
       else if (route.kind === "pr") seePr({ slug: route.slug, number: route.number });
       // The link of a run's Telegram message: the task's page (a name not in the list shows the list's own "not in the list" state).

@@ -20,10 +20,11 @@ import { DeviceStore } from "./chief/auth.js";
 import { ClaimLinks } from "./chief/claimlink.js";
 import { BoxCodes, DOOR_OP_HEADER, DOOR_PROOF_HEADER, RELINK_PROOF, RELINK_ROUTE, registerFirstRun } from "./chief/firstrun.js";
 import { gateMerge, gateUser, makeGate } from "./chief/gate.js";
+import { ADD_DEVICE_ROUTE, registerAddDevice } from "./chief/adddevice.js";
 import { registerStrongAccess } from "./chief/access.js";
 import { VERSION_HEADER, registerVersionHeader } from "./release.js";
 import {
-  PROXY_TOKEN_HEADER, allowedWithoutDevice, doorProof, hostInRange, inRange, installProxyGate, isTrustedProxyRequest, listenProxy, localAddressIn,
+  PROXY_ENV, PROXY_TOKEN_HEADER, allowedWithoutDevice, behindChoiBotDoor, doorProof, hostInRange, inRange, installProxyGate, isTrustedProxyRequest, listenProxy, localAddressIn,
   parseProxySettings, privateRange, readProxySettings, registerDeviceGate, registerProxyHeaderStrip, devListenerRefusal, stripProxyHeader, type ProxyListener,
 } from "./frontproxy.js";
 import { wsUserOk } from "./chief/wsgate.js";
@@ -53,7 +54,7 @@ type World = { app: FastifyInstance; proxy: ProxyListener; devices: DeviceStore;
 // A console with the walls of the real one: the proxy gate on the HTTP server, the origin guard,
 // the first-run lock (optional), the outer gate, and routes guarded as Deploy/Settings (gateUser)
 // and Merge (gateMerge) are.
-async function world(o: { lock?: boolean; strong?: boolean; token?: string } = {}): Promise<World> {
+async function world(o: { lock?: boolean; strong?: boolean; token?: string; account?: string | null } = {}): Promise<World> {
   const d = mkdtempSync(join(dir, "w-"));
   const app = Fastify();
   installProxyGate(app.server, o.token === undefined ? HASH : createHash("sha256").update(o.token, "utf8").digest("hex"));
@@ -89,6 +90,11 @@ async function world(o: { lock?: boolean; strong?: boolean; token?: string } = {
     app.post("/api/chief/pair/first", async () => ({ ok: "first" }));
   }
   app.post("/api/chief/pair/claim", async () => ({ ok: "claim" }));
+  // "Add a device" (chief/adddevice.ts) with the account address, as index.ts registers it.
+  if (o.account !== undefined) {
+    const account = o.account;
+    registerAddDevice(app, { gate, devices, file: join(d, "add-device-code.json"), account: () => account, log: () => {} });
+  }
   app.get("/api/events", async () => "stream");
   app.get("/editor/*", async () => "editor");
   app.get("/api/echo", async (req) => ({ headers: req.headers, raw: req.raw.rawHeaders, distinct: req.raw.headersDistinct, trusted: isTrustedProxyRequest(req.raw) }));
@@ -159,6 +165,59 @@ describe("the settings of the front proxy", () => {
     const app = Fastify();
     await expect(listenProxy({ http: app.server, address: ADDRESS, from: FROM, port: 0, tlsDir: bad })).rejects.toThrow(/mode 0600/);
     await app.close();
+  });
+});
+
+describe("behind the ChoiBot door: the account address", () => {
+  const proxy = { CONSOLE_PROXY_FROM: "10.0.0.2", CONSOLE_PROXY_NETWORK: "10.0.0.0/16", CONSOLE_PROXY_PORT: "3443", CONSOLE_PROXY_TOKEN_SHA256: HASH, CONSOLE_PROXY_TLS_DIR: "/srv/x/proxy-tls" };
+  const of = (url: string | undefined, settings: Record<string, string | undefined> = proxy) => behindChoiBotDoor({ ...settings, CHIEF_CONSOLE_URL: url });
+
+  it("is https://app.<base>/ for valid proxy settings and a console address https://<label>.<base>", () => {
+    expect(of("https://s1.example.com")).toEqual({ accountAddress: "https://app.example.com/" });
+    expect(of("https://s1.203-0-113-7.sslip.io")).toEqual({ accountAddress: "https://app.203-0-113-7.sslip.io/" });
+  });
+
+  it("is none without valid proxy settings: none set, some missing, one wrong", () => {
+    expect(of("https://s1.example.com", {})).toBeNull();
+    expect(of("https://s1.example.com", { ...proxy, CONSOLE_PROXY_TLS_DIR: undefined })).toBeNull();
+    expect(of("https://s1.example.com", { ...proxy, CONSOLE_PROXY_PORT: "80" })).toBeNull();
+    for (const k of Object.values(PROXY_ENV)) expect(of("https://s1.example.com", { ...proxy, [k]: "" }), k).toBeNull();
+  });
+
+  it("is none for a console address in any other form", () => {
+    for (const url of [
+      undefined, "",
+      "http://s1.example.com", // not https
+      "https://s1.example.com:8443", // a port
+      "https://s1.example.com/", "https://s1.example.com/pair", "https://s1.example.com?x=1", "https://s1.example.com#x", // a path, a query, a fragment
+      "https://app.example.com", // the label is "app"
+      "https://s1.example", "https://example.com", // a base of one label
+      "https://S1.example.com", "https://s1.Example.com", // upper case
+      "https://s1.example.com.", "https://s1..example.com", "https://-s1.example.com", "https://s1-.example.com", "https://s1.example.com\n", " https://s1.example.com",
+      "https://a@s1.example.com", "https://s_1.example.com",
+    ]) {
+      expect(of(url), String(url)).toBeNull();
+    }
+  });
+
+  it("over the private listener: a paired device gets it, the same with another Host, X-Forwarded-Host or query; an unpaired call gets 401 and no value", async () => {
+    const w = await world({ account: "https://app.example.com/" });
+    const device = await w.devices.add("laptop");
+    const add = async (path: string, headers: Record<string, string>) => ok(await call(w, { path, method: "POST", body: "{}", headers: { origin: "https://s1.example", ...headers } }));
+    const asks: [string, Record<string, string>][] = [
+      [ADD_DEVICE_ROUTE, {}],
+      [ADD_DEVICE_ROUTE, { host: "other.example", origin: "https://other.example" }],
+      [ADD_DEVICE_ROUTE, { "x-forwarded-host": "app.other.example", origin: "https://app.other.example" }],
+      [`${ADD_DEVICE_ROUTE}?account=${encodeURIComponent("https://app.other.example/")}`, {}],
+    ];
+    for (const [path, headers] of asks) {
+      const a = await add(path, { "x-choibot-user": device, ...headers });
+      expect([a.status, JSON.parse(a.body).account], `${path} ${JSON.stringify(headers)}`).toEqual([200, "https://app.example.com/"]);
+    }
+    for (const [path, headers] of asks) {
+      const a = await add(path, headers);
+      expect([a.status, a.body], `${path} ${JSON.stringify(headers)}`).toEqual([401, JSON.stringify({ error: "pair-required" })]);
+    }
   });
 });
 

@@ -74,8 +74,9 @@ describe("the list of the ChoiBot app (switch on)", () => {
     slug: o.slug, private: true, push: o.push ?? true, archived: false, language: "TypeScript", pushedAt: "2026-11-20T10:00:00Z", sizeKb: 1200,
   });
   const appList = (repos: PickRepo[]) => ({
-    repos, capped: false,
+    repos, capped: false, login: "ana",
     manage: [{ account: "acme", url: "https://github.com/organizations/acme/settings/installations/12" }],
+    installs: [{ account: "acme", type: "Organization" as const, own: false }],
   });
   function appPick(repos: PickRepo[]) {
     let reads = 0;
@@ -92,8 +93,17 @@ describe("the list of the ChoiBot app (switch on)", () => {
     const { p, reads, ghReads } = appPick([repo({ slug: "acme/shop" }), repo({ slug: "acme/infra", push: false })]);
     const page = await p.page();
     expect(page.repos.map((r) => r.slug)).toEqual(["acme/shop", "acme/infra"]);
-    expect(page.app).toEqual({ manage: [{ account: "acme", url: "https://github.com/organizations/acme/settings/installations/12" }], appUrl: "https://github.com/apps/choibot" });
+    expect(page.app).toEqual({
+      manage: [{ account: "acme", url: "https://github.com/organizations/acme/settings/installations/12" }], appUrl: "https://github.com/apps/choibot",
+      // The signed-in login and the installations: the step knows if one is on the person's own account.
+      login: "ana", installs: [{ account: "acme", type: "Organization", own: false }],
+    });
     expect([reads(), ghReads()]).toEqual([1, 0]);
+  });
+
+  it("keeps whose each repo is, and the order of the app's list (own repos first)", async () => {
+    const { p } = appPick([{ ...repo({ slug: "ana/notes" }), whose: "own" }, { ...repo({ slug: "kai-lab/tool" }), whose: "shared" }]);
+    expect((await p.page()).repos.map((r) => [r.slug, r.whose])).toEqual([["ana/notes", "own"], ["kai-lab/tool", "shared"]]);
   });
 
   it("refuses the copy of a repo that the app does not reach, or may not push", async () => {

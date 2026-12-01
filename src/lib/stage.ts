@@ -33,6 +33,13 @@ export function stageStep(rows: SetupRow[], picked: StepId | null): StageShown {
   return open && open.state !== "checking" ? { kind: "step", row: open, picked: false } : { kind: "checking" };
 }
 
+// One press: the card of a step that the user pressed on the end card starts its action at once
+// (StepAction `auto`, the code picture of the phone). The same step on the stage for another reason
+// (the step to do now, a pick from the fold, "Back", a reload) waits for its own button. When this
+// is false, the press is spent: its card left the stage, and it never starts a second time.
+export const startsAtOnce = (s: StageShown, pressed: StepId | null): boolean =>
+  pressed !== null && s.kind === "step" && s.picked && s.row.id === pressed;
+
 // The key of what is on the stage: a new key is a new card (the old one leaves, the new one comes).
 export const stageKey = (s: StageShown): string => (s.kind === "step" ? s.row.id : s.kind);
 

@@ -2,7 +2,7 @@
 // you, To sort, In work, Next, Done this week, and a closed fold of tickets the lead called not
 // work). Titles, lines and worker labels are written by agents: they show as plain text only.
 // An item in "Waits for you" or "In work" shows its nest at all times: its own ticket strips, then
-// each worker (robot, label, state word, PR mark) with its strips, then the hand-linked PRs.
+// each worker (state dot, label, state word, PR mark) with its strips, then the hand-linked PRs.
 // A tap on any other row opens its links in place. The row menu has Change, Move to top, Drop (Bring back on
 // a done row). The grip drags a row inside its group; a release sends the whole open order.
 "use client";
@@ -11,7 +11,7 @@ import type { Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkRow, Wor
 import { clockText } from "../lib/accounts";
 import { addWork, backWork, dropWork, lateWord, makeItem, moveId, orderWork, renameWork, settledOrder, shownIds, sortWord, topWork, type WriteResult } from "../lib/work";
 import { CheckIcon, ChevronIcon, GripIcon, InboxIcon, MinusIcon, MoreIcon, PlusIcon } from "./SideIcons";
-import { WorkerRobot } from "./WorkerRobot";
+import { StatusDot } from "./StatusDot";
 import s from "./WorkList.module.css";
 
 export type WorkActions = { area: string; openAgent: (id: string) => void; openTicket: (id: string) => void };
@@ -137,14 +137,14 @@ function StripButton({ strip: t, now, onOpen }: { strip: Strip; now: number; onO
   );
 }
 
-// A worker: the button (robot with its state dot, label, state word) opens the agent; the PR mark is
-// its sibling, never inside it.
+// A worker: the button (its state dot, label, state word) opens the agent, as a sidebar row; the PR
+// mark is its sibling, never inside it.
 function WorkerLine({ w, onOpen }: { w: NestWorker; onOpen: (id: string) => void }) {
   const mark = w.pr ? prMarkText(w.pr) : "";
   return (
     <div className={s.worker} data-worker={w.id}>
       <button type="button" className={s.wBtn} aria-label={`Open ${w.label}, ${w.word}`} onClick={() => onOpen(w.id)}>
-        <WorkerRobot id={w.id} size={24} status={{ dot: w.dot, word: w.word }} />
+        <StatusDot status={{ dot: w.dot, word: w.word }} />
         <span className={s.wText}>
           <span className={s.wLabel}>{w.label}</span>
           <span className={w.held ? `${s.wWord} ${s.held}` : s.wWord}>{w.word}</span>

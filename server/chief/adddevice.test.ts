@@ -45,7 +45,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function build(o: { misconfigured?: string; lock?: boolean; paired?: boolean; address?: () => Promise<string | null> } = {}): Promise<void> {
+async function build(o: { misconfigured?: string; lock?: boolean; paired?: boolean; address?: () => Promise<string | null>; account?: () => string | null } = {}): Promise<void> {
   await app?.close();
   devices = new DeviceStore(join(dir, "chief", "user-devices.json"), { now: () => now });
   if (o.paired !== false) laptop = await devices.add("computer");
@@ -58,7 +58,7 @@ async function build(o: { misconfigured?: string; lock?: boolean; paired?: boole
       caller: (req) => gate.caller(req), pageRoute: "/*",
     });
   }
-  registerAddDevice(app, { gate, devices, file: codeFile, now: () => now, log: (s) => logs.push(s), changed: () => { changes++; }, address: o.address });
+  registerAddDevice(app, { gate, devices, file: codeFile, now: () => now, log: (s) => logs.push(s), changed: () => { changes++; }, address: o.address, account: o.account });
   app.all("/*", async (req) => ({ page: req.raw.url }));
   await app.ready();
 }
@@ -119,6 +119,34 @@ describe("the code", () => {
     // A caller that is not paired gets no code and no address.
     await build({ address: async () => "https://server.example.ts.net" });
     expect((await mint({})).json()).toEqual(PAIR);
+  });
+
+  it("gives the account address of a console behind the ChoiBot door with the code, the same whatever the request says", async () => {
+    // A console with no such address (not behind the door): none.
+    expect((await mint()).json().account).toBeNull();
+    await build({ account: () => null });
+    expect((await mint()).json().account).toBeNull();
+    await build({ account: () => "https://app.example.com/" });
+    const res = await mint();
+    expect(res.statusCode).toBe(200);
+    expect(res.json().account).toBe("https://app.example.com/");
+    // Another Host, X-Forwarded-Host, query or body: the same value.
+    const other = "https://app.other.example/";
+    for (const ask of [
+      { headers: { host: "other.example" } },
+      { headers: { "x-forwarded-host": "app.other.example" } },
+      { query: { account: other } },
+      { payload: { account: other } },
+    ]) {
+      const a = await app.inject({ method: "POST", url: ADD_DEVICE_ROUTE, ...ask, headers: { [USER_HEADER]: laptop, ...(ask.headers ?? {}) } });
+      expect([a.statusCode, a.json().account], JSON.stringify(ask)).toEqual([200, "https://app.example.com/"]);
+    }
+    // A caller that is not paired gets no code and no value.
+    const unpaired: Record<string, string>[] = [{}, { [USER_HEADER]: "not-a-token" }];
+    for (const headers of unpaired) {
+      const a = await mint(headers);
+      expect([a.statusCode, a.json()]).toEqual([403, PAIR]);
+    }
   });
 
   it("refuses a caller that is not paired: no token, a wrong token", async () => {

@@ -5,7 +5,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EnvWriteError, patchEnvText, readEnvKeys, writeEnvFile, envFileWritable, envWriteBusy } from "./envfile.js";
+import { PROXY_ENV } from "../frontproxy.js";
+import { EnvWriteError, WRITABLE_KEYS, patchEnvText, readEnvKeys, writeEnvFile, envFileWritable, envWriteBusy } from "./envfile.js";
 
 const TOKEN = "123456789:AAH-made-up-token-for-tests-ONLY_x";
 const NEW_TOKEN = "987654321:BBH-another-made-up-token-for-tests_y";
@@ -117,6 +118,20 @@ describe("writeEnvFile", () => {
     expect(text).toContain("TELEGRAM_MASTER_THREAD_ID=7\n");
     expect(text).toContain("TELEGRAM_CRON_THREAD_ID=4\n");
     expect(envWriteBusy()).toBe(false);
+  });
+  it("never writes or removes the console address or a front-proxy setting (behind the ChoiBot door they give the account address)", async () => {
+    const keys = ["CHIEF_CONSOLE_URL", ...Object.values(PROXY_ENV)];
+    expect((WRITABLE_KEYS as readonly string[]).filter((k) => k === "CHIEF_CONSOLE_URL" || k.startsWith("CONSOLE_PROXY_"))).toEqual([]);
+    for (const k of keys) {
+      expect(WRITABLE_KEYS as readonly string[], k).not.toContain(k);
+      for (const v of ["x", null]) {
+        expect(() => patchEnvText(SAMPLE, { [k]: v } as never), k).toThrow(EnvWriteError);
+        expect(() => patchEnvText(SAMPLE, { [k]: v } as never), k).toThrow(k);
+        await expect(writeEnvFile(env, { [k]: v } as never), k).rejects.toThrow(EnvWriteError);
+      }
+    }
+    expect(await readFile(env, "utf8")).toBe(SAMPLE);
+    expect((await readdir(dir)).sort()).toEqual([".env"]);
   });
   it("an error text never holds a value of the file", async () => {
     let msg = "";

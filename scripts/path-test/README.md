@@ -46,7 +46,8 @@ The test is made for a machine that runs a live console under the same Linux use
   `sudo`, `tailscale`, `crontab`, `claude`, `gh` and `systemd-run` are not on that `PATH`.
 - The fakes: `systemctl` (it starts the console as a plain process), `systemd-run`, `loginctl`,
   `sudo` (it runs nothing and counts the calls), `tailscale`, `curl`, `claude` (the login, the
-  model of the guide, the session of the install agent, the first agent), `gh` (the GitHub tool
+  model of the guide, the session of the install agent, the lead of the tour that starts a
+  helper for each message, the helper), `gh` (the GitHub tool
   and GitHub itself: bare git repos in the test folder), a Telegram Bot API on 127.0.0.1 and the
   private address (a TLS listener on 127.0.0.1).
 - A guard in each Node process of the test (the console and the commands) refuses a connection
@@ -68,16 +69,19 @@ Do not change `scripts/install-test/run.sh` or a fake while a run is in progress
 The install line → the Claude login → the console under the new names → both addresses show
 only the pairing screen → the first device pairs with the code of the script → the Set-up page
 is the home → the guide welcomes and answers → Connect GitHub with a code → the commit name →
-pick a repo → the first agent (a real commit, a real push, a pull request and its ticket) → the
-ticket in the row and in the Queue → Merge from the row → the done screen → Add a device (a
-second browser, phone size) → Telegram (the token form, "Connect your chat", a ticket card, a
-tap) → a lead from the done card → the home is the normal console → the install line again.
+pick a repo → the lead with one press, and "Send" on its first task: the lead starts a helper
+(a real commit, a real push, a pull request and its ticket) → the ticket in the Queue → Merge
+from the row → the end card of the stage → Add a device with one press (one code for each
+press; a second browser, phone size) → Telegram (the token form, "Connect your chat", a ticket
+card, a tap) → the step of the lead names its room → the home is the normal console → the
+install line again.
 
 **B · laptop only, and things go wrong.** No Tailscale: the SSH tunnel address. A failed install
 step with no Claude login → the install line again with a login: the install agent (a fake
 session, each call through the REAL rule hook) → a wrong pairing code and a spent one → no Claude
 login: the guide is off and the rows work → the GitHub code runs out → the repo copy fails → the
-plan limit closes the guide → the first agent stops with no pull request, "Try again" → Merge →
+plan limit closes the guide → the helper stops with no pull request, the user tells the lead to
+try again → Merge →
 the end of the set-up with the tunnel only → Add a device at the tunnel address → Tailscale
 comes later: "Add a device" at the tunnel address pairs this browser at the private address →
 a hosted console: all devices are revoked and the test writes the first-start file that an image's

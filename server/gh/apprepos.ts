@@ -2,6 +2,8 @@
 // the GitHub app plan): the picker of the Set-up page lists these, and nothing else of the
 // account. GitHub's REST API with the app's user token, from GitHub's docs ("REST API endpoints
 // for GitHub App installations", read 2026-11-26):
+//   GET /user                                            the signed-in login (the same read as
+//                                                        `gh api user` of the GitHub step)
 //   GET /user/installations                              the installations of the app that the
 //                                                        person can reach (id, account, html_url,
 //                                                        permissions)
@@ -10,7 +12,13 @@
 // The token goes in the Authorization header of a request of this process: never in an argv or
 // an env, and with no gh in between, so a missing token never falls back to another login.
 // A row can be picked only when the person may push AND the installation may write contents.
-import type { PickRepo } from "../setup/repopick.js";
+// GitHub lists every installation where the person can reach a repo, also the one of another
+// person's account that shares a repo with this person. So each installation and each row says
+// whose it is: the person's own account, an organisation, or another person ("shared"). The
+// person's own repos come first, and only the person's own and the organisations' installations
+// give a link to change them (another person's settings page is not this person's to change).
+// The login is never logged.
+import type { PickRepo, Whose } from "../setup/repopick.js";
 
 export const GITHUB_API = "https://api.github.com";
 const PER_PAGE = 100;
@@ -23,7 +31,11 @@ const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 
 // Where the person changes the repos of one installation (GitHub gives the address).
 export type ManageLink = { account: string; url: string };
-export type AppRepos = { repos: PickRepo[]; capped: boolean; manage: ManageLink[] };
+// One installation of the app: its account, the account's type, and is it the signed-in login.
+export type Installation = { account: string; type: "User" | "Organization"; own: boolean };
+export type AppRepos = { repos: PickRepo[]; capped: boolean; manage: ManageLink[]; login: string; installs: Installation[] };
+
+const RANK: Record<Whose, number> = { own: 0, org: 1, shared: 2 };
 
 export type AppReposDeps = {
   token: () => Promise<string | null>;
@@ -63,11 +75,12 @@ function manageUrl(v: unknown): string | null {
   } catch { return null; }
 }
 
-function row(r: Record<string, unknown>, canWrite: boolean): PickRepo | null {
+function row(r: Record<string, unknown>, canWrite: boolean, whose: Whose): PickRepo | null {
   if (typeof r.full_name !== "string" || !SLUG_RE.test(r.full_name)) return null;
   const perms = (r.permissions ?? {}) as Record<string, unknown>;
   return {
     slug: r.full_name,
+    whose,
     private: r.private === true,
     push: canWrite && perms.push === true,
     archived: r.archived === true,
@@ -77,34 +90,45 @@ function row(r: Record<string, unknown>, canWrite: boolean): PickRepo | null {
   };
 }
 
-// Every repo of every installation that the person can reach, the ones pushed to last first.
+// Every repo of every installation that the person can reach: the person's own first, then the
+// organisations', then the shared ones; in each group the ones pushed to last first.
 export async function listAppRepos(d: AppReposDeps): Promise<AppRepos> {
   const token = await d.token();
   if (!token) throw new AppReposError("not-connected", "GitHub is not connected");
+  const user = await getJson(d, token, "/user");
+  const me = typeof user.login === "string" && LOGIN_RE.test(user.login) ? user.login : null;
+  if (!me) throw new AppReposError("no-answer", "GitHub gave no login");
   const inst = await getJson(d, token, `/user/installations?per_page=${PER_PAGE}`);
   const list = Array.isArray(inst.installations) ? (inst.installations as Record<string, unknown>[]) : [];
   const repos = new Map<string, PickRepo>();
   const manage: ManageLink[] = [];
+  const installs: Installation[] = [];
   let capped = list.length > MAX_INSTALLS;
   for (const i of list.slice(0, MAX_INSTALLS)) {
     if (!Number.isSafeInteger(i.id) || (i.id as number) <= 0) continue;
     const account = (i.account ?? {}) as Record<string, unknown>;
     const login = typeof account.login === "string" && LOGIN_RE.test(account.login) ? account.login : null;
+    const type = account.type === "Organization" ? "Organization" : "User";
+    const own = login !== null && login.toLowerCase() === me.toLowerCase();
+    const whose: Whose = own ? "own" : type === "Organization" ? "org" : "shared";
+    if (login) installs.push({ account: login, type, own });
     const url = manageUrl(i.html_url);
-    if (login && url) manage.push({ account: login, url });
+    if (login && url && whose !== "shared") manage.push({ account: login, url });
     // The installation may write contents: a push and a merge need it.
     const canWrite = ((i.permissions ?? {}) as Record<string, unknown>).contents === "write";
     for (let page = 1; ; page++) {
       const p = await getJson(d, token, `/user/installations/${i.id as number}/repositories?per_page=${PER_PAGE}&page=${page}`);
       const rows = Array.isArray(p.repositories) ? (p.repositories as Record<string, unknown>[]) : [];
       for (const r of rows) {
-        const x = row(r, canWrite);
+        const x = row(r, canWrite, whose);
         if (x && !repos.has(x.slug.toLowerCase())) repos.set(x.slug.toLowerCase(), x);
       }
       if (rows.length < PER_PAGE) break;
       if (page === MAX_PAGES) { capped = true; break; }
     }
   }
-  const sorted = [...repos.values()].sort((a, b) => (b.pushedAt ?? "").localeCompare(a.pushedAt ?? ""));
-  return { repos: sorted, capped, manage };
+  const rank = (r: PickRepo) => RANK[r.whose ?? "shared"];
+  const sorted = [...repos.values()].sort((a, b) => rank(a) - rank(b) || (b.pushedAt ?? "").localeCompare(a.pushedAt ?? ""));
+  manage.sort((a, b) => Number(b.account.toLowerCase() === me.toLowerCase()) - Number(a.account.toLowerCase() === me.toLowerCase()));
+  return { repos: sorted, capped, manage, login: me, installs };
 }

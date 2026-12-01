@@ -1,26 +1,29 @@
 // src/components/AgentList.test.ts — the sidebar and the rooms of the tour (design C2, C5): a
 // console with no tour shows every row as before; a tour shows the rows of its open rooms only,
 // with the one-line hint of a new room under its row.
+import { existsSync, readFileSync } from "node:fs";
 import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ALL_OPEN, HINTS, type TourView } from "../../server/setup/rooms";
+import type { AgentSession } from "../lib/agents";
 import type { PageView } from "../lib/pages";
 import type { WidgetInfo } from "../lib/widgets";
 import { AgentList, type RoomsProp } from "./AgentList";
 
 vi.mock("../app/fonts", () => ({ geistSans: { style: { fontFamily: "a" }, variable: "" }, geistMono: { style: { fontFamily: "b" }, variable: "" } }));
-// The lead rows come from the server (an effect): a test gives its leads through groupAgents.
-const fake = vi.hoisted(() => ({ leads: [] as { id: string; area: string; status: string }[] }));
+// The lead rows and the agent rows come from the server (an effect): a test gives them through groupAgents.
+const fake = vi.hoisted(() => ({ leads: [] as { id: string; area: string; status: string; workers?: unknown[] }[], other: [] as unknown[] }));
 vi.mock("../lib/agentGroups", async (orig) => {
   const real = await orig<typeof import("../lib/agentGroups")>();
   return {
     ...real,
     groupAgents: (sessions: Parameters<typeof real.groupAgents>[0], leads: Parameters<typeof real.groupAgents>[1]) => {
       const g = real.groupAgents(sessions, leads);
-      return fake.leads.length ? { ...g, leads: fake.leads.map((lead) => ({ lead, workers: [] })) } : g;
+      const out = fake.leads.length ? { ...g, leads: fake.leads.map(({ workers = [], ...lead }) => ({ lead, workers })) } : g;
+      return fake.other.length ? { ...out, other: fake.other } : out;
     },
   };
 });
@@ -165,5 +168,86 @@ describe("the Pages group", () => {
     const phone = rows(drawPages(two, true));
     expect(phone).toHaveLength(2);
     for (const r of phone) expect(r).not.toContain("draggable");
+  });
+});
+
+// The owner (ticket qq61qt1a5): "Just remove worker avatar it's too noisy." An agent's row is its
+// plain status dot, then its name, on the desktop and on the phone; a lead keeps its avatar.
+describe("an agent's row: the plain status dot, no worker avatar", () => {
+  const agent = (over: Partial<AgentSession>): AgentSession => ({ id: "w-run", label: "Pinned pages: the list", status: "running", branch: "feat/x", repo: "r", worktree: "/w", ...over });
+  const run = agent({});
+  const turn = agent({ id: "w-turn", label: "Plus menu", status: "idle" });
+  const limit = agent({ id: "w-limit", label: "Headless runner", status: "idle", stop: { why: "limit", text: "cut", at: 1 } });
+  const helper = agent({ id: "w-helper", label: "Landing font", status: "idle", spawnedBy: "lead-shop" });
+  const drawAgents = (phone = false) => {
+    fake.leads = [{ id: "lead-shop", area: "shop", status: "idle", workers: [helper] }];
+    fake.other = [run, turn, limit];
+    try {
+      return renderToStaticMarkup(createElement(AgentList, {
+        selected: "w-turn", onSelect: () => {}, phone, master: row, leads: { selected: null, onSelect: () => {} },
+      }));
+    } finally { fake.leads = []; fake.other = []; }
+  };
+  // The markup of one row: from its div to the next agent row (or the end).
+  const rowOf = (html: string, id: string) => {
+    const at = html.indexOf(`<div data-open-agent="${id}"`);
+    expect(at).toBeGreaterThan(-1);
+    const next = html.indexOf("<div data-open-agent=", at + 1);
+    return html.slice(at, next === -1 ? undefined : next);
+  };
+  const ROWS = [[run, "running"], [turn, "your turn"], [limit, "stopped at a limit"], [helper, "your turn"]] as const;
+
+  for (const phone of [false, true]) {
+    it(`each open row (${phone ? "phone" : "desktop"}, a plain agent and a lead's worker): the dot with its word, then the name; no sprite`, () => {
+      const html = drawAgents(phone);
+      for (const [a, word] of ROWS) {
+        const r = rowOf(html, a.id);
+        expect(r).toMatch(new RegExp(`<button[^>]*><span class="[^"]*dotw[^"]*" role="img" title="${word}" aria-label="${word}"><i class="[^"]*"></i></span>`));
+        expect(r.match(/role="img"/g)).toHaveLength(1);
+        // The row's main button (dot, name, tags): no sprite in it.
+        const pick = r.slice(r.indexOf("<button"), r.indexOf("</button>"));
+        expect(pick).not.toContain("<svg");
+        expect(r).not.toContain("data-worker-robot");
+        expect(r).not.toContain("data-size");
+        expect(r).toContain(`>${a.label}<`);
+      }
+      // The lead row keeps its avatar.
+      expect(html).toMatch(phone ? /data-lead-row[^]*?data-size="36"[^>]*><svg/ : /data-lead-row[^]*?data-size="24"[^>]*><svg/);
+    });
+  }
+
+  it("the row keeps its words: the name and the limit tag", () => {
+    const r = rowOf(drawAgents(), limit.id);
+    expect(r).toContain(">Headless runner<");
+    expect(r).toContain(">at a limit<");
+  });
+
+  it("the open row and the closed row: StatusDot, the plain 30 px row (no robot row class)", () => {
+    const src = readFileSync(new URL("./AgentList.tsx", import.meta.url), "utf8");
+    expect(src).toContain("<StatusDot status={agentDot(a)} />");
+    expect(src).toContain("<StatusDot status={closedDot(a.status)} />");
+    expect(src).not.toMatch(/WorkerRobot|AgentMark|robotRow/);
+    expect(src).toMatch(/data-closed-agent=\{a\.id\} className=\{`\$\{s\.row\} \$\{s\.rowClosed\}/);
+    const css = readFileSync(new URL("./AgentSidebar.module.css", import.meta.url), "utf8");
+    expect(css).not.toContain("robotRow");
+    expect(css).toMatch(/\.row \{[^}]*height: 30px;/);
+    expect(css).toContain(".leadRow { height: 32px; --av-ring: var(--bg-0); }");
+    // The phone's row as before the robot: the 18 px dot column.
+    expect(css).toContain(".list[data-phone] .dotw { width: 18px; color: var(--ink-1); }");
+  });
+
+  it("a worker's page has no avatar in its header; a lead's page keeps its avatar", () => {
+    const page = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+    const worker = page.match(/<AgentPane key=\{agentId\}[^\n]*\/>/);
+    expect(worker?.[0]).toBeTruthy();
+    expect(worker?.[0]).not.toContain("avatar=");
+    expect(page).toContain("avatar={<LeadAvatar area={leadSel.area} size={36} />}");
+    expect(page).not.toContain("WorkerRobot");
+  });
+
+  it("the worker robot is gone from the code", () => {
+    expect(existsSync(new URL("./WorkerRobot.tsx", import.meta.url))).toBe(false);
+    const lib = readFileSync(new URL("../lib/leadAvatar.ts", import.meta.url), "utf8");
+    expect(lib).not.toMatch(/workerRobot|WORKER_SEED|\bhat\b/i);
   });
 });

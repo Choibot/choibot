@@ -52,6 +52,9 @@ export type AddDeviceDeps = {
   // code at an address of the server itself (the SSH tunnel) gets it with the code: the new
   // device, and this browser too, pair at that address.
   address?: () => Promise<string | null>;
+  // Behind the ChoiBot door (frontproxy.ts behindChoiBotDoor): the person's account site,
+  // https://app.<base>/, or null. index.ts reads it once at the start; no request changes it.
+  account?: () => string | null;
   now?: () => number;
   log?: (s: string) => void;
 };
@@ -78,7 +81,8 @@ export function registerAddDevice(app: FastifyInstance, d: AddDeviceDeps): void 
     log(`[chief] device ${device.label} made a code to add a device`);
     // ttlMs: the page counts down on its own clock.
     const address = d.address ? await d.address().catch(() => null) : null;
-    return reply.code(200).send({ code, expiresAt, ttlMs: ADD_CODE_TTL_MS, address: address && ADDRESS_RE.test(address) ? address : null });
+    const account = d.account?.() ?? null;
+    return reply.code(200).send({ code, expiresAt, ttlMs: ADD_CODE_TTL_MS, address: address && ADDRESS_RE.test(address) ? address : null, account });
   });
 
   app.delete(ADD_DEVICE_ROUTE, async (req: FastifyRequest, reply: FastifyReply) => {

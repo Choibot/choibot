@@ -245,6 +245,34 @@ describe("opensPairPage (a 401 pair-required of the front proxy)", () => {
     // The page cleared the hash, the link is still held.
     expect(opensPairPage("/", "", true)).toBe(false);
   });
+  it("does not open /pair from a page that holds the code of a new device (#code=): the page takes it to /pair", () => {
+    expect(opensPairPage("/", "#code=ABCD-EFGH", false)).toBe(false);
+    expect(opensPairPage("/", "#code=ABCD-EFGH&from=account", false)).toBe(false);
+    expect(opensPairPage("/", "#codes=ABCD-EFGH", false)).toBe(true);
+  });
+  // A 401 that comes before the page reads its hash: the link is read when the module loads.
+  async function opensOn401WithHashAtLoad(hash: string): Promise<boolean> {
+    const replace = vi.fn();
+    const location = { pathname: "/", hash, replace };
+    vi.stubGlobal("window", { location });
+    vi.resetModules();
+    try {
+      const fresh = await import("./chief");
+      location.hash = "";
+      const proxy401 = async () => new Response(JSON.stringify({ error: "pair-required" }), { status: 401 });
+      await fresh.chiefFetch("/api/chief/state", undefined, { fetch: proxy401, storage: null });
+      return replace.mock.calls.length > 0;
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  }
+  it("holds a link that was in the hash when the page loaded (#pair= or #code=), and only such a link", async () => {
+    expect(await opensOn401WithHashAtLoad("#code=ABCD-EFGH")).toBe(false);
+    expect(await opensOn401WithHashAtLoad("#pair=abc")).toBe(false);
+    expect(await opensOn401WithHashAtLoad("")).toBe(true);
+    expect(await opensOn401WithHashAtLoad("#agent=a1&reconcile")).toBe(true);
+  });
 });
 
 describe("chiefFetch and the front proxy's 401", () => {

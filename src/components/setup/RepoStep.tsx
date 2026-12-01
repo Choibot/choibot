@@ -4,9 +4,9 @@
 // reason. The copy runs on the server: a page that closes and comes back sees how far it is.
 "use client";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { awayFrom, chooseCard, installUrl, moveTrip, onReturn, tripMoved, tripWaits } from "../../lib/githubTrip";
+import { chooseCard, installUrl, moveTrip, onReturn, ownCard, readsOnReturn, tripMayMove, tripMoved } from "../../lib/githubTrip";
 import {
-  accessWord, canPick, cloneLine, cloneProblem, fetchClone, fetchRepoPage, repoChoice, repoLine, startClone,
+  accessWord, canPick, cloneLine, cloneProblem, fetchClone, fetchRepoPage, repoLine, repoWait, startClone,
   type CloneState, type PickRow, type RepoPage,
 } from "../../lib/setupActions";
 import { ExternalIcon, RefreshIcon } from "../SideIcons";
@@ -47,6 +47,18 @@ export function ChooseCard({ appUrl, moved, emptyReads, reading, listErr, onRead
         </div>
       </div>
     </>
+  );
+}
+
+// The ChoiBot app reaches repos, but none of the person's own account: the same link to the
+// install page, first, above the list (ownCard has the words). The list stays pickable.
+export function OwnCard({ appUrl, moved, onGo }: { appUrl: string; moved: boolean; onGo: () => void }) {
+  const card = ownCard(appUrl, moved);
+  return (
+    <div className={c.acts} data-part="own">
+      <a className={`${k.btn} ${card.link.primary ? k.primary : k.quiet}`} href={card.link.href} target="_blank" rel="noopener noreferrer" onClick={onGo}>{card.link.text}<ExternalIcon /></a>
+      <span className={c.quiet}>{card.line}</span>
+    </div>
   );
 }
 
@@ -97,9 +109,13 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
   // The ChoiBot app reaches no repo yet: the person chooses its repos on GitHub in another tab.
   // When this page shows again, the list is read again ("Read the list again" does the same).
   // `emptyReads`: the reads that still gave no repo, after the first one.
-  const waitsForRepos = repoChoice(list?.last ?? null) === "choose";
+  // The app reaches only repos of other accounts ("own"): the same choice, above the list.
+  const wait = repoWait(list?.last ?? null);
+  const waitsForRepos = wait === "repos";
   const appUrl = list?.last.app?.appUrl ?? null;
   const [moved, setMoved] = useState(tripMoved);
+  // A press of the link above the list (the person went to GitHub).
+  const [went, setWent] = useState(false);
   const [emptyReads, setEmptyReads] = useState(0);
   const lastRead = useRef(list);
   useEffect(() => {
@@ -109,16 +125,18 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
     if (!waitsForRepos) { setEmptyReads(0); return; }
     if (before !== null) setEmptyReads((n) => n + 1);
   }, [list, waitsForRepos]);
+  const sent = moved || went;
   useEffect(() => {
-    if (!waitsForRepos) return;
+    if (!readsOnReturn(wait, sent)) return;
     return onReturn(() => { void read(q.trim(), 0, { fresh: true }); });
-  }, [waitsForRepos, read, q]);
+  }, [wait, sent, read, q]);
   // The one trip: the person approved in the GitHub tab of press 1 and is still there. That tab
-  // goes on to the app's install page (once). A person who looks at this tab presses the link.
+  // goes on to the app's install page (once), also when the app reaches only shared repos. A
+  // person who looks at this tab presses the link.
   useEffect(() => {
-    if (!waitsForRepos || !appUrl || !tripWaits() || !awayFrom()) return;
+    if (!appUrl || !tripMayMove(wait, appUrl)) return;
     void moveTrip(installUrl(appUrl)).then((ok) => { if (ok) setMoved(true); });
-  }, [waitsForRepos, appUrl]);
+  }, [wait, appUrl]);
 
   const copying = clone.state === "copying";
   useEffect(() => {
@@ -157,6 +175,7 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
     <>
       {clone.state === "failed" && <p className={c.error} role="alert">{clone.repo}: {cloneProblem(clone.reason)}</p>}
       {err && <p className={c.error} role="alert">{err}</p>}
+      {wait === "own" && appUrl && <OwnCard appUrl={appUrl} moved={sent} onGo={() => setWent(true)} />}
       <div className={c.card} data-part="repos">
         <div className={c.search}>
           <input className={k.input} type="search" value={q} placeholder="Search your repos" aria-label="Search your repos"

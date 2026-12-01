@@ -81,6 +81,7 @@ describe("GET /api/github/app/repos", () => {
   const LIST = {
     repos: [{ slug: "Acme/Shop", private: true, push: true, archived: false, language: null, pushedAt: null, sizeKb: 1 }],
     capped: false, manage: [{ account: "acme", url: "https://github.com/organizations/acme/settings/installations/12" }],
+    login: "ana", installs: [{ account: "acme", type: "Organization" as const, own: false }],
   };
   function lists(o: { key: "ok" | "none"; reach?: () => Promise<typeof LIST> }) {
     const a = Fastify();

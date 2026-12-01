@@ -46,13 +46,12 @@ section:first-child > .grp { margin-top: 2px; }
 .link:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 
 /* The nest of an item, always shown: own strips, each worker and its strips, then the hand-linked
-   PRs. Strips sit 34 px in (robot 24 + gap 10), under the worker's label. The robot keeps its
-   own size (never scaled here); `--av-ring` is the card colour behind its state dot. */
+   PRs. A worker is its state dot, its label and its state word. Strips sit 26 px in (dot 16 +
+   gap 10), under the worker's label; a hand-linked PR's text too (icon 16 + gap 10). */
 .nest { align-self: stretch; display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-top: 8px; }
 .worker { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .worker:not(:first-child), .strip + .prLine { margin-top: 4px; }
-.wBtn { all: unset; box-sizing: border-box; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; border-radius: 4px; cursor: pointer; --av-ring: var(--bg-1); }
-.row[data-drag] .wBtn { --av-ring: var(--bg-2); }
+.wBtn { all: unset; box-sizing: border-box; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; border-radius: 4px; cursor: pointer; }
 .wBtn:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; }
 .wText { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; font-size: 13.5px; line-height: 1.35; }
 .wLabel { min-width: 0; font-weight: var(--weight-medium); overflow-wrap: anywhere; }
@@ -64,7 +63,7 @@ section:first-child > .grp { margin-top: 2px; }
 a.prMark:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 @media (hover: hover) { a.prMark:hover { text-decoration: underline; } }
 
-.strip { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: 34px; padding: 5px 8px; border-radius: var(--radius-sm); background: var(--bg-2); font-size: 13px; line-height: 1.35; cursor: pointer; }
+.strip { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: 26px; padding: 5px 8px; border-radius: var(--radius-sm); background: var(--bg-2); font-size: 13px; line-height: 1.35; cursor: pointer; }
 .strip[data-kind="answered"] { background: none; }
 .strip:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 @media (hover: hover) { .strip:hover .stripTitle { text-decoration: underline; } }
@@ -78,7 +77,7 @@ a.prMark:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 .strip[data-kind="turn"] .pill { background: var(--inv); color: var(--inv-ink); }
 
 .prLine { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--ink-1); font-size: 13px; line-height: 1.35; text-decoration: none; border-radius: 4px; }
-.prIcon { flex: none; width: 24px; display: inline-flex; justify-content: center; }
+.prIcon { flex: none; width: 16px; display: inline-flex; justify-content: center; }
 .prText { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 a.prLine:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; }
 @media (hover: hover) { a.prLine:hover .prText { text-decoration: underline; } }

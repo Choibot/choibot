@@ -1,11 +1,11 @@
 // src/lib/stage.test.ts — the stage of the Set-up page: which step is on it, the rail, the end
 // card, and the signs of life of the first agent.
 import { describe, expect, it } from "vitest";
-import type { StepStatus } from "../../server/setup/steps";
+import type { StepId, StepStatus } from "../../server/setup/steps";
 import { headline, progress, setupRows, type SetupAnswer } from "./setup";
 import type { FirstView } from "./setupActions";
 import type { ThreadRes } from "./thread";
-import { bandAt, BAND_ZONE, endOptions, milestones, nowLine, railParts, rowNote, stageKey, stageStep, threadNow } from "./stage";
+import { bandAt, BAND_ZONE, endOptions, milestones, nowLine, railParts, rowNote, stageKey, stageStep, startsAtOnce, threadNow } from "./stage";
 
 const step = (id: string, state: StepStatus["state"], text = `${id} ${state}`): StepStatus =>
   ({ id, title: "t", why: "w", optional: false, state, text } as StepStatus);
@@ -52,6 +52,43 @@ describe("stageStep", () => {
   it("a required step with no answer keeps the stage at \"checking\": never the end too early", () => {
     const rows = setupRows(answer({ ...BOX, github: "done", repo: "done", agent: "done" }));
     expect(stageStep(rows, null)).toEqual({ kind: "checking" });
+  });
+});
+
+describe("one press on the end card (startsAtOnce)", () => {
+  const end = setupRows(answer({ ...BOX, github: "done", repo: "done", agent: "done", merge: "done", ...OPT }));
+
+  it("a press on \u201cAdd your phone\u201d on the end card starts the phone card at once", () => {
+    expect(startsAtOnce(stageStep(end, "phone"), "phone")).toBe(true);
+  });
+
+  it("the same step from the fold, after \u201cBack\u201d, or after a reload waits for its own button", () => {
+    // The fold and a reload give no press; "Back" ends it.
+    expect(startsAtOnce(stageStep(end, "phone"), null)).toBe(false);
+    // After "Back" the end card is on the stage: the press is spent.
+    expect(startsAtOnce(stageStep(end, null), "phone")).toBe(false);
+  });
+
+  it("a plain walk through the stage never starts a step: the step to do now is no pick", () => {
+    const walk = setupRows(answer({ ...BOX, github: "todo", repo: "blocked", agent: "blocked", merge: "blocked", ...OPT }));
+    expect(startsAtOnce(stageStep(walk, "github"), "github")).toBe(false);
+    expect(startsAtOnce(stageStep(walk, null), null)).toBe(false);
+  });
+
+  it("a press is for its own step only, and is spent when its card leaves the stage", () => {
+    expect(startsAtOnce(stageStep(end, "telegram"), "phone")).toBe(false);
+    // The press lives while its card stays (each render of the same card says true; the card
+    // starts once, see AddDevice); a wait for the answer takes the card away, and the press with it.
+    const life = [stageStep(end, "phone"), stageStep(end, "phone"), stageStep(setupRows(null), "phone"), stageStep(end, "phone")];
+    let pressed: StepId | null = "phone";
+    const starts: boolean[] = [];
+    for (const shown of life) {
+      const auto = startsAtOnce(shown, pressed);
+      starts.push(auto);
+      if (!auto) pressed = null;
+    }
+    expect(starts).toEqual([true, true, false, false]);
+    expect(new Set(life.slice(0, 2).map(stageKey)).size).toBe(1);
   });
 });
 

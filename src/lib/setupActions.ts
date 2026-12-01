@@ -7,6 +7,7 @@ import type { CommitNameView } from "../../server/setup/commitname";
 import type { FirstView } from "../../server/setup/firstagent";
 import type { CloneReason, CloneState, RepoPage } from "../../server/setup/repopick";
 import { chiefFetch } from "./chief";
+import type { RepoWait } from "./githubTrip";
 import type { SetupRow } from "./setup";
 
 export type { CloneState, CommitNameView, FirstView, LoginView, RepoPage };
@@ -111,6 +112,13 @@ export function repoChoice(page: RepoPage | null): "reading" | "choose" | "list"
   return page.app !== undefined && page.listed === 0 ? "choose" : "list";
 }
 
+// What the repo part waits for with the ChoiBot app (githubTrip.ts RepoWait): no repo reached yet,
+// or no installation on the person's own account (only shared repos, or an organisation's).
+export function repoWait(page: RepoPage | null): RepoWait {
+  if (repoChoice(page) === "choose") return "repos";
+  return page?.app && page.listed > 0 && !page.app.installs.some((i) => i.own) ? "own" : null;
+}
+
 // Why a login ended with no success, and what to press.
 export function loginProblem(reason: SetupLoginReason): string {
   switch (reason) {
@@ -162,7 +170,7 @@ export function accessWord(r: PickRow): string {
 export function repoLine(r: PickRow, now: number): string {
   if (r.archived) return "This repo is archived on GitHub. Nobody can push to it.";
   if (!r.push) return "Agents cannot open pull requests here. Ask the owner for push access.";
-  const parts = [r.private ? "Private" : null, r.language, r.pushedAt ? `pushed ${ago(r.pushedAt, now)}` : null, r.here ? "on your server" : null];
+  const parts = [r.whose === "shared" ? "Shared with you" : null, r.private ? "Private" : null, r.language, r.pushedAt ? `pushed ${ago(r.pushedAt, now)}` : null, r.here ? "on your server" : null];
   return parts.filter(Boolean).join(" · ");
 }
 

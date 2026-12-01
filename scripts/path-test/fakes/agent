@@ -25,6 +25,36 @@ hook() { [ -z "$url" ] || curl -s -m 10 -o /dev/null -X POST "$url" -H 'content-
 # The agent stops: the session waits for the user.
 stop() { say "$*"; hook Stop; exit 0; }
 
+# A lead (the tour's step "Give your lead a first task"): each message of the user is a task.
+# It starts a helper for it with the command of its own instructions (`agents spawn`), in the
+# first repo that its instructions name, and waits for the next message. The messages come from
+# the input file of the fake claude (scripts/chief-fake-claude.sh). It ends with its session.
+lead() {
+  local cli repo input seen=0 now task spec out
+  cli=$(printf '%s' "$instructions" | grep -oE 'Run `[^`]+ agents spawn\|' | head -n 1 | sed 's/^Run `//; s/ agents spawn|$//')
+  repo=$(printf '%s' "$instructions" | grep -oE 'Spawn only in: [^ ,.]+' | head -n 1 | sed 's/^Spawn only in: //')
+  input=$STATE/claude-log/$who.input
+  say "lead started in $PWD (repo ${repo:-none})"
+  [ -n "$cli" ] && [ -n "$repo" ] || stop "the instructions name no spawn command or no repo"
+  hook Stop
+  while kill -0 "${FAKE_SESSION_PID:-0}" 2>/dev/null; do
+    sleep 1
+    now=$(cat "$input" 2>/dev/null | wc -l)
+    [ "$now" -gt "$seen" ] || continue
+    sleep 1   # a long message comes in more than one line
+    now=$(cat "$input" | wc -l)
+    task=$(tail -n "+$((seen + 1))" "$input" | head -n "$((now - seen))" | sed 's/\x1b\[[0-9;?]*[A-Za-z~]//g' | tr -s '\n' ' ')
+    seen=$now
+    hook UserPromptSubmit
+    spec=$(python3 -c 'import json,sys; print(json.dumps({"repo": sys.argv[1], "title": "First task", "prompt": sys.argv[2]}))' "$repo" "$task")
+    # shellcheck disable=SC2086
+    out=$(printf '%s' "$spec" | $cli agents spawn 2>&1) && say "helper started: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)" || say "spawn failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+    hook Stop
+  done
+  exit 0
+}
+case $who in lead-*) lead ;; esac
+
 mode=$(cat "$STATE/agent-mode" 2>/dev/null || echo pr)
 say "started in $PWD (mode $mode)"
 sleep 2

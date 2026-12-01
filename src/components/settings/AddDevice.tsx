@@ -8,11 +8,16 @@
 //
 // When this browser reached the console at an address of this computer only (localhost through a
 // tunnel), a picture cannot work: the part asks for no code and says what the phone needs first.
+//
+// When the console has an account address (the server gives it with the code), the account site
+// draws the picture: a press on "Show the picture" opens its phone page in a new tab, with the code
+// in the fragment. Only that press opens a tab; the panel, the time left and the list poll stay.
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
-  addedWords, cancelAddCode, countdown, loopbackHost, mintAddCode, newDevices, pairedDevices, pairLink, PAIR_PAGE,
+  accountByHandWords, accountShowsWords, addedWords, cancelAddCode, countdown, loopbackHost, mintAddCode, newDevices, pairedDevices, pairLink, PAIR_PAGE,
+  showOnAccountPage,
 } from "../../lib/addDevice";
 import { fetchBrain, revokeDevice, type Device } from "../../lib/brain";
 import { clockText } from "../../lib/queueInbox";
@@ -75,10 +80,34 @@ type View =
   | { at: "local"; step: StepStatus | null }
   // `until`: when the code stops, on the clock of this browser. `before`: the devices at that time.
   // `origin`: the private address of the server, when this browser is at an address that works
-  // on this computer only (the SSH tunnel): the code is for that address.
-  | { at: "code"; code: string; until: number; before: Device[]; origin?: string }
+  // on this computer only (the SSH tunnel): the code is for that address. `account`: the account
+  // site that shows the picture, when the console has one.
+  | { at: "code"; code: string; until: number; before: Device[]; origin?: string; account?: string }
   | { at: "old" }
   | { at: "added"; device: Device };
+
+// The code panel of a console with an account address: the account page shows the picture, after
+// a press. `noTab`: the last press opened no tab; the words say how to add the phone by hand.
+export function AccountCodePanel({ account, code, left, noTab, noun, title, onShow, onCancel }: {
+  account: string; code: string; left: number; noTab: boolean; noun: string; title: string; onShow: () => void; onCancel: () => void;
+}) {
+  return (
+    <div className={a.panel} role="group" aria-label="Add a device" data-add="code" data-account="">
+      <p className={a.text}><b>{title}</b> · {accountShowsWords(account)}</p>
+      <div className={a.acts}>
+        <button type="button" className={`${s.btn} ${s.primary}`} onClick={onShow} data-add-show>Show the picture</button>
+        <span className={a.code} data-add-code>{code}</span>
+      </div>
+      {noTab && <p className={a.text} role="status" data-add-by-hand>{accountByHandWords(account)}</p>}
+      <div className={a.foot}>
+        <span className={a.wait} role="status"><i className={a.pulse} aria-hidden />Waiting for the {noun}…</span>
+        <span className={a.grow} />
+        <span>One use · <time>{countdown(left)}</time> left</span>
+        <button type="button" className={`${s.btn} ${s.quiet}`} onClick={onCancel}>Cancel</button>
+      </div>
+    </div>
+  );
+}
 
 export function AddDevice({ auth, what = "device", row = false, auto = false, onAdded }: {
   // Given by a place that knows it (Settings). Not given: the part asks the console itself.
@@ -102,12 +131,15 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
 
   const [view, setView] = useState<View>({ at: "idle" });
   const [err, setErr] = useState("");
+  // The last press on "Show the picture" opened no tab.
+  const [noTab, setNoTab] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const noun = what === "phone" ? "phone" : "device";
   const theNew = what === "phone" ? "Your phone" : "A new device";
 
   const start = async () => {
     setErr("");
+    setNoTab(false);
     setView({ at: "busy" });
     // This address works on this computer only (the SSH tunnel). A new device needs the private
     // address of the server. When the server has one, the code is for that address: the new
@@ -123,7 +155,17 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
     if (!r.ok || !before) { setErr(r.ok ? "" : r.error); setView({ at: "idle" }); return; }
     if (local && !r.address) { void cancelAddCode(); setView({ at: "local", step }); return; }
     setNow(Date.now());
-    setView({ at: "code", code: r.code, until: Date.now() + r.ttlMs, before, ...(local && r.address ? { origin: r.address } : {}) });
+    setView({
+      at: "code", code: r.code, until: Date.now() + r.ttlMs, before,
+      ...(local && r.address ? { origin: r.address } : {}), ...(r.account ? { account: r.account } : {}),
+    });
+  };
+
+  // The press on "Show the picture" (the only place that opens a tab). The code stays open.
+  const show = () => {
+    if (view.at !== "code" || !view.account) return;
+    const r = showOnAccountPage(view.account, view.code, view.until, Date.now());
+    if (r === "old") setView({ at: "old" }); else setNoTab(r === "blocked");
   };
 
   // While a code is open: the time left each second, and the device list each 2 seconds.
@@ -242,6 +284,10 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
         </div>
       </div>
     );
+  }
+
+  if (view.account) {
+    return <AccountCodePanel account={view.account} code={view.code} left={view.until - now} noTab={noTab} noun={noun} title={theNew} onShow={show} onCancel={close} />;
   }
 
   // The address that the new device opens: the private address of the server when this
