@@ -41,6 +41,11 @@ export const fetchRepoPage = (o: { q: string; page: number; fresh?: boolean }, f
 export const fetchClone = (f: Fetch = chiefFetch): Promise<CloneState> => ask(f, "/api/setup/repos/clone");
 export const startClone = (repo: string, f: Fetch = chiefFetch): Promise<CloneState> => ask(f, "/api/setup/repos/clone", { repo });
 
+// A repo on the server with no GitHub (server/setup/actions.ts POST /api/setup/repos/local): an
+// empty git repo in the workspace with the name given ("" gives my-project on the server).
+export type LocalRepoMade = { ok: true; repo: { name: string; path: string } };
+export const makeLocalRepo = (name: string, f: Fetch = chiefFetch): Promise<LocalRepoMade> => ask(f, "/api/setup/repos/local", { name });
+
 export const fetchFirst = (f: Fetch = chiefFetch): Promise<FirstView> => ask(f, "/api/setup/first");
 // again: a new agent for the same task. repo: the name of a repo of the list in the view.
 export const startFirst = (o: { again?: boolean; repo?: string } = {}, f: Fetch = chiefFetch): Promise<FirstView> =>

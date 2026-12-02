@@ -1,4 +1,5 @@
-// server/agents/method.test.ts — the build method: the switch and the two prompt texts.
+// server/agents/method.test.ts — the build method: the switch and the two prompt texts, with
+// the review caps and the reading rules.
 import { describe, expect, it } from "vitest";
 import { names } from "../names.mjs";
 import { BUILD_METHOD_LEAD, FIRST_TASK_DIRECT, SPEC_FIRST_KEY, buildMethodWorker, specFirst } from "./method.js";
@@ -20,9 +21,9 @@ describe("buildMethodWorker", () => {
   const on = buildMethodWorker({ chief: true });
   const off = buildMethodWorker({ chief: false });
 
-  it("both variants: at most 120 words, one heading, the three skills, the repo folder", () => {
+  it("both variants: at most 230 words, one heading, the three skills, the repo folder", () => {
     for (const t of [on, off]) {
-      expect(words(t)).toBeLessThanOrEqual(120);
+      expect(words(t)).toBeLessThanOrEqual(230);
       expect(t.startsWith("## Build method\n")).toBe(true);
       for (const s of SKILLS) expect(t).toContain(s);
       expect(t).toContain(`\`${names().repoFolder}/specs/\``);
@@ -36,9 +37,50 @@ describe("buildMethodWorker", () => {
     expect(off).toContain("The user approves it in this conversation.");
     expect(off).not.toContain("`doc`");
   });
+  it("both variants: one review per task, a second only after a blocking finding, one last review", () => {
+    for (const t of [on, off]) {
+      expect(t).toContain("3. Do the plan with sub-agents, one task each.\n");
+      expect(t).not.toContain("check each result");
+      expect(t).toContain("Review each plan task one time (spec and quality in one sub-agent), and the whole branch one last time before the pull request.");
+      expect(t).toContain("A direct repair gets only the last review.");
+      expect(t).toContain('gets all its reviews on "sonnet"');
+      expect(t).toContain("Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.");
+    }
+  });
+  it("both variants: the reading rules", () => {
+    for (const t of [on, off]) {
+      expect(t).toContain("Read several files in one turn.");
+      expect(t).toContain("After a sub-agent, read its report and its diff one time; do not read the code again.");
+      expect(t).toContain('Give a search of more than 5 reads to a helper sub-agent on "haiku" or "sonnet".');
+    }
+  });
   it("the two variants differ only in the approval sentence", () => {
     expect(off.replace("The user approves it in this conversation.", "X"))
       .toBe(on.replace("The one who gave you the task approves it; with no lead, add a blocking `doc` item with the spec file.", "X"));
+  });
+});
+
+describe("buildMethodWorker, a repo with no remote", () => {
+  it("step 4 with the chief: one branch and one pr item per repo", () => {
+    const t = buildMethodWorker({ chief: true, noRemote: true });
+    expect(t).toContain("4. One branch and one `pr` item per repo for the whole task: none per part.");
+    expect(t).not.toContain("pull request per repo");
+  });
+  it("step 4 with no chief: one branch per repo", () => {
+    expect(buildMethodWorker({ chief: false, noRemote: true })).toContain("4. One branch per repo for the whole task: none per part.");
+  });
+  it("the last review: before the branch is handed over, no pull request words", () => {
+    for (const chief of [true, false]) {
+      const t = buildMethodWorker({ chief, noRemote: true });
+      expect(t).toContain("the whole branch one last time before you hand over the branch.");
+      expect(t).not.toContain("pull request");
+    }
+  });
+  it("noRemote false or absent: today's text", () => {
+    for (const chief of [true, false]) {
+      expect(buildMethodWorker({ chief, noRemote: false })).toBe(buildMethodWorker({ chief }));
+      expect(buildMethodWorker({ chief })).toContain("4. One pull request per repo for the whole task: none per part, none on another PR's branch.");
+    }
   });
 });
 
@@ -47,6 +89,13 @@ describe("BUILD_METHOD_LEAD and FIRST_TASK_DIRECT", () => {
     expect(BUILD_METHOD_LEAD.startsWith("## Build method\n")).toBe(true);
     expect(BUILD_METHOD_LEAD).toContain("send you the spec text");
     expect(BUILD_METHOD_LEAD).toContain("Approve the spec yourself");
+  });
+  it("the lead reads the code itself, starts a reviewer only for safety code, runs the full tests one time", () => {
+    expect(words(BUILD_METHOD_LEAD)).toBeLessThanOrEqual(120);
+    expect(BUILD_METHOD_LEAD).toContain("Read the code of each pull request yourself.");
+    expect(BUILD_METHOD_LEAD).toContain("Start an independent reviewer only for safety code (root parts, secrets and tokens, access walls, money): one read, and a second read only after a blocking finding.");
+    expect(BUILD_METHOD_LEAD).toContain("Run the full tests one time for each pull request, on its last head.");
+    expect(BUILD_METHOD_LEAD).toContain("Put no extra review rounds in a brief.");
   });
   it("the first task line", () => {
     expect(FIRST_TASK_DIRECT).toBe("This task is small: do it direct, with no spec and no plan.");

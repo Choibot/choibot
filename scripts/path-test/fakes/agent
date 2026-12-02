@@ -5,7 +5,11 @@
 # the agent's own environment: a real commit in the agent's copy of the repo, a real push (to
 # <root>/github.com), a pull request (the fake gh), and the ticket, added with the very command
 # that the console's instructions give the agent.
-#   <root>/state/agent-mode   pr (default) | stop (it stops and opens no pull request)
+#   <root>/state/agent-mode   pr (default) | local | stop
+#     pr     the commit, the push, the pull request and its ticket
+#     local  a repo with no remote: the commit, then the branch ticket with the command of the
+#            instructions (`<cli> agents pr --ticket | <cli> queue add`); no push and no gh
+#     stop   it stops and opens no pull request
 # Two modes, as the session of the call:
 #   - in a terminal: it runs next to the fake TUI (scripts/chief-fake-claude.sh) and reads the
 #     user's messages from the input file of that fake; its stdout is <root>/state/agent.log.
@@ -64,15 +68,29 @@ helper() {
   say "$said"
 }
 
-# The helper's task: the commit, the push, the pull request and its ticket. `said` is its end.
+# The helper's task: the commit, the push, the pull request and its ticket (mode local: the
+# commit and the branch ticket). `said` is its end.
 job() {
-  local mode branch pr add ticket
+  local mode branch pr add ticket line take spec
   mode=$(cat "$STATE/agent-mode" 2>/dev/null || echo pr)
-  [ "$mode" = pr ] || { said="stopped with no pull request"; return; }
+  case $mode in pr | local) ;; *) said="stopped with no pull request"; return ;; esac
   branch=$(git rev-parse --abbrev-ref HEAD)
   printf '\n## Run it locally\n\nInstall Node, then run `npm start`.\n' >>README.md
   git add README.md || { said="git add failed"; return; }
   git commit -q -m 'docs: add a "Run it locally" section to the README' || { said="the commit failed"; return; }
+  if [ "$mode" = local ]; then
+    # A repo with no remote. The command of the console's own instructions: "run `<command>
+    # agents pr --ticket | <command> queue add`", with a title and a body on stdin.
+    line=$(printf '%s' "$instructions" | grep -oE 'run `[^`]+ agents pr --ticket \| [^`]+ queue add`' | head -n 1 | sed 's/^run `//; s/`$//')
+    [ -n "$line" ] || { said="the instructions name no command for the branch ticket"; return; }
+    take=${line%% | *} add=${line#* | }
+    spec='{"title":"Add a \"Run it locally\" section to the README","body":"The README has a new section **Run it locally**. The start command comes from `package.json`. No app code changed."}'
+    # shellcheck disable=SC2086
+    ( set -o pipefail; printf '%s' "$spec" | $take | $add ) || { said="the branch ticket was not added"; return; }
+    say "branch $branch: its ticket was added"
+    said=done
+    return
+  fi
   git push -q -u origin "$branch" || { said="the push failed"; return; }
   pr=$(gh pr create --base main --head "$branch" --title 'Add a "Run it locally" section to the README' \
     --body 'This adds a short "Run it locally" section. The start command comes from package.json.') || { said="the pull request was not opened"; return; }
@@ -117,7 +135,10 @@ if cmd == "read":
         sys.stderr.write("Error parsing streaming input line (type=user, %d chars): %s\n" % (len(line), e)); sys.exit(1)
     m = m if isinstance(m, dict) else {}
     kind = "interrupt" if m.get("type") == "control_request" and (m.get("request") or {}).get("subtype") == "interrupt" else "user" if m.get("type") == "user" else "other"
-    print(kind); print(m.get("uuid") or new()); print(m.get("request_id") or "-"); print(" ".join(text_of(m.get("message")).split()) or "-")
+    t = text_of(m.get("message"))
+    print(kind); print(m.get("uuid") or new()); print(m.get("request_id") or "-"); print(" ".join(t.split()) or "-")
+    # The task: the text with no line of the event feed of the console ("[events] …"), as lead() reads it.
+    print(" ".join(" ".join(l for l in t.splitlines() if not l.startswith("[events] ")).split()) or "-")
 elif cmd == "begin":
     sid, m = a[0], json.loads(sys.stdin.read()); u = m.get("uuid") or new()
     life(sid, u, "queued"); life(sid, u, "started")
@@ -148,7 +169,7 @@ elif cmd == "settings":
 js() { python3 -c "$PY" "$@"; }
 
 stream() {
-  local line parsed kind uuid rid text b n=0
+  local line parsed kind uuid rid text task b n=0
   # fd 3: the stream (the holder's out.jsonl); fd 4: Claude's own stderr (the holder's err.log).
   exec 3>&1 4>&2 >>"$STATE/agent.log" 2>&1
   mkdir -p "$STATE/claude-log"
@@ -172,7 +193,7 @@ stream() {
       say "not a stream line: ${#line} bytes; the session ends"
       exit 1
     fi
-    { IFS= read -r kind; IFS= read -r uuid; IFS= read -r rid; IFS= read -r text; } <<<"$parsed"
+    { IFS= read -r kind; IFS= read -r uuid; IFS= read -r rid; IFS= read -r text; IFS= read -r task; } <<<"$parsed"
     case $kind in
       interrupt) js interrupt "$rid" >&3; continue ;;
       user) ;;
@@ -190,7 +211,8 @@ stream() {
     hook UserPromptSubmit
     say "message $n: $(printf '%s' "$text" | cut -c1-120)"
     case $who in
-      lead-*) helper "$text" " (stream)" ;;
+      # The event lines are news for the lead, not a task: a message of only such lines starts no helper.
+      lead-*) if [ "$task" = - ] && [ "$text" != - ]; then said="an event of the console: no helper"; else helper "$task" " (stream)"; fi ;;
       *) job; say "$said" ;;
     esac
     js end "$sid" "$uuid" "$said" 1 >&3
@@ -221,10 +243,12 @@ lead() {
     [ "$now" -gt "$seen" ] || continue
     sleep 1   # a long message comes in more than one line
     now=$(cat "$input" | wc -l)
-    task=$(tail -n "+$((seen + 1))" "$input" | head -n "$((now - seen))" | sed 's/\x1b\[[0-9;?]*[A-Za-z~]//g' | tr -s '\n' ' ')
+    # A line of the console's event feed ("[events] queue <id> …") is news for the lead, not a
+    # task of the user: it starts no helper.
+    task=$(tail -n "+$((seen + 1))" "$input" | head -n "$((now - seen))" | sed 's/\x1b\[[0-9;?]*[A-Za-z~]//g' | grep -v '^\[events\] ' | tr -s '\n' ' ')
     seen=$now
     hook UserPromptSubmit
-    helper "$task"
+    if [ -n "${task//[[:space:]]/}" ]; then helper "$task"; else say "an event of the console: no helper"; fi
     hook Stop
   done
   exit 0

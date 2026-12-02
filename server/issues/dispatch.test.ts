@@ -21,6 +21,14 @@ describe("issuePrompt", () => {
   });
 });
 
+describe("issuePrompt, a repo with no remote", () => {
+  it("the task has no pull request", () => {
+    expect(issuePrompt(makeIssue({ text: "Bug" }), { noRemote: true })).toBe(
+      "Fix this issue reported from Telegram. Investigate, fix, test,\nthen commit on your branch. The repo has no remote: no pull request.\n\nBug");
+    expect(issuePrompt(makeIssue({ text: "Bug" }), { noRemote: false })).toBe(issuePrompt(makeIssue({ text: "Bug" })));
+  });
+});
+
 describe("makeDispatcher", () => {
   const repos = async () => [{ name: "app-shop", path: "/ws/app-shop" }, { name: "choibot", path: "/ws/choibot" }];
 
@@ -52,5 +60,14 @@ describe("makeDispatcher", () => {
     await expect(makeDispatcher({ spawn: ok, listRepos: repos })(makeIssue({ repo: null }))).rejects.toThrow("no repo chosen");
     await expect(makeDispatcher({ spawn: ok, listRepos: repos })(makeIssue({ repo: "gone" }))).rejects.toThrow("repo gone is not in the workspace");
     await expect(makeDispatcher({ spawn: fail, listRepos: repos })(makeIssue())).rejects.toThrow("branch busy");
+  });
+
+  it("a repo with no remote gets the no-pull-request task; a throw counts as a remote", async () => {
+    const reqs: SpawnRequest[] = [];
+    const spawn = async (r: SpawnRequest): Promise<SpawnResult> => { reqs.push(r); return { ok: true, id: "a", status: "running" }; };
+    await makeDispatcher({ spawn, listRepos: repos, isLocal: async (p) => p === "/ws/choibot" })(makeIssue());
+    await makeDispatcher({ spawn, listRepos: repos, isLocal: async () => { throw new Error("x"); } })(makeIssue());
+    expect(reqs[0].prompt).toContain("The repo has no remote: no pull request.");
+    expect(reqs[1].prompt).toContain("gh pr create");
   });
 });

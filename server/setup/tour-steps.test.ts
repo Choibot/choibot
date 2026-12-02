@@ -20,7 +20,7 @@ function good(over: Partial<Probes> = {}): Probes {
     claude: async () => ({ installed: true, loggedIn: true }),
     access: async () => ({ state: "ready" }),
     github: async () => ({ installed: true, login: "ada-dev", commitName: true }),
-    repos: async () => ({ onBox: 1, canPush: "shop" }),
+    repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }),
     devices: async () => ({ pairing: true, count: 2 }),
     agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
     leadAgents: async () => ({ started: 1, running: 1, waiting: 0, pullRequests: 0 }),
@@ -93,7 +93,7 @@ describe("the tour order", () => {
 
   it("the lead waits for a repo and for Claude", async () => {
     const none = { leads: async () => ({ on: true, live: 0 }) };
-    expect(await tour("lead", { ...none, repos: async () => ({ onBox: 0, canPush: null }) })).toMatchObject({ state: "blocked", text: "First: Pick a repo." });
+    expect(await tour("lead", { ...none, repos: async () => ({ onBox: 0, canPush: null, local: 0, firstLocal: null }) })).toMatchObject({ state: "blocked", text: "First: Pick a repo." });
     expect(await tour("lead", { ...none, claude: async () => ({ installed: true, loggedIn: false }) })).toMatchObject({ state: "blocked", text: "First: Log in to Claude." });
   });
 });

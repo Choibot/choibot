@@ -36,9 +36,11 @@ Send with `C msg send --to <who>`, the text on stdin (`<who>`: an agent id, `lea
 A small repair of one known fault goes direct. Anything larger goes in four steps:
 1. Spec: what and why, goals and non-goals, the approaches and your pick, what the user sees. The one who gave you the task approves it; with no lead, add a blocking `doc` item with the spec file.
 2. Plan: ordered tasks, each with its test.
-3. Do the plan with sub-agents, one task each; check each result.
+3. Do the plan with sub-agents, one task each.
 4. One pull request per repo for the whole task: none per part, none on another PR's branch.
 Keep spec and plan in `.choibot/specs/` and `.choibot/plans/`; do not commit them. With the skills superpowers:brainstorming, superpowers:writing-plans and superpowers:subagent-driven-development installed, use them for steps 1-3.
+Review each plan task one time (spec and quality in one sub-agent), and the whole branch one last time before the pull request. A direct repair gets only the last review. A small task with no safety code (root parts, secrets and tokens, access walls, money) gets all its reviews on "sonnet". Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.
+Read several files in one turn. After a sub-agent, read its report and its diff one time; do not read the code again. Give a search of more than 5 reads to a helper sub-agent on "haiku" or "sonnet".
 
 User preferences (the brain). Follow them unless the user says otherwise in this session:
 ## Workers

@@ -1,7 +1,8 @@
 // server/setup/commitname.test.ts — the name for commits: taken from the GitHub login only
 // where git has none. A fake git config (a map) and a fake `gh api user`.
 import { describe, expect, it } from "vitest";
-import { commitNameView, fromGithubUser, setCommitName } from "./commitname.js";
+import { NEUTRAL_EMAIL, NEUTRAL_NAME } from "../agents/localrepo.js";
+import { commitNameView, fromGithubUser, setCommitName, setNeutralCommitName } from "./commitname.js";
 
 function fakeGit(start: Record<string, string> = {}) {
   const cfg = new Map(Object.entries(start));
@@ -89,5 +90,75 @@ describe("setCommitName", () => {
     const g = fakeGit();
     expect(await setCommitName({ gitConfig: g.gitConfig, ghUser: async () => { throw new Error("x"); } })).toEqual({ ok: false, reason: "no-login" });
     expect(g.writes).toEqual([]);
+  });
+});
+
+// A set-up with no GitHub: the neutral pair for the keys with no value. Later the GitHub row
+// replaces it only when git has exactly that pair (name AND e-mail).
+describe("the neutral pair", () => {
+  const NEUTRAL = { "user.name": NEUTRAL_NAME, "user.email": NEUTRAL_EMAIL };
+  const GH = { "user.name": "Ada Lovelace", "user.email": "1234567+ada-dev@users.noreply.github.com" };
+
+  it("neutral pair only for keys with no value", async () => {
+    const none = fakeGit();
+    expect(await setNeutralCommitName({ gitConfig: none.gitConfig })).toEqual({ wrote: ["name", "email"] });
+    expect(Object.fromEntries(none.cfg)).toEqual({ "user.name": "ChoiBot", "user.email": "console@noreply.invalid" });
+    const half = fakeGit({ "user.name": "Owner" });
+    expect(await setNeutralCommitName({ gitConfig: half.gitConfig })).toEqual({ wrote: ["email"] });
+    expect(Object.fromEntries(half.cfg)).toEqual({ "user.name": "Owner", "user.email": "console@noreply.invalid" });
+    const both = fakeGit({ "user.name": "Owner", "user.email": "owner@example.com" });
+    expect(await setNeutralCommitName({ gitConfig: both.gitConfig })).toEqual({ wrote: [] });
+    expect(both.writes).toEqual([]);
+    // A blank value is no value.
+    const blank = fakeGit({ "user.name": "  ", "user.email": "owner@example.com" });
+    expect(await setNeutralCommitName({ gitConfig: blank.gitConfig })).toEqual({ wrote: ["name"] });
+    // A write that git refuses: an error, not a pair that is not there.
+    await expect(setNeutralCommitName({ gitConfig: async () => null })).rejects.toThrow(/user\.name/);
+  });
+
+  it("GitHub row: the exact neutral pair is replaced", async () => {
+    const g = fakeGit(NEUTRAL);
+    expect(await commitNameView({ gitConfig: g.gitConfig, ghUser: ghUser() })).toEqual({
+      name: false, email: false, suggest: { name: "Ada Lovelace", email: "1234567+ada-dev@users.noreply.github.com" },
+    });
+    expect(await setCommitName({ gitConfig: g.gitConfig, ghUser: ghUser() })).toEqual({ ok: true, wrote: ["name", "email"] });
+    expect(Object.fromEntries(g.cfg)).toEqual(GH);
+  });
+
+  it("own value stays", async () => {
+    for (const start of [{ "user.name": "Owner", "user.email": "owner@example.com" }, { "user.name": "Owner", "user.email": NEUTRAL_EMAIL }]) {
+      const g = fakeGit(start);
+      expect((await commitNameView({ gitConfig: g.gitConfig, ghUser: ghUser() })), JSON.stringify(start)).toEqual({ name: true, email: true, suggest: null });
+      expect(await setCommitName({ gitConfig: g.gitConfig, ghUser: ghUser() })).toEqual({ ok: true, wrote: [] });
+      expect(Object.fromEntries(g.cfg)).toEqual(start);
+    }
+    // Only the neutral name, no e-mail: the name stays, the e-mail is set.
+    const g = fakeGit({ "user.name": NEUTRAL_NAME });
+    expect(await setCommitName({ gitConfig: g.gitConfig, ghUser: ghUser() })).toEqual({ ok: true, wrote: ["email"] });
+    expect(Object.fromEntries(g.cfg)).toEqual({ "user.name": NEUTRAL_NAME, "user.email": GH["user.email"] });
+  });
+
+  it("neutral name with another e-mail stays", async () => {
+    const start = { "user.name": NEUTRAL_NAME, "user.email": "owner@example.com" };
+    const g = fakeGit(start);
+    let asked = 0;
+    expect(await commitNameView({ gitConfig: g.gitConfig, ghUser: async () => { asked++; return ADA; } })).toEqual({ name: true, email: true, suggest: null });
+    expect(await setCommitName({ gitConfig: g.gitConfig, ghUser: ghUser() })).toEqual({ ok: true, wrote: [] });
+    expect(g.writes).toEqual([]);
+    expect(Object.fromEntries(g.cfg)).toEqual(start);
+    expect(asked).toBe(0);
+  });
+
+  it("changes nothing more once a value came in between the read and the write", async () => {
+    const g = fakeGit(NEUTRAL);
+    let reads = 0;
+    const gitConfig = async (args: string[]) => {
+      // After the two reads of the view, somebody sets the name on the box.
+      if (args[0] === "--get" && ++reads === 3) g.cfg.set("user.name", "Set By Hand");
+      return g.gitConfig(args);
+    };
+    // The pair is not the neutral pair any more: the neutral e-mail stays too.
+    expect(await setCommitName({ gitConfig, ghUser: ghUser() })).toEqual({ ok: true, wrote: [] });
+    expect(Object.fromEntries(g.cfg)).toEqual({ "user.name": "Set By Hand", "user.email": NEUTRAL_EMAIL });
   });
 });

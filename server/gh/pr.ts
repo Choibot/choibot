@@ -4,15 +4,21 @@
 // token lives only in this server process. With the chief gate: the paired user for
 // any agent, or an agent (or lead) for itself only; never the master, the Coordinator,
 // a cron task or a request with no identity. An agent with its own clone (strong
-// protection) goes through clonepr.ts; every other agent as before.
+// protection) goes through clonepr.ts; every other agent as before. A repo with no remote (spec F,
+// "No GitHub"): no push and no gh; the branch is in the console's repo, and the answer is the line
+// of the queue ticket.
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { runGit } from "../agents/git.js";
 import type { SessionStore } from "../agents/store.js";
 import { commitPending, pushBranch } from "../agents/reconcile.js";
 import { CLONE_NO_HELPER, agentClones, agentRef, cloneFolders, isClone } from "../agents/agentclone.js";
+import { isLocalRepo, localBranchView } from "../agents/localrepo.js";
+import { plainRefName, validBranchName } from "../agents/worktree.js";
 import { gateRoute, pairRequired, type ChiefGate } from "../chief/gate.js";
-import { ClonePrError, clonePrInput, clonePushAndPr, fetchBaseFromGitHub } from "./clonepr.js";
+import { ClonePrError, branchTicket, cloneBranchBack, clonePrInput, clonePushAndPr, fetchBaseFromGitHub, suggestFromLog } from "./clonepr.js";
 import { gh as defaultGh, GhError, extractPrUrl } from "./exec.js";
+
+export { suggestFromLog };
 
 export type GhRunner = (args: string[], opts?: { cwd?: string; input?: string }) => Promise<string>;
 
@@ -36,17 +42,6 @@ function oneAtATime<T>(id: string, fn: () => Promise<T>): Promise<T> {
   agentChain.set(id, run);
   void run.catch(() => {}).finally(() => { if (agentChain.get(id) === run) agentChain.delete(id); });
   return run;
-}
-
-// First non-empty commit line -> title; the remainder -> body. Falls back to
-// the branch name when there are no commits between base and head.
-export function suggestFromLog(log: string, branch: string): { title: string; body: string } {
-  const lines = log.split("\n");
-  const firstIdx = lines.findIndex((l) => l.trim() !== "");
-  if (firstIdx === -1) return { title: branch, body: "" };
-  const title = lines[firstIdx].trim();
-  const body = lines.slice(firstIdx + 1).join("\n").trim();
-  return { title, body };
 }
 
 export async function createPr(
@@ -107,12 +102,21 @@ export function registerGhPrApi(app: FastifyInstance, deps: { store: SessionStor
       const x = agentClones();
       const folders = cloneFolders();
       if (!x || !folders) { reply.code(409); return { error: CLONE_NO_HELPER }; }
-      const input = clonePrInput(body, rec.branch);
+      const input = clonePrInput(body, "");
       if (typeof input === "string") { reply.code(400); return { error: input }; }
+      // No remote: the branch into the console's repo, and the ticket line.
+      if (await isLocalRepo(rec.repo)) {
+        try {
+          return await oneAtATime(id, async () => cloneBranchBack((await deps.store.load(id)) ?? rec, input, { exec: x, folders }));
+        } catch (e) {
+          reply.code(e instanceof ClonePrError ? e.code : 502);
+          return { error: e instanceof Error ? e.message : String(e) };
+        }
+      }
       try {
         return await oneAtATime(id, async () => {
           const cur = (await deps.store.load(id)) ?? rec;
-          const pr = await clonePushAndPr(cur, input, { exec: x, folders, gh: ghRun, ghCwd: deps.ghCwd ?? process.cwd() });
+          const pr = await clonePushAndPr(cur, { ...input, title: input.title || rec.branch }, { exec: x, folders, gh: ghRun, ghCwd: deps.ghCwd ?? process.cwd() });
           if (!cur.prUrl) await deps.store.patch(id, prRecord(cur, pr));
           return pr;
         });
@@ -126,6 +130,24 @@ export function registerGhPrApi(app: FastifyInstance, deps: { store: SessionStor
         const kind = e instanceof GhError ? e.kind : "unknown";
         reply.code(KIND_STATUS[kind] ?? 502);
         return { error: e instanceof Error ? e.message : String(e), kind };
+      }
+    }
+    // No remote, an agent with a worktree of the repo: its branch is in the repo already. Pending
+    // work is committed, as for a push.
+    if (await isLocalRepo(rec.repo)) {
+      const input = clonePrInput(body, "");
+      if (typeof input === "string") { reply.code(400); return { error: input }; }
+      try {
+        return await oneAtATime(id, async () => {
+          const committed = await commitPending(rec);
+          if (!committed.ok) { reply.code(409); return { error: `could not commit: ${committed.message}`, kind: "commit_failed" }; }
+          const v = await localBranchView(rec.repo, rec.branch, rec.baseBranch);
+          if (v.head === null || !(v.ahead > 0)) throw new ClonePrError(409, `Your branch has no commit that ${rec.baseBranch} does not have. Commit your work first.`);
+          return { branch: rec.branch, head: v.head, ahead: v.ahead, ticket: await branchTicket(rec.repo, rec.branch, rec.baseBranch, v.head, input) };
+        });
+      } catch (e) {
+        reply.code(e instanceof ClonePrError ? e.code : 502);
+        return { error: e instanceof Error ? e.message : String(e) };
       }
     }
     if (rec.prUrl) return { url: rec.prUrl, number: rec.prNumber };
@@ -157,12 +179,19 @@ export function registerGhPrApi(app: FastifyInstance, deps: { store: SessionStor
 
   // The agent (or the user) asks for the new state of the base: the console fetches it from GitHub
   // into its own repo. Then, in the agent's copy: `git fetch console` and `git merge console/<base>`.
+  // A repo with no remote: no fetch; `git fetch console <base>` and `git merge FETCH_HEAD`.
   app.post("/api/agents/:id/fetch-base", async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
     if (!(await gatePrCaller(deps.chief, req, reply, id))) return reply;
     const rec = await deps.store.load(id);
     if (!rec) { reply.code(404); return { error: "unknown agent" }; }
     if (!rec.repo || !isClone(rec)) { reply.code(409); return { error: "Only an agent with its own copy of the repo needs this: other agents fetch the base themselves." }; }
+    // No remote: the base is in the console's repo already; the agent fetches it by its name.
+    if (await isLocalRepo(rec.repo)) {
+      const base = rec.baseBranch;
+      if (validBranchName(base) === null || !plainRefName(base)) { reply.code(400); return { error: "The base of this agent has a name that the console does not fetch." }; }
+      return { base, next: `git fetch console ${base} && git merge FETCH_HEAD` };
+    }
     try {
       const r = await fetchBaseFromGitHub(rec.repo, rec.baseBranch);
       return { ...r, base: rec.baseBranch, next: `git fetch console && git merge console/${rec.baseBranch}` };

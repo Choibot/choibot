@@ -10,6 +10,12 @@ import { names } from "../names.mjs";
 // old names): internal, never a change of the agent.
 const HOOKS_FILE = names().hooksFile;
 
+// Console/agent infrastructure that lives inside repos but isn't real work:
+// other agents' worktrees, the per-agent hook dir, and agent skill caches.
+// Matched on the first path segment (workspace.ts change lists; the local
+// merge of localrepo.ts refuses a branch that changes a path in them).
+export const INFRA_DIRS: ReadonlySet<string> = new Set([".agent-worktrees", names().agentsFolder, ".agents"]);
+
 export async function createWorktree(opts: {
   repo: string; baseBranch: string; branch: string; root: string; dirName?: string;
 }): Promise<{ path: string; branch: string }> {

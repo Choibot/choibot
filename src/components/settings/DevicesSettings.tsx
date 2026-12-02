@@ -46,8 +46,8 @@ export function DevicesSettings(_: SectionProps) {
         </Block>
       )}
       <ErrorLine text={err} />
-      {!off && way === "telegram" && <div className={s.block}><AddDevice auth="telegram" /></div>}
-      {!off && way === "log" && paired && <div className={s.block}><AddDevice auth="log" onAdded={load} /></div>}
+      {!off && way === "telegram" && <div className={s.block}><AddDevice auth="telegram" place="settings" /></div>}
+      {!off && way === "log" && paired && <div className={s.block}><AddDevice auth="log" place="settings" onAdded={load} /></div>}
       {words && (
         <Block title="Protection">
           <Row><span className={b.text}>{words.level}</span></Row>

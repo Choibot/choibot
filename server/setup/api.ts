@@ -9,12 +9,14 @@ import { boxFactsOf, runChecks } from "../../bin/lib/doctor.js";
 import { deployUnit, ownUnit } from "../chief/deploy/config.js";
 import type { Env } from "../defaults.js";
 import type { LoginRead } from "../agents/agentlogin.js";
+import { gitTooOldLine, type GitVersionRead } from "../agents/gitversion.js";
 import type { ClaudeHold } from "../agents/claudehold.js";
 import type { TokenAccount } from "../agents/onesignin.js";
 import { deadline } from "../chief/deadline.js";
 import type { AppTokenState } from "../gh/applogin.js";
+import { commitPair } from "./commitname.js";
 import { nextLine, type NextLine } from "./next.js";
-import { boxProbes, consoleProbes, pushRepos, type ConsoleDeps } from "./probes.js";
+import { boxProbes, consoleProbes, localRepos, pushRepos, type ConsoleDeps } from "./probes.js";
 import { CLAUDE_UNCHECKED, SIGNIN_UNCHECKED, runSteps, stepOf, stepsFor, type OneSignInFacts, type Probes, type StepId, type StepStatus } from "./steps.js";
 
 export const STEPS_TTL_MS = 5_000;
@@ -27,7 +29,14 @@ export const STEPS_TTL_MS = 5_000;
 // GitHub" and "Pick a repo" as one step (src/lib/setup.ts). The two checks stay two.
 // tour: this console has a tour (design C1): the steps are in the tour order (steps.ts
 // TOUR_STEPS), and the page draws them in that order. Absent: the list of every other console.
-export type StepsAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; githubApp?: true; tour?: true; next?: NextLine | null };
+// commitName: git has a name and an e-mail for commits (both keys of the global config of the
+// console account). A read that fails: false.
+// gitTooOld: the server's git is older than 2.38: the fixed line of the card "Make the repo" (a
+// repo with no GitHub), which refuses then (agents/gitversion.ts). Absent: git is new enough.
+export type StepsAnswer = {
+  steps: StepStatus[]; checkedAt: number; home: boolean; protection: "strong" | "basic"; commitName: boolean; githubApp?: true; tour?: true; next?: NextLine | null;
+  gitTooOld?: string;
+};
 
 const mergeOpen = (steps: StepStatus[]): boolean => steps.some((s) => s.id === "merge" && s.state !== "done");
 
@@ -74,6 +83,11 @@ export function registerSetupApi(app: FastifyInstance, d: {
   // Each new run of the list (the tour store opens the rooms of its done steps). A throw is
   // logged: it never fails the list.
   onSteps?: (steps: StepStatus[]) => unknown;
+  // The name and the e-mail that git has for commits ("" for a key with no value). Default: the
+  // global config of this account (commitname.ts commitPair).
+  commitPair?: () => Promise<{ name: string; email: string }>;
+  // The text of `git --version`. Default: the server's git, read once (agents/gitversion.ts).
+  gitVersion?: GitVersionRead;
   now?: () => number;
   log?: (s: string) => void;
 }): { forget(): void; read(): Promise<StepsAnswer>; last(): StepsAnswer | null } {
@@ -84,6 +98,17 @@ export function registerSetupApi(app: FastifyInstance, d: {
   let cacheUntil = 0;
   let inflight: Promise<StepsAnswer> | null = null;
   let runs = 0;
+
+  // Both keys of the name for commits have a value. A read that fails: false.
+  const commitNamed = async (): Promise<boolean> => {
+    try {
+      const p = await (d.commitPair ?? commitPair)();
+      return p.name !== "" && p.email !== "";
+    } catch (e) {
+      log(`[setup] the name for commits was not read: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  };
 
   // A tour store that fails to answer: the list as it was (never a new required step by error).
   const onTour = async (): Promise<boolean> => {
@@ -119,13 +144,16 @@ export function registerSetupApi(app: FastifyInstance, d: {
           log(`[setup] the next line did not run: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      return { steps, tour, home, next };
+      const named = await commitNamed();
+      const gitOld = await gitTooOldLine(d.gitVersion);
+      return { steps, tour, home, next, named, gitOld };
     })
-      .then(({ steps, tour, home, next }) => {
+      .then(({ steps, tour, home, next, named, gitOld }) => {
         const answer: StepsAnswer = {
-          steps, checkedAt: now(), home, protection: d.strong?.() === true ? "strong" : "basic",
+          steps, checkedAt: now(), home, protection: d.strong?.() === true ? "strong" : "basic", commitName: named,
           ...(d.githubApp ? { githubApp: true as const } : {}),
           ...(tour ? { tour: true as const, next } : {}),
+          ...(gitOld !== null ? { gitTooOld: gitOld } : {}),
         };
         // An action came in while this run read the box: its answer is not kept. An answer with a
         // login that could not be read is given once: Check again on the page checks again.
@@ -202,17 +230,19 @@ export function consoleStepProbes(d: {
   // One read of the first repo for this set of probes (a set is made per run).
   let firstRepos: Promise<{ onBox: number; names: string[] }> | undefined;
   const firstRepo = () => (firstRepos ??= pushRepos(d.env, { first: true }));
+  let local: Promise<{ name: string; path: string }[]> | undefined;
+  const localRepo = () => (local ??= localRepos(d.env));
   const settings = new Map(Object.entries(d.env).filter((e): e is [string, string] => typeof e[1] === "string"));
   return {
     ...boxProbes({
-      env: d.env, firstRepos: firstRepo, agentStatus: d.agentStatus, ...(d.githubApp ? { githubApp: d.githubApp } : {}),
+      env: d.env, firstRepos: firstRepo, localRepos: localRepo, agentStatus: d.agentStatus, ...(d.githubApp ? { githubApp: d.githubApp } : {}),
       box: async () => boxFactsOf(await runChecks(d.repoDir, { requiredOnly: true, env: settings }), {
         // This process is the console: it answers. It is the service when it runs in its unit.
         service: (await ownUnit(deployUnit(d.env))).ok ? "running" : "none",
         answers: true,
       }),
     }),
-    ...consoleProbes({ ...d, firstRepos: firstRepo }),
+    ...consoleProbes({ ...d, firstRepos: firstRepo, localRepos: localRepo }),
     persistentLogin: async () => {
       const s = d.persistent;
       if (!s) return { wanted: false, ready: false, loggedIn: false, waits: [] };

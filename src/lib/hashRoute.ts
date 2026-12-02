@@ -1,6 +1,7 @@
 // src/lib/hashRoute.ts — the hash routes the chief links open (spec "Hash routes").
 import { PAIR_PAGE } from "./addDevice";
 import { PAGE_ID_RE } from "./pages";
+import { markPhoneBack } from "./phoneBack";
 
 export type HashRoute =
   | { kind: "pair"; code: string }
@@ -13,7 +14,11 @@ export type HashRoute =
   // A recurring task's page (the link of a run's Telegram message: bin/lib/cron-result.mjs taskPageUrl).
   | { kind: "recurring"; name: string }
   // A pinned page in the sidebar (the same one-shot form as #agent=).
-  | { kind: "page"; id: string };
+  | { kind: "page"; id: string }
+  // The way back from the account page of "Add your phone": the set-up step of the phone, or
+  // Settings > Devices. The account site makes these two addresses as fixed texts.
+  | { kind: "setup-phone" }
+  | { kind: "settings"; section: "devices" };
 
 const CODE_RE = /^[\w-]{1,200}$/;
 // The code of a new device, as the server makes it (server/chief/firstrun.ts ALPHABET, 4 + 4),
@@ -38,6 +43,8 @@ export const deviceCodeForward = (code: string): string => `${PAIR_PAGE}#code=${
 export function parseHashRoute(hash: string): HashRoute | null {
   const h = hash.startsWith("#") ? hash.slice(1) : hash;
   if (h === "brain=diff") return { kind: "brain-diff" };
+  if (h === "setup=phone") return { kind: "setup-phone" };
+  if (h === "settings=devices") return { kind: "settings", section: "devices" };
   const pair = /^pair=(.*)$/.exec(h);
   if (pair) return CODE_RE.test(pair[1]) ? { kind: "pair", code: pair[1] } : null;
   const device = DEVICE_CODE_RE.exec(h);
@@ -51,4 +58,41 @@ export function parseHashRoute(hash: string): HashRoute | null {
   const page = PAGE_RE.exec(h);
   if (page) return { kind: "page", id: page[1] };
   return null;
+}
+
+// What the start page (app/page.tsx) does for each route.
+export type HashActs = {
+  // Take the hash out of the address, with no new history entry.
+  clear: () => void;
+  pair: (code: string) => void;
+  deviceCode: (code: string) => void;
+  reconcile: (agentId: string) => void;
+  pr: (pr: { slug: string; number: number }) => void;
+  recurring: (name: string) => void;
+  page: (id: string) => void;
+  // The way back from the account page of "Add your phone" to the set-up step.
+  setupPhone: () => void;
+  settings: (section: string) => void;
+};
+
+// Act on the hash of the address: first clear it, then do the one act of its route. The way back
+// to Settings > Devices marks the place (lib/phoneBack) before Settings opens: the card of
+// Devices takes the mark and looks for the phone. A hash that is no route changes nothing.
+export function applyHashRoute(hash: string, acts: HashActs): HashRoute | null {
+  const route = parseHashRoute(hash);
+  if (!route) return null;
+  acts.clear();
+  switch (route.kind) {
+    case "pair": acts.pair(route.code); break;
+    case "device-code": acts.deviceCode(route.code); break;
+    case "reconcile": acts.reconcile(route.agentId); break;
+    case "pr": acts.pr({ slug: route.slug, number: route.number }); break;
+    case "recurring": acts.recurring(route.name); break;
+    case "page": acts.page(route.id); break;
+    case "setup-phone": acts.setupPhone(); break;
+    case "settings": markPhoneBack("settings"); acts.settings(route.section); break;
+    // #brain=diff (an old Telegram card): the rules are in Settings now.
+    case "brain-diff": acts.settings("rules"); break;
+  }
+  return route;
 }

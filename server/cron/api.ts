@@ -114,6 +114,8 @@ export function registerCronApi(
   // crash the server. The notify route still awaits the original (rejected)
   // promise, so bad setup fails loudly per-request instead.
   tokenReady.catch(() => {});
+  // Close waits for the setup: no token write lands in the folder after the server closed.
+  app.addHook("onClose", async () => { await tokenReady.catch(() => {}); });
 
   const defaultListTimers = async (): Promise<TimerRow[]> => {
     try {

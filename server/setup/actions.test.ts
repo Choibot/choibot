@@ -1,12 +1,14 @@
 // server/setup/actions.test.ts — the action routes of the Set-up page: each one is for the
 // paired user only, and none of them does anything until it is called.
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER } from "../chief/auth.js";
 import { CHIEF_ERR, makeGate } from "../chief/gate.js";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 import { NEEDS_PAIRING, registerSetupActions } from "./actions.js";
 import { registerSetupApi } from "./api.js";
 import type { LoginState } from "./ghlogin.js";
@@ -26,6 +28,7 @@ const ROUTES: [method: "GET" | "POST", url: string, body?: unknown][] = [
   ["GET", "/api/setup/repos"],
   ["GET", "/api/setup/repos/clone"],
   ["POST", "/api/setup/repos/clone", { repo: "acme/shop" }],
+  ["POST", "/api/setup/repos/local", { name: "shop" }],
   ["GET", "/api/setup/first"],
   ["POST", "/api/setup/first", {}],
   ["POST", "/api/setup/first", { again: true }],
@@ -35,7 +38,7 @@ let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "setup-actions-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<string, string>; first?: { ok: false; why: string } | null; agentIdentity?: (n: string, e: string) => Promise<boolean> } = {}) {
+function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<string, string>; gitFails?: boolean; first?: { ok: false; why: string } | null; agentIdentity?: (n: string, e: string) => Promise<boolean>; gitVersion?: string } = {}) {
   const a = Fastify();
   const did: string[] = [];
   const agents = { load: async (id: string) => (["w1", "lead-app", "fleet-master"].includes(id)
@@ -63,8 +66,10 @@ function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<st
       if (s.repo !== undefined && !VIEW.repos.includes(s.repo)) return { ok: false as const, why: "unknown-repo" };
       return o.first ?? { ok: true as const, view: VIEW };
     },
+    picked: async (name: string) => { did.push(`first picked ${name}`); },
   };
   const cfg = new Map(Object.entries(o.git ?? {}));
+  const logs: string[] = [];
   let forgot = 0;
   registerSetupActions(a, {
     gate: o.gate === false ? undefined : gate,
@@ -72,18 +77,21 @@ function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<st
     commitName: {
       gitConfig: async (args) => {
         if (args[0] === "--get") return cfg.get(args[1]) ?? null;
+        if (o.gitFails) return null;
         did.push(`git config ${args.join(" ")}`); cfg.set(args[0], args[1]); return "";
       },
       ghUser: async () => JSON.stringify({ login: "ada-dev", id: 42, name: "Ada" }),
     },
     changed: () => { forgot++; },
     ...(o.agentIdentity ? { agentIdentity: o.agentIdentity } : {}),
+    workspaceDir: dir,
+    ...(o.gitVersion !== undefined ? { gitVersion: async () => o.gitVersion! } : {}),
     now: () => 2,
-    log: () => {},
+    log: (s: string) => { logs.push(s); },
   });
   const call = (m: "GET" | "POST", url: string, headers: H, body?: unknown) =>
     a.inject({ method: m, url, headers, ...(m === "POST" ? { payload: (body ?? {}) as object } : {}) });
-  return { a, did, call, forgot: () => forgot, cfg };
+  return { a, did, call, forgot: () => forgot, cfg, logs };
 }
 
 describe("the USER gate", () => {
@@ -162,6 +170,151 @@ describe("the actions, as the user", () => {
     expect(off.statusCode).toBe(400);
     expect(off.json().error).toBe("GitHub gives no push access to this repo.");
     expect((await call("GET", "/api/setup/repos/clone", user)).json()).toEqual({ state: "idle" });
+  });
+});
+
+describe("a repo on the server with no GitHub, as the user", () => {
+  const git = (repo: string, ...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+
+  it("POST /api/setup/repos/local makes main with one commit, sets the pair, shares it, and is USER only", async () => {
+    const given: string[] = [];
+    const { call, did, cfg, forgot, logs } = app({ agentIdentity: async (n, e) => { given.push(`${n} <${e}>`); return true; } });
+    // Not the user: nothing is made (the gate tests above refuse every other caller).
+    expect((await call("POST", "/api/setup/repos/local", agent("w1"), { name: "shop" })).statusCode).toBe(403);
+    expect(existsSync(join(dir, "shop"))).toBe(false);
+    expect(did).toEqual([]);
+
+    const res = await call("POST", "/api/setup/repos/local", user, { name: " shop " });
+    expect([res.statusCode, res.json()]).toEqual([200, { ok: true, repo: { name: "shop", path: join(dir, "shop") } }]);
+    const repo = join(dir, "shop");
+    expect(git(repo, "symbolic-ref", "--short", "HEAD")).toBe("main");
+    expect(git(repo, "rev-list", "--count", "HEAD")).toBe("1");
+    expect(git(repo, "log", "-1", "--format=%s")).toBe("First commit");
+    expect(git(repo, "remote")).toBe("");
+    // The pair, in the global config of the console account (the fake), and the agents' account.
+    expect(Object.fromEntries(cfg)).toEqual({ "user.name": "ChoiBot", "user.email": "console@noreply.invalid" });
+    expect(given).toEqual(["ChoiBot <console@noreply.invalid>"]);
+    // The first agent starts in it; the step list checks again.
+    expect(did).toEqual(["git config user.name ChoiBot", "git config user.email console@noreply.invalid", "first picked shop"]);
+    expect(forgot()).toBe(1);
+    expect(logs).toContain("[setup] a repo with no remote was made: shop");
+
+    // No name: my-project. The pair that git has now stays.
+    const def = await call("POST", "/api/setup/repos/local", user, {});
+    expect([def.statusCode, def.json()]).toEqual([200, { ok: true, repo: { name: "my-project", path: join(dir, "my-project") } }]);
+    expect((await call("POST", "/api/setup/repos/local", user, { name: "  " })).statusCode).toBe(409);
+    expect(did.filter((s) => s.startsWith("git config"))).toHaveLength(2);
+    expect(given).toEqual(["ChoiBot <console@noreply.invalid>", "ChoiBot <console@noreply.invalid>"]);
+
+    // A name that is not a plain folder name: nothing is made.
+    for (const name of ["../x", "a/b", "..", "a b", 7, ["x"]]) {
+      const bad = await call("POST", "/api/setup/repos/local", user, { name });
+      expect([bad.statusCode, bad.json()], JSON.stringify(name)).toEqual([400, { error: "Use only letters, digits, dots, dashes and underscores in the name." }]);
+    }
+    expect(readdirSync(dir).sort()).toEqual(["my-project", "shop"]);
+  });
+
+  it("an existing folder is refused", async () => {
+    const given: string[] = [];
+    const { call, did, cfg, forgot } = app({ agentIdentity: async (n, e) => { given.push(`${n} <${e}>`); return true; } });
+    mkdirSync(join(dir, "shop"));
+    writeFileSync(join(dir, "shop", "notes.txt"), "mine");
+    writeFileSync(join(dir, "plan"), "a file");
+    for (const name of ["shop", "plan"]) {
+      const res = await call("POST", "/api/setup/repos/local", user, { name });
+      expect([res.statusCode, res.json()], name).toEqual([409, { error: "A folder with this name is on your server." }]);
+    }
+    expect(readdirSync(join(dir, "shop"))).toEqual(["notes.txt"]);
+    expect(cfg.size).toBe(0);
+    expect(given).toEqual([]);
+    expect(did).toEqual([]);
+    expect(forgot()).toBe(0);
+  });
+
+  it("the name of the role areas' folder is refused: the repo lists skip that folder", async () => {
+    const given: string[] = [];
+    const { call, did, cfg, forgot } = app({ agentIdentity: async (n, e) => { given.push(`${n} <${e}>`); return true; } });
+    for (const name of [WORK_FOLDER, ` ${WORK_FOLDER} `]) {
+      const res = await call("POST", "/api/setup/repos/local", user, { name });
+      expect([res.statusCode, res.json()], name).toEqual([409, { error: "A folder with this name is for your server's own use. Use another name." }]);
+    }
+    expect(readdirSync(dir)).toEqual([]);
+    expect(cfg.size).toBe(0);
+    expect(given).toEqual([]);
+    expect(did).toEqual([]);
+    expect(forgot()).toBe(0);
+    // Another name that only looks like it: made.
+    const res = await call("POST", "/api/setup/repos/local", user, { name: `${WORK_FOLDER}-2` });
+    expect([res.statusCode, res.json()]).toEqual([200, { ok: true, repo: { name: `${WORK_FOLDER}-2`, path: join(dir, `${WORK_FOLDER}-2`) } }]);
+  });
+
+  it("a git older than 2.38: refused with the fixed line, nothing made, no name set", async () => {
+    const given: string[] = [];
+    const old = app({ gitVersion: "git version 2.34.1\n", agentIdentity: async (n, e) => { given.push(`${n} <${e}>`); return true; } });
+    for (const body of [{ name: "shop" }, {}]) {
+      const res = await old.call("POST", "/api/setup/repos/local", user, body);
+      expect([res.statusCode, res.json()]).toEqual([409, { error: "Your server's git is too old for a repo with no GitHub. It needs git 2.38 or newer." }]);
+    }
+    expect(readdirSync(dir)).toEqual([]);
+    expect(old.cfg.size).toBe(0);
+    expect(given).toEqual([]);
+    expect(old.did).toEqual([]);
+    expect(old.forgot()).toBe(0);
+    // git 2.38.0 and git with a suffix after the version: the repo is made.
+    for (const [v, name] of [["git version 2.38.0", "shop"], ["git version 2.39.2.windows.1", "notes"]]) {
+      const res = await app({ gitVersion: v }).call("POST", "/api/setup/repos/local", user, { name });
+      expect([res.statusCode, res.json()], v).toEqual([200, { ok: true, repo: { name, path: join(dir, name) } }]);
+    }
+  });
+
+  it("makes one repo at a time", async () => {
+    const { call } = app();
+    const [a, b] = await Promise.all([
+      call("POST", "/api/setup/repos/local", user, { name: "shop" }),
+      call("POST", "/api/setup/repos/local", user, { name: "shop" }),
+    ]);
+    expect([a.statusCode, b.statusCode].sort()).toEqual([200, 409]);
+    expect([a, b].find((r) => r.statusCode === 409)!.json()).toEqual({ error: "Your server makes a repo now. Wait a moment." });
+    expect(git(join(dir, "shop"), "rev-list", "--count", "HEAD")).toBe("1");
+    // Once it ends, the next one runs.
+    expect((await call("POST", "/api/setup/repos/local", user, { name: "notes" })).statusCode).toBe(200);
+  });
+
+  it("says in plain words when a part did not work, and makes no folder then", async () => {
+    // The agents' account did not take the name.
+    const shared = app({ agentIdentity: async () => false });
+    const r1 = await shared.call("POST", "/api/setup/repos/local", user, { name: "shop" });
+    expect([r1.statusCode, r1.json()]).toEqual([500, { error: "Your server did not give the name to your agents. Try again." }]);
+    expect(existsSync(join(dir, "shop"))).toBe(false);
+    expect(shared.forgot()).toBe(0);
+    const threw = app({ agentIdentity: async () => { throw new Error("helper /run/x.sock"); } });
+    const r0 = await threw.call("POST", "/api/setup/repos/local", user, { name: "shop" });
+    expect([r0.statusCode, r0.json()]).toEqual([500, { error: "Your server did not give the name to your agents. Try again." }]);
+    // git refuses the neutral pair: the cause goes to the log.
+    const nogit = app({ gitFails: true });
+    const rg = await nogit.call("POST", "/api/setup/repos/local", user, { name: "shop" });
+    expect([rg.statusCode, rg.json()]).toEqual([500, { error: "Your server did not set the name for commits. Try again." }]);
+    expect(existsSync(join(dir, "shop"))).toBe(false);
+    expect(nogit.logs).toContain("[setup] the neutral pair was not set: git did not set user.name");
+    // git cannot make the folder: a fixed line; the text of git goes to the log only.
+    const ro = app();
+    chmodSync(dir, 0o500);
+    try {
+      const r2 = await ro.call("POST", "/api/setup/repos/local", user, { name: "shop" });
+      expect([r2.statusCode, r2.json()]).toEqual([500, { error: "Your server did not make the repo. Try again." }]);
+    } finally { chmodSync(dir, 0o700); }
+    expect(existsSync(join(dir, "shop"))).toBe(false);
+    expect(ro.logs.some((l) => l.startsWith("[setup] the repo shop was not made: "))).toBe(true);
+    expect(ro.did.filter((s) => s.startsWith("first"))).toEqual([]);
+    // git stops after the folder is there (no git on the PATH): that folder goes, the next try works.
+    const nogitBin = app();
+    vi.stubEnv("PATH", join(dir, "no-bin"));
+    try {
+      const r3 = await nogitBin.call("POST", "/api/setup/repos/local", user, { name: "shop" });
+      expect([r3.statusCode, r3.json()]).toEqual([500, { error: "Your server did not make the repo. Try again." }]);
+    } finally { vi.unstubAllEnvs(); }
+    expect(existsSync(join(dir, "shop"))).toBe(false);
+    expect((await nogitBin.call("POST", "/api/setup/repos/local", user, { name: "shop" })).statusCode).toBe(200);
   });
 });
 

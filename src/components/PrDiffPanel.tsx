@@ -3,7 +3,8 @@
 // GitHub shows, 3 lines of context), stacked in the PR's order (DiffViewer), with the list of
 // the changed files at the left to jump to one. Two more views open only on a press: one file in
 // full ("Full file" on a file's head, with "Next change"), and the tree of every file at the
-// head ("All files", off each time the panel opens).
+// head ("All files", off each time the panel opens). A branch with no PR (a repo with no GitHub)
+// shows the same way: its diff against the base the repo has out (`branch`).
 "use client";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DiffViewer } from "./DiffViewer";
@@ -11,7 +12,7 @@ import { SingleFileDiff } from "./SingleFileDiff";
 import { FileContent } from "./FileContent";
 import { PrChangedList, PrFileTree, type TreeEntry } from "./PrFileTree";
 import { parsePatch } from "../lib/diff";
-import { fetchPrRepos, fetchPrDiff, fetchPrFile, parsePrRef, type PrRepo, type PrDiff } from "../lib/pr";
+import { fetchBranchDiff, fetchPrRepos, fetchPrDiff, fetchPrFile, parsePrRef, type BranchDiff, type PrRepo, type PrDiff } from "../lib/pr";
 import { changeStarts, nextStop, shownFile } from "../lib/prDiffNav";
 import { useRemembered, viewMemory } from "../lib/viewCache";
 import { ArrowDownIcon, ChevronIcon, CloseIcon } from "./SideIcons";
@@ -24,28 +25,43 @@ type FileState =
   | { status: "diff"; patch: string }
   | { status: "content"; content: string };
 
+type ShownDiff = PrDiff | BranchDiff;
+type DiffAnswer = { ok: true; data: ShownDiff } | { ok: false; error: string };
+
 // What a review showed the last time, drawn again on its first frame (lib/viewCache): the PR's
-// diff by repo#pr (refreshed in the background), a file in full by head sha + path (final).
-const diffs = viewMemory<PrDiff | null>(8);
+// diff by repo#pr, a branch's by repo@branch (refreshed in the background), a file in full by
+// head sha + path (final).
+const diffs = viewMemory<ShownDiff | null>(8);
 const bodies = viewMemory<FileState | null>(40);
 // "Next change" puts the change about three lines under the top of the box.
 const CONTEXT_PX = 56;
+
+// What an embedded panel loads, and its key in the memory: a branch (repo folder + branch), else
+// a PR (repo + number). Null: not embedded (the panel's own repo and PR fields).
+export function diffTarget(repo?: string, pr?: number, branch?: string): { key: string; load: () => Promise<DiffAnswer> } | null {
+  if (repo == null) return null;
+  if (branch != null) return { key: `${repo}@${branch}`, load: () => fetchBranchDiff(repo, branch) };
+  if (pr != null) return { key: `${repo}#${pr}`, load: () => fetchPrDiff({ repo, pr }) };
+  return null;
+}
 
 // `focus`: the file to show (the Queue ticket's file row): the change view scrolls to it.
 // `list`: the changed-files list at the left (off where the page lists the files itself).
 // `onClose`: a close button in the head. `meta={false}`: no repo · PR · base line (the phone
 // header of the Queue's diff screen says it).
-export function PrDiffPanel({ repo: repoProp, pr: prProp, focus, list = true, onClose, meta = true }: {
-  repo?: string; pr?: number; focus?: string; list?: boolean; onClose?: () => void; meta?: boolean;
+// `branch`: a branch with no PR, in the repo folder `repo` (in place of `pr`).
+export function PrDiffPanel({ repo: repoProp, pr: prProp, branch: branchProp, focus, list = true, onClose, meta = true }: {
+  repo?: string; pr?: number; branch?: string; focus?: string; list?: boolean; onClose?: () => void; meta?: boolean;
 } = {}) {
-  const embedded = repoProp != null && prProp != null;
+  const target = diffTarget(repoProp, prProp, branchProp);
+  const embedded = target !== null;
   const [repos, setRepos] = useState<PrRepo[]>([]);
   const [repo, setRepo] = useState(repoProp ?? "");
   const [prText, setPrText] = useState(prProp != null ? String(prProp) : "");
   const [base, setBase] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [data, setData] = useRemembered(diffs, embedded ? `${repoProp}#${prProp}` : null, null);
+  const [data, setData] = useRemembered(diffs, target?.key ?? null, null);
   const [pick, setPick] = useState({ path: "", seq: 0 }); // the last press in the changed-files list
   const [allFiles, setAllFiles] = useState(false); // the tree of every file: only on a press
   const [full, setFull] = useState<string | null>(null); // the file shown in full
@@ -119,22 +135,22 @@ export function PrDiffPanel({ repo: repoProp, pr: prProp, focus, list = true, on
     if (st && top !== null) st.box.scrollTo({ top, behavior: "smooth" });
   };
 
-  // Load a specific repo+pr (shared by the button and the embedded auto-load). Embedded, the
-  // remembered diff stays on screen while the new one loads.
-  const loadDiff = async (repoArg: string, pr: number, baseArg: string) => {
+  // Load a diff (shared by the button and the embedded auto-load). Embedded, the remembered diff
+  // stays on screen while the new one loads.
+  const loadDiff = async (get: () => Promise<DiffAnswer>) => {
     setLoading(true); setError(""); setFull(null);
     if (!embedded) { setData(null); setPick((p) => ({ path: "", seq: p.seq })); }
-    const res = await fetchPrDiff({ repo: repoArg, pr, base: baseArg.trim() || undefined });
+    const res = await get();
     setLoading(false);
     if (res.ok) setData(res.data);
     else setError(res.error);
   };
 
-  // Embedded: auto-load whenever the target PR changes.
+  // Embedded: auto-load whenever the target PR or branch changes.
   useEffect(() => {
-    if (embedded) void loadDiff(repoProp!, prProp!, "");
+    if (target) void loadDiff(target.load);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [embedded, repoProp, prProp]);
+  }, [target?.key]);
 
   const onPrText = (value: string) => {
     const { slug, pr } = parsePrRef(value);
@@ -146,7 +162,7 @@ export function PrDiffPanel({ repo: repoProp, pr: prProp, focus, list = true, on
     const { pr } = parsePrRef(prText);
     if (!repo) { setError("Pick a repository."); return; }
     if (!pr) { setError("Enter a PR number or URL."); return; }
-    await loadDiff(repo, pr, base);
+    await loadDiff(() => fetchPrDiff({ repo, pr, base: base.trim() || undefined }));
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => { if (e.key === "Enter") void load(); };
@@ -170,16 +186,20 @@ export function PrDiffPanel({ repo: repoProp, pr: prProp, focus, list = true, on
             <button className={s.load} onClick={() => void load()} disabled={loading}>{loading ? "Loading…" : "Load diff"}</button>
           </>
         )}
-        {data && meta && (
+        {data && meta && (data.pr === null ? (
+          <span className={s.meta}>
+            branch <code>{data.branch}</code> · base <code>{data.base}</code> · {files.length} changed {files.length === 1 ? "file" : "files"}
+          </span>
+        ) : (
           <span className={s.meta}>
             <span className={s.slug}>{data.slug}</span> #{data.pr} · base <code>{data.base}</code> · {files.length} changed {files.length === 1 ? "file" : "files"}
             <CiBadge repo={data.slug} pr={data.pr} />
           </span>
-        )}
+        ))}
         {(data || onClose) && (
           <span className={s.tools}>
             {data && (
-              <button type="button" className={s.tool} aria-pressed={allFiles} onClick={() => setAllFiles((v) => !v)} title={allFiles ? "Hide the tree of every file" : "Show the tree of every file at the PR head"}>
+              <button type="button" className={s.tool} aria-pressed={allFiles} onClick={() => setAllFiles((v) => !v)} title={allFiles ? "Hide the tree of every file" : `Show the tree of every file at the ${data.pr === null ? "branch" : "PR"} head`}>
                 All files
               </button>
             )}

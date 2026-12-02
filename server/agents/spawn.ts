@@ -12,6 +12,7 @@ import { createWorktree, hardenedRefRefusal, startCommit, validBranchName } from
 import { CLONE_CLAUDE_ONLY, agentClones, cloneFolders, cloneForAgent } from "./agentclone.js";
 import { agentPrompt } from "./argv.js";
 import { specFirst } from "./method.js";
+import { isLocalRepo } from "./localrepo.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { pick, isRuntimeId } from "./runtimes/index.js";
 import type { Preset } from "./runtimes/types.js";
@@ -286,7 +287,7 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     const role = await workerLaunchRole(record, workspaceDir);
     const preset: Preset = {
       ...(runModel ? { model: runModel } : {}),
-      systemPrompt: agentPrompt(record, resolveWidgetsDataDir(), await chiefPromptFor(record.kind, { repoDir: process.cwd() }), role ?? undefined, specFirst()),
+      systemPrompt: agentPrompt(record, resolveWidgetsDataDir(), await chiefPromptFor(record.kind, { repoDir: process.cwd() }), role ?? undefined, specFirst(), { noRemote: record.repo ? await isLocalRepo(record.repo).catch(() => false) : false }),
     };
     const prepared = await runtime.prepare(record, {
       port, workspaceDir, systemPrompt: preset.systemPrompt, accounts,

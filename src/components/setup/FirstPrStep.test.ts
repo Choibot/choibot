@@ -12,7 +12,7 @@ import { USER_TOKEN_KEY } from "../../lib/chief";
 import type { FirstView } from "../../lib/setupActions";
 import { rememberFirst, ticketMemory } from "../../lib/setupMemory";
 import { MergeButton } from "../QueueMerge";
-import { FirstPrStep } from "./FirstPrStep";
+import { FirstPrStep, firstPrWords, shownTicket } from "./FirstPrStep";
 
 vi.mock("../../app/fonts", () => ({ geistSans: { style: { fontFamily: "a" }, variable: "" }, geistMono: { style: { fontFamily: "b" }, variable: "" } }));
 
@@ -130,6 +130,52 @@ describe("FirstPrStep: merge on the set-up card", () => {
     expect(html).not.toContain("aria-label=\"Merge PR #128\"");
     expect(html).toContain("Open on GitHub");
     expect(text(html)).not.toMatch(/queue|thread/i);
+  });
+
+  it("a branch ticket (a repo with no GitHub): branch words, no GitHub words, and its Merge", () => {
+    const b = ticket("qbranch01", "a1", {}, { pr: { local: { repo: "shop", branch: "agent/readme" } } } as Partial<QueueItem>);
+    const html = draw(view({ ticket: { id: "qbranch01", state: "open" } }), [b]);
+    expect(html).toMatch(/data-part="where"><span>Branch agent\/readme<\/span>/);
+    expect(text(html)).not.toMatch(/GitHub|pull request/i);
+    expect(html).toContain('aria-label="Merge branch agent/readme"');
+    const done = { ...b, status: "withdrawn", lastError: "merged" } as QueueItem;
+    const merged = draw(view({ ticket: { id: "qbranch01", state: "merged" } }), [done]);
+    expect(merged).toMatch(/role="status"><svg[^]*?<\/svg>Merged<\/span>/);
+    expect(text(merged)).not.toMatch(/GitHub|pull request/i);
+  });
+
+  it("the words with no copy of the ticket: pull request words for a GitHub ticket, neutral words for a branch ticket and an unknown kind", () => {
+    const gh = firstPrWords({ id: "qfirst001", state: "open" });
+    expect(gh).toEqual({
+      reading: "Reading the pull request…",
+      merged: "GitHub says the pull request is merged. The check runs now.",
+      again: "The pull request of the first agent was closed and not merged. Start the first task again: a new agent opens a new pull request.",
+    });
+    const branch = firstPrWords({ id: "qbranch01", state: "open", branch: true });
+    expect(branch).toEqual({
+      reading: "Reading the ticket…",
+      merged: "The change is merged. The check runs now.",
+      again: "The ticket of the first agent was closed and not merged. Start the first task again: a new agent makes a new ticket.",
+    });
+    const none = firstPrWords(null);
+    expect(none).toEqual({ ...branch, again: "No ticket waits for a merge. Start the first task again: a new agent makes a new ticket." });
+    for (const w of [branch, none]) expect(Object.values(w).join(" ")).not.toMatch(/GitHub|pull request/i);
+    // The kind comes from the view: the first agent's ticket, or the other one.
+    expect(shownTicket(view({ ticket: { id: "qbranch01", state: "open", branch: true } }))).toEqual({ id: "qbranch01", state: "open", branch: true });
+    expect(shownTicket(view({ ticket: null, other: { id: "qbranch02", branch: true } }))).toEqual({ id: "qbranch02", state: "open", branch: true });
+    expect(shownTicket(view({ ticket: null, other: { id: "qother002" } }))).toEqual({ id: "qother002", state: "open" });
+  });
+
+  it.each([
+    ["open", "Reading the ticket…", "Reading the pull request…"],
+    ["merged", "The change is merged. The check runs now.", "GitHub says the pull request is merged. The check runs now."],
+    ["closed", "The ticket of the first agent was closed and not merged.", "The pull request of the first agent was closed and not merged."],
+  ] as const)("no copy of the ticket yet, %s: neutral words for a branch ticket, today's words for a GitHub ticket", (state, branchLine, ghLine) => {
+    const b = draw(view({ ticket: { id: `qbr${state}`, state, branch: true }, other: null }), []);
+    expect(b).toContain(branchLine);
+    expect(text(b)).not.toMatch(/GitHub|pull request/i);
+    const g = draw(view({ ticket: { id: `qgh${state}`, state }, other: null }), []);
+    expect(g).toContain(ghLine);
   });
 
   it("no pull request waits at all: Start the first task again, and no Queue", () => {

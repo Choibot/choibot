@@ -1,12 +1,14 @@
 // server/setup/firstagent.test.ts — the first agent: one start, a fixed task, and its state
 // from the record of the agent and the tickets of the Queue.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { FIRST_TASK_DIRECT } from "../agents/method.js";
+import { initLocalRepo } from "../agents/localrepo.js";
+import { firstTaskRepos } from "./probes.js";
 import { FIRST_AGENT_LABEL, FIRST_TASK_PROMPT, FIRST_TASK_TITLE, FirstAgent, NO_SESSION_MS, firstTaskPrompt, ticketOf, ticketState, type FirstAgentDeps } from "./firstagent.js";
 
 let dir: string;
@@ -190,23 +192,30 @@ describe("view", () => {
     expect(await first.view()).toMatchObject({ ticket: { id: "qfirst001", state: "open" }, agent: { pullRequest: true } });
     items[1] = pr("qfirst001", "a1", { status: "withdrawn", lastError: "merged" });
     expect((await first.view()).ticket).toEqual({ id: "qfirst001", state: "merged" });
+    // The first agent's branch ticket (a repo on the server): the view says so.
+    items[1] = pr("qfirst001", "a1", { pr: { local: { repo: "shop", branch: "agent/readme" } } } as never);
+    expect((await first.view()).ticket).toEqual({ id: "qfirst001", state: "open", branch: true });
   });
 
   it("names the newest waiting pull request of another agent while the first agent has none that waits", async () => {
     const { first, items } = make();
     // No first agent yet (the user's own agent opened a pull request): the card merges that one.
     items.push(pr("qolder001", "u1", { createdAt: 5 }), pr("qnewer002", "u2", { createdAt: 20 }));
-    items.push(pr("qlocal003", "u3", { createdAt: 30, pr: { local: { repo: "shop", branch: "b" } } as never }));
     items.push(pr("qshut0004", "u4", { createdAt: 40, status: "withdrawn", lastError: "closed" }));
     expect(await first.view()).toMatchObject({ agent: null, ticket: null, other: { id: "qnewer002" } });
+    // A GitHub ticket: no branch flag.
+    expect((await first.view()).other).toEqual({ id: "qnewer002" });
+    // A branch ticket (a repo on the server, no GitHub) counts too: the card merges the branch.
+    items.push(pr("qlocal003", "u3", { createdAt: 30, pr: { local: { repo: "shop", branch: "b" } } as never }));
+    expect(await first.view()).toMatchObject({ agent: null, ticket: null, other: { id: "qlocal003", branch: true } });
     await first.start();
-    expect(await first.view()).toMatchObject({ ticket: null, other: { id: "qnewer002" } });
+    expect((await first.view()).other).toEqual({ id: "qlocal003", branch: true });
     // The first agent's ticket that waits comes first: no other.
     items.push(pr("qfirst001", "a1", { createdAt: 50 }));
     expect(await first.view()).toMatchObject({ ticket: { id: "qfirst001", state: "open" }, other: null });
     // It was closed and not merged: the other one again.
     items[items.length - 1] = pr("qfirst001", "a1", { createdAt: 50, status: "withdrawn", lastError: "closed" });
-    expect(await first.view()).toMatchObject({ ticket: { id: "qfirst001", state: "closed" }, other: { id: "qnewer002" } });
+    expect(await first.view()).toMatchObject({ ticket: { id: "qfirst001", state: "closed" }, other: { id: "qlocal003" } });
   });
 
   it("names no other pull request when none waits", async () => {
@@ -309,6 +318,31 @@ describe("the repo of the first task", () => {
     const { first } = make();
     await first.picked("");
     expect(existsSync(join(dir, "setup", "picked-repo.json"))).toBe(false);
+  });
+});
+
+describe("a repo with no remote", () => {
+  it("first agent picks the local repo", async () => {
+    // A real work folder: one repo with no remote and a commit, one plain folder.
+    const ws = join(dir, "ws");
+    await initLocalRepo(join(ws, "my-project"));
+    mkdirSync(join(ws, "notes"));
+    const spawned: { prompt: string; repo: string; label: string }[] = [];
+    const first = new FirstAgent({
+      file: join(dir, "setup", "first-agent.json"),
+      agents: { load: async () => null },
+      repos: () => firstTaskRepos({ WORKSPACE_DIR: ws }),
+      spawn: async (req) => { spawned.push(req); return { ok: true, id: "a1" }; },
+      tickets: async () => [],
+      env: {},
+      now: () => 1000,
+      log: () => {},
+    });
+    expect(await first.view()).toMatchObject({ repo: "my-project", repos: ["my-project"] });
+    // "Make the repo" makes it the pick.
+    await first.picked("my-project");
+    expect(await first.start()).toMatchObject({ ok: true });
+    expect(spawned).toEqual([{ prompt: firstTaskPrompt(true), repo: join(ws, "my-project"), label: FIRST_AGENT_LABEL }]);
   });
 });
 

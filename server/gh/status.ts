@@ -4,6 +4,7 @@
 // into a compact summary (check rollup + PR state + mergeability + review).
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { SessionStore } from "../agents/store.js";
+import { isLocalRepo } from "../agents/localrepo.js";
 import { ghJson as defaultGhJson, GhError } from "./exec.js";
 import { listRepos } from "./repos.js";
 import { resolveWorkspaceDir } from "../defaults.js";
@@ -118,6 +119,9 @@ export async function agentOpenPr(
   ghJson: GhJsonRunner,
 ): Promise<AgentPr | null> {
   if (!rec.repo || !rec.branch) return null;
+  // A repo with no remote has no PR: ask GitHub nothing. isLocalRepo is false for a folder that
+  // is gone, so that case goes on to the call below, which fails soft to null.
+  if (await isLocalRepo(rec.repo)) return null;
   try {
     const ref = rec.prNumber ? String(rec.prNumber) : rec.branch;
     const view = await ghJson<any>(

@@ -23,9 +23,9 @@ import { gateRoute, gateUser, pairRequired, type ChiefGate } from "./gate.js";
 export const ADD_CODE_TTL_MS = 300_000;
 // POST: a new code (USER). DELETE: forget the code (USER).
 export const ADD_DEVICE_ROUTE = "/api/chief/devices/add";
-// POST { code, label }: any session. The answer holds the token of the new device, one time.
+// POST { code, label, auto? }: any session. The answer holds the token of the new device, one time.
 export const ADD_CLAIM_ROUTE = "/api/chief/devices/claim";
-export const ADD_DEVICE_ERR = { ...FIRST_RUN_ERR, name: "invalid device name" } as const;
+export const ADD_DEVICE_ERR = { ...FIRST_RUN_ERR, name: "invalid device name", press: "press" } as const;
 
 // The address that goes to the page with a code: an HTTPS origin, nothing more.
 const ADDRESS_RE = /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/;
@@ -98,9 +98,13 @@ export function registerAddDevice(app: FastifyInstance, d: AddDeviceDeps): void 
     if (Object.hasOwn(req.headers, AGENT_HEADER) || Object.hasOwn(req.headers, AGENT_TOKEN_HEADER)) {
       return reply.code(403).send({ error: ADD_DEVICE_ERR.agentHeaders });
     }
-    const body = (req.body ?? {}) as { code?: unknown; label?: unknown };
+    const body = (req.body ?? {}) as { code?: unknown; label?: unknown; auto?: unknown };
     // Before the code is read: a name that is not valid costs no try and no code.
     if (typeof body.label !== "string" || !DEVICE_LABEL_RE.test(body.label)) return reply.code(400).send({ error: ADD_DEVICE_ERR.name });
+    // A claim with no press (auto: the phone confirmed on the account site) only behind the
+    // ChoiBot door. Elsewhere the page asks for one press, before the code is read: no try is
+    // spent, and the code that is open stays.
+    if (body.auto === true && !d.account?.()) return reply.code(409).send({ error: ADD_DEVICE_ERR.press });
     // A body with no code is not a try: the code that is open stays.
     if (typeof body.code !== "string") return reply.code(410).send({ error: ADD_DEVICE_ERR.gone });
     const by = maker;

@@ -39,3 +39,9 @@ export function useTheme(): Ctx {
   if (!ctx) throw new Error("useTheme must be used within ThemeProvider");
   return ctx;
 }
+
+// The theme of now, for a part that also draws with no provider (the markup tests of the set-up
+// page): "dark" there, as the page starts.
+export function useThemeNow(): Theme {
+  return useContext(ThemeContext)?.theme ?? "dark";
+}

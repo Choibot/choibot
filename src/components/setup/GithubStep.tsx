@@ -17,9 +17,10 @@ import {
 import type { SetupRow } from "../../lib/setup";
 import { CopyCode } from "../CopyCode";
 import { ExternalIcon } from "../SideIcons";
-import { StateLine } from "../StateLine";
+import { StateLine, type LineAct } from "../StateLine";
 import { cx as k } from "../settings/kit";
 import { Pending } from "./Fold";
+import { LOCAL_LINK, LocalRepo, offersLocalRepo } from "./LocalRepo";
 import c from "./Setup.module.css";
 
 const POLL_MS = 3000;
@@ -56,7 +57,10 @@ function CommitName({ onDone }: { onDone: () => Promise<void> }) {
 }
 
 // `place`: with the ChoiBot app (the view has `app`), step 2 says what the approval gives.
-function CodeCard({ view, onFresh, busy, place }: { view: Extract<LoginView, { state: "waiting" }>; onFresh: () => void; busy: boolean; place: "setup" | "settings" }) {
+// `more`: the quiet links of the card (the second way), after "New code".
+function CodeCard({ view, onFresh, busy, place, more }: {
+  view: Extract<LoginView, { state: "waiting" }>; onFresh: () => void; busy: boolean; place: "setup" | "settings"; more: LineAct[];
+}) {
   return (
     <div className={c.card} data-box="" data-part="code">
       <CopyCode code={view.code} />
@@ -64,7 +68,7 @@ function CodeCard({ view, onFresh, busy, place }: { view: Extract<LoginView, { s
         <a className={`${k.btn} ${k.primary}`} href={view.url} target="_blank" rel="noopener noreferrer">Open github.com/login/device<ExternalIcon /></a>
       </div>
       <p className={c.today}>{view.app ? appApproveLine(place) : "Type the code there, then approve."}</p>
-      <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }]} />
+      <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }, ...more]} />
     </div>
   );
 }
@@ -85,17 +89,21 @@ function AutoCommitName({ onDone }: { onDone: () => Promise<void> }) {
 
 // The one card "Connect GitHub" of the ChoiBot app in Set-up (oneStepCard has its words). Press 1
 // is a link: it opens GitHub's device page with the code in it (the tab of the one trip), and
-// copies the code.
-function OneStepCard({ view, pressed, onPress, onFresh, busy }: {
+// copies the code. `more`: the quiet links of the card (the second way), in its one state line
+// under the button. A failed try (`err`: a request that failed): its warning in that line.
+function OneStepCard({ view, pressed, onPress, onFresh, busy, more, err }: {
   view: LoginView | null; pressed: boolean; onPress: (e: MouseEvent<HTMLAnchorElement>, code: string, href: string) => void; onFresh: () => void; busy: boolean;
+  more: LineAct[]; err: string;
 }) {
   const card = oneStepCard(view, pressed);
-  if (card.kind === "starting" || card.kind === "approved") return <p className={c.today}>{card.line}</p>;
+  const line = (acts: LineAct[]) => (err || acts.length > 0) && <StateLine tone={err ? "warn" : undefined} text={err} acts={acts} />;
+  if (card.kind === "approved") return <p className={c.today}>{card.line}</p>;
+  if (card.kind === "starting") return <><p className={c.today}>{card.line}</p>{line(more)}</>;
   if (card.kind === "failed") {
     return (
       <>
-        <p className={c.error} role="alert">{card.line}</p>
         <div className={c.acts}><button type="button" className={`${k.btn} ${k.primary}`} disabled={busy} onClick={onFresh}>{busy ? "Asking GitHub for a code…" : "New code"}</button></div>
+        <StateLine tone="warn" text={card.line} acts={more} />
       </>
     );
   }
@@ -106,13 +114,20 @@ function OneStepCard({ view, pressed, onPress, onFresh, busy }: {
         <a className={`${k.btn} ${k.primary}`} href={card.href} target="_blank" rel="noopener noreferrer" onClick={(e) => onPress(e, card.code, card.href)}>{card.button}<ExternalIcon /></a>
       </div>
       <p className={c.today}>{card.line}</p>
-      {card.kind === "approve" && <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }]} />}
+      {card.kind === "approve" && !err
+        ? <StateLine wait text="Waiting for your approval" acts={[{ label: "New code", disabled: busy, onClick: onFresh }, ...more]} />
+        : line(card.kind === "approve" ? [{ label: "New code", disabled: busy, onClick: onFresh }, ...more] : more)}
     </div>
   );
 }
 
 // `place`: the Set-up list (the default) or Settings, for the line on what the app reaches.
-export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; onDone: () => Promise<void>; place?: "setup" | "settings" }) {
+// `localRepo`: the set-up list's own mount; the card also offers a repo with no GitHub (LocalRepo):
+// a quiet link in its one state line, and a press changes the card in place. A done row with that
+// repo (`row.local`) shows only the quiet link "Connect GitHub" (its one line says where the code is).
+export function GithubStep({ row, onDone, place = "setup", localRepo = false }: {
+  row: SetupRow; onDone: () => Promise<void>; place?: "setup" | "settings"; localRepo?: boolean;
+}) {
   const [view, setView] = useState<LoginView | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -120,6 +135,11 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
   // The one step of the ChoiBot app (src/lib/setup.ts oneGithubStep): only in Set-up.
   const oneStep = place === "setup" && row.app === true;
   const [pressed, setPressed] = useState(false);
+  // `local`: the card shows the second way (LocalRepo). `connect`: a done row with a repo on the
+  // server: the person pressed "Connect GitHub".
+  const [local, setLocal] = useState(false);
+  const [connect, setConnect] = useState(false);
+  const quiet = row.state === "done" && !!row.local && !connect;
   const autoStarted = useRef(false);
   const done = useRef(onDone);
   done.current = onDone;
@@ -158,10 +178,10 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
 
   // The one step: the code is asked for when the card opens, so that press 1 has it.
   useEffect(() => {
-    if (!oneStep || named || view?.state !== "idle" || autoStarted.current) return;
+    if (!oneStep || named || quiet || view?.state !== "idle" || autoStarted.current) return;
     autoStarted.current = true;
     void start(false);
-  }, [oneStep, named, view]);
+  }, [oneStep, named, quiet, view]);
 
   // A plain press opens the tab of the one trip; a press with a key or another button (a new
   // window, a new tab in the back) is the link's own, as before.
@@ -173,23 +193,32 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
   };
 
   if (named) return oneStep ? <AutoCommitName onDone={onDone} /> : <CommitName onDone={onDone} />;
-  if (oneStep) {
+  if (quiet) {
     return (
-      <>
-        <OneStepCard view={view} pressed={pressed} busy={busy} onPress={press} onFresh={() => void start(true)} />
-        {err && <p className={c.error} role="alert">{err}</p>}
-      </>
+      <div>
+        <button type="button" className={`${k.btn} ${k.link}`} onClick={() => { setConnect(true); setLocal(false); if (!oneStep) void start(false); }}>Connect GitHub</button>
+      </div>
     );
   }
-  if (view === null) return <Pending className={c.today}>Reading the state of the login…</Pending>;
-  if (view.state === "waiting") return <CodeCard view={view} busy={busy} place={place} onFresh={() => void start(true)} />;
+  // The second way: a repo on the server with no GitHub (LocalRepo), in place of this card.
+  const offers = offersLocalRepo(row, localRepo, view);
+  if (offers && local) return <LocalRepo gitTooOld={row.gitTooOld} onDone={onDone} onBack={() => setLocal(false)} />;
+  const more: LineAct[] = offers ? [{ label: LOCAL_LINK, onClick: () => setLocal(true) }] : [];
+  if (oneStep) {
+    return <OneStepCard view={view} pressed={pressed} busy={busy} more={more} err={err} onPress={press} onFresh={() => void start(true)} />;
+  }
+  if (view === null) return <><Pending className={c.today}>Reading the state of the login…</Pending>{more.length > 0 && <StateLine acts={more} />}</>;
+  if (view.state === "waiting") return <CodeCard view={view} busy={busy} place={place} more={more} onFresh={() => void start(true)} />;
   const failed = view.state === "failed" ? view.reason : null;
   const app = view.app ?? null;
   const again = failed !== null && failed !== "no-gh" && failed !== "env-token";
+  // Not connected is the normal start: no warning before a try. A try that failed: its warning in
+  // the one state line under the button.
+  const warn = failed ? loginProblem(failed) : err;
   return (
     <>
       {failed
-        ? <p className={c.error} role="alert">{loginProblem(failed)}</p>
+        ? null
         : view.state === "done"
           ? <p className={c.today}>GitHub approved the login. The check runs now.</p>
           // In Set-up the title and its one line say enough: the code card explains the rest.
@@ -203,7 +232,6 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
                 </>
               )
               : <p className={c.today}>You get a short code. You type it on github.com and approve. No password and no token passes through this page: GitHub gives your server its own key.</p>}
-      {err && <p className={c.error} role="alert">{err}</p>}
       {failed !== "env-token" && (
         <div className={c.acts}>
           <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy || view.state === "starting"} onClick={() => void start(again)}>
@@ -211,6 +239,7 @@ export function GithubStep({ row, onDone, place = "setup" }: { row: SetupRow; on
           </button>
         </div>
       )}
+      {(warn || more.length > 0) && <StateLine tone={warn ? "warn" : undefined} text={warn} acts={more} />}
     </>
   );
 }

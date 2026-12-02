@@ -91,6 +91,8 @@ describe("flag-off spawn and resume", () => {
       if (withRepo) {
         await run("git", ["init", "-b", "main", repo]);
         await run("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"]);
+        // A repo with a remote: a repo with no remote gets other prompt texts.
+        await run("git", ["-C", repo, "remote", "add", "origin", "https://example.invalid/app.git"]);
       }
       const store = new SessionStore(storeDir);
       const spawned: Spawned[] = [];

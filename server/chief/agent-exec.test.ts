@@ -327,7 +327,7 @@ describe("choibot-agent-exec: refusals (Review Focus 2)", () => {
       await refused(["spawn", s, ws, "--", "/bin/cat"]);
       for (const verb of ["attach", "kill", "kill-clients", "pids"]) await refused([verb, s]);
     }
-  });
+  }, 30_000); // 70 runs of the helper, one after the other: 3 to 5 s on a busy machine.
 
   it("refuses a cwd outside WORKTREE_ROOT, WORKSPACE_DIR and AGENT_HOME_ROOT", async () => {
     const s = join(dtachDir, "choibot-cwd.sock");
@@ -494,12 +494,13 @@ describe("choibot-agent-exec: spawn, attach, pids, kill-clients, kill", () => {
     expect(alive(process.pid)).toBe(true);
   }, 25_000);
 
+  // 3 runs of the helper, each a scan of all of /proc in bash: up to 5 s on a busy machine.
   it("kill, kill-clients and pids of a socket with no session do nothing and exit 0", async () => {
     const s = sock("choibot-none.sock");
     for (const verb of ["kill", "kill-clients", "pids"]) {
       expect(await run([verb, s]), verb).toMatchObject({ code: 0, stdout: "" });
     }
-  });
+  }, 15_000);
 
   // The socket name of a new install (server/names.mjs): the same checks, the other prefix.
   it("takes a choibot-<id>.sock socket like a choibot-<id>.sock one", async () => {
@@ -507,7 +508,7 @@ describe("choibot-agent-exec: spawn, attach, pids, kill-clients, kill", () => {
     for (const verb of ["kill", "kill-clients", "pids"]) {
       expect(await run([verb, s]), verb).toMatchObject({ code: 0, stdout: "" });
     }
-  });
+  }, 15_000); // the same 3 runs as above
 });
 
 // alive (server/agents/terminal.ts: the reattach and hasSession of a session that may have died):
@@ -1859,20 +1860,23 @@ describe("session-ensure", () => {
 // <bytes>", the bytes, a newline); "absent" when the folder is not there. Over a cap, or a link
 // anywhere: refused, nothing printed. Its temp folder (in /tmp) never stays.
 // The helpers of live agents make /tmp/choibot-read-tasks.* folders too, at any time: these tests run
-// a copy of the helper whose one change is a name mark of the test (`mark`), and count only those.
+// a copy of the helper whose one change is the folder of its temp folders (`tmp`, of this test
+// only). A read of /tmp can take most of a second on a busy machine: longer than the life of a
+// temp folder at the time limit.
 describe("read-tasks", () => {
   const SID = "0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e";
   const TEMPLATE = "/tmp/choibot-read-tasks.XXXXXXXX";
   let cfg = "";
   let dir = "";
-  let mark = "";
+  let tmp = "";
   let copy = "";
   beforeEach(() => {
     const text = readFileSync(HELPER, "utf8");
     expect(text.split(TEMPLATE).length - 1).toBe(1);
-    mark = `choibot-read-tasks.${basename(root)}-`;
+    tmp = join(root, "read-tasks-tmp");
+    mkdirSync(tmp, { recursive: true, mode: 0o700 });
     copy = join(root, "agent-exec-mark");
-    writeFileSync(copy, text.replace(TEMPLATE, `/tmp/${mark}XXXXXXXX`));
+    writeFileSync(copy, text.replace(TEMPLATE, `${tmp}/choibot-read-tasks.XXXXXXXX`));
     chmodSync(copy, 0o755);
     cfg = realpathSync(mkdtempSync(join(ME.homedir, ".hct-claude-")));
     dir = join(cfg, "tasks", SID);
@@ -1883,7 +1887,7 @@ describe("read-tasks", () => {
   const rk = (args: string[], env: Record<string, string> = {}) => run(["read-tasks", ...args], { env: { CLAUDE_CONFIG_DIR: cfg, ...env }, helper: copy });
   // The helper's temp folders (of this test only): none may stay after a call (a pass, a refusal,
   // the time limit).
-  const temps = () => readdirSync("/tmp").filter((n) => n.startsWith(mark)).sort();
+  const temps = () => readdirSync(tmp).sort();
   const fresh = () => { rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { mode: 0o700 }); };
   const many = (n: number, body: string) => { for (let i = 1; i <= n; i++) writeFileSync(join(dir, `${i}.json`), body); };
 
@@ -2006,7 +2010,7 @@ describe("read-tasks", () => {
     while (!done) {
       for (const n of temps()) {
         if (before.includes(n) || seen.has(n)) continue;
-        try { const st = lstatSync(join("/tmp", n)); if (st.uid === ME.uid) seen.set(n, st.mode & 0o7777); } catch { /* gone meanwhile */ }
+        try { const st = lstatSync(join(tmp, n)); if (st.uid === ME.uid) seen.set(n, st.mode & 0o7777); } catch { /* gone meanwhile */ }
       }
       await new Promise((r) => setTimeout(r, 10));
     }

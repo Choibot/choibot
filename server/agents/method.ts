@@ -3,6 +3,8 @@
 // prompts of code workers and code leads only; nothing in the server checks it. On unless the
 // .env key AGENT_SPEC_FIRST is "0" (Settings > Build method). The callers read the switch
 // (specFirst) at each start; the prompt builders add the text only when they get `true`.
+// The review caps and the reading rules (owner's order of 2026-12-01) are part of this text, so
+// with the key "0" an agent gets none of them and its prompt stays as before.
 import { names } from "../names.mjs";
 
 export const SPEC_FIRST_KEY = "AGENT_SPEC_FIRST";
@@ -13,7 +15,7 @@ export function specFirst(env: Record<string, string | undefined> = process.env)
 
 // `chief`: who approves the spec. With the chief, the lead that gave the task, else the user
 // through a blocking doc ticket; without it, the user in the agent's own conversation.
-export function buildMethodWorker(o: { chief: boolean }): string {
+export function buildMethodWorker(o: { chief: boolean; noRemote?: boolean }): string {
   const f = names().repoFolder;
   const approve = o.chief
     ? "The one who gave you the task approves it; with no lead, add a blocking `doc` item with the spec file."
@@ -23,9 +25,13 @@ export function buildMethodWorker(o: { chief: boolean }): string {
     "A small repair of one known fault goes direct. Anything larger goes in four steps:",
     `1. Spec: what and why, goals and non-goals, the approaches and your pick, what the user sees. ${approve}`,
     "2. Plan: ordered tasks, each with its test.",
-    "3. Do the plan with sub-agents, one task each; check each result.",
-    "4. One pull request per repo for the whole task: none per part, none on another PR's branch.",
+    "3. Do the plan with sub-agents, one task each.",
+    o.noRemote === true
+      ? o.chief ? "4. One branch and one `pr` item per repo for the whole task: none per part." : "4. One branch per repo for the whole task: none per part."
+      : "4. One pull request per repo for the whole task: none per part, none on another PR's branch.",
     `Keep spec and plan in \`${f}/specs/\` and \`${f}/plans/\`; do not commit them. With the skills superpowers:brainstorming, superpowers:writing-plans and superpowers:subagent-driven-development installed, use them for steps 1-3.`,
+    `Review each plan task one time (spec and quality in one sub-agent), and the whole branch one last time ${o.noRemote === true ? "before you hand over the branch" : "before the pull request"}. A direct repair gets only the last review. A small task with no safety code (root parts, secrets and tokens, access walls, money) gets all its reviews on "sonnet". Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.`,
+    'Read several files in one turn. After a sub-agent, read its report and its diff one time; do not read the code again. Give a search of more than 5 reads to a helper sub-agent on "haiku" or "sonnet".',
   ].join("\n");
 }
 
@@ -35,7 +41,9 @@ export const BUILD_METHOD_LEAD =
   "## Build method\n" +
   "Brief a worker on code or a feature to use its build method (spec, plan, sub-agents, one pull request) and to send you the spec text. " +
   "Approve the spec yourself; only a spec with a product decision goes to the user, as a blocking `doc` item that the worker adds. " +
-  "One feature gets one `pr` item.";
+  "One feature gets one `pr` item.\n" +
+  "Read the code of each pull request yourself. Start an independent reviewer only for safety code (root parts, secrets and tokens, access walls, money): one read, and a second read only after a blocking finding. " +
+  "Run the full tests one time for each pull request, on its last head. Put no extra review rounds in a brief.";
 
 // The set-up's first task (setup/firstagent.ts) is small by design: it goes direct.
 export const FIRST_TASK_DIRECT = "This task is small: do it direct, with no spec and no plan.";

@@ -1,12 +1,12 @@
 // src/lib/addDevice.test.ts — the browser's side of "Add a device": which address cannot work
-// for a phone, what the code picture holds, how the answers of the server read, and the link to
-// the account page of a console with an account address.
+// for a phone, what the code picture holds, and how the answers of the server read.
 import { describe, expect, it, vi } from "vitest";
 import {
-  accountByHandWords, accountPhoneLink, accountShowsWords, ADD_CLAIM_ROUTE, ADD_DEVICE_ROUTE, addedWords, cancelAddCode, claimAddDevice, codeFromHash,
-  countdown, deviceKind, deviceName, loopbackHost, mintAddCode, newDevices, openAccountTab, pairLink, showOnAccountPage, type OpenTab,
+  ADD_CLAIM_ROUTE, ADD_DEVICE_ROUTE, addedWords, cancelAddCode, claimAddDevice, codeFromHash,
+  deviceKind, deviceName, loopbackHost, mintAddCode, newDevices, pairLink, pairWords,
 } from "./addDevice";
 import { USER_TOKEN_KEY } from "./chief";
+import { DISPLAY_NAME } from "../../server/brand";
 // The rule of the server for a device name.
 import { DEVICE_LABEL_RE } from "../../server/chief/auth";
 
@@ -54,11 +54,11 @@ describe("the name of a device", () => {
     for (const typed of ["My Phone", "Ada's iPhone 16!", "téléphone", "a".repeat(31) + " b", "  9  "]) expect(deviceName(typed), typed).toMatch(DEVICE_LABEL_RE);
   });
   it("the line of the first device names what was added", () => {
-    expect(addedWords("phone")).toBe("Phone added");
-    expect(addedWords("phone-2")).toBe("Phone added");
-    expect(addedWords("tablet")).toBe("Tablet added");
-    expect(addedWords("kitchen-ipad")).toBe("Device added");
-    expect(addedWords("phones")).toBe("Device added");
+    expect(addedWords("phone")).toBe("Your phone is added.");
+    expect(addedWords("phone-2")).toBe("Your phone is added.");
+    expect(addedWords("tablet")).toBe("Your tablet is added.");
+    expect(addedWords("kitchen-ipad")).toBe("Your device is added.");
+    expect(addedWords("phones")).toBe("Your device is added.");
   });
 });
 
@@ -70,13 +70,6 @@ describe("what the first device sees", () => {
     // The same name paired again is a new device too.
     expect(newDevices(before, [before[0], { label: "phone", createdAt: 9 }])).toEqual([{ label: "phone", createdAt: 9 }]);
     expect(newDevices(before, [before[0]])).toEqual([]);
-  });
-  it("counts the time left in minutes and seconds", () => {
-    expect(countdown(300_000)).toBe("5:00");
-    expect(countdown(247_400)).toBe("4:08");
-    expect(countdown(900)).toBe("0:01");
-    expect(countdown(0)).toBe("0:00");
-    expect(countdown(-5)).toBe("0:00");
   });
 });
 
@@ -133,86 +126,35 @@ describe("the calls", () => {
     expect(await claimAddDevice("x", "phone", { fetch: never as unknown as typeof fetch, storage: null })).toEqual({ ok: false, error: "storage" });
     expect(never).not.toHaveBeenCalled();
   });
+  it("the claim body has auto only when asked", async () => {
+    const body = async (opts?: { auto?: boolean }) => {
+      const f = json(200, { token: "tok", label: "phone" });
+      await claimAddDevice("K7QF-2M9X", "phone", { fetch: f as unknown as typeof fetch, storage: { setItem: vi.fn() } }, opts);
+      return JSON.parse((f.mock.calls[0][1] as RequestInit).body as string) as Record<string, unknown>;
+    };
+    expect(await body()).toEqual({ code: "K7QF-2M9X", label: "phone" });
+    expect(await body({})).toEqual({ code: "K7QF-2M9X", label: "phone" });
+    expect(await body({ auto: false })).toEqual({ code: "K7QF-2M9X", label: "phone" });
+    expect(await body({ auto: true })).toEqual({ code: "K7QF-2M9X", label: "phone", auto: true });
+  });
+  it("409 press maps to error press", async () => {
+    const setItem = vi.fn();
+    const claim = (status: number, body: unknown) =>
+      claimAddDevice("x", "phone", { fetch: json(status, body) as unknown as typeof fetch, storage: { setItem } }, { auto: true });
+    expect(await claim(409, { error: "press" })).toEqual({ ok: false, error: "press" });
+    // Another 409 is not the press answer.
+    expect(await claim(409, { error: "other" })).toEqual({ ok: false, error: "failed" });
+    expect(await claim(409, {})).toEqual({ ok: false, error: "failed" });
+    expect(setItem).not.toHaveBeenCalled();
+  });
 });
 
-describe("the account page shows the picture", () => {
-  const ACCOUNT = "https://app.example.com/";
-  // A tab as window.open gives it: the order of the two writes is kept.
-  const fakeTab = () => {
-    const writes: string[] = [];
-    const tab = {
-      get opener() { return "first page"; },
-      set opener(v: unknown) { writes.push(`opener=${String(v)}`); },
-      location: {
-        get href() { return "about:blank"; },
-        set href(v: string) { writes.push(`href=${v}`); },
-      },
-    };
-    return { tab, writes };
-  };
-
-  it("the link is the phone page of the account site, with the code and the time left in the fragment", () => {
-    const link = accountPhoneLink(ACCOUNT, "K7QF-2M9X", 299_000);
-    expect(link).toBe("https://app.example.com/phone#code=K7QF-2M9X&left=299000");
-    const u = new URL(link);
-    // What a browser sends to a server: the path and the query. The code is in neither.
-    expect(u.pathname + u.search).toBe("/phone");
-    expect(u.hash).toBe("#code=K7QF-2M9X&left=299000");
-  });
-  it("the time left is in whole milliseconds and never below 0", () => {
-    expect(accountPhoneLink(ACCOUNT, "K7QF-2M9X", 1_234.9)).toBe("https://app.example.com/phone#code=K7QF-2M9X&left=1234");
-    expect(accountPhoneLink(ACCOUNT, "K7QF-2M9X", 0.4)).toBe("https://app.example.com/phone#code=K7QF-2M9X&left=0");
-    expect(accountPhoneLink(ACCOUNT, "K7QF-2M9X", 0)).toBe("https://app.example.com/phone#code=K7QF-2M9X&left=0");
-    expect(accountPhoneLink(ACCOUNT, "K7QF-2M9X", -5_000)).toBe("https://app.example.com/phone#code=K7QF-2M9X&left=0");
-  });
-  it("a tab that the browser does not open is false", () => {
-    const open = vi.fn<OpenTab>(() => null);
-    expect(openAccountTab("https://app.example.com/phone#code=K7QF-2M9X&left=1", open)).toBe(false);
-    expect(open).toHaveBeenCalledTimes(1);
-    const throws = vi.fn<OpenTab>(() => { throw new Error("blocked"); });
-    expect(openAccountTab("https://app.example.com/phone#code=K7QF-2M9X&left=1", throws)).toBe(false);
-  });
-  it("a tab whose address cannot be set is closed, so no empty tab stays", () => {
-    const close = vi.fn();
-    const tab = { opener: "first page" as unknown, close, location: { get href() { return "about:blank"; }, set href(_v: string) { throw new Error("no"); } } };
-    const open = vi.fn<OpenTab>(() => tab);
-    expect(openAccountTab("https://app.example.com/phone#code=K7QF-2M9X&left=1", open)).toBe(false);
-    expect(close).toHaveBeenCalledTimes(1);
-  });
-  it("an open tab loses its link to this page first, then goes to the address", () => {
-    const { tab, writes } = fakeTab();
-    const open = vi.fn<OpenTab>(() => tab);
-    const url = "https://app.example.com/phone#code=K7QF-2M9X&left=1";
-    expect(openAccountTab(url, open)).toBe(true);
-    // An empty tab: the address goes in after the link to this page is gone. No feature string.
-    expect(open.mock.calls).toEqual([["", "_blank"]]);
-    expect(writes).toEqual(["opener=null", `href=${url}`]);
-  });
-  it("the press opens the tab with the time left at the press", () => {
-    const { tab, writes } = fakeTab();
-    const open = vi.fn<OpenTab>(() => tab);
-    expect(showOnAccountPage(ACCOUNT, "K7QF-2M9X", 1_000_000, 1_000_000 - 241_500, open)).toBe("opened");
-    expect(writes).toEqual(["opener=null", "href=https://app.example.com/phone#code=K7QF-2M9X&left=241500"]);
-  });
-  it("the press says when the browser did not open the tab", () => {
-    const open = vi.fn<OpenTab>(() => null);
-    expect(showOnAccountPage(ACCOUNT, "K7QF-2M9X", 2_000, 1_000, open)).toBe("blocked");
-    expect(open).toHaveBeenCalledTimes(1);
-  });
-  it("a code that ran out opens no tab", () => {
-    const open = vi.fn<OpenTab>(() => fakeTab().tab);
-    expect(showOnAccountPage(ACCOUNT, "K7QF-2M9X", 1_000, 1_000, open)).toBe("old");
-    expect(showOnAccountPage(ACCOUNT, "K7QF-2M9X", 1_000, 1_001, open)).toBe("old");
-    expect(open).not.toHaveBeenCalled();
-  });
-  it("the words to add the phone by hand name the host of the account site", () => {
-    expect(accountByHandWords(ACCOUNT)).toBe(
-      "Or add the phone by hand: 1. On your account page, press 'Add a passkey' and choose your phone. 2. On your phone, open app.example.com, sign in, and press 'Open your console'. 3. Type the code of 'Add a device'.",
-    );
-    expect(accountByHandWords("https://app.203-0-113-7.sslip.io/")).toContain("open app.203-0-113-7.sslip.io, sign in");
-  });
-  it("the panel line names the host of the account site that shows the picture", () => {
-    expect(accountShowsWords(ACCOUNT)).toBe("Your account page (app.example.com) shows the picture.");
-    expect(accountShowsWords("https://app.203-0-113-7.sslip.io/")).toBe("Your account page (app.203-0-113-7.sslip.io) shows the picture.");
+describe("the words of the pairing page", () => {
+  it("a phone is a phone; a tablet and a computer are a device", () => {
+    expect(DISPLAY_NAME).toBe("ChoiBot");
+    expect(pairWords("phone")).toEqual({ title: "Add this phone to ChoiBot", button: "Add this phone", done: "This phone is added." });
+    for (const kind of ["tablet", "computer"] as const) {
+      expect(pairWords(kind), kind).toEqual({ title: "Add this device to ChoiBot", button: "Add this device", done: "This device is added." });
+    }
   });
 });

@@ -8,13 +8,17 @@
 // ask first ("Checks: 1 failing. Merge anyway?"). Conflicts, a draft, a merged or closed PR give
 // a disabled button with the reason. The routes are USER only: a device with no user token sees
 // the button disabled. The method (squash, merge, rebase) is remembered per repo in this browser.
+// A branch ticket (a repo with no GitHub) has its own button, BranchMerge: "Merge into <base>",
+// git's merge on the server, no method and no checks.
 // Every string renders as a React text node (the GitHub error text too).
 "use client";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import type { PrMergeFacts } from "../../server/gh/status"; // type-only
+import type { LocalMergeView } from "../../server/chief/queue/merge"; // type-only
+import type { LocalBranchView } from "../../server/agents/localrepo"; // type-only
 import { pairSentence } from "../lib/chief";
-import { mergeTicket, readMerge, saveMergeMethod, savedMergeMethod, type MergeMethod } from "../lib/queue";
+import { mergeTicket, readBranchMerge, readMerge, saveMergeMethod, savedMergeMethod, type MergeMethod } from "../lib/queue";
 import { prSlug } from "../lib/queueDetail";
 import { CheckIcon, ChevronIcon, ExternalIcon, MoreIcon } from "./SideIcons";
 import q from "./QueueView.module.css";
@@ -97,7 +101,13 @@ type Phase = "idle" | "reading" | "confirm" | "merging" | "merged";
 // method this browser keeps for the repo, else squash, the same as the Queue's first press.
 type Props = { item: QueueItem; readOnly: boolean; userAuth: "telegram" | "log" | null; phone: boolean; methods?: boolean };
 
-export function MergeButton({ item: i, readOnly, userAuth, phone, methods = true }: Props) {
+// The Merge button of a pr ticket: a GitHub PR's (PrMerge), or a branch's (BranchMerge).
+export function MergeButton(props: Props) {
+  const p = props.item.pr;
+  return p && "local" in p ? <BranchMerge {...props} /> : <PrMerge {...props} />;
+}
+
+function PrMerge({ item: i, readOnly, userAuth, phone, methods = true }: Props) {
   const hooks = useContext(MergeHooksContext);
   const pr = i.pr && "url" in i.pr ? i.pr : null;
   const slug = pr ? prSlug(pr.url) ?? i.repo : i.repo;
@@ -276,6 +286,175 @@ function ConfirmText({ facts: f, verb, ask }: { facts: PrMergeFacts; verb: strin
       <b className={s.q}>{ask ? `${ask} Merge anyway?` : `${verb} ${what}?`}</b>
       <span className={s.meta} title={meta}>{meta}</span>
     </span>
+  );
+}
+
+// ---- a branch ticket: a repo with no GitHub (server/chief/queue/merge.ts viewBranch, mergeBranch) ----
+
+// The last read of each branch ticket (GET /api/queue/:id/merge): the button's label ("Merge into
+// main") on its first frame, before the read of this mount answers.
+const branchViews = new Map<string, LocalMergeView>();
+const BRANCH_VIEWS_MAX = 50;
+export function rememberBranch(id: string, v: LocalMergeView): void {
+  branchRefusals.delete(id);
+  branchViews.delete(id);
+  branchViews.set(id, v);
+  if (branchViews.size > BRANCH_VIEWS_MAX) branchViews.delete(branchViews.keys().next().value as string);
+}
+
+// A branch that the server refused (it is not the branch of the ticket's helper): its fixed line,
+// per ticket, so the pane opens again with no Merge in its first frame. A later good read clears it.
+const branchRefusals = new Map<string, string>();
+export function rememberRefusal(id: string, line: string): void {
+  branchRefusals.delete(id);
+  branchRefusals.set(id, line);
+  if (branchRefusals.size > BRANCH_VIEWS_MAX) branchRefusals.delete(branchRefusals.keys().next().value as string);
+}
+
+// The state line of a branch ticket: the refusal first, then an error, a note, the block.
+export function branchLine(o: { readOnly: boolean; refused: string | null; error: string | null; note: string | null; blocked: { text: string } | null }): string | null {
+  return o.readOnly ? null : o.refused ?? o.error ?? o.note ?? (o.blocked ? o.blocked.text : null);
+}
+
+// The second line of the confirm: "Branch agent/x · 2 commits · a1b2c3d".
+export function branchConfirmLine(v: LocalBranchView): string {
+  return `Branch ${v.branch} · ${v.ahead} ${v.ahead === 1 ? "commit" : "commits"} · ${(v.head ?? "").slice(0, 7)}`;
+}
+
+// One button, "Merge into <base>", then one confirm in place. The base comes from a read when the
+// ticket opens (USER only: a read-only device gets a disabled "Merge"). The press reads the
+// branch again and the confirm shows that read; its Merge posts that head commit (the server
+// refuses when the branch moved since). The branch is not in the repo folder: no button, the
+// reason in MergeLine. The branch is in its base already: the button is off, with the reason.
+function BranchMerge({ item: i, readOnly, userAuth, phone }: Props) {
+  const hooks = useContext(MergeHooksContext);
+  const branch = i.pr && "local" in i.pr ? i.pr.local.branch : "";
+  const [view, setView] = useState<LocalMergeView | null>(() => branchViews.get(i.id) ?? null);
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [shown, setShown] = useState<LocalBranchView | null>(null); // what the confirm shows and binds to
+  const [note, setNote] = useState<string | null>(null); // a short line: a new commit, or "merged"
+  const [error, setError] = useState<string | null>(null); // the server's line
+  // The server refused the branch: it is not the branch of the ticket's helper. No Merge; the
+  // fixed line is the state line.
+  const [refused, setRefused] = useState<string | null>(() => branchRefusals.get(i.id) ?? null);
+  const refuse = (line: string) => { rememberRefusal(i.id, line); setRefused(line); };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const take = (v: LocalMergeView) => { rememberBranch(i.id, v); setRefused(null); setView(v); };
+
+  // The read for the label: when the ticket opens or changes, and when the page is in front again
+  // (the branch went into its base by another way).
+  useEffect(() => {
+    if (readOnly) return;
+    let live = true;
+    const read = () => {
+      void readBranchMerge(i.id).then((r) => {
+        if (!live) return;
+        if (r.ok) take(r.view); else if (r.reason === "mismatch") refuse(r.error);
+      });
+    };
+    read();
+    const back = () => { if (document.visibilityState === "visible") read(); };
+    document.addEventListener("visibilitychange", back);
+    return () => { live = false; document.removeEventListener("visibilitychange", back); };
+  }, [i.id, i.updatedAt, readOnly]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const mergeRef = useRef<HTMLButtonElement>(null);
+  const refocus = useRef<"cancel" | "merge" | null>(null);
+  useLayoutEffect(() => {
+    const r = refocus.current;
+    refocus.current = null;
+    if (r === "cancel") cancelRef.current?.focus();
+    else if (r === "merge") mergeRef.current?.focus();
+  }, [phase]);
+
+  const base = view?.local.base ?? "";
+  const blocked = view?.blocked ?? null;
+  const disabled = readOnly || !!blocked || phase !== "idle";
+
+  const begin = async (): Promise<void> => {
+    if (disabled) return;
+    setError(null); setNote(null); setPhase("reading");
+    const r = await readBranchMerge(i.id);
+    if (!alive.current) return;
+    if (!r.ok) { setPhase("idle"); if (r.reason === "mismatch") refuse(r.error); else setError(r.error); return; }
+    take(r.view);
+    if (r.view.blocked || !r.view.local.head || !r.view.local.base) { setPhase("idle"); return; }
+    setShown(r.view.local);
+    refocus.current = "cancel";
+    setPhase("confirm");
+  };
+  const cancel = () => { refocus.current = "merge"; setPhase("idle"); };
+  const confirm = async (): Promise<void> => {
+    if (phase !== "confirm" || !shown?.head) return;
+    hooks?.commit();
+    setPhase("merging");
+    const r = await mergeTicket(i.id, "merge", shown.head, false);
+    if (!alive.current) return;
+    if (r.ok) {
+      setPhase("merged");
+      if (r.item.status === "open" || r.item.status === "snoozed") setNote("Merged. The ticket closes in a moment.");
+      hooks?.merged(r.item);
+      return;
+    }
+    setPhase("idle");
+    // A new commit since the confirm: the next press reads again and shows it.
+    if (r.reason === "moved") setNote(r.error); else if (r.reason === "mismatch") refuse(r.error); else setError(r.error);
+  };
+
+  // The `m` key, as on a PR ticket: a new ask since this button mounted opens the confirm step.
+  const asked = useAsk(i.id);
+  const seen = useRef(asked);
+  useEffect(() => {
+    if (asked === seen.current) return;
+    seen.current = asked;
+    void begin();
+  }, [asked]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const lineText = branchLine({ readOnly, refused, error, note, blocked });
+  // Off (the open link goes back in the bar): a block, or a read with no base to merge into.
+  const off = !readOnly && (refused !== null || !!blocked || (view !== null && base === ""));
+  useEffect(() => { tell(i.id, lineText || off ? { text: lineText, error: error !== null, off } : null); }, [i.id, lineText, error, off]);
+  useEffect(() => () => tell(i.id, null), [i.id]);
+
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && phase === "confirm") { stopEsc(e); cancel(); }
+  };
+
+  // No branch in the repo folder, or no base to merge into: nothing to press.
+  if (view && (blocked?.why === "state" || base === "")) return null;
+  if (refused !== null && !readOnly) return null;
+  const into = base ? `Merge into ${base}` : "Merge";
+  const title = readOnly ? pairSentence(userAuth, "Merge") : blocked ? blocked.text : `Merge branch ${branch}${base ? ` into ${base}` : ""} on your server`;
+  const confirming = phase === "confirm" || phase === "merging";
+  return (
+    <div className={s.box} data-merge="" data-confirm={confirming ? "" : undefined} onKeyDown={onKey}>
+      {confirming && shown ? (
+        <span className={s.confirm}>
+          <span className={s.ask}>
+            <b className={s.q}>{`Merge into ${shown.base}?`}</b>
+            <span className={s.meta} title={branchConfirmLine(shown)}>{branchConfirmLine(shown)}</span>
+          </span>
+          <span className={s.pair}>
+            <button type="button" className={`${q.b} ${q.pri}`} disabled={phase === "merging"} onClick={() => void confirm()}>
+              {phase === "merging" ? "Merging…" : "Merge"}
+            </button>
+            <button ref={cancelRef} type="button" className={q.b} disabled={phase === "merging"} onClick={cancel}>Cancel</button>
+          </span>
+        </span>
+      ) : (
+        <span className={s.split}>
+          <button
+            ref={mergeRef} type="button" className={`${q.b} ${q.pri}`} disabled={disabled} title={title}
+            aria-label={`Merge branch ${branch}${base ? ` into ${base}` : ""}`} onClick={() => void begin()}
+          >
+            {phase === "reading" ? "Checking…" : phase === "merged" ? "Merged" : into}
+            {!phone && phase === "idle" && !disabled && <kbd className={q.key}>m</kbd>}
+          </button>
+        </span>
+      )}
+    </div>
   );
 }
 

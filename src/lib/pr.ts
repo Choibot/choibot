@@ -15,6 +15,10 @@ export type PrDiff = {
   tree: string[]; // every file path at the PR head
 };
 
+// The diff of a branch in a repo with no remote (POST /api/pr/branch-diff): the shape of a PR's
+// diff, with no PR and no slug. `repo` is the folder name, `base` the branch the repo has out.
+export type BranchDiff = Omit<PrDiff, "slug" | "pr" | "baseSha"> & { slug: null; pr: null; branch: string };
+
 // Full content for one file: a full-context patch (changed) or raw text.
 export type PrFile =
   | { changed: true; patch: string }
@@ -37,6 +41,19 @@ export async function fetchPrDiff(
   const body = await r.json().catch(() => ({}));
   if (!r.ok) return { ok: false, error: body.error ?? `failed (${r.status})` };
   return { ok: true, data: body as PrDiff };
+}
+
+export async function fetchBranchDiff(
+  repo: string, branch: string, deps: { fetch?: typeof fetch } = {},
+): Promise<{ ok: true; data: BranchDiff } | { ok: false; error: string }> {
+  const r = await chiefFetch("/api/pr/branch-diff", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ repo, branch }),
+  }, deps);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) return { ok: false, error: typeof body.error === "string" ? body.error : `failed (${r.status})` };
+  return { ok: true, data: body as BranchDiff };
 }
 
 export async function fetchPrFile(

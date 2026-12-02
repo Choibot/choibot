@@ -1,5 +1,9 @@
 // server/gh/status.test.ts
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { summarizePr, fetchPrStatus, describeChecks, prSlug, agentOpenPr } from "./status.js";
 
 const view = (rollup: any[], extra = {}) => ({
@@ -97,6 +101,44 @@ describe("agentOpenPr", () => {
   it("returns null for a branchless (workspace) agent without calling gh", async () => {
     const gh = async () => { throw new Error("should not be called"); };
     expect(await agentOpenPr({ repo: "", branch: "" }, gh)).toBeNull();
+  });
+});
+
+describe("agentOpenPr in a real repo folder", () => {
+  const mk = (remote?: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "status-pr-"));
+    execFileSync("git", ["init", "-q", dir]);
+    if (remote) execFileSync("git", ["-C", dir, "remote", "add", "origin", remote]);
+    return dir;
+  };
+
+  it("no remote: null and the gh runner is never called", async () => {
+    const dir = mk();
+    try {
+      const calls: string[][] = [];
+      const gh = async (a: string[]) => { calls.push(a); return { number: 7, url: "https://github.com/o/r/pull/7", state: "OPEN" } as any; };
+      expect(await agentOpenPr({ repo: dir, branch: "agent/abc123" }, gh)).toBeNull();
+      expect(await agentOpenPr({ repo: dir, branch: "agent/abc123", prNumber: 9 }, gh)).toBeNull();
+      expect(calls).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a GitHub origin: the runner is called as before", async () => {
+    const dir = mk("https://github.com/o/r.git");
+    try {
+      const calls: string[][] = [];
+      const gh = async (a: string[]) => { calls.push(a); return { number: 7, url: "https://github.com/o/r/pull/7", state: "OPEN" } as any; };
+      const pr = await agentOpenPr({ repo: dir, branch: "agent/abc123" }, gh);
+      expect(calls).toEqual([["pr", "view", "agent/abc123", "--json", "number,url,state"]]);
+      expect(pr?.number).toBe(7);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a folder that is gone: goes on to the gh call, which fails soft", async () => {
+    const calls: string[][] = [];
+    const gh = async (a: string[]) => { calls.push(a); throw new Error("no folder"); };
+    expect(await agentOpenPr({ repo: join(tmpdir(), "status-pr-missing-xyz"), branch: "agent/abc123" }, gh)).toBeNull();
+    expect(calls).toHaveLength(1);
   });
 });
 

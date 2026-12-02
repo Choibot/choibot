@@ -7,6 +7,10 @@
 //   GET  /api/setup/repos          the repos of the GitHub login (?q= search, ?page=)
 //   GET  /api/setup/repos/clone    the copy that runs: its state and how far it is
 //   POST /api/setup/repos/clone    copy one repo of the list into the work folder ({ repo })
+//   POST /api/setup/repos/local    make a repo with no remote in the work folder ({ name }; no
+//                                  name: my-project), with one empty commit on main; refused
+//                                  on a git older than 2.38 (agents/gitversion.ts) and for
+//                                  the name of the role areas' folder (WORK_FOLDER)
 //   GET  /api/setup/first          the first agent and its pull request ticket, as states
 //   POST /api/setup/first          start the first agent with its fixed task ({ again: true }: a
 //                                  new one, after the first one stopped with no pull request;
@@ -14,10 +18,18 @@
 // Every route is for the paired user only (gateUser): an agent, a lead and the fleet master
 // are refused, the reads too (a login code and the names of private repos are in them). A
 // console with no device pairing has no user, so no route here answers.
-// An answer holds states and plain facts: no token, no file path, no line of a tool.
+// An answer holds states and plain facts: no token, no line of a tool, and no file path but the
+// path of the repo that "Make the repo" made (the user's own work folder).
+import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { gitTooOldLine, type GitVersionRead } from "../agents/gitversion.js";
+import { initLocalRepo } from "../agents/localrepo.js";
+import { safeRepoName } from "../agents/repos.js";
 import { gateUser, type ChiefGate } from "../chief/gate.js";
-import { commitNameView, setCommitName, shareCommitName, type CommitNameDeps } from "./commitname.js";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
+import { commitNameView, setCommitName, setNeutralCommitName, shareCommitName, type CommitNameDeps } from "./commitname.js";
 import type { FirstAgent } from "./firstagent.js";
 import type { AppLoginReason, AppLoginState } from "../gh/applogin.js";
 import type { LoginReason, LoginState } from "./ghlogin.js";
@@ -51,6 +63,12 @@ export function registerSetupActions(app: FastifyInstance, d: {
   commitName?: CommitNameDeps;
   // Strong protection: give the commit name to the agents' account too (agentGitIdentity).
   agentIdentity?: (name: string, email: string) => Promise<boolean>;
+  // The work folder: "Make the repo" makes the repo with no remote in it. Absent: that route
+  // answers 404.
+  workspaceDir?: string;
+  // The text of `git --version`. Default: the server's git, read once (agents/gitversion.ts).
+  // A git older than 2.38: "Make the repo" refuses (its merge needs `merge-tree --write-tree`).
+  gitVersion?: GitVersionRead;
   // An action changed what a check reads: the kept answer of the step list is dropped.
   changed: () => void;
   now?: () => number;
@@ -129,6 +147,65 @@ export function registerSetupActions(app: FastifyInstance, d: {
     }
     return r;
   });
+
+  let making = false;
+  // A set-up with no GitHub: a repo of the server. The neutral pair and the agents' account
+  // come first, so a part that does not work makes no folder and "Try again" works.
+  app.post("/api/setup/repos/local", async (req, reply) => {
+    if (!(await user(req, reply))) return reply;
+    if (!d.workspaceDir) return reply.code(404).send({ error: "not found" });
+    const old = await gitTooOldLine(d.gitVersion);
+    if (old !== null) return reply.code(409).send({ error: old });
+    const raw = (req.body as { name?: unknown } | null)?.name ?? "";
+    const name = typeof raw === "string" ? (raw.trim() === "" ? "my-project" : safeRepoName(raw)) : null;
+    if (!name) return reply.code(400).send({ error: "Use only letters, digits, dots, dashes and underscores in the name." });
+    // The folder of the role areas' work folders: the repo lists skip it, so a repo there is never found.
+    if (name === WORK_FOLDER) return reply.code(409).send({ error: "A folder with this name is for your server's own use. Use another name." });
+    // One at a time: a second press must not run git in the folder that the first one makes.
+    if (making) return reply.code(409).send({ error: "Your server makes a repo now. Wait a moment." });
+    const dest = join(d.workspaceDir, name);
+    if (existsSync(dest)) return reply.code(409).send({ error: "A folder with this name is on your server." });
+    making = true;
+    try { return await makeLocal(name, dest, reply); } finally { making = false; }
+  });
+  const makeLocal = async (name: string, dest: string, reply: FastifyReply) => {
+    try {
+      const r = await setNeutralCommitName(d.commitName);
+      if (r.wrote.length) log(`[setup] commit ${r.wrote.join(" and ")} set to the neutral pair`);
+    } catch (e) {
+      log(`[setup] the neutral pair was not set: ${e instanceof Error ? e.message : String(e)}`);
+      return reply.code(500).send({ error: "Your server did not set the name for commits. Try again." });
+    }
+    if (d.agentIdentity && !(await shareCommitName(d.agentIdentity, d.commitName).catch(() => false))) {
+      log("[setup] the commit name did not reach the agents' account");
+      return reply.code(500).send({ error: "Your server did not give the name to your agents. Try again." });
+    }
+    const failed = (e: unknown) => {
+      // The text of git (or of the file system) stays in the log.
+      log(`[setup] the repo ${name} was not made: ${(e instanceof Error ? e.message : String(e)).slice(0, 400)}`);
+      return reply.code(500).send({ error: "Your server did not make the repo. Try again." });
+    };
+    // The folder is made here, in one step: a folder that came in meanwhile is refused, and only
+    // this folder is removed on a failure.
+    try {
+      await mkdir(dest);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return reply.code(409).send({ error: "A folder with this name is on your server." });
+      return failed(e);
+    }
+    try {
+      await initLocalRepo(dest);
+    } catch (e) {
+      // The folder goes: "Try again" can work.
+      await rm(dest, { recursive: true, force: true }).catch(() => {});
+      return failed(e);
+    }
+    // The first agent starts in this repo (the last pick of "Pick a repo").
+    await d.first?.picked(name).catch(() => {});
+    d.changed();
+    log(`[setup] a repo with no remote was made: ${name}`);
+    return { ok: true, repo: { name, path: dest } };
+  };
 
   app.get("/api/setup/first", async (req, reply) => {
     if (!(await user(req, reply))) return reply;

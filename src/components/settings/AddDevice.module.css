@@ -1,18 +1,28 @@
-/* src/components/settings/AddDevice.module.css — "Add a device": the code panel (A · Inset): one
-   hairline card, the code picture on a white tile, the code as text, the time left. Tokens only. */
+/* src/components/settings/AddDevice.module.css — "Add a device": the card (A · Inset): one hairline
+   card with the frame of the account site, or with the console's own code picture on a white tile,
+   the bar of the time left and the code as text. Tokens only. */
 .wrap { display: grid; gap: 10px; justify-items: start; }
 .panel {
-  justify-self: stretch; display: grid; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius);
+  position: relative; justify-self: stretch; display: grid; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--bg-1); color: var(--ink-0); font-size: var(--text-sm); line-height: 1.45;
 }
-.cols { display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+/* The frame of the account site. It is on the page from its mount, so it can load and say "ready";
+   until then it has no place and nothing of it shows (never display: none, which can stop a load). */
+.frame { position: absolute; top: 0; left: 0; width: 100%; height: 0; overflow: hidden; visibility: hidden; }
+.frame[data-shown] { position: static; height: auto; overflow: visible; visibility: visible; }
 /* A code picture is black on white in both themes: a camera reads that best. */
-.qr { flex: none; display: grid; padding: 10px; border-radius: var(--radius-sm); background: #fff; box-shadow: var(--shadow); }
+.qr { justify-self: start; display: grid; padding: 10px; border-radius: var(--radius-sm); background: #fff; box-shadow: var(--shadow); }
 .qr svg { display: block; }
-.side { flex: 1; min-width: 200px; display: grid; gap: 10px; }
+/* The time left of the code: a thin bar as wide as the picture, which gets shorter. */
+.bar { width: min(100%, 240px); height: 3px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--ink-1); transform-origin: left; animation: barLeft linear forwards; }
+@keyframes barLeft { to { transform: scaleX(0); } }
 .title { margin: 0; font-size: var(--text-base); font-weight: var(--weight-medium); color: var(--ink-0); }
+.lead { margin: 0; color: var(--ink-0); }
 .text { margin: 0; color: var(--ink-1); }
 .text b { color: var(--ink-0); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.text a { color: var(--ink-0); text-decoration: underline; text-underline-offset: 2px; }
+.muted { margin: 0; color: var(--ink-2); }
 .acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .done { display: flex; align-items: center; gap: 9px; margin: 0; font-size: var(--text-base); font-weight: var(--weight-medium); }
 .step { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-0); }
@@ -20,5 +30,4 @@
 .stepName { color: var(--ink-0); font-weight: var(--weight-medium); }
 .stepText { color: var(--ink-1); }
 .step > span { display: grid; gap: 1px; }
-.rows { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-0); overflow: hidden; }
 .panel code { font-family: var(--font-mono); font-size: 12px; color: var(--ink-0); }

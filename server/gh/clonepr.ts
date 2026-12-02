@@ -5,11 +5,16 @@
 // the GitHub address of its own origin, fast-forward only. gh opens the pull request with --repo of
 // the same address, from a folder of the console, with the body on stdin. Never a merge, a review,
 // a base change or a force push: a merge stays the user's, from the queue ticket.
+// A repo with no remote (spec F, "No GitHub"): cloneBranchBack takes the agent's branch into the
+// console's repo itself, fast-forward only, and gives the line of the queue ticket.
 import { mkdir } from "node:fs/promises";
 import { runGit } from "../agents/git.js";
 import { agentRef, fetchAgentBranch, type CloneFolders } from "../agents/agentclone.js";
+import type { AgentRecord } from "../agents/store.js";
 import type { AgentExec } from "../agents/terminal.js";
 import { plainRefName, validBranchName } from "../agents/worktree.js";
+import { BODY_MAX as QUEUE_BODY_MAX, TITLE_MAX as QUEUE_TITLE_MAX, bodyLength } from "../chief/queue/schema.js";
+import { oneLine } from "../text.js";
 import { GhError, classifyError, extractPrUrl } from "./exec.js";
 
 export type GhInputRunner = (args: string[], opts?: { cwd?: string; input?: string }) => Promise<string>;
@@ -127,4 +132,122 @@ export function fetchBaseFromGitHub(repo: string, base: string, now: () => numbe
   repoChain.set(repo, run);
   void run.catch(() => {}).finally(() => { if (repoChain.get(repo) === run) repoChain.delete(repo); });
   return run;
+}
+
+// First non-empty commit line -> title; the remainder -> body. Falls back to
+// the branch name when there are no commits between base and head.
+export function suggestFromLog(log: string, branch: string): { title: string; body: string } {
+  const lines = log.split("\n");
+  const firstIdx = lines.findIndex((l) => l.trim() !== "");
+  if (firstIdx === -1) return { title: branch, body: "" };
+  const title = lines[firstIdx].trim();
+  const body = lines.slice(firstIdx + 1).join("\n").trim();
+  return { title, body };
+}
+
+// A repo with no remote: the answer of `agents pr`. `ticket` is one line of JSON for `queue add`.
+export type BranchBack = { branch: string; head: string; ahead: number; ticket: string };
+
+// A text of at most `max` UTF-16 units (the count of the queue): a longer one is cut and ends
+// with "…" (the cut text and "…" fit `max`). Never a cut inside a surrogate pair.
+function cutTo(s: string, max: number): string {
+  if (bodyLength(s) <= max) return s;
+  let head = s.slice(0, max - 1);
+  const last = head.charCodeAt(head.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1);
+  return `${head.trimEnd()}…`;
+}
+
+// The ticket line of a branch at `head` in the console's repo: the caller's title and body, and
+// for each one that is empty the suggestion from the commits of base..head. The line always passes
+// the check of `queue add`: the title is one line (as the queue counts it) and the title and the
+// body are cut to the limits of the queue.
+export async function branchTicket(repo: string, branch: string, base: string, head: string, input: { title: string; body: string }): Promise<string> {
+  let title = oneLine(input.title);
+  let body = input.body;
+  if (!title || !body) {
+    let log = "";
+    // console account, console repo: the messages of the commits that the base does not have.
+    try { log = (await runGit(repo, ["-C", repo, "log", `refs/heads/${base}..${head}`, "--reverse", "--format=%B"], undefined, repo)).stdout; }
+    catch { /* no log: the branch name */ }
+    const s = suggestFromLog(log, branch);
+    title ||= oneLine(s.title);
+    body ||= s.body;
+  }
+  title = cutTo(title || branch, QUEUE_TITLE_MAX);
+  body = cutTo(body, QUEUE_BODY_MAX);
+  return JSON.stringify({ kind: "pr", title, body, pr: { branch } });
+}
+
+// The lines of `worktree list --porcelain` (git 2.34 has no -z for it): a blank line between
+// two worktrees, and one fact per line.
+const WORKTREE_LINE = /^(|worktree .+|HEAD [0-9a-f]{40}|HEAD [0-9a-f]{64}|branch refs\/.+|detached|bare|locked( .*)?|prunable( .*)?)$/;
+
+// True when `branch` is checked out in a worktree of the console's repo (its own folder too): a
+// `branch refs/heads/<name>` line of `worktree list --porcelain`. A line that does not parse (a
+// path or a reason with a line break in it, a new kind of line): true too, so the caller refuses.
+async function checkedOut(repo: string, branch: string): Promise<boolean> {
+  // console account, console repo: its worktrees (read only).
+  const out = (await runGit(repo, ["-C", repo, "worktree", "list", "--porcelain"], undefined, repo)).stdout;
+  const lines = out.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines.some((l) => !WORKTREE_LINE.test(l) || l === `branch refs/heads/${branch}`);
+}
+
+// The exit code of a failed git run.
+const exitOf = (e: unknown): unknown => (e as { code?: unknown } | null)?.code;
+
+const ZERO = "0".repeat(40);
+
+// A repo with no remote and an agent with its own clone: the agent's branch into the console's repo
+// as refs/heads/<branch>. The console fetches it from the clone (upload-pack runs as the agent, in
+// its clone: fetchAgentBranch), then moves refs/heads/<branch> fast-forward only, with a
+// compare-and-swap on the value it read. The console runs no command of the clone, and no checkout:
+// a branch that is checked out in a worktree of the repo is refused.
+export async function cloneBranchBack(rec: AgentRecord, input: { title: string; body: string }, d: { exec: AgentExec; folders: CloneFolders }): Promise<BranchBack> {
+  const { repo, branch, baseBranch: base } = rec;
+  const plain = (b: string) => validBranchName(b) !== null && plainRefName(b);
+  if (!plain(branch) || !plain(base)) throw new ClonePrError(400, "The branch or the base of this agent has a name that the console does not take.");
+  if (branch === base || KEPT.test(branch)) throw new ClonePrError(400, `Work on a branch of your own: ${branch} is a kept name.`);
+  const git = async (args: string[]): Promise<string> => (await runGit(repo, ["-C", repo, ...args], undefined, repo)).stdout.trim();
+  // The value of a ref, or null when there is none (rev-parse exit 1).
+  const valueOf = async (ref: string): Promise<string | null> => {
+    try { return await git(["rev-parse", "--verify", "--quiet", ref]); }
+    catch (e) { if (exitOf(e) === 1) return null; throw e; }
+  };
+  // console account, console repo: the base.
+  if ((await valueOf(`refs/heads/${base}^{commit}`)) === null) throw new ClonePrError(409, `The base branch ${base} is not in your repo folder.`);
+  let sha: string;
+  // console account, console repo: the fetch into refs/agents/<id>/<branch>; upload-pack runs as
+  // the agent account in its clone, through the helper.
+  try { sha = await fetchAgentBranch(d.exec, d.folders, repo, rec.id, branch); }
+  catch (e) { throw new ClonePrError(502, `The console could not fetch ${branch} from the agent's copy: ${firstLine(e)}`); }
+  // console account, console repo: the commits of the branch that the base does not have.
+  const ahead = Number(await git(["rev-list", "--count", `refs/heads/${base}..${sha}`]));
+  if (!(ahead > 0)) throw new ClonePrError(409, `Your branch has no commit that ${base} does not have. Commit your work first.`);
+  // console account, console repo: the branch as it is now (no branch yet: null).
+  const old = await valueOf(`refs/heads/${branch}`);
+  if (old !== null) {
+    try {
+      // console account, console repo: the new commit contains the old one.
+      await git(["merge-base", "--is-ancestor", old, sha]);
+    } catch (e) {
+      if (exitOf(e) !== 1) throw e;
+      throw new ClonePrError(409, `The console has other commits on ${branch}. Run git fetch console ${branch}, then git merge FETCH_HEAD, then try again.`);
+    }
+  }
+  // Last, just before the write: the console never moves a branch under a work tree.
+  if (await checkedOut(repo, branch)) throw new ClonePrError(409, `${branch} is checked out in your repo folder. Use another branch name.`);
+  // A window with no lock: between the check above and the write below (milliseconds), the
+  // user's own shell can check out the branch in a work tree. Only a command at that exact moment
+  // can do it, so the window is accepted. The write is still a compare-and-swap: update-ref moves
+  // the branch only from the value read (old).
+  try {
+    // console account, console repo: the write, only when the branch is still at the value read.
+    await git(["update-ref", `refs/heads/${branch}`, sha, old ?? ZERO]);
+  } catch (e) {
+    if ((await valueOf(`refs/heads/${branch}`).catch(() => old)) !== old) throw new ClonePrError(409, `${branch} changed while the console took it. Try again.`);
+    throw new ClonePrError(502, `The console could not write ${branch}: ${firstLine(e)}`);
+  }
+  return { branch, head: sha, ahead, ticket: await branchTicket(repo, branch, base, sha, input) };
 }

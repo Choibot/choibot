@@ -81,7 +81,9 @@ export function threadRows(items: Shown[], tickets: QueueItem[], now: number, un
 
 const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit", doc: "Document" };
 // The release variant of the console's own ticket (server/update) is an Update.
-export const kindWord = (i: QueueItem): string => (i.kind === "deploy" && i.deploy?.release ? "Update" : KIND_WORD[i.kind] ?? i.kind);
+// A branch ticket (a repo on the server, no GitHub) is a Branch: only the shown word, the kind stays "pr".
+export const kindWord = (i: QueueItem): string =>
+  (i.kind === "deploy" && i.deploy?.release ? "Update" : i.kind === "pr" && !!i.pr && "local" in i.pr ? "Branch" : KIND_WORD[i.kind] ?? i.kind);
 
 // The words of a closed ticket's line. An item closed with no answer says why.
 export function closedText(i: QueueItem): string {
@@ -98,7 +100,8 @@ export function closedText(i: QueueItem): string {
       if (i.lastError === LIMIT_CLOSED.duplicate) return "Closed: a duplicate";
       return "Dismissed";
     }
-    if (i.lastError === "merged") return "PR merged";
+    // A branch ticket (a repo on the server, no GitHub) has no pull request: its branch was merged.
+    if (i.lastError === "merged") return i.pr && "local" in i.pr ? "Branch merged" : "PR merged";
     if (i.lastError === "closed") return "PR closed";
     if (i.lastError === "agent-gone") return "Agent gone";
     return "Withdrawn";

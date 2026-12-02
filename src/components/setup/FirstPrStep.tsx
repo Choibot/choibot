@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { QueueItem } from "../../../server/chief/queue/types"; // type-only
 import { getChiefState, hasUserToken } from "../../lib/chief";
-import { githubUrl, prSlug } from "../../lib/queueDetail";
+import { branchOf, githubUrl, prSlug } from "../../lib/queueDetail";
 import { checksLine, fetchTicket, startFirst, type FirstView } from "../../lib/setupActions";
 import { hasTicket, keepSame, ticketMemory } from "../../lib/setupMemory";
 import { useRemembered } from "../../lib/viewCache";
@@ -24,13 +24,34 @@ import { AgentState, useFirst } from "./FirstAgentStep";
 import { More, Pending } from "./Fold";
 import c from "./Setup.module.css";
 
-type Shown = { id: string; state: "open" | "merged" | "closed" } | null;
+// `branch`: a ticket of a branch of a repo on the server (no GitHub words for it).
+type Shown = { id: string; state: "open" | "merged" | "closed"; branch?: true } | null;
 
 /** The ticket the card shows, from the view of the first agent. */
 export function shownTicket(v: FirstView | null): Shown {
   const mine = v?.ticket ?? null;
   if (mine && mine.state !== "closed") return mine;
-  return v?.other ? { id: v.other.id, state: "open" } : mine;
+  return v?.other ? { ...v.other, state: "open" } : mine;
+}
+
+// The words of the card while it has no copy of the ticket, and after a ticket that was closed.
+// A GitHub ticket keeps the pull request words. A branch ticket, and a card that does not know the
+// kind (no view yet, no ticket), get words that fit both.
+export function firstPrWords(shown: Shown): { reading: string; merged: string; again: string } {
+  if (shown && shown.branch !== true) {
+    return {
+      reading: "Reading the pull request…",
+      merged: "GitHub says the pull request is merged. The check runs now.",
+      again: "The pull request of the first agent was closed and not merged. Start the first task again: a new agent opens a new pull request.",
+    };
+  }
+  return {
+    reading: "Reading the ticket…",
+    merged: "The change is merged. The check runs now.",
+    again: shown
+      ? "The ticket of the first agent was closed and not merged. Start the first task again: a new agent makes a new ticket."
+      : "No ticket waits for a merge. Start the first task again: a new agent makes a new ticket.",
+  };
 }
 
 const closedMerged = (i: QueueItem): boolean => i.status === "withdrawn" && i.lastError === "merged";
@@ -41,6 +62,8 @@ export function MergeCard({ item, merged = false, stage = false, onMerged }: {
   item: QueueItem; merged?: boolean; stage?: boolean; onMerged: (i: QueueItem) => void;
 }) {
   const pr = item.pr && "url" in item.pr ? item.pr : null;
+  // A branch ticket (a repo with no GitHub): branch words, no GitHub words.
+  const branch = branchOf(item);
   const href = pr ? githubUrl(pr.url) : null;
   const line = merged ? null : checksLine(item);
   const hooks = useMemo<MergeHooks>(() => ({ commit: () => {}, merged: onMerged }), [onMerged]);
@@ -52,11 +75,11 @@ export function MergeCard({ item, merged = false, stage = false, onMerged }: {
   return (
     <div className={c.card} data-box="" data-part="ticket" data-merged={merged ? "" : undefined}>
       <p className={c.task}>{item.title}</p>
-      {/* One small line under the title: where the pull request is, and its checks. */}
-      {(pr || line) && (
-        <p className={c.quiet}>
-          {pr && <span>{prSlug(pr.url) ?? item.repo} #{pr.number}</span>}
-          {pr && line && <span aria-hidden> · </span>}
+      {/* One small line under the title: where the work is (the pull request or the branch), and its checks. */}
+      {(pr || branch || line) && (
+        <p className={c.quiet} data-part="where">
+          {branch ? <span>{`Branch ${branch.branch}`}</span> : pr && <span>{prSlug(pr.url) ?? item.repo} #{pr.number}</span>}
+          {(pr || branch) && line && <span aria-hidden> · </span>}
           {line && <span className={c.quiet} data-tone={line.tone} data-part="checks">{line.text}</span>}
         </p>
       )}
@@ -87,6 +110,7 @@ export function FirstPrStep({ onDone, stage = false }: { onDone: () => Promise<v
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
   const shown = shownTicket(view);
+  const words = firstPrWords(shown);
   const id = shown?.id ?? null;
   const state = shown?.state ?? null;
   // The ticket itself (the copy of this page load first), read again on each poll (new checks, a
@@ -110,19 +134,17 @@ export function FirstPrStep({ onDone, stage = false }: { onDone: () => Promise<v
   };
 
   if (done) return <MergeCard item={done} merged stage={stage} onMerged={onMerged} />;
-  if (!view) return err ? <p className={c.error} role="alert">{err}</p> : <Pending className={c.today}>Reading the pull request…</Pending>;
+  if (!view) return err ? <p className={c.error} role="alert">{err}</p> : <Pending className={c.today}>{words.reading}</Pending>;
   if (state === "merged" && item) return <MergeCard item={item} merged stage={stage} onMerged={onMerged} />;
-  if (state === "merged") return <p className={c.today}>GitHub says the pull request is merged. The check runs now.</p>;
+  if (state === "merged") return <p className={c.today}>{words.merged}</p>;
   if (state === "open" && item) return <MergeCard item={item} stage={stage} onMerged={onMerged} />;
-  if (state === "open") return <Pending className={c.today}>Reading the pull request…</Pending>;
+  if (state === "open") return <Pending className={c.today}>{words.reading}</Pending>;
   // A new first agent (after a pull request that was closed): its state, until its ticket comes.
   if (view.agent && view.ticket === null) return <AgentState view={view} set={set} onChange={() => {}} />;
-  // The pull request was closed and not merged, and no other one waits: a new agent opens a new one.
+  // The ticket was closed and not merged, and no other one waits: a new agent makes a new one.
   return (
     <>
-      <p className={c.error}>{state === "closed"
-        ? "The pull request of the first agent was closed and not merged. Start the first task again: a new agent opens a new pull request."
-        : "No pull request waits for a merge. Start the first task again: a new agent opens a new pull request."}</p>
+      <p className={c.error}>{words.again}</p>
       {startErr && <p className={c.error} role="alert">{startErr}</p>}
       <div className={c.acts}>
         <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy} onClick={() => void again()}>{busy ? "Starting…" : "Start the first task again"}</button>

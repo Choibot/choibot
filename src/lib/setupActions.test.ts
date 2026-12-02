@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   accessWord, ago, appApproveLine, appReachLine, deviceLink, oneStepCard, repoChoice, repoWait, canPick, cloneLine, cloneProblem, fetchLogin, fetchRepoPage, firstSay, loginProblem, checksLine, minutesLeft, needsCommitName,
-  repoLine, since, sizeText, SLOW_MS, startClone, startFirst, type FirstView, type PickRow,
+  makeLocalRepo, repoLine, since, sizeText, SLOW_MS, startClone, startFirst, type FirstView, type PickRow,
 } from "./setupActions";
 
 const NOW = Date.parse("2026-11-19T12:00:00Z");
@@ -262,5 +262,23 @@ describe("the first agent, in plain words", () => {
     const f = (async (_u: string, init: RequestInit) => { sent.push(JSON.parse(String(init.body))); return new Response("{}"); }) as never;
     await startFirst({}, f); await startFirst({ again: true }, f); await startFirst({ repo: "api" }, f);
     expect(sent).toEqual([{}, { again: true }, { repo: "api" }]);
+  });
+});
+
+describe("a repo on the server with no GitHub (makeLocalRepo)", () => {
+  it("posts the name, and gives the answer", async () => {
+    const calls: [string, RequestInit | undefined][] = [];
+    const f = (async (u: string, i?: RequestInit) => { calls.push([u, i]); return new Response(JSON.stringify({ ok: true, repo: { name: "my-project", path: "/w/my-project" } }), { status: 200 }); }) as never;
+    expect(await makeLocalRepo("my-project", f)).toEqual({ ok: true, repo: { name: "my-project", path: "/w/my-project" } });
+    expect(calls[0][0]).toBe("/api/setup/repos/local");
+    expect(calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ name: "my-project" });
+  });
+
+  it("a refusal gives the server's line; no answer gives the plain line", async () => {
+    await expect(makeLocalRepo("my-project", answer(409, { error: "A folder with this name is on your server." }))).rejects.toThrow("A folder with this name is on your server.");
+    await expect(makeLocalRepo("a b", answer(400, { error: "Use only letters, digits, dots, dashes and underscores in the name." }))).rejects.toThrow(/^Use only letters/);
+    await expect(makeLocalRepo("x", answer(404, { error: "not-found" }))).rejects.toThrow("The console did not answer. Try again.");
+    await expect(makeLocalRepo("x", answer(403, { error: "pair-required" }))).rejects.toThrow(/^Only a paired device/);
   });
 });

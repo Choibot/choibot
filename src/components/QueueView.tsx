@@ -20,7 +20,7 @@ import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { isTypingTarget, useQueueKeys, type QueueAction } from "../lib/useQueueKeys";
-import { detailActions, isPin, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { branchOf, detailActions, isPin, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { deliverySlot, optimisticDelivery, planAction, runAnswer, undeliveredText } from "../lib/queueActions";
 import {
   HOLD_QUIET_MS, enterGuardBlocks, holdBlocks, holdOnKey, holdOnLeave, holdOnReturn, isHeld, mayTakeFocus, pageAway, replyBlurEnds,
@@ -120,7 +120,7 @@ const SHORTCUTS: [string, string][] = [
   ["j / k, ↓ / ↑", "select a ticket"], ["a", "looks good (preview) / I merged it: check now (pr)"], ["c", "changes requested"],
   ["1–6", "pick option A–F"], ["r", "reply"], ["Enter", "accept the recommendation"], ["u", "undo the last answer"],
   ...(browserSpeech() ? [["v", "push to talk (fills the reply box)"] as [string, string]] : []),
-  ["s", "snooze 1 h"], ["o", "open the PR / preview link"], ["m", "merge the PR (asks first)"], ["g then q", "jump to the Queue"], ["?", "this sheet"],
+  ["s", "snooze 1 h"], ["o", "open the link of the ticket"], ["m", "merge (asks first)"], ["g then q", "jump to the Queue"], ["?", "this sheet"],
 ];
 
 // `onOpenAgent` shows the thread of a ticket's agent (page.tsx). `onExit` (the phone shell): the
@@ -461,6 +461,8 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       }
       // The merge is made on the page that opens: the ticket is checked when the user is back.
       case "open": if (f?.kind === "pr") prAutoCheck.opened(f.id); openLink(plan.url); return;
+      // A branch ticket: its Reconcile panel in this tab, as the "Open Reconcile" link (a hash route).
+      case "go": window.location.assign(plan.href); return;
       case "focusReply": replyRef.current?.focus(); return;
       // `m`: the Merge button's confirm step opens (QueueMerge.tsx). It never merges by itself.
       case "mergeAsk": askMerge(plan.item.id); return;
@@ -856,6 +858,10 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   const size = usePrSize(facts && "url" in facts ? facts.slug : undefined, facts && "url" in facts ? facts.number : undefined);
   // The PR's CI (the checks list, the preview links): one read for the ticket in this pane.
   const pr = facts && "url" in facts ? facts : null;
+  // A branch ticket (a repo with no GitHub): its foot has a Merge as a PR's has (`merges`), and
+  // its diff comes from the branch (PrDiffPanel `branch`). It has no size pill and no checks.
+  const branch = branchOf(i);
+  const merges = !!pr || !!branch;
   const ci = usePrCi(pr?.slug, pr?.number, pr?.checks, true);
   const previewUrl = i.preview?.url;
   // The diff: a press on a file row opens that file's change, a second press on it closes it.
@@ -882,20 +888,23 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   // A press of the link (also a middle click) counts as "the user went to merge": lib/prAutoCheck.
   const wentToPr = openAttrs?.target ? () => prAutoCheck.opened(i.id) : undefined;
   const waitLink = (cls: string) => (wait && openAttrs
-    ? <a className={cls} {...openAttrs} onClick={wentToPr} onAuxClick={wentToPr}>{wait.open}{openAttrs.target && <ExternalIcon size={10} />}{openAttrs.target && !onBack && <kbd className={s.key}>o</kbd>}</a>
+    ? <a className={cls} {...openAttrs} onClick={wentToPr} onAuxClick={wentToPr}>{wait.open}{openAttrs.target && <ExternalIcon size={10} />}{!onBack && <kbd className={s.key}>o</kbd>}</a>
     : null);
   // "I merged it": the `a` key as a button (decision 64). The server reads the PR's state now.
   const checking = usePrChecking(i.id);
   // A pr ticket with a GitHub PR: the bar holds Request changes and Merge; Open PR and I merged it
-  // go to the "more" menu (keys o and a). When Merge cannot run, Open PR is back in the bar.
+  // go to the "more" menu (keys o and a). When Merge cannot run, Open PR is back in the bar. A
+  // branch ticket the same, with Open Reconcile (the `o` key opens it in this tab).
   const mergeOff = useMergeOff(i, readOnly);
   const checkBtn = (withKey: boolean) => (wait && !readOnly ? (
     <button type="button" className={s.b} title={PR_CHECK_TITLE} disabled={checking} onClick={() => onAct("approve")}>
       {checking ? PR_CHECKING_TEXT : PR_CHECK_TEXT}{withKey && !checking && !onBack && <kbd className={s.key}>a</kbd>}
     </button>
   ) : null);
-  const moreItems: MoreItem[] = pr ? [
-    ...(wait && openAttrs && !mergeOff ? [{ id: "open", label: `${wait.open} on GitHub`, kbd: "o", link: openAttrs, onSelect: wentToPr }] : []),
+  const moreItems: MoreItem[] = merges ? [
+    ...(wait && openAttrs && !mergeOff
+      ? [{ id: "open", label: pr ? `${wait.open} on GitHub` : wait.open, kbd: "o", link: openAttrs, onSelect: wentToPr }]
+      : []),
     { id: "check", label: checking ? PR_CHECKING_TEXT : PR_CHECK_TEXT, kbd: "a", title: PR_CHECK_TITLE, disabled: checking, onSelect: () => onAct("approve") },
   ] : [];
   const mainLabel = main?.id === "accept" && i.kind === "choice" && i.recommend ? `Accept ${i.recommend.value}` : main?.label;
@@ -940,14 +949,18 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   // A review ticket's c key is on its Request changes button: the box holds no key hint.
   const placeholder = review ? "What should change?" : i.kind === "choice" ? `Or reply with text…${keyHint("r")}` : `Your answer…${keyHint("r")}`;
   // One screen at a time (phone): the diff is its own screen; the back arrow goes to the ticket.
-  if (onBack && diffOpen && pr) {
+  if (onBack && diffOpen && (pr || branch)) {
     return (
       <section className={s.read} aria-label="Changes" data-queue-detail="">
         <PhoneHeader
           onBack={() => onDiff(null)} backLabel="Back to the ticket" title="Changes"
-          sub={size ? `#${pr.number} · ${size.plus} ${size.minus} in ${size.files}` : `#${pr.number}`}
+          sub={pr ? (size ? `#${pr.number} · ${size.plus} ${size.minus} in ${size.files}` : `#${pr.number}`) : branch!.branch}
         />
-        <div className={s.diffScreen}><PrDiffPanel repo={pr.slug ?? i.repo} pr={pr.number} focus={diffPath} list={false} meta={false} /></div>
+        <div className={s.diffScreen}>
+          {pr
+            ? <PrDiffPanel repo={pr.slug ?? i.repo} pr={pr.number} focus={diffPath} list={false} meta={false} />
+            : <PrDiffPanel repo={branch!.repo} branch={branch!.branch} focus={diffPath} list={false} meta={false} />}
+        </div>
       </section>
     );
   }
@@ -996,6 +1009,11 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
         {facts && "branch" in facts && (
           <div className={s.facts}>
             <span className={s.fact}>Branch <code className={s.mono}>{facts.branch}</code></span>
+            {branch && (
+              <button type="button" className={`${s.fact} ${s.factLink}`} aria-expanded={diffOpen} title={diffOpen ? "Hide the diff" : "Show the diff"} onClick={() => onDiff(pillFile(diffPath, []))}>
+                Diff<span className={s.factCaret} aria-hidden><ChevronIcon open={diffOpen} size={10} /></span>
+              </button>
+            )}
           </div>
         )}
         {wait && (
@@ -1005,9 +1023,11 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
             <span className={s.why}>{hintParts(wait.hint, wait.what, openAttrs?.target ? <a className={s.link} {...openAttrs} onClick={wentToPr} onAuxClick={wentToPr}>{wait.what}</a> : null)}</span>
           </div>
         )}
-        {diffOpen && pr && !onBack && (
+        {diffOpen && (pr || branch) && !onBack && (
           <div className={s.diff} ref={diffRef}>
-            <PrDiffPanel repo={pr.slug ?? i.repo} pr={pr.number} focus={diffPath} list={false} onClose={() => onDiff(null)} />
+            {pr
+              ? <PrDiffPanel repo={pr.slug ?? i.repo} pr={pr.number} focus={diffPath} list={false} onClose={() => onDiff(null)} />
+              : <PrDiffPanel repo={branch!.repo} branch={branch!.branch} onClose={() => onDiff(null)} />}
           </div>
         )}
         {i.kind === "choice" && i.choice && (
@@ -1034,7 +1054,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
       {isConsoleTicket(i) || (pinAsk && !readOnly) ? null : readOnly ? (
         <div className={s.foot} data-closed="">
           <span className={`${s.why} ${s.grow}`}>Read-only. Pair this device to answer.</span>
-          {wait && <div className={s.footActs}>{waitLink(s.b)}{pr && <MergeButton item={i} readOnly userAuth={userAuth} phone={!!onBack} />}</div>}
+          {wait && <div className={s.footActs}>{waitLink(s.b)}{merges && <MergeButton item={i} readOnly userAuth={userAuth} phone={!!onBack} />}</div>}
         </div>
       ) : (
         <div
@@ -1043,7 +1063,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
           onDragOver={hasReply ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } } : undefined}
           onDrop={hasReply ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); addImages(filesOf(e.dataTransfer)); } } : undefined}
         >
-          {pr && !answering && <MergeLine item={i} />}
+          {merges && !answering && <MergeLine item={i} />}
           {hasReply && (
             <div className={s.replyWrap}>
               <AttachedRow itemId={i.id} />
@@ -1066,9 +1086,9 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
           )}
           <div className={s.footActs}>
             {main && answering && <button type="button" className={s.b} onClick={() => onAct(main.id)}>{mainLabel}</button>}
-            {wait && answering && !pr && checkBtn(false)}
-            {wait && answering && !pr && waitLink(s.b)}
-            {pr && <MoreMenu phone={!!onBack} items={moreItems} />}
+            {wait && answering && !merges && checkBtn(false)}
+            {wait && answering && !merges && waitLink(s.b)}
+            {merges && <MoreMenu phone={!!onBack} items={moreItems} />}
             {hasReply && review && !answering && (
               <button type="button" className={s.b} onClick={() => onAct("changes")}>Request changes{!onBack && <kbd className={s.key}>c</kbd>}</button>
             )}
@@ -1082,9 +1102,9 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
                 {mainLabel}{main.key && !onBack ? <kbd className={s.key}>{main.key}</kbd> : null}
               </button>
             )}
-            {wait && !answering && !pr && checkBtn(true)}
-            {wait && !answering && (!pr || mergeOff) && waitLink(`${s.b} ${s.pri}`)}
-            {pr && !answering && <MergeButton item={i} readOnly={false} userAuth={userAuth} phone={!!onBack} />}
+            {wait && !answering && !merges && checkBtn(true)}
+            {wait && !answering && (!merges || mergeOff) && waitLink(`${s.b} ${s.pri}`)}
+            {merges && !answering && <MergeButton item={i} readOnly={false} userAuth={userAuth} phone={!!onBack} />}
           </div>
         </div>
       )}

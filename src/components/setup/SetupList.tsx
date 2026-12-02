@@ -13,6 +13,7 @@ import {
   CLAUDE_UNCHECKED, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
 } from "../../../server/setup/steps";
 import { fetchTelegram, type TelegramView } from "../../lib/settings";
+import { usePhoneBack } from "../../lib/phoneBack";
 import { ACCESS_TODAY, firstTurn, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import { CheckIcon, ChevronIcon, RefreshIcon } from "../SideIcons";
@@ -28,6 +29,7 @@ import { areaFromRepo } from "../../lib/areaFromRepo";
 import { saveLead } from "../../lib/settings";
 import { ExampleTask } from "./ExampleTask";
 import { useNextStep } from "./NextStepLine";
+import { StepHeadProvider, type StepHeadView } from "./StepHead";
 import { FirstAgentStep } from "./FirstAgentStep";
 import { FirstPrStep } from "./FirstPrStep";
 import { Fold, More } from "./Fold";
@@ -229,8 +231,9 @@ function TelegramStep({ nav, onDone, stage = false }: { nav: SetupNav; onDone: (
 // `auto`: the press that opened this part was the user's action for the step (the card of the
 // done screen): a part that has one more button starts at once.
 // `stage`: the part is on the stage: one live part, and the other help in a closed "More".
-export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
-  row: SetupRow; nav: SetupNav; onDone: () => Promise<void>; auto?: boolean; stage?: boolean;
+// `onCard`: the card of the phone step opened or closed (the step then drops or shows its line).
+export function StepAction({ row, nav, onDone, auto = false, stage = false, onCard }: {
+  row: SetupRow; nav: SetupNav; onDone: () => Promise<void>; auto?: boolean; stage?: boolean; onCard?: (open: boolean) => void;
 }) {
   const settings = (id: string) => nav.go && (() => nav.go?.(id));
   switch (row.id) {
@@ -282,8 +285,10 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
       );
     case "github":
       // The ChoiBot app: after the approval, the same row is the choice of the repo.
-      return row.part === "repo" ? <RepoStep onDone={onDone} /> : <GithubStep row={row} onDone={onDone} />;
+      return row.part === "repo" ? <RepoStep onDone={onDone} /> : <GithubStep row={row} onDone={onDone} localRepo />;
     case "repo":
+      // A repo on the server with no GitHub: the one line names it (setupRows). No list of GitHub.
+      if (row.state === "done" && row.local) return null;
       return <RepoStep onDone={onDone} />;
     case "agent":
       if (row.tour) return <TourHelperStep row={row} stage={stage} onDone={onDone} />;
@@ -291,8 +296,8 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false }: {
     case "merge":
       return <FirstPrStep onDone={onDone} stage={stage} />;
     case "phone":
-      // The code picture for the phone, in the row. After the add: the row of the phone with Revoke.
-      return <AddDevice what="phone" row auto={auto} onAdded={onDone} />;
+      // The card of the phone, in the step: the picture shows with no tab (settings/AddDevice.tsx).
+      return <AddDevice what="phone" place="setup" auto={auto} onAdded={onDone} onOpen={onCard} />;
     case "telegram":
       return <TelegramStep nav={nav} onDone={onDone} stage={stage} />;
     case "lead":
@@ -320,17 +325,35 @@ export const STAYS: StepId[] = ["phone", "telegram"];
 // The protection of this console, when it is strong (Settings, Devices says it in full).
 export const STRONG_WORDS = "Protection: Strong. Your agents run under their own account on your server: they cannot read the keys of your devices or the settings of the console.";
 
+// The body of an open step: its one line, then its action (`children`). `card`: the card of the
+// phone step is open. That card says the one line of the step, so the step does not say its own:
+// a step is a title, at most one short line and one action. `head`: a part of the step changed
+// its head in place (StepHead); its line replaces the line of the step, and the error goes.
+export function StepBody({ row, card, head = null, children }: { row: SetupRow; card: boolean; head?: StepHeadView | null; children: ReactNode }) {
+  const why = head ? head.why : row.why;
+  return (
+    <>
+      {!card && why && <p className={c.why}>{why}</p>}
+      {row.error && !head && <p className={c.error}>{row.error}</p>}
+      {children}
+    </>
+  );
+}
+
 function StepRow({ row, open, onToggle, nav, onDone }: { row: SetupRow; open: boolean; onToggle: () => void; nav: SetupNav; onDone: () => Promise<void> }) {
+  const [card, setCard] = useState(false);
   // A step opens when the user can act on it now. The phone step and the Telegram step also
   // open when they are done (STAYS): the phone that was added, and the second step of Telegram
   // (the fleet master chat) with "Disconnect", are there.
   const canOpen = row.state === "turn" || row.state === "optional" || (row.state === "done" && STAYS.includes(row.id));
   const sub = row.state === "checking" || (row.state === "optional" && !open) ? row.why : row.text;
+  // A part of the step can change its head in place (StepHead: the second way of "Connect GitHub").
+  const [swap, setSwap] = useState<StepHeadView | null>(null);
   const head = (
     <>
       <span className={c.mark} data-state={row.state} aria-hidden>{row.state === "done" && <CheckIcon size={12} />}</span>
       <span className={c.tt}>
-        <span className={c.title}>{row.title}</span>
+        <span className={c.title}>{swap?.title ?? row.title}</span>
         {sub && <span className={c.sub}>{sub}</span>}
       </span>
       <span className={c.word}>{stateWord(row)}</span>
@@ -344,9 +367,9 @@ function StepRow({ row, open, onToggle, nav, onDone }: { row: SetupRow; open: bo
         : <div className={c.head}>{head}</div>}
       {/* The step that is done closes and the next opens in the same render: one motion each. */}
       <Fold open={canOpen && open} className={c.body}>
-        <p className={c.why}>{row.why}</p>
-        {row.error && <p className={c.error}>{row.error}</p>}
-        <StepAction row={row} nav={nav} onDone={onDone} />
+        <StepBody row={row} card={card} head={swap}>
+          <StepHeadProvider value={setSwap}><StepAction row={row} nav={nav} onDone={onDone} onCard={setCard} /></StepHeadProvider>
+        </StepBody>
       </Fold>
     </div>
   );
@@ -417,7 +440,10 @@ export function SetupList({ setup, phone = false, nav, counted = false, closed =
   const { done, total } = progress(rows);
   const next = firstTurn(rows)?.id ?? null;
   // The open step: the user's pick, else the step to do now. null: the user closed it.
-  const [picked, setPicked] = useState<StepId | null | undefined>(undefined);
+  // The way back from the account page of "Add your phone" (lib/phoneBack): the phone step is open.
+  const back = usePhoneBack();
+  const [picked, setPicked] = useState<StepId | null | undefined>(back === "setup" ? "phone" : undefined);
+  useEffect(() => { if (back === "setup") setPicked("phone"); }, [back]);
   const openId = picked === undefined ? (closed ? null : next) : picked;
   const main = rows.filter((r) => !r.optional), extra = rows.filter((r) => r.optional);
   const allDone = done === total;
@@ -445,7 +471,7 @@ export function SetupList({ setup, phone = false, nav, counted = false, closed =
       </div>
       <div className={c.group}>{list(main)}</div>
       <div className={c.group}>
-        <h3 className={c.groupTitle}>{allDone ? "Optional, when you want" : "After the first PR"}</h3>
+        <h3 className={c.groupTitle}>{allDone ? "Optional, when you want" : "After the first merge"}</h3>
         {list(extra)}
       </div>
       {setup.answer?.protection === "strong" && <p className={c.foot} data-protection="strong">{STRONG_WORDS}</p>}

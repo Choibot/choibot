@@ -117,6 +117,8 @@ describe("the first device of a new install", () => {
     expect(await claim(429, { error: "too-many-tries" })).toEqual({ ok: false, error: "spent" });
     expect(await claim(403, { error: "agent headers are not allowed" })).toEqual({ ok: false, error: "failed" });
     expect(await claim(404, { error: "not found" })).toEqual({ ok: false, error: "failed" });
+    // The press answer belongs to "Add a device" only.
+    expect(await claim(409, { error: "press" })).toEqual({ ok: false, error: "failed" });
     expect(await claim(200, { label: "phone" })).toEqual({ ok: false, error: "failed" });
     expect(setItem).not.toHaveBeenCalled();
   });

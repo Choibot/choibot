@@ -64,12 +64,15 @@ describe("planAction", () => {
     const c = item({});
     expect(planAction({ t: "snooze" }, ctx(c))).toEqual({ t: "snooze", item: c, minutes: 60 });
   });
-  it("open: the pr on GitHub (the url of the Open PR link), else the preview url, else nothing", () => {
+  it("open: the pr on GitHub (the url of the Open PR link), else the preview url, else a branch's Reconcile, else nothing", () => {
     const gh = "https://github.com/o/r/pull/1";
     expect(planAction({ t: "open" }, ctx(item({ kind: "pr", pr: { url: gh, number: 1 } } as Partial<QueueItem>)))).toEqual({ t: "open", url: gh });
     expect(planAction({ t: "open" }, ctx(item({ kind: "pr", pr: { url: "https://x/1", number: 1 } } as Partial<QueueItem>)))).toBeNull();
     expect(planAction({ t: "open" }, ctx(item({ kind: "preview", preview: { url: "https://p" } } as Partial<QueueItem>)))).toEqual({ t: "open", url: "https://p" });
-    expect(planAction({ t: "open" }, ctx(item({ kind: "pr", pr: { local: { branch: "b" } } } as Partial<QueueItem>)))).toBeNull();
+    // A branch ticket: the href of its "Open Reconcile" link, in this tab (not a new tab).
+    expect(planAction({ t: "open" }, ctx(item({ kind: "pr", pr: { local: { branch: "b" } } } as Partial<QueueItem>)))).toEqual({ t: "go", href: "/#agent=worker-1&reconcile" });
+    expect(planAction({ t: "open" }, ctx(item({ kind: "pr", pr: { local: { branch: "b" } } } as Partial<QueueItem>), { readOnly: true }))).toBeNull();
+    expect(planAction({ t: "open" }, ctx(item({ kind: "pr" })))).toBeNull();
   });
   it("changes and reply focus the reply box", () => {
     expect(planAction({ t: "changes" }, ctx(item({ kind: "pr" })))).toEqual({ t: "focusReply" });
@@ -229,10 +232,15 @@ describe("planAction: merge (the m key)", () => {
   it("plans the confirm step only, never a merge", () => {
     expect(planAction({ t: "merge" }, ctx(pr))).toEqual({ t: "mergeAsk", item: pr });
   });
-  it("nothing for a read-only device, a closed ticket, a local pr or another kind", () => {
+  it("a branch ticket: the same confirm step of its Merge", () => {
+    const branch = item({ kind: "pr", pr: { local: { repo: "r", branch: "b" } } });
+    expect(planAction({ t: "merge" }, ctx(branch))).toEqual({ t: "mergeAsk", item: branch });
+    expect(planAction({ t: "merge" }, ctx(branch, { readOnly: true }))).toBeNull();
+  });
+  it("nothing for a read-only device, a closed ticket, a pr with no facts or another kind", () => {
     expect(planAction({ t: "merge" }, ctx(pr, { readOnly: true }))).toBeNull();
     expect(planAction({ t: "merge" }, ctx({ ...pr, status: "answered" }))).toBeNull();
-    expect(planAction({ t: "merge" }, ctx(item({ kind: "pr", pr: { local: { repo: "r", branch: "b" } } })))).toBeNull();
+    expect(planAction({ t: "merge" }, ctx(item({ kind: "pr" })))).toBeNull();
     expect(planAction({ t: "merge" }, ctx(item({ kind: "preview" })))).toBeNull();
     expect(planAction({ t: "merge" }, ctx(item({ kind: "deploy" })))).toBeNull();
   });

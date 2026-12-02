@@ -2,7 +2,7 @@ import { queueCounts } from "../../server/chief/queue/api";
 import { describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
 import {
-  answer, delivery, fetchQueue, loadRetryDelay, metricsLine, pairingText, latestUndoable, mergeTicket, openLink, previewSrc, readMerge,
+  answer, delivery, fetchQueue, loadRetryDelay, metricsLine, pairingText, latestUndoable, mergeTicket, openLink, previewSrc, readBranchMerge, readMerge,
   saveMergeMethod, savedMergeMethod, sections, snooze, undo, upsertItem, withdraw, type QueueResponse,
 } from "./queue";
 
@@ -266,6 +266,26 @@ describe("readMerge / mergeTicket", () => {
     expect(pair).toMatchObject({ ok: false, status: 403 });
     expect(pair.ok ? "" : pair.error).toMatch(/^Merge needs a paired device/);
     expect(await readMerge("q1", { fetch: (async () => { throw new Error("down"); }) as unknown as typeof fetch })).toEqual({ ok: false, status: 0, error: "down" });
+  });
+  it("a branch ticket: GET reads the branch facts; POST sends merge and the head of the confirm", async () => {
+    const LOCAL = { branch: "agent/x", base: "main", head: "b".repeat(40), ahead: 2, behind: 0, merged: false };
+    const f = vi.fn(async (_u: string, i?: RequestInit) => (i?.method === "POST"
+      ? json(200, { merged: true, item: item({ id: "q2", status: "withdrawn", lastError: "merged" }) })
+      : json(200, { local: LOCAL, blocked: null, checks: null })));
+    const deps = { fetch: f as unknown as typeof fetch, storage: { getItem: () => "t".repeat(43) } };
+    expect(await readBranchMerge("q2", deps)).toEqual({ ok: true, view: { local: LOCAL, blocked: null, checks: null } });
+    expect(f.mock.calls[0][0]).toBe("/api/queue/q2/merge");
+    expect(await mergeTicket("q2", "merge", LOCAL.head!, false, deps)).toMatchObject({ ok: true, item: { id: "q2", status: "withdrawn" } });
+    expect(JSON.parse(String(f.mock.calls[1][1]?.body))).toEqual({ method: "merge", head: LOCAL.head });
+    // A GitHub view is not a branch view; the reason of a branch read that is not there.
+    const no = (status: number, body: unknown) => ({ fetch: (async () => json(status, body)) as unknown as typeof fetch });
+    expect(await readBranchMerge("q2", no(200, { facts: {}, blocked: null, checks: null }))).toMatchObject({ ok: false, status: 200 });
+    const blocked = { why: "merged", text: "Branch agent/x is already in main." };
+    expect(await readBranchMerge("q2", no(200, { local: { ...LOCAL, merged: true }, blocked, checks: null }))).toMatchObject({ ok: true, view: { blocked } });
+    expect(await readBranchMerge("q2", no(502, { error: "Could not read branch agent/x: git failed", reason: "read" })))
+      .toEqual({ ok: false, status: 502, error: "Could not read branch agent/x: git failed", reason: "read" });
+    expect(await mergeTicket("q2", "merge", LOCAL.head!, false, no(409, { error: "New commits since you opened this. Look again.", reason: "moved" })))
+      .toMatchObject({ ok: false, status: 409, error: "New commits since you opened this. Look again.", reason: "moved" });
   });
   it("the method is remembered per repo; squash by default and for a bad value", () => {
     const mem = new Map<string, string>();

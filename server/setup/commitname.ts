@@ -3,7 +3,11 @@
 // and its "noreply" address at GitHub (so the commits are the user's, and no private address
 // goes into a repo). A value that git has is never changed: only a key with no value is set.
 // Nothing here runs by itself: the row shows what it will set, and the user confirms.
+// A set-up with no GitHub sets the neutral pair (ChoiBot, console@noreply.invalid) for the keys
+// with no value. Later the GitHub row replaces that pair only when git has exactly it (name AND
+// e-mail): a value that the user or git set stays.
 import { runGit } from "../agents/git.js";
+import { NEUTRAL_EMAIL, NEUTRAL_NAME } from "../agents/localrepo.js";
 import { deadline } from "../chief/deadline.js";
 import { gh } from "../gh/exec.js";
 
@@ -45,15 +49,32 @@ export function fromGithubUser(json: string): { name: string; email: string } | 
   return { name: shown || u.login, email: `${u.id}+${u.login}@users.noreply.github.com` };
 }
 
-async function has(gitConfig: NonNullable<CommitNameDeps["gitConfig"]>, key: string): Promise<boolean> {
-  return ((await gitConfig(["--get", key])) ?? "").trim() !== "";
+type GitConfig = NonNullable<CommitNameDeps["gitConfig"]>;
+type Part = "name" | "email";
+const NEUTRAL: Record<Part, string> = { name: NEUTRAL_NAME, email: NEUTRAL_EMAIL };
+
+// The value of one key in the global config ("": no value).
+const valueOf = async (gitConfig: GitConfig, key: string): Promise<string> => ((await gitConfig(["--get", key])) ?? "").trim();
+
+// The pair that git has now. `neutral`: it is exactly the neutral pair.
+async function present(gitConfig: GitConfig): Promise<{ name: string; email: string; neutral: boolean }> {
+  const name = await valueOf(gitConfig, "user.name");
+  const email = await valueOf(gitConfig, "user.email");
+  return { name, email, neutral: name === NEUTRAL_NAME && email === NEUTRAL_EMAIL };
+}
+
+// The view, and if git has the exact neutral pair. That pair counts as no value for both keys.
+async function viewOf(d: CommitNameDeps): Promise<CommitNameView & { neutral: boolean }> {
+  const now = await present(d.gitConfig ?? realGitConfig);
+  const name = now.name !== "" && !now.neutral;
+  const email = now.email !== "" && !now.neutral;
+  if (name && email) return { name, email, suggest: null, neutral: false };
+  const suggest = await (d.ghUser ?? realGhUser)().then(fromGithubUser, () => null);
+  return { name, email, suggest, neutral: now.neutral };
 }
 
 export async function commitNameView(d: CommitNameDeps = {}): Promise<CommitNameView> {
-  const gitConfig = d.gitConfig ?? realGitConfig;
-  const [name, email] = [await has(gitConfig, "user.name"), await has(gitConfig, "user.email")];
-  if (name && email) return { name, email, suggest: null };
-  const suggest = await (d.ghUser ?? realGhUser)().then(fromGithubUser, () => null);
+  const { name, email, suggest } = await viewOf(d);
   return { name, email, suggest };
 }
 
@@ -61,28 +82,51 @@ export type CommitNameResult =
   | { ok: true; wrote: ("name" | "email")[] }
   | { ok: false; reason: "no-login" | "failed" };
 
-// Sets the keys that have no value. A key with a value stays as it is.
+// Sets the keys that have no value, or both keys of the exact neutral pair. A key with any other
+// value stays as it is.
 export async function setCommitName(d: CommitNameDeps = {}): Promise<CommitNameResult> {
   const gitConfig = d.gitConfig ?? realGitConfig;
-  const view = await commitNameView(d);
+  const view = await viewOf(d);
   if (view.name && view.email) return { ok: true, wrote: [] };
   if (!view.suggest) return { ok: false, reason: "no-login" };
-  const wrote: ("name" | "email")[] = [];
+  // The neutral pair: the pair that git must still have before each write (the neutral pair, then
+  // with the value that this row wrote). Any change in between stops the replacement.
+  const pair: Record<Part, string> | null = view.neutral ? { ...NEUTRAL } : null;
+  const wrote: Part[] = [];
   for (const part of ["name", "email"] as const) {
     if (view[part]) continue;
     // Read again right before the write: a value that came in meanwhile stays.
-    if (await has(gitConfig, `user.${part}`)) continue;
+    const now = await present(gitConfig);
+    if (pair ? now.name !== pair.name || now.email !== pair.email : now[part] !== "") continue;
     if ((await gitConfig([`user.${part}`, view.suggest[part]])) === null) return { ok: false, reason: "failed" };
     wrote.push(part);
+    if (pair) pair[part] = view.suggest[part];
   }
   return { ok: true, wrote };
 }
 
+// A set-up with no GitHub: the neutral pair for each key that has no value, in the global config
+// of the console account (the reader and the writer of the GitHub row). A key with a value stays.
+// A write that git refuses: an Error.
+export async function setNeutralCommitName(d: CommitNameDeps = {}): Promise<{ wrote: Part[] }> {
+  const gitConfig = d.gitConfig ?? realGitConfig;
+  const wrote: Part[] = [];
+  for (const part of ["name", "email"] as const) {
+    if ((await valueOf(gitConfig, `user.${part}`)) !== "") continue;
+    // console account, its global config (no repo): the neutral value of this key.
+    if ((await gitConfig([`user.${part}`, NEUTRAL[part]])) === null) throw new Error(`git did not set user.${part}`);
+    wrote.push(part);
+  }
+  return { wrote };
+}
+
+// The pair that git has now (the github probe reads it). `neutral`: exactly the neutral pair.
+export const commitPair = (d: CommitNameDeps = {}): Promise<{ name: string; email: string; neutral: boolean }> =>
+  present(d.gitConfig ?? realGitConfig);
+
 // The name and the e-mail that git has now, or null when one of them has no value.
 export async function currentCommitName(d: CommitNameDeps = {}): Promise<{ name: string; email: string } | null> {
-  const gitConfig = d.gitConfig ?? realGitConfig;
-  const name = ((await gitConfig(["--get", "user.name"])) ?? "").trim();
-  const email = ((await gitConfig(["--get", "user.email"])) ?? "").trim();
+  const { name, email } = await present(d.gitConfig ?? realGitConfig);
   return name && email ? { name, email } : null;
 }
 

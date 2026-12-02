@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { mintBoxCode } from "../../server/chief/firstrun";
 import { PAIR_PAGE } from "./addDevice";
-import { deviceCodeForward, parseHashRoute, prHash } from "./hashRoute";
+import { applyHashRoute, deviceCodeForward, parseHashRoute, prHash, type HashActs } from "./hashRoute";
+import { markPhoneBack, phoneBack } from "./phoneBack";
 
 describe("parseHashRoute", () => {
   it("parses the code of a new device (#code=), alone or with other parts after it", () => {
@@ -73,6 +74,22 @@ describe("parseHashRoute", () => {
       expect(parseHashRoute(bad), bad).toBeNull();
     }
   });
+  it("#setup=phone opens the set-up phone part", () => {
+    expect(parseHashRoute("#setup=phone")).toEqual({ kind: "setup-phone" });
+    expect(parseHashRoute("setup=phone")).toEqual({ kind: "setup-phone" });
+    for (const bad of ["#setup=", "#setup=phone&x=1", "#setup=phone ", "#setup=Phone", "#setup=telegram", "#setup=phone/x", "#setup", "#setup=phone#x"]) {
+      expect(parseHashRoute(bad), bad).toBeNull();
+    }
+  });
+  it("#settings=devices opens Devices", () => {
+    expect(parseHashRoute("#settings=devices")).toEqual({ kind: "settings", section: "devices" });
+    expect(parseHashRoute("settings=devices")).toEqual({ kind: "settings", section: "devices" });
+  });
+  it("#settings=other is no route", () => {
+    for (const bad of ["#settings=other", "#settings=", "#settings=rules", "#settings=accounts", "#settings=devices&x=1", "#settings=Devices", "#settings=devices/x", "#settings"]) {
+      expect(parseHashRoute(bad), bad).toBeNull();
+    }
+  });
   it("prHash builds that route, or null for a slug or number it could not parse back", () => {
     expect(prHash("o/app-shop", 12)).toBe("/#pr=o/app-shop/12");
     expect(parseHashRoute(prHash("o/app-shop", 12)!.slice(1))).toEqual({ kind: "pr", slug: "o/app-shop", number: 12 });
@@ -92,5 +109,50 @@ describe("deviceCodeForward", () => {
     expect(target).toBe("/pair#code=ABCD-EFGH");
     expect(target).not.toContain("from");
     expect(target).not.toContain("&");
+  });
+});
+
+// The start page's acts, as a log in the order they came. The mark of the way back is read at
+// each act, so the log shows if it was there before Settings opened.
+function acts(): { log: string[]; acts: HashActs } {
+  const log: string[] = [];
+  const at = (name: string) => (x?: unknown) => { log.push(`${name}${x === undefined ? "" : ` ${JSON.stringify(x)}`} mark=${phoneBack()}`); };
+  return {
+    log,
+    acts: {
+      clear: at("clear"), pair: at("pair"), deviceCode: at("deviceCode"), reconcile: at("reconcile"), pr: at("pr"),
+      recurring: at("recurring"), page: at("page"), setupPhone: at("setupPhone"), settings: at("settings"),
+    },
+  };
+}
+
+describe("applyHashRoute: the way back from the account page of Add your phone", () => {
+  afterEach(() => { markPhoneBack(null); });
+
+  it("#settings=devices: the hash is cleared, the place is marked, then Settings opens at Devices", () => {
+    const a = acts();
+    expect(applyHashRoute("#settings=devices", a.acts)).toEqual({ kind: "settings", section: "devices" });
+    expect(a.log).toEqual(["clear mark=null", 'settings "devices" mark=settings']);
+  });
+
+  it("#setup=phone: the hash is cleared, then the set-up step of the phone; no mark for Settings", () => {
+    const a = acts();
+    expect(applyHashRoute("#setup=phone", a.acts)).toEqual({ kind: "setup-phone" });
+    expect(a.log).toEqual(["clear mark=null", "setupPhone mark=null"]);
+  });
+
+  it("a hash that is no route: nothing is cleared and nothing opens", () => {
+    for (const h of ["", "#", "#settings=rules", "#setup=telegram", "#settings=devices&x=1"]) {
+      const a = acts();
+      expect(applyHashRoute(h, a.acts), h).toBeNull();
+      expect(a.log, h).toEqual([]);
+    }
+    expect(phoneBack()).toBeNull();
+  });
+
+  it("#brain=diff opens the rules in Settings, with no mark", () => {
+    const a = acts();
+    applyHashRoute("#brain=diff", a.acts);
+    expect(a.log).toEqual(["clear mark=null", 'settings "rules" mark=null']);
   });
 });

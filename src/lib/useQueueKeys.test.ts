@@ -236,6 +236,10 @@ describe("minors", () => {
     expect(act("o", { focused: item({ kind: "preview", preview: { images: [] } }) })).toBeNull();
     expect(act("o", { focused: item({ kind: "pr", pr: { url: "javascript:alert(1)", number: 1 } }) })).toBeNull();
   });
+  it("o on a branch ticket: its Reconcile link (in the console)", () => {
+    expect(act("o", { focused: item({ kind: "pr", pr: { local: { repo: "r", branch: "agent/x" } } }) })).toEqual({ t: "open" });
+    expect(act("o", { focused: item({ kind: "pr" }) })).toBeNull();
+  });
   it("r is null on pr/preview and without a focused row; s too", () => {
     expect(act("r", { focused: item({ kind: "pr" }) })).toBeNull();
     expect(act("r", { focused: item({ kind: "preview" }) })).toBeNull();
@@ -299,11 +303,12 @@ describe("voice push-to-talk", () => {
   });
 });
 
-// `m` opens the Merge confirm step of a pr ticket with a GitHub PR (QueueMerge.tsx); never a merge by itself.
+// `m` opens the Merge confirm step of a pr ticket with a GitHub PR or a branch (QueueMerge.tsx); never a merge by itself.
 describe("the m key", () => {
-  it("maps to merge on a pr ticket with a PR url only", () => {
+  it("maps to merge on a pr ticket with a PR url or a branch only", () => {
     expect(act("m", { focused: item({ kind: "pr", pr: { url: "https://github.com/o/r/pull/1", number: 1 } }) })).toEqual({ t: "merge" });
-    expect(act("m", { focused: item({ kind: "pr", pr: { local: { repo: "r", branch: "agent/x" } } }) })).toBeNull();
+    expect(act("m", { focused: item({ kind: "pr", pr: { local: { repo: "r", branch: "agent/x" } } }) })).toEqual({ t: "merge" });
+    expect(act("m", { focused: item({ kind: "pr" }) })).toBeNull();
     expect(act("m", { focused: item({ kind: "preview" }) })).toBeNull();
     expect(act("m", { focused: item({ kind: "choice" }) })).toBeNull();
     expect(act("m", { focused: undefined })).toBeNull();

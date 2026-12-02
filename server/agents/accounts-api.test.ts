@@ -50,8 +50,7 @@ beforeEach(async () => {
   await writeFile(paths.defaultClaudeJson, JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: { emailAddress: "me@x.io" } }));
   store = new SessionStore(join(base, "store"));
 });
-// A worker that starts at the end of a sign-in can still write its record after close (under load): rm tries again.
-afterEach(() => rm(base, { recursive: true, force: true, maxRetries: 5 }));
+afterEach(() => rm(base, { recursive: true, force: true }));
 
 function app(terminals = fakeTerminals()) {
   const a = Fastify();

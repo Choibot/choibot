@@ -21,8 +21,9 @@ CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path
 Ctrl-C stops the run and removes its installs.
 
 Options: `--out <folder>` (the output folder), `--shots <folder>` (pictures of some screens of the
-path), `--until <step>` (stop after that step), `--only a` or `--only b` (one of the two installs),
-`--keep` (leave the two installs running to look at them; the test then prints how to stop them),
+path), `--until <step>` (stop after that step), `--only a`, `--only b` or `--only c` (one of the
+three installs), `--keep` (leave the installs running to look at them; the test then prints how
+to stop them),
 `--headless-leads` (the lead of install A runs with no terminal: see below).
 
 ## `--headless-leads`: the lead with no terminal
@@ -98,7 +99,7 @@ The test is made for a machine that runs a live console under the same Linux use
 
 Do not change `scripts/install-test/run.sh` or a fake while a run is in progress.
 
-## The two installs
+## The three installs
 
 **A · phone and laptop (the happy path).** Tailscale is on the server and signed in (a fake).
 The install line → the Claude login → the console under the new names → both addresses show
@@ -124,6 +125,20 @@ first-boot step writes; a link that is too old names the dashboard and shows no 
 wrong link is refused, the right link pairs a phone with one press ("This is my console"), the
 console keeps nothing of the secret, and the same link does not pair again.
 
+**C · no GitHub (the repo stays on the server).** No Tailscale, and GitHub is not connected (a gh
+that has no login; each call is one line in its log). The install line → the first device pairs
+→ the Claude login on the page → Connect GitHub shows the second way, "No GitHub? Keep the code
+on your server." (at desktop and phone size) → a folder with the name is there: the card says so
+and its button says "Try again" → the folder goes, "Try again" makes the repo: the branch main,
+one empty first commit with the name ChoiBot, no remote; the steps Connect GitHub and Pick a
+repo are done → the lead and "Send": the helper commits on its branch and adds its branch ticket
+with the command of its instructions (no push) → the set-up card and the Queue say "Branch …",
+with no GitHub words; the diff comes from git on the server → "Merge into main": the confirm
+names the head, the merge request sends that head, main gets the helper's commit and the ticket
+closes as "Branch merged" → the set-up is done → gh was called only to read the login, never for a repo,
+a push or a pull request. With `--shots <folder>` it also saves pictures of these screens
+(`nogh-<n>.png`) and one line for each in `nogh-captions.txt`.
+
 ## What this test can NOT prove on one machine, and the check a person does
 
 Each line is a thing that a fake stands for. Do these checks on the first real server.
@@ -141,6 +156,8 @@ Each line is a thing that a fake stands for. Do these checks on the first real s
 | A root login, and a shell that came in with `su` | Paste the install line as root: it must stop at once and show the commands that make the user. Then log in as that user and paste it again. |
 | A phone browser (Safari on iOS, Chrome on Android): the camera, the code picture, the page inside another app | Press “Add a device”, scan the code picture with the camera of the phone, and pair. Open the link one time inside a chat app: the page must say to open it in Safari or Chrome. |
 | A real claim link from a hosted dashboard (the first-start file of a real cloud server) | On the first real hosted server: open the link of the dashboard on a phone, press “This is my console”, then open the same link again: it must say that it does not work now. Then read the console's log: it must name the end time of the link and hold no part of the link. |
+| A repo with no GitHub on a console with two accounts (strong protection): the agent's copy of the repo, its branch back in the user's repo, the merge | Not proven here: install C runs with one account. `server/gh/clonebranch.test.ts` proves it. On a real server with strong protection: press "Make the repo", start the first agent, and merge its branch ticket. `git log main` in the repo must have its commit. |
+| No gh call at all on a console with no GitHub | Not proven here: install C allows the console to read the login (`gh api user`, `gh api user --jq .login`; gh says "not logged in"), and any other gh call fails the test. On a real server with no gh login: make the repo and merge a branch ticket. The console must not call gh for a repo, a push or a pull request. |
 | The public download (the install line with no source) | When the repo is public: paste the public install line on a new server with nothing else. |
 | A second person on the same network before the first pairing | From a second computer on the Tailscale network, open the address before you pair: it must show only the pairing screen. |
 

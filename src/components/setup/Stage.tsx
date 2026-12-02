@@ -12,6 +12,7 @@
 "use client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { canStage, endOptions, railParts, rowNote, stageKey, stageStep, startsAtOnce, type StageShown } from "../../lib/stage";
+import { usePhoneBack } from "../../lib/phoneBack";
 import { headline, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import type { StepId } from "../../../server/setup/steps";
@@ -19,6 +20,7 @@ import { CheckIcon, ChevronIcon, RefreshIcon } from "../SideIcons";
 import { cx as k } from "../settings/kit";
 import { ChoiScene } from "./ChoiScene";
 import { Fold } from "./Fold";
+import { StepHeadProvider, type StepHeadView } from "./StepHead";
 import { StepAction, STAYS, STRONG_WORDS, type SetupNav } from "./SetupList";
 import c from "./Setup.module.css";
 import s from "./Stage.module.css";
@@ -96,24 +98,42 @@ function Card({ phone, children, ...data }: { phone: boolean; children: ReactNod
   return <section className={`${c.wrap} ${s.card}`} data-flat="" data-phone={phone ? "" : undefined} {...data}>{children}</section>;
 }
 
-function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
-  row: SetupRow; picked: boolean; auto: boolean; nav: SetupNav; phone: boolean; onDone: () => Promise<void>; onBack: () => void;
+// The card of one step as markup: its title, its one line and its action (`children`). `card`:
+// the card of the phone step is open. That card says the one line of the step, so the step does
+// not say its own: a step is a title, at most one short line and one action. A part of the
+// action can change the head of the card in place (StepHead).
+export function StageStep({ row, picked, phone, card, onBack, children }: {
+  row: SetupRow; picked: boolean; phone: boolean; card: boolean; onBack: () => void; children: ReactNode;
 }) {
+  // A part of the card can change its head in place (StepHead: the second way of "Connect GitHub").
+  const [head, setHead] = useState<StepHeadView | null>(null);
+  const why = head ? head.why : row.why;
   return (
     <Card phone={phone} data-step={row.id} data-state={row.state}>
       <div className={s.intro}>
         <div className={s.cardHead}>
-          <h2 className={s.cardTitle}>{row.title}</h2>
+          <h2 className={s.cardTitle}>{head?.title ?? row.title}</h2>
           {row.state !== "turn" && <span className={s.cardWord}>{stateWord(row)}</span>}
         </div>
-        <p className={c.why}>{row.why}</p>
+        {!card && why && <p className={c.why}>{why}</p>}
       </div>
       <div className={s.stepMain}>
-        {row.error && <p className={c.error}>{row.error}</p>}
-        <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage />
+        {row.error && !head && <p className={c.error}>{row.error}</p>}
+        <StepHeadProvider value={setHead}>{children}</StepHeadProvider>
         {picked && <div><button type="button" className={`${k.btn} ${k.link}`} onClick={onBack}>Back</button></div>}
       </div>
     </Card>
+  );
+}
+
+function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
+  row: SetupRow; picked: boolean; auto: boolean; nav: SetupNav; phone: boolean; onDone: () => Promise<void>; onBack: () => void;
+}) {
+  const [card, setCard] = useState(false);
+  return (
+    <StageStep row={row} picked={picked} phone={phone} card={card} onBack={onBack}>
+      <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage onCard={setCard} />
+    </StageStep>
   );
 }
 
@@ -209,7 +229,11 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
   setup: SetupView; nav: SetupNav; phone?: boolean; tools?: ReactNode; banner?: ReactNode;
 }) {
   const rows = setupRows(setup.answer);
-  const [picked, setPicked] = useState<StepId | null>(null);
+  // The way back from the account page of "Add your phone" (lib/phoneBack): the phone step is on
+  // the stage, as a pick from the fold. It is no press, so its card starts no code by itself.
+  const back = usePhoneBack();
+  const [picked, setPicked] = useState<StepId | null>(back === "setup" ? "phone" : null);
+  useEffect(() => { if (back === "setup") setPicked("phone"); }, [back]);
   // The step that the user pressed on the end card: its card starts its action at once.
   const [pressed, setPressed] = useState<StepId | null>(null);
   const [allOpen, setAllOpen] = useState(false);

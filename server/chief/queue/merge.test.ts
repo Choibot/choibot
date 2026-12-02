@@ -1,18 +1,23 @@
 // server/chief/queue/merge.test.ts — the Merge button of a pr ticket (merge.ts, api.ts): a tiny
 // Fastify app with the real gate, store, QueueActions, AutoAnswer and QueueMerge in a temp dir.
 // Only gh is fake: the fresh read (`facts`), the PR state the "I merged it" close reads, and the
-// one merge function (a spy that counts every merge).
-import { mkdtempSync, rmSync } from "node:fs";
+// one merge function (a spy that counts every merge). A branch ticket (a repo with no remote) has
+// no fake: a real git repo in the temp dir, the real branch facts and merge (agents/localrepo.ts),
+// and a stub agent store that gives the ticket's agent that repo.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { localBranchView, mergeLocalBranch } from "../../agents/localrepo.js";
 import type { AgentRecord } from "../../agents/store.js";
 import { mergePullRequest, mergeRestArgs, type GhRunner, type GhWriteResult, type MergeMethod } from "../../gh/actions.js";
 import { GhError } from "../../gh/exec.js";
 import type { PrMergeFacts } from "../../gh/status.js";
 import { FLEET_MASTER_ID } from "../../master/paths.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../auth.js";
+import { gitIsAncestor } from "../boot.js";
 import { CHIEF_ERR, makeGate } from "../gate.js";
 import { harness, lines, type Harness } from "./actions.fixture.js";
 import { QueueActions } from "./actions.js";
@@ -21,7 +26,7 @@ import { AutoAnswer } from "./auto.js";
 import { isMergedNotice } from "./lines.js";
 import { consoleProbes } from "../../setup/probes.js";
 import { FirstAgent, otherOpen, ticketState } from "../../setup/firstagent.js";
-import { checksAsk, mergeBlock, QueueMerge } from "./merge.js";
+import { BRANCH_NOT_OWN, checksAsk, mergeBlock, QueueMerge } from "./merge.js";
 import { prMergeState } from "./prgate.js";
 import type { NewItem } from "./store.js";
 import type { QueueItem } from "./types.js";
@@ -60,6 +65,15 @@ let reads: number;
 let prChanges: number;
 let rule: string;
 let mergeGate: Promise<void> | null;
+// A branch ticket: the console repo (a temp git repo with no remote), each local merge, and a
+// wait the spy holds a merge on.
+let repo: string;
+let localMerges: { repoPath: string; branch: string; base: string; head: string }[];
+let localGate: Promise<void> | null;
+// The text of `git --version` the local merge gets (null: the server's own git).
+let gitVersion: string | null;
+// Fields a test changes in an agent record the stub store gives (a branch ticket's agent).
+let recOver: Record<string, Partial<AgentRecord>>;
 
 const facts = (): PrMergeFacts => ({
   number: gh.number, url: gh.url, state: gh.state, draft: gh.draft, mergeable: gh.mergeable, base: "main",
@@ -69,12 +83,19 @@ const facts = (): PrMergeFacts => ({
 });
 
 // `ghRunner`: the merge is the real gh/actions.ts mergePullRequest over this fake gh runner.
-async function build(o: { misconfigured?: string | null; ghRunner?: GhRunner } = {}) {
+// `local`: the agent a1 works in a real temp repo (`repo`), and the merge gate reads it with git.
+async function build(o: { misconfigured?: string | null; ghRunner?: GhRunner; local?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), "chief-queue-merge-"));
   h = harness(root, () => NOW);
   const devices = new DeviceStore(join(root, "user-devices.json"));
   userHdr = { [USER_HEADER]: await devices.add("laptop") };
-  const agents = { load: async (id: string) => RECORDS[id] ?? null };
+  repo = join(root, "ws", "my-project");
+  localMerges = []; localGate = null; gitVersion = null; recOver = {};
+  if (o.local) makeRepo();
+  const agents = { load: async (id: string) => {
+    const r = o.local && id === "a1" ? { ...RECORDS.a1, repo } : RECORDS[id];
+    return r ? { ...r, ...recOver[id] } : null;
+  } };
   const gate = makeGate({ misconfigured: o.misconfigured ?? null, userAuth: "log", deps: { devices, agents } });
   gh = { state: "OPEN", draft: false, mergeable: "MERGEABLE", failed: 0, pending: 0, mergeFails: null, mergedLate: 0, url: PR_URL, number: 12, headSha: HEAD };
   merges = []; reads = 0; prChanges = 0; mergeGate = null;
@@ -88,7 +109,7 @@ async function build(o: { misconfigured?: string | null; ghRunner?: GhRunner } =
   const actions = new QueueActions({
     store: h.store, rules: h.rules, decisions: h.decisions, agents, deliverer: h.kicker, inbox: { cancel: () => "absent" },
     audit: h.audit, undoMs: UNDO_MS, now: () => NOW, log: h.log,
-    mergeState: (it) => prMergeState({ agents, workspaceDir: "/ws", listRepos, prStatus, isAncestor: async () => false }, it),
+    mergeState: (it) => prMergeState({ agents, workspaceDir: "/ws", listRepos, prStatus, isAncestor: o.local ? gitIsAncestor : async () => false }, it),
   });
   // The master's `answer --auto` with a real active rule: it must never reach a merge.
   const autoAnswer = new AutoAnswer({
@@ -111,6 +132,15 @@ async function build(o: { misconfigured?: string | null; ghRunner?: GhRunner } =
     },
     closeMerged: (id) => actions.answerUser(id, { value: "approve" }, "tab"),
     onPrChange: () => { prChanges++; },
+    local: {
+      agent: agents.load, view: localBranchView,
+      merge: async (repoPath, m) => {
+        localMerges.push({ repoPath, ...m });
+        if (localGate) await localGate;
+        const v = gitVersion;
+        return mergeLocalBranch(repoPath, m, v === null ? {} : { gitVersion: async () => v });
+      },
+    },
     retryMs: 1, log: h.log, now: () => NOW,
   });
   app = Fastify();
@@ -471,6 +501,292 @@ describe("who may merge", () => {
     }
     expect(merges).toEqual([]);
     expect(reads).toBe(0);
+  });
+});
+
+// A branch ticket: the agent committed on its branch in a repo with no remote, and `agents pr`
+// gave the ticket (add.ts: pr.local). The Merge button merges the branch into its base in the
+// console repo (the user's repo folder), with the same two routes and the same USER-only gate.
+const BRANCH = "agent/a1";
+const CONFLICT = "This branch does not merge cleanly into main. Ask your helper to merge the newer main into its branch first.";
+const branchItem: NewItem = { ...prItem, title: "Branch agent/a1", pr: { local: { repo: "my-project", branch: BRANCH, aheadAtAdd: true } } };
+// The test's own git in the console repo (never the code under test).
+const g = (...a: string[]): string => execFileSync("git", a, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+// One commit of `path` on `branch`; the folder is back on main after it.
+function commitOn(branch: string, path: string, text: string): string {
+  g("checkout", "-q", branch);
+  writeFileSync(join(repo, path), text);
+  g("add", "--", path);
+  g("commit", "-q", "-m", `${branch}: ${path}`);
+  const c = g("rev-parse", "HEAD");
+  g("checkout", "-q", "main");
+  return c;
+}
+// main with one commit, and the branch agent/a1 one commit ahead of it (it adds b.txt).
+function makeRepo(): void {
+  mkdirSync(repo, { recursive: true });
+  g("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "1\n2\n3\n");
+  g("add", "a.txt");
+  g("commit", "-q", "-m", "c0");
+  g("branch", BRANCH);
+  commitOn(BRANCH, "b.txt", "work\n");
+}
+const at = (ref: string): string => g("rev-parse", ref);
+const addBranch = async (o: Partial<NewItem> = {}): Promise<string> => (await h.store.add({ ...branchItem, ...o })).id;
+
+describe("a branch ticket: the merge into its base in the console repo", () => {
+  beforeEach(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+    await build({ local: true });
+  });
+
+  it("view of a branch ticket gives the branch facts", async () => {
+    const id = await addBranch();
+    const head = at(BRANCH);
+    const r = await get(`/api/queue/${id}/merge`, userHdr);
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toEqual({ local: { branch: BRANCH, base: "main", head, ahead: 1, behind: 0, merged: false }, blocked: null, checks: null });
+    // main moves on: the branch is behind it too, and it still merges.
+    commitOn("main", "c.txt", "main\n");
+    expect((await get(`/api/queue/${id}/merge`, userHdr)).json()).toMatchObject({ local: { head, ahead: 1, behind: 1, merged: false }, blocked: null });
+    // The user merged it by hand: already in main.
+    g("merge", "-q", "--no-edit", BRANCH);
+    expect((await get(`/api/queue/${id}/merge`, userHdr)).json()).toMatchObject({
+      local: { head, ahead: 0, merged: true }, blocked: { why: "merged", text: "Branch agent/a1 is already in main." },
+    });
+    // The branch is gone from the repo folder.
+    g("branch", "-q", "-D", BRANCH);
+    expect((await get(`/api/queue/${id}/merge`, userHdr)).json()).toEqual({
+      local: { branch: BRANCH, base: "main", head: null, ahead: 0, behind: 0, merged: false },
+      blocked: { why: "state", text: "The branch agent/a1 is not in your repo folder." }, checks: null,
+    });
+    // No gh read, no merge, and the ticket stays open.
+    expect(reads).toBe(0);
+    expect(localMerges).toEqual([]);
+    expect((await item(id)).status).toBe("open");
+  });
+
+  it("an agent record with no repo: GET gives the state block, POST 409 state, nothing merged", async () => {
+    const text = "The branch agent/a1 is not in your repo folder.";
+    for (const agentId of ["gone", FLEET_MASTER_ID]) {
+      const id = await addBranch({ agentId });
+      const v = await get(`/api/queue/${id}/merge`, userHdr);
+      expect(v.statusCode).toBe(200);
+      expect(v.json()).toMatchObject({ local: { branch: BRANCH, head: null }, blocked: { why: "state", text }, checks: null });
+      const p = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: at(BRANCH) });
+      expect(p.statusCode).toBe(409);
+      expect(p.json()).toMatchObject({ reason: "state", error: text, item: { id, status: "open" } });
+    }
+    expect(localMerges).toEqual([]);
+  });
+
+  it("a ticket that names a branch that is not its agent's: GET 409, POST 409, nothing merged", async () => {
+    // A second branch in the same repo folder, ahead of main: it would merge if the name were free.
+    g("branch", "agent/other", "main");
+    const other = commitOn("agent/other", "o.txt", "other\n");
+    const main = at("main");
+    const refused = { error: BRANCH_NOT_OWN, reason: "mismatch" };
+    const named = await addBranch({ pr: { local: { repo: "my-project", branch: "agent/other", aheadAtAdd: true } } });
+    // The agent's record now gives another branch (it changed after the add).
+    const moved = await addBranch();
+    for (const [id, over] of [[named, {}], [moved, { branch: "agent/other" }]] as [string, Partial<AgentRecord>][]) {
+      recOver.a1 = over;
+      const v = await get(`/api/queue/${id}/merge`, userHdr);
+      expect(v.statusCode).toBe(409);
+      expect(v.json()).toMatchObject({ ...refused, item: { id, status: "open" } });
+      for (const head of [other, at(BRANCH)]) {
+        const p = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+        expect(p.statusCode).toBe(409);
+        expect(p.json()).toMatchObject({ ...refused, item: { id, status: "open" } });
+      }
+    }
+    // The agent record with no branch: the same refusal.
+    recOver.a1 = { branch: "" };
+    expect((await post(`/api/queue/${moved}/merge`, userHdr, { method: "merge", head: at(BRANCH) })).json()).toMatchObject(refused);
+    expect(localMerges).toEqual([]);
+    expect(at("main")).toBe(main);
+    expect(g("status", "--porcelain")).toBe("");
+    expect(prChanges).toBe(0);
+  });
+
+  it("a lead's ticket for its worker's branch (the lead record has no repo): a hand merge, no press", async () => {
+    recOver["lead-app"] = { repo: "", worktree: join(root, "lead-home"), branch: "", baseBranch: "" };
+    const id = await addBranch({ agentId: "lead-app", createdBy: { agentId: "lead-app", kind: "lead" } });
+    const text = "The branch agent/a1 is not in your repo folder.";
+    const v = await get(`/api/queue/${id}/merge`, userHdr);
+    expect(v.statusCode).toBe(200);
+    expect(v.json()).toEqual({ local: { branch: BRANCH, base: "", head: null, ahead: 0, behind: 0, merged: false }, blocked: { why: "state", text }, checks: null });
+    const p = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: at(BRANCH) });
+    expect(p.statusCode).toBe(409);
+    expect(p.json()).toMatchObject({ reason: "state", error: text, item: { id, status: "open" } });
+    expect(localMerges).toEqual([]);
+  });
+
+  it("merge binds the head: another head → moved, nothing merged", async () => {
+    const id = await addBranch();
+    const seen = (await get(`/api/queue/${id}/merge`, userHdr)).json().local.head as string;
+    // The helper commits again on its branch after the confirm.
+    const newer = commitOn(BRANCH, "b2.txt", "more\n");
+    const main = at("main");
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: seen });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ reason: "moved", error: "New commits since you opened this. Look again.", item: { id, status: "open" } });
+    expect(localMerges).toEqual([{ repoPath: repo, branch: BRANCH, base: "main", head: seen }]);
+    expect(at("main")).toBe(main);
+    expect(g("status", "--porcelain")).toBe("");
+    expect(prChanges).toBe(0);
+    // Looked again: the new head merges (the commit id, not the branch name).
+    const ok = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: newer.toUpperCase() });
+    expect(ok.statusCode).toBe(200);
+    expect(at("main")).toBe(newer);
+  });
+
+  it("two presses at once: one merge, the other 409 running", async () => {
+    const id = await addBranch();
+    const head = at(BRANCH);
+    let release!: () => void;
+    localGate = new Promise((r) => { release = r; });
+    const first = post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    while (localMerges.length === 0) await new Promise((r) => setImmediate(r));
+    const second = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(second.statusCode).toBe(409);
+    expect(second.json()).toMatchObject({ reason: "running" });
+    release();
+    expect((await first).statusCode).toBe(200);
+    expect(localMerges).toHaveLength(1);
+    expect(at("main")).toBe(head);
+  });
+
+  it("merge ok closes the ticket through closeMerged", async () => {
+    const id = await addBranch();
+    const head = at(BRANCH);
+    // main moved on: a true merge commit, with the branch's commit as its second parent.
+    const main = commitOn("main", "c.txt", "main\n");
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(r.statusCode).toBe(200);
+    expect(at("main^1")).toBe(main);
+    expect(at("main^2")).toBe(head);
+    expect(readFileSync(join(repo, "b.txt"), "utf8")).toBe("work\n");
+    expect(g("status", "--porcelain")).toBe("");
+    // The close of "I merged it" (closeMerged): withdrawn as merged, the merged notice pending, a
+    // kick, and the user's decision line (PrWatch's close writes no decision line).
+    const closed = await item(id);
+    expect(r.json()).toEqual({ merged: true, item: closed });
+    expect(closed).toMatchObject({ status: "withdrawn", lastError: "merged" });
+    expect(isMergedNotice(closed)).toBe(true);
+    expect(h.kicks).toEqual([id]);
+    expect(await lines(h)).toEqual([expect.objectContaining({ itemId: id, by: "user", via: "queue-tab", value: "approve" })]);
+    expect(prChanges).toBe(1);
+    expect(h.logs.some((l) => l.includes(`${id}: branch agent/a1 merged into main (head ${head.slice(0, 7)}) from the ticket by device laptop`))).toBe(true);
+    // A second press (a stale confirm in another tab) merges nothing.
+    const again = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toMatchObject({ reason: "closed" });
+    expect(localMerges).toHaveLength(1);
+  });
+
+  it("conflict: 409 conflict, the ticket stays open", async () => {
+    const id = await addBranch();
+    const head = commitOn(BRANCH, "a.txt", "branch\n2\n3\n");
+    const main = commitOn("main", "a.txt", "main\n2\n3\n");
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ reason: "conflict", error: CONFLICT, item: { id, status: "open" } });
+    // The folder is as before: main where it was, no merge in progress, no change.
+    expect(at("main")).toBe(main);
+    expect(g("status", "--porcelain")).toBe("");
+    expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("main\n2\n3\n");
+    expect((await item(id)).status).toBe("open");
+    expect(h.kicks).toEqual([]);
+    expect(await lines(h)).toEqual([]);
+    expect(prChanges).toBe(0);
+  });
+
+  it("a folder with changes that are not committed: 409 dirty, the change stays", async () => {
+    const id = await addBranch();
+    writeFileSync(join(repo, "a.txt"), "edit\n");
+    const main = at("main");
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: at(BRANCH) });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ reason: "dirty", error: "Your repo folder has changes that are not committed. Commit them or remove them, then merge." });
+    expect(at("main")).toBe(main);
+    expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edit\n");
+    expect((await item(id)).status).toBe("open");
+  });
+
+  it("method squash on a branch ticket: 400", async () => {
+    const id = await addBranch();
+    const head = at(BRANCH);
+    for (const body of [{ method: "squash", head }, { method: "rebase", head }, { method: "Merge", head }, { head }]) {
+      const r = await post(`/api/queue/${id}/merge`, userHdr, body);
+      expect(r.statusCode).toBe(400);
+      expect(r.json()).toEqual({ error: "method must be merge for a branch" });
+    }
+    for (const bad of [undefined, "", head.slice(0, 7), "z".repeat(40)]) {
+      const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", ...(bad === undefined ? {} : { head: bad }) });
+      expect(r.statusCode).toBe(400);
+      expect(r.json()).toEqual({ error: "head must be the 40-hex head commit the confirm showed" });
+    }
+    expect(localMerges).toEqual([]);
+    expect(at("main")).not.toBe(head);
+  });
+
+  it("a throw: GET 500 read, POST 500 failed, fixed lines with no git text, the ticket stays open", async () => {
+    // A branch name git refuses (the agent store and add.ts never give one): localrepo.ts throws.
+    recOver.a1 = { branch: "bad..name" };
+    const id = await addBranch({ pr: { local: { repo: "my-project", branch: "bad..name", aheadAtAdd: true } } });
+    const v = await get(`/api/queue/${id}/merge`, userHdr);
+    expect(v.statusCode).toBe(500);
+    expect(v.json()).toEqual({ error: "Your server could not read the branch bad..name. Try again.", reason: "read" });
+    const p = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head: at(BRANCH) });
+    expect(p.statusCode).toBe(500);
+    expect(p.json()).toMatchObject({ error: "The merge did not work. Your repo folder is as before.", reason: "failed", item: { id, status: "open" } });
+    expect(h.logs.some((l) => l.includes(`${id}: read of branch bad..name failed: `))).toBe(true);
+    expect(h.logs.some((l) => l.includes(`${id}: merge of branch bad..name failed: invalid branch name`))).toBe(true);
+  });
+
+  it("git merge fails (a required filter of the user fails): 409 failed, a fixed line with no git text, git's text in the log", async () => {
+    const id = await addBranch();
+    const head = commitOn(BRANCH, "z.txt", "z\n");
+    commitOn("main", ".gitattributes", "z.txt filter=req\n");
+    g("config", "filter.req.smudge", "sh -c 'echo the-filter-said-no >&2; exit 1'");
+    g("config", "filter.req.required", "true");
+    const main = at("main");
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ error: "The merge did not work. Your repo folder is as before.", reason: "failed", item: { id, status: "open" } });
+    expect(JSON.stringify(r.json())).not.toMatch(/filter|the-filter-said-no|error:|fatal:/);
+    expect(h.logs.some((l) => l.includes(`${id}: merge of branch ${BRANCH} failed: `) && l.includes("the-filter-said-no"))).toBe(true);
+    expect(at("main")).toBe(main);
+    expect(g("status", "--porcelain")).toBe("");
+    expect((await item(id)).status).toBe("open");
+  });
+
+  it("a git older than 2.38: 409 with the fixed line, nothing merged, the ticket stays open", async () => {
+    const id = await addBranch();
+    const head = commitOn(BRANCH, "z.txt", "z\n");
+    const main = at("main");
+    gitVersion = "git version 2.34.1";
+    const r = await post(`/api/queue/${id}/merge`, userHdr, { method: "merge", head });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({
+      error: "Your server's git is too old for a repo with no GitHub. It needs git 2.38 or newer.", reason: "failed", item: { id, status: "open" },
+    });
+    expect(at("main")).toBe(main);
+    expect(g("status", "--porcelain")).toBe("");
+    expect(h.logs.some((l) => l.includes(`${id}: merge of branch ${BRANCH} failed: git is older than 2.38`))).toBe(true);
+  });
+
+  it("only a paired device: the agent roles and no headers get 403, nothing is read or merged", async () => {
+    const id = await addBranch();
+    for (const hdr of [agentHdr("a1"), agentHdr(FLEET_MASTER_ID), agentHdr("lead-app"), { ...agentHdr("a1"), ...userHdr }, {}]) {
+      expect((await post(`/api/queue/${id}/merge`, hdr, { method: "merge", head: at(BRANCH) })).statusCode).toBe(403);
+      expect((await get(`/api/queue/${id}/merge`, hdr)).statusCode).toBe(403);
+    }
+    expect(localMerges).toEqual([]);
+    expect((await item(id)).status).toBe("open");
   });
 });
 

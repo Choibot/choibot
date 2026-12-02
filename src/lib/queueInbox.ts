@@ -95,8 +95,11 @@ export function whereParts(i: Pick<QueueItem, "repo" | "area">, hasLead: boolean
 }
 
 // The second line of a row: kind · (area) · repo · facts · age. `warn` parts show in amber.
+// The shown kind of a pr ticket: "branch" for a branch ticket (a repo on the server, no GitHub).
+const prWord = (i: QueueItem): string => (i.kind === "pr" && !!i.pr && "local" in i.pr ? "branch" : i.kind);
+
 export function rowMeta(i: QueueItem, now: number, hasLead = false): MetaPart[] {
-  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : i.kind }, ...(i.kind === "limit" ? [] : whereParts(i, hasLead))];
+  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : prWord(i) }, ...(i.kind === "limit" ? [] : whereParts(i, hasLead))];
   if (notMerged(i)) out.push({ text: "not merged", warn: true });
   // The console's own deploy ticket: where its run is.
   const run = i.kind === "deploy" ? i.deploy?.run : undefined;
@@ -121,12 +124,12 @@ export function kindChip(i: QueueItem, now: number): { text: string; block: bool
     const state = i.status === "snoozed" ? "snoozed" : i.status !== "withdrawn" ? "answered"
       : i.kind === "deploy" && (i.lastError === "deployed" || i.lastError === "updated") ? i.lastError
       : i.kind === "deploy" && i.lastError === "update-failed" ? "update failed" : "closed";
-    return { text: `${i.kind} · ${state}`, block: false };
+    return { text: `${prWord(i)} · ${state}`, block: false };
   }
   if (i.kind === "deploy") return { text: `${i.deploy?.release ? "update" : "deploy"} · from the console`, block: false };
   if (i.kind === "limit") return { text: "usage limit · the agents wait", block: true };
-  if (i.blocking) return { text: `${i.kind} · blocks the agent`, block: true };
-  return { text: `${i.kind} · ${isReview(i) ? "for review" : "not blocking"}`, block: false };
+  if (i.blocking) return { text: `${prWord(i)} · blocks the agent`, block: true };
+  return { text: `${prWord(i)} · ${isReview(i) ? "for review" : "not blocking"}`, block: false };
 }
 
 // "agent 945f47da", "lead console", "fleet master": a short name for the ticket's agent.

@@ -6,7 +6,7 @@ import { roleById } from "../chief/leads/roles.js";
 import { DOC_ITEM_RULE, queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { msgPrompt } from "../chief/messages/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
-import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, widgetsPrompt } from "./argv.js";
+import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, cloneLocalPrompt, localRepoPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
 
 describe("SHARED_DOCS_PROMPT", () => {
@@ -281,5 +281,52 @@ describe("agentPrompt of a role lead's worker", () => {
     const q = agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, research);
     expect(q.endsWith(`${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}`)).toBe(true);
     expect(q).not.toMatch(DEV_WORDS);
+  });
+});
+
+describe("agentPrompt, a repo with no remote", () => {
+  const chief = { brain: "## Workers\n- w [r_1]", cli: "C" };
+  const clone = { id: "agent-1", repo: "/ws/app", clone: true, baseBranch: "dev" };
+  const tree = { id: "agent-1", repo: "/ws/app", baseBranch: "dev" };
+
+  it("clone, no remote: cloneLocalPrompt in place of clonePushPrompt", () => {
+    const p = agentPrompt(clone, "/widgets", chief, undefined, undefined, { noRemote: true });
+    expect(p).toContain(cloneLocalPrompt("C", "dev"));
+    expect(p).not.toContain(clonePushPrompt("C", "dev"));
+    expect(p).toBe(agentPrompt(clone, "/widgets", chief).replace(clonePushPrompt("C", "dev"), cloneLocalPrompt("C", "dev")));
+  });
+  it("worktree with the chief, no remote: localRepoPrompt after the base text", () => {
+    const plain = agentPrompt(tree, "/widgets", chief);
+    const p = agentPrompt(tree, "/widgets", chief, undefined, undefined, { noRemote: true });
+    const base = widgetsPrompt("/widgets/agent-1", { pin: true });
+    expect(p.startsWith(`${base}\n\n${localRepoPrompt("C", "dev")}\n\n`)).toBe(true);
+    expect(p).toBe(plain.replace(base, `${base}\n\n${localRepoPrompt("C", "dev")}`));
+  });
+  it("no chief, no remote: only the method line changes", () => {
+    const off = agentPrompt(tree, "/widgets", undefined, undefined, true);
+    const p = agentPrompt(tree, "/widgets", undefined, undefined, true, { noRemote: true });
+    expect(p).toBe(`${off.slice(0, off.lastIndexOf("## Build method"))}${buildMethodWorker({ chief: false, noRemote: true })}`);
+    expect(agentPrompt(tree, "/widgets", undefined, undefined, undefined, { noRemote: true })).toBe(agentPrompt(tree, "/widgets"));
+  });
+  it("with the chief and the method, no remote: the pr line is the chief one", () => {
+    const p = agentPrompt(tree, "/widgets", chief, undefined, true, { noRemote: true });
+    expect(p).toContain(buildMethodWorker({ chief: true, noRemote: true }));
+    expect(p).not.toContain(buildMethodWorker({ chief: true }));
+  });
+  it("noRemote false: byte for byte today's prompt", () => {
+    for (const rec of [clone, tree]) {
+      for (const c of [chief, undefined]) {
+        for (const m of [undefined, true]) {
+          expect(agentPrompt(rec, "/widgets", c, undefined, m, { noRemote: false })).toBe(agentPrompt(rec, "/widgets", c, undefined, m));
+          expect(agentPrompt(rec, "/widgets", c, undefined, m, {})).toBe(agentPrompt(rec, "/widgets", c, undefined, m));
+        }
+      }
+    }
+  });
+  it("the two texts", () => {
+    expect(cloneLocalPrompt("C", "dev")).toBe(
+      "Your repo folder is your own copy of the repo. The repo has no remote: there is no `git push` and no pull request. Commit your work on your branch, then run `C agents pr --ticket | C queue add`: the console takes your branch and adds its `pr` ticket. For a title and a body: `echo '{\"title\":\"…\",\"body\":\"…\"}' | C agents pr --ticket | C queue add`. For new commits later, run `C agents pr` again (the ticket stays). For the newest dev: `git fetch console dev`, then `git merge FETCH_HEAD`.");
+    expect(localRepoPrompt("C", "dev")).toBe(
+      "The repo has no remote: there is no `git push` and no pull request. Commit your work on your branch, then run `C agents pr --ticket | C queue add`: it adds the `pr` ticket of your branch. For a title and a body: `echo '{\"title\":\"…\",\"body\":\"…\"}' | C agents pr --ticket | C queue add`. For the newest dev: `git merge dev`.");
   });
 });

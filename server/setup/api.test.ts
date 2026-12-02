@@ -15,7 +15,7 @@ function probes(over: Partial<Probes> = {}): Probes {
     claude: async () => ({ installed: true, loggedIn: true }),
     access: async () => ({ state: "ready" }),
     github: async () => ({ installed: true, login: "ada-dev", commitName: true }),
-    repos: async () => ({ onBox: 1, canPush: "shop" }),
+    repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }),
     devices: async () => ({ pairing: true, count: 1 }),
     agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }),
     leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
@@ -29,17 +29,42 @@ function probes(over: Partial<Probes> = {}): Probes {
   };
 }
 
-function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean; tour?: () => boolean | Promise<boolean> } = {}) {
+function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean; tour?: () => boolean | Promise<boolean>; commitPair?: () => Promise<{ name: string; email: string }>; gitVersion?: () => Promise<string> } = {}) {
   const a = Fastify();
   const make = vi.fn(o.make ?? (() => probes()));
   const steps = registerSetupApi(a, {
     probes: make, now: o.now, log: o.log ?? (() => {}), ...(o.newInstall !== undefined ? { newInstall: o.newInstall } : {}), ...(o.strong ? { strong: o.strong } : {}),
-    ...(o.githubApp ? { githubApp: true } : {}), ...(o.tour ? { tour: o.tour } : {}),
+    ...(o.githubApp ? { githubApp: true } : {}), ...(o.tour ? { tour: o.tour } : {}), ...(o.commitPair ? { commitPair: o.commitPair } : {}),
+    ...(o.gitVersion ? { gitVersion: o.gitVersion } : {}),
   });
   return { a, make, steps, get: async () => (await a.inject({ method: "GET", url: "/api/setup/steps" })) };
 }
 
 describe("GET /api/setup/steps", () => {
+  it("says if git has a name and an e-mail for commits", async () => {
+    const facts = async (name: string, email: string) => {
+      const j = (await app({ commitPair: async () => ({ name, email }) }).get()).json();
+      return { commitName: j.commitName, noCommitName: j.noCommitName };
+    };
+    // The answer has no fact of a missing name: the card says nothing about it.
+    expect(await facts("Ada", "ada@example.com")).toEqual({ commitName: true, noCommitName: undefined });
+    expect(await facts("", "")).toEqual({ commitName: false, noCommitName: undefined });
+    expect(await facts("Ada", "")).toEqual({ commitName: false, noCommitName: undefined });
+    expect(await facts("", "ada@example.com")).toEqual({ commitName: false, noCommitName: undefined });
+    const log = vi.fn();
+    const failed = (await app({ log, commitPair: async () => { throw new Error("no git"); } }).get()).json();
+    expect(failed.commitName).toBe(false);
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/name for commits was not read: no git/));
+  });
+
+  it("says when git is too old for a repo with no GitHub (the card of that repo refuses then)", async () => {
+    const old = (await app({ gitVersion: async () => "git version 2.34.1" }).get()).json();
+    expect(old.gitTooOld).toBe("Your server's git is too old for a repo with no GitHub. It needs git 2.38 or newer.");
+    for (const v of [async () => "git version 2.38.0", async () => "git version 2.39.2.windows.1", async (): Promise<string> => { throw new Error("spawn git ENOENT"); }]) {
+      expect("gitTooOld" in (await app({ gitVersion: v }).get()).json()).toBe(false);
+    }
+  });
+
   it("says the protection: strong only when the hardened monitor says so", async () => {
     expect((await app().get()).json().protection).toBe("basic");
     expect((await app({ strong: () => false }).get()).json().protection).toBe("basic");

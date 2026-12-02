@@ -42,6 +42,8 @@ export class QueueAddError extends Error {
   constructor(readonly status: 400 | 404 | 409 | 503, message: string) { super(message); this.name = "QueueAddError"; }
 }
 export const PIN_TICKET_OFF = "pin tickets are not available on this console";
+// A branch ticket names the branch of the filer's own record only (the merge binds to that record).
+export const LOCAL_PR_OWN_BRANCH = "a local pr names your own branch only";
 export type CreatedBy = QueueItem["createdBy"];
 
 export function createdByOf(caller: Caller, rec: AgentRecord | null): CreatedBy {
@@ -90,6 +92,7 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
   if (input.pr && "url" in input.pr) pr = await urlPr(d, input.pr.url);
   else if (input.pr) {
     if (!rec.repo) throw new QueueAddError(400, "no repo for a local pr");
+    if (input.pr.branch !== rec.branch) throw new QueueAddError(400, LOCAL_PR_OWN_BRANCH);
     const local: { repo: string; branch: string; aheadAtAdd?: boolean } = { repo, branch: input.pr.branch };
     try { local.aheadAtAdd = !(await d.isAncestor(rec.repo, input.pr.branch, rec.baseBranch)); } catch { /* unknown */ }
     pr = { local };

@@ -1,5 +1,6 @@
 // server/setup/probes.test.ts — the probes of the step list give plain facts: each one against
 // a fake tool (the exec seam is mocked: nothing is spawned) or fake console state.
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,13 +13,15 @@ vi.mock("../agents/git.js", async (orig) => ({ ...(await orig<typeof import("../
 
 import { run, which } from "../../bin/lib/exec.js";
 import { runGit } from "../agents/git.js";
+import { initLocalRepo, NEUTRAL_EMAIL, NEUTRAL_NAME } from "../agents/localrepo.js";
 import type { AgentRecord } from "../agents/store.js";
+import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { gh, GhError } from "../gh/exec.js";
 import { listRepos } from "../gh/repos.js";
 import type { AppTokenState } from "../gh/applogin.js";
 import { consoleStepProbes } from "./api.js";
-import { boxProbes, consoleProbes, isHosted, pushRepos, type ConsoleDeps } from "./probes.js";
+import { boxProbes, consoleProbes, firstTaskRepos, isHosted, pushRepos, type ConsoleDeps } from "./probes.js";
 import type { BoxFacts } from "./steps.js";
 
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
@@ -149,6 +152,17 @@ describe("github", () => {
     commits("", "ada@example.invalid");
     expect((await box().github()).commitName).toBe(false);
   });
+
+  it("says when git has exactly the neutral pair: no name for commits yet", async () => {
+    vi.mocked(gh).mockResolvedValue("ada-dev\n");
+    commits(NEUTRAL_NAME, NEUTRAL_EMAIL);
+    expect(await box().github()).toEqual({ installed: true, login: "ada-dev", commitName: false, neutral: true });
+    // Only the exact pair: the neutral name with another e-mail is the user's own pair.
+    commits(NEUTRAL_NAME, "ada@example.invalid");
+    expect(await box().github()).toEqual({ installed: true, login: "ada-dev", commitName: true });
+    commits("Ada", NEUTRAL_EMAIL);
+    expect(await box().github()).toEqual({ installed: true, login: "ada-dev", commitName: true });
+  });
 });
 
 describe("repos", () => {
@@ -157,7 +171,7 @@ describe("repos", () => {
     (can.some((n) => args[1] === `repos/acme/${n}`) ? "true\n" : "false\n"));
 
   it("counts no repo", async () => {
-    expect(await box({ WORKSPACE_DIR: dir }).repos()).toEqual({ onBox: 0, canPush: null });
+    expect(await box({ WORKSPACE_DIR: dir }).repos()).toEqual({ onBox: 0, canPush: null, local: 0, firstLocal: null });
     expect(vi.mocked(listRepos)).toHaveBeenCalledWith(dir);
     expect(vi.mocked(gh)).not.toHaveBeenCalled();
   });
@@ -165,15 +179,15 @@ describe("repos", () => {
   it("gives the first repo, by name, that GitHub lets this login push to", async () => {
     vi.mocked(listRepos).mockResolvedValue([repo("api"), repo("infra"), repo("shop")]);
     push(["infra", "shop"]);
-    expect(await box().repos()).toEqual({ onBox: 3, canPush: "infra" });
+    expect(await box().repos()).toEqual({ onBox: 3, canPush: "infra", local: 0, firstLocal: null });
   });
 
   it("says no push when every repo is read only, or GitHub gives no answer", async () => {
     vi.mocked(listRepos).mockResolvedValue([repo("api"), repo("shop")]);
     push([]);
-    expect(await box().repos()).toEqual({ onBox: 2, canPush: null });
+    expect(await box().repos()).toEqual({ onBox: 2, canPush: null, local: 0, firstLocal: null });
     vi.mocked(gh).mockRejectedValue(new GhError("not_authed", "gh auth login"));
-    expect(await box().repos()).toEqual({ onBox: 2, canPush: null });
+    expect(await box().repos()).toEqual({ onBox: 2, canPush: null, local: 0, firstLocal: null });
   });
 
   it("skips a repo with no commit", async () => {
@@ -183,7 +197,7 @@ describe("repos", () => {
       return { stdout: "abc\n", stderr: "" };
     });
     push(["empty", "shop"]);
-    expect(await box().repos()).toEqual({ onBox: 2, canPush: "shop" });
+    expect(await box().repos()).toEqual({ onBox: 2, canPush: "shop", local: 0, firstLocal: null });
   });
 
   it("stops asking GitHub after the first group with a hit", async () => {
@@ -202,6 +216,31 @@ describe("repos", () => {
     push(["api", "empty", "notes", "shop"]);
     expect(await pushRepos({ WORKSPACE_DIR: dir })).toEqual({ onBox: 7, names: ["api", "notes", "shop"] });
     expect(await pushRepos({ WORKSPACE_DIR: dir }, { first: true })).toEqual({ onBox: 7, names: ["api"] });
+  });
+});
+
+describe("repos with no remote", () => {
+  it("repos probe counts a local repo with a commit, not one with a GitLab remote, not one with no commit", async () => {
+    // Real git in temp folders (the global config is the test HOME's, never written).
+    const real = await vi.importActual<typeof import("../agents/git.js")>("../agents/git.js");
+    vi.mocked(runGit).mockImplementation(real.runGit);
+    const git = (...args: string[]) => execFileSync("git", args, { stdio: "ignore" });
+    await initLocalRepo(join(dir, "zed"));
+    await initLocalRepo(join(dir, "mine"));
+    await initLocalRepo(join(dir, "lab"));
+    git("-C", join(dir, "lab"), "remote", "add", "origin", "https://gitlab.com/acme/lab.git");
+    git("init", "-q", "-b", "main", join(dir, "fresh"));
+    mkdirSync(join(dir, "notes"));
+    // The work folder of the role areas is never a project, also when it is a repo.
+    await initLocalRepo(join(dir, WORK_FOLDER));
+    expect(await box({ WORKSPACE_DIR: dir }).repos()).toEqual({ onBox: 0, canPush: null, local: 2, firstLocal: "mine" });
+    expect(vi.mocked(gh)).not.toHaveBeenCalled();
+    // The first task can run in them; the tour's facts name the first one.
+    expect(await firstTaskRepos({ WORKSPACE_DIR: dir })).toEqual([{ name: "mine", path: join(dir, "mine") }, { name: "zed", path: join(dir, "zed") }]);
+    const probes = consoleStepProbes({
+      env: { WORKSPACE_DIR: dir }, repoDir: "/nowhere", agents: { list: async () => [], exists: async () => false }, bot: async () => ({ ok: false, error: "x" }),
+    });
+    expect((await probes.tourFacts!()).repo).toBe("mine");
   });
 });
 

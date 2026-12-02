@@ -53,9 +53,12 @@ export function useSetup(o: { on: boolean; pollMs?: number }): SetupView {
 // the last load is read before the first paint.
 // known: this browser kept "home", or the server answered (the first frames of the tour's stage
 // wait for it: lib/stageMove stageKnown).
-export function useSetupHome(): { home: boolean; known: boolean; leave: () => void } {
+// answered: the request of this load ended, with an answer or with none (`home` is then the
+// server's word, or the hint when there was no answer).
+export function useSetupHome(): { home: boolean; known: boolean; answered: boolean; leave: () => void } {
   const [home, setHome] = useState(false);
   const [known, setKnown] = useState(false);
+  const [answered, setAnswered] = useState(false);
   // The user leaves the "done" screen for the console. The server gives the same answer on the
   // next load: after the first merged pull request, the Set-up page is not the home.
   const leave = useCallback(() => { writeHomeHint(false); setHome(false); }, []);
@@ -63,11 +66,11 @@ export function useSetupHome(): { home: boolean; known: boolean; leave: () => vo
   useEffect(() => {
     let on = true;
     void fetchSetupHome().then((h) => {
-      if (h === null) return;
+      if (h === null) { if (on) setAnswered(true); return; }
       writeHomeHint(h);
-      if (on) { setHome(h); setKnown(true); }
+      if (on) { setHome(h); setKnown(true); setAnswered(true); }
     });
     return () => { on = false; };
   }, []);
-  return { home, known, leave };
+  return { home, known, answered, leave };
 }

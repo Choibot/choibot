@@ -4,7 +4,7 @@
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
 import { sortOpen } from "../../server/chief/queue/priority";
 import { isGone, isRecentAuto, isUndelivered } from "../../server/chief/queue/sections";
-import type { MergeBlock, MergeView } from "../../server/chief/queue/merge"; // type-only
+import type { LocalMergeView, MergeBlock, MergeView } from "../../server/chief/queue/merge"; // type-only
 import { chiefFetch, refusalSentence } from "./chief";
 import { USER_CLI } from "../../server/brand";
 
@@ -120,11 +120,12 @@ export const delivery = (id: string, action: "resend" | "mark-delivered", slot: 
 
 export type MergeMethod = "squash" | "merge" | "rebase";
 export type MergeRead = { ok: true; view: MergeView } | { ok: false; status: number; error: string; reason?: string };
+export type BranchMergeRead = { ok: true; view: LocalMergeView } | { ok: false; status: number; error: string; reason?: string };
 export type MergeCall =
   | { ok: true; item: QueueItem }
   | { ok: false; status: number; error: string; reason?: string; blocked?: MergeBlock; checks?: string; item?: QueueItem };
 
-type MergeBody = Partial<MergeView> & { error?: string; reason?: string; userAuth?: string; merged?: boolean; item?: QueueItem };
+type MergeBody = Partial<MergeView> & Partial<Pick<LocalMergeView, "local">> & { error?: string; reason?: string; userAuth?: string; merged?: boolean; item?: QueueItem };
 async function mergeFetch(id: string, init: RequestInit | undefined, deps: Deps): Promise<{ status: number; ok: boolean; b: MergeBody | null }> {
   const res = await chiefFetch(url(id, "merge"), init, deps);
   return { status: res.status, ok: res.ok, b: (await res.json().catch(() => null)) as MergeBody | null };
@@ -137,6 +138,18 @@ export async function readMerge(id: string, deps: Deps = {}): Promise<MergeRead>
   try {
     const { status, ok, b } = await mergeFetch(id, undefined, deps);
     if (ok && b?.facts) return { ok: true, view: { facts: b.facts, blocked: b.blocked ?? null, checks: b.checks ?? null } };
+    return { ok: false, status, error: mergeError(status, b), ...(typeof b?.reason === "string" ? { reason: b.reason } : {}) };
+  } catch (e) {
+    return { ok: false, status: 0, error: e instanceof Error ? e.message : "network error" };
+  }
+}
+
+// The branch facts of a branch ticket (a repo with no GitHub), read fresh by the server: the base
+// for the button's label, and what the confirm step shows.
+export async function readBranchMerge(id: string, deps: Deps = {}): Promise<BranchMergeRead> {
+  try {
+    const { status, ok, b } = await mergeFetch(id, undefined, deps);
+    if (ok && b?.local) return { ok: true, view: { local: b.local, blocked: b.blocked ?? null, checks: null } };
     return { ok: false, status, error: mergeError(status, b), ...(typeof b?.reason === "string" ? { reason: b.reason } : {}) };
   } catch (e) {
     return { ok: false, status: 0, error: e instanceof Error ? e.message : "network error" };

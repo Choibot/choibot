@@ -4,16 +4,20 @@
 // optional steps, and says pass or fail for each step. README.md next to this file says what
 // it proves, what it cannot prove, and the checks a person does on the first real server.
 //
-//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--headless-leads]
+//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--only a|b|c] [--headless-leads]
 //
-// It runs two installs, each in a throwaway folder with its own HOME, an empty environment and
+// It runs three installs, each in a throwaway folder with its own HOME, an empty environment and
 // a PATH of fakes (scripts/install-test/run.sh):
 //   A  "phone and laptop": the happy path, at the private address (a fake Tailscale).
 //   B  "laptop only, and things go wrong": the SSH tunnel address, and the failures that the
 //      design names and that a script can make happen.
+//   C  "no GitHub": the repo stays on the server; the helper's branch is merged on the server.
 // Nothing of a console that runs on this machine is touched: the last steps prove it.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { QRCodeSVG } from "qrcode.react";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +68,13 @@ const SHOTS = value("--shots");
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 const shot = async (pg, name) => { if (SHOTS) await pg.screenshot({ path: join(SHOTS, `${name}.png`) }).catch(() => {}); };
 const PR_TITLE = 'Add a "Run it locally" section to the README';
+// Install C: the repo that "Make the repo" makes (its default name), and the commit name that it
+// sets when git on the server has none.
+const LOCAL_REPO = "my-project";
+// The quiet link of step 5 to the second way, and the title of the card after its press.
+const LOCAL_LINK = "No GitHub? Keep the code on your server";
+const LOCAL_TITLE = "Keep the code on your server";
+const NEUTRAL = "ChoiBot <console@noreply.invalid>";
 
 const chromium = await findPlaywright();
 if (!chromium) {
@@ -87,6 +98,7 @@ if (HEADLESS_LEADS) {
 const S = new Steps(OUT, { until: value("--until") });
 const A = new Root(`/tmp/choibot-it-pa${tag}`, await freePort());
 const B = new Root(`/tmp/choibot-it-pb${tag}`, await freePort());
+const C = new Root(`/tmp/choibot-it-pc${tag}`, await freePort());
 let tg, address, browser, laptop, page, phone;
 const before = await snapshot();
 console.log(`The new-server test. Output folder of a failed step: ${OUT}\n`);
@@ -202,8 +214,8 @@ function rows(pg) {
   return { row, open, state, recheck, seeStep };
 }
 
-// The steps of the Set-up list that both installs do. Each one acts as a person does.
-function flows(root, pg, { headlessLead = false } = {}) {
+// The steps of the Set-up list that the installs do. Each one acts as a person does.
+function flows(root, pg, { headlessLead = false, repo: repoName = "hello" } = {}) {
   const { row, open, state, recheck, seeStep } = rows(pg);
 
   async function githubCode() {
@@ -275,7 +287,7 @@ function flows(root, pg, { headlessLead = false } = {}) {
   const agentLog = () => `\n--- the fake agents said:\n${root.read("state/agent.log").slice(-800)}`;
   async function makeLead() {
     const r = await open("lead");
-    await see(r, "Its repo: hello.", "The lead card does not name the repo");
+    await see(r, `Its repo: ${repoName}.`, "The lead card does not name the repo");
     await r.getByRole("button", { name: "Make my lead", exact: true }).click();
     await until(async () => (await steps(pg)).lead?.state === "done", "The step Make your lead is not done after “Make my lead”", 60_000, 500);
     // The page goes into the lead's view, with the first task to send.
@@ -361,7 +373,7 @@ function flows(root, pg, { headlessLead = false } = {}) {
   }
   // The user writes to the lead in its view: its row under "Leads" in the sidebar.
   async function tellLead(words) {
-    await pg.locator('button[title^="Lead · hello"]').first().click();
+    await pg.locator(`button[title^="Lead · ${repoName}"]`).first().click();
     const box = pg.locator("[data-composer] textarea");
     await box.waitFor({ timeout: 20_000 });
     await box.fill(words);
@@ -471,10 +483,11 @@ async function main() {
   S.pages.set("laptop", page);
   S.logs.set("console A", () => A.logTail());
 
-  // --only a | b: one of the two installs, for a person who works on the test.
+  // --only a | b | c: one of the three installs, for a person who works on the test.
   const only = value("--only");
-  if (only !== "b") await pathA();
-  if (only !== "a") await pathB();
+  if (!only || only === "a") await pathA();
+  if (!only || only === "b") await pathB();
+  if (!only || only === "c") await pathC();
 }
 
 // ---------------------------------------------------------------- install A
@@ -675,18 +688,19 @@ async function pathA() {
     mustBePlain(said, "The done screen");
   }, { needs: ["a16"] });
 
-  await S.step("a19", "A · Add a device: a second browser pairs with the address of the code picture", async () => {
+  await S.step("a19", "A · Add your phone: one press shows the picture; a phone that opens the address in the picture adds itself with one press", async () => {
     // The requests for a new code from this page: one for each press, never one for a render.
     let codes = 0;
     const count = (r) => { if (r.method() === "POST" && new URL(r.url()).pathname === "/api/chief/devices/add") codes += 1; };
     page.on("request", count);
     // One press: the code picture shows with no second button.
     const card = await pickOptional("phone");
-    const said = await see(card, /type this code:\s*[0-9A-Z]{4}-[0-9A-Z]{4}/, "One press on “Add your phone” shows no code picture with its code", 15_000);
+    const said = await see(card, /No camera\?[\s\S]*[0-9A-Z]{4}-[0-9A-Z]{4}/, "One press on “Add your phone” shows no code picture with its code", 15_000);
     await shot(page, "add-your-phone-one-press");
     must((await card.locator("svg title").allTextContents()).includes("Code picture for the new device"), "The card has no code picture.");
     mustHave(said, `${PRIVATE_NAME}/pair`, "The Add a device card");
-    const code = CODE_RE.exec(said.split("type this code:")[1])[0];
+    mustHave(said, "Copy", "The Add a device card (the code has a Copy button)");
+    const code = CODE_RE.exec(said.split("No camera?")[1])[0];
     // New renders of the same card (a new answer of the console, the fold): no second code.
     await page.getByRole("button", { name: /^All steps/ }).click();
     await page.getByRole("button", { name: "Check again" }).first().click();
@@ -700,9 +714,16 @@ async function pathA() {
     });
     phonePage = await phone.newPage();
     S.pages.set("phone", phonePage);
-    await phonePage.goto(`${P}/pair#code=${code}`, { waitUntil: "load" });   // the address in the code picture
-    await press(phonePage.getByRole("button", { name: "Pair this device" }), async () => /This device is paired/.test(await body(phonePage)), "The phone did not pair");
-    await see(card, "Phone added", "The laptop does not say that the phone was added");
+    // The phone opens the address that the picture really holds: the picture of the card must
+    // be the same drawing (same modules) as the picture for this address and code.
+    const want = renderToStaticMarkup(createElement(QRCodeSVG, { value: `${P}/pair#code=${code}`, size: 220, level: "M", marginSize: 0, bgColor: "#ffffff", fgColor: "#000000" }));
+    const modules = (svg) => [...svg.matchAll(/<path[^>]* d="([^"]+)"/g)].map((m) => m[1]).join("|");
+    const drawn = await card.locator("svg", { has: page.locator("title") }).first().evaluate((el) => el.outerHTML);
+    must(modules(want) && modules(want) === modules(drawn), "The code picture of the card does not hold the address of the pair page with the code.");
+    await phonePage.goto(`${P}/pair#code=${code}`, { waitUntil: "load" });
+    await see(phonePage.locator("body"), "Add this phone to ChoiBot", "The phone page does not say “Add this phone to ChoiBot”");
+    await press(phonePage.getByRole("button", { name: "Add this phone" }), async () => /This phone is added\./.test(await body(phonePage)), "The phone did not pair");
+    await see(card, "Your phone is added.", "The laptop does not say that the phone was added");
     await until(async () => (await steps(page)).phone?.state === "done", "The step Add your phone is not done");
     must((await api(page, "/api/brain/devices")).body?.length === 2, "The console does not have 2 paired devices.");
     // "Back": no code with no press. A new press: one new code.
@@ -711,7 +732,7 @@ async function pathA() {
     await sleep(2000);
     must(codes === 1, `“Back” asked for a code with no press (${codes} codes).`);
     const again = await pickOptional("phone");
-    await see(again, /type this code:\s*[0-9A-Z]{4}-[0-9A-Z]{4}/, "A second press on “Add your phone” shows no code", 15_000);
+    await see(again, /No camera\?[\s\S]*[0-9A-Z]{4}-[0-9A-Z]{4}/, "A second press on “Add your phone” shows no code", 15_000);
     await sleep(2000);
     must(codes === 2, `Two presses on “Add your phone” asked for ${codes} codes.`);
     await page.getByRole("button", { name: "Back", exact: true }).click();
@@ -728,7 +749,7 @@ async function pathA() {
     await tab.close();
     must(codes === 2, `A new load of the console asked for a code with no press (${codes} codes).`);
     page.off("request", count);
-    await phonePage.getByRole("button", { name: "Open ChoiBot" }).click();
+    // The phone page opens the console by itself, a moment after "This phone is added."
     await see(phonePage.locator("body"), /Queue/, "The console did not open on the phone");
   }, { needs: ["a18"] });
 
@@ -1025,7 +1046,7 @@ async function pathB() {
       await local.getByRole("button", { name: "Devices", exact: true }).first().click();
       await local.getByRole("button", { name: /Add a device/ }).first().click();
       const panel = local.locator('[data-add="code"][data-private]');
-      const said = await see(panel, "private address of your server", "“Add a device” at the tunnel address gives no code for the private address");
+      const said = await see(panel, "your server's private address", "“Add a device” at the tunnel address gives no code for the private address");
       mustHave(said, PRIVATE_NAME, "The Add a device part");
       mustBePlain(said, "The Add a device part at the tunnel address");
       await shot(local, "add-a-device-at-the-tunnel-address");
@@ -1033,8 +1054,8 @@ async function pathB() {
       must(typeof href === "string" && href.startsWith(`${P}/pair#code=`), `The link of the part is “${String(href).replace(/code=.*/, "code=…")}”.`);
       // One press on the page that the link opens: this browser is paired at the private address.
       await priv.goto(href, { waitUntil: "load" });
-      await press(priv.getByRole("button", { name: "Pair this device" }), async () => /This device is paired/.test(await body(priv)), "The browser did not pair at the private address");
-      await priv.getByRole("button", { name: "Open ChoiBot" }).click();
+      await press(priv.getByRole("button", { name: "Add this device" }), async () => /This device is added\./.test(await body(priv)), "The browser did not pair at the private address");
+      // The page opens the console by itself after the "added" line.
       await until(async () => (await api(priv, "/api/brain/devices")).status === 200, "The console does not take this browser as paired at the private address", 20_000);
       must((await api(priv, "/api/brain/devices")).body?.length === count + 1, "The console does not have one more paired device.");
       await see(local.locator("body"), /added/i, "The page at the tunnel address does not say that the device was added");
@@ -1053,10 +1074,19 @@ async function pathB() {
   const secretOf = () => randomBytes(32).toString("base64url");
   const hashOf = (k) => createHash("sha256").update(k, "utf8").digest("hex");
   const firstStart = (k, expiresAt) => writeFileSync(join(chiefDir, "first-start.json"), JSON.stringify({ v: 1, server: "srvtest1", claim: { sha256: hashOf(k), expiresAt } }), { mode: 0o600 });
-  // The device that asks was used last (its own call just now): it goes last.
+  // The device that asks was used last (its own call just now): it goes last. The page leaves the
+  // console first, and the calls go from here with its token: when its own device is revoked, the
+  // console's page moves on by itself (to /pair, or a reload: src/lib/chief.ts), and that move
+  // would cut the next navigation of the test ("interrupted by another navigation").
   const revokeAll = async (who) => {
-    const list = ((await api(who, "/api/brain/devices")).body ?? []).sort((x, y) => x.lastUsedAt - y.lastUsedAt);
-    for (const d of list) await apiPost(who, `/api/brain/devices/${d.label}/revoke`);
+    const token = await who.evaluate(() => localStorage.getItem("choibot.userToken"));
+    await who.goto("about:blank");
+    const call = async (path, method = "GET") => {
+      const r = await fetch(`${B.base}${path}`, { method, headers: { "x-choibot-user": token ?? "", ...(method === "POST" ? { "content-type": "application/json" } : {}) }, ...(method === "POST" ? { body: "{}" } : {}) });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    const list = ((await call("/api/brain/devices")).body ?? []).sort((x, y) => x.lastUsedAt - y.lastUsedAt);
+    for (const d of list) await call(`/api/brain/devices/${d.label}/revoke`, "POST");
     await until(async () => (await (await fetch(`${B.base}/api/chief/pair/first`)).json()).locked === true, "The console is not locked after the last device was revoked");
   };
   let link = "";
@@ -1123,7 +1153,6 @@ async function pathB() {
 
   await S.step("b18", "B · Hosted: the link works one time; after the last device is revoked, it does not pair again", async () => {
     await revokeAll(op);
-    await op.goto("about:blank");
     await op.goto(`${B.base}/first-run#k=${link}`, { waitUntil: "load" });
     const said = await see(op.locator("main"), "does not work now", "The used link opens the press of the owner again");
     mustHave(said, "Make a new link on your ChoiBot dashboard.", "The pairing screen with a used link");
@@ -1136,6 +1165,301 @@ async function pathB() {
   S.pages.delete("owner B");
   await ctx.close().catch(() => {});
   S.pages.delete("laptop B");
+}
+
+// ---------------------------------------------------------------- install C
+
+// Install C's pictures (--shots <folder>): nogh-<n>.png, and one line for each in
+// nogh-captions.txt. A picture that is not saved is only a line of the output: the checks decide.
+let pictures = 0;
+// `n` gives the picture a fixed number (the other pictures count on from the last one).
+async function picture(pg, loc, caption, { phone = false, n } = {}) {
+  if (!SHOTS) return;
+  const name = `nogh-${n ?? ++pictures}.png`;
+  const size = pg.viewportSize();
+  try {
+    if (phone) { await pg.setViewportSize({ width: 390, height: 844 }); await sleep(1000); }
+    await (loc && !phone ? loc : pg).screenshot({ path: join(SHOTS, name), timeout: 10_000 });
+    appendFileSync(join(SHOTS, "nogh-captions.txt"), `${name}  ${caption}\n`);
+  } catch (e) {
+    console.log(`  (the picture ${name} was not saved: ${e?.message?.split("\n")[0]})`);
+  } finally {
+    if (phone && size) { await pg.setViewportSize(size).catch(() => {}); await sleep(1000); }
+  }
+}
+
+// In place of the fake GitHub: gh with no login. It says what gh says with no login, and each
+// call is one line in calls.log. No call leaves the machine.
+const noLoginGh = (root) => [
+  "#!/bin/sh",
+  "# Install C of the path test: GitHub is not connected. Each call is one line in calls.log.",
+  `printf 'gh %s\\n' "$*" >>'${root.state}/calls.log'`,
+  "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2",
+  "exit 4",
+  "",
+].join("\n");
+
+// The gh calls that ask only "is GitHub connected?" (the login of the account). They name no repo.
+const LOGIN_READS = [/^gh api user$/, /^gh api user --jq \.login$/];
+
+async function pathC() {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pg = await ctx.newPage();
+  S.pages.set("laptop C", pg);
+  S.logs.set("console C", () => C.logTail());
+  const f = flows(C, pg, { repo: LOCAL_REPO });
+  const repoDir = join(C.home, "workspace", LOCAL_REPO);
+  const git = (words) => C.sh(`git -C ${repoDir} ${words}`);
+  const commit = 'docs: add a "Run it locally" section to the README';
+  const tickets = async () => (await api(pg, "/api/queue?status=all")).body?.items ?? [];
+  const detail = pg.locator("section[data-queue-detail]").first();
+  // A text on the page with each run of white space as one space (a label and its value are two
+  // elements: innerText puts a line break between them).
+  const seeFlat = (loc, part, what, ms = 30_000) => {
+    let last = "";
+    return until(async () => { last = (await text(loc)).replace(/\s+/g, " "); return last.includes(part) ? last : false; }, what, ms)
+      .catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n--- the page said:\n${last.slice(-1500)}`); });
+  };
+  let out = "", scriptCode = "", item = null, branch = "", tip = "";
+  if (SHOTS) writeFileSync(join(SHOTS, "nogh-captions.txt"), "");
+
+  await S.step("c1", "C · The install line, with no Tailscale; GitHub is not connected", async () => {
+    await C.make(S.ok("a1") ? A : S.ok("b2") ? B : undefined);
+    C.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())] });
+    await C.tool("tailscale", "none");
+    const r = await C.install();
+    out = r.out;
+    writeFileSync(join(OUT, "c-install.txt"), out);
+    S.logs.set("install C", () => out.split("\n").slice(-40).join("\n"));
+    must(r.code === 0, `The install line ended with exit code ${r.code}.\n${out.slice(-1500)}`);
+    mustHave(out, /Done in \d+ min \d+ s\. ChoiBot runs on your server\./, "The output of the install line");
+    scriptCode = CODE_RE.exec(out.split("Pair your first device")[1] ?? "")?.[0] ?? "";
+    must(scriptCode, "The install line printed no code for the first device.");
+    writeFileSync(join(C.dir, "fakebin/gh"), noLoginGh(C));
+    chmodSync(join(C.dir, "fakebin/gh"), 0o755);
+  });
+
+  await S.step("c2", "C · Pair the first device, and log in to Claude on the page", async () => {
+    await pg.goto(C.base, { waitUntil: "load" });
+    await pairWith(pg, scriptCode);
+    mustHave(await body(pg), "This device is paired.", "The pairing screen");
+    await pg.getByRole("button", { name: "Open ChoiBot" }).click();
+    await see(pg.locator("body"), "Set up ChoiBot", "The console did not open after the pairing");
+    const r = await f.open("claude");
+    await r.getByRole("button", { name: "Log in to Claude", exact: true }).click();
+    const card = r.locator("[data-part=claude-login]");
+    await card.locator("input").waitFor({ timeout: 20_000 });
+    await card.locator("input").fill("good-code-1234#state");
+    await r.getByRole("button", { name: "Finish", exact: true }).click();
+    await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
+    await see(pg.locator("body"), "Step 5 of 9 · Connect GitHub", "After the login the step to do now is not Connect GitHub");
+  }, { needs: ["c1"] });
+
+  // The second way of step 5: the quiet link under its action changes the card in place.
+  const localForm = async (r) => {
+    const form = r.locator("[data-part=local-repo]");
+    if ((await form.count()) === 0) {
+      await press(r.getByRole("button", { name: LOCAL_LINK, exact: true }), async () => (await form.count()) > 0, "The quiet link does not open the second way");
+    }
+    return form;
+  };
+
+  await S.step("c3", "C · Connect GitHub: no warning at the start; the quiet link “No GitHub? Keep the code on your server” changes the card in place", async () => {
+    const r = await f.open("github");
+    await r.getByRole("button", { name: "Connect GitHub", exact: true }).waitFor({ timeout: 20_000 });
+    await see(r.locator("[data-part=state-line]"), LOCAL_LINK, "The card Connect GitHub has no quiet link to the second way");
+    const start = await text(r);
+    must(!/GitHub answered|not logged in/.test(start), `The start of the card Connect GitHub has a warning:\n${start}`);
+    must((await r.locator("[data-tone=warn]").count()) === 0, "The start of the card Connect GitHub has an orange line.");
+    must((await r.locator("[data-part=local-repo]").count()) === 0, "The card Connect GitHub shows the second way before the press on its link.");
+    await picture(pg, r, "Set-up, step 5 at the start (1280x900): Connect GitHub, its button, and under it the quiet link “No GitHub? Keep the code on your server”.");
+    const form = await localForm(r);
+    const said = await see(r, LOCAL_TITLE, "The press on the quiet link does not change the title of the card");
+    must(!said.includes("Connect GitHub"), `The second way still says Connect GitHub:\n${said}`);
+    const name = await form.getByLabel("Name of the repo").inputValue();
+    must(name === LOCAL_REPO, `The name field of the second way says “${name}”, not “${LOCAL_REPO}”.`);
+    must(!said.includes("Commits get the name ChoiBot."), "The second way has the small print on the name for commits.");
+    must(await form.getByRole("button", { name: "Make the repo", exact: true }).isVisible(), "The second way has no button “Make the repo”.");
+    must(await form.getByRole("button", { name: "Use GitHub", exact: true }).isVisible(), "The second way has no link “Use GitHub”.");
+    mustBePlain(said, "The second way");
+    await picture(pg, r, "Set-up, step 5 after the press on the link (1280x900): “Keep the code on your server”, the name my-project, “Make the repo”, and the link “Use GitHub”.");
+    await picture(pg, null, "The same step 5 at phone size (390x844).", { phone: true });
+  }, { needs: ["c2"] });
+
+  await S.step("c4", "C · A folder with the name is there: the card says so; after it goes, “Try again” makes the repo (steps 5 and 6 done); opened again, they name the repo", async () => {
+    mkdirSync(repoDir, { recursive: true });
+    const r = await f.open("github");
+    const form = await localForm(r);
+    await form.getByRole("button", { name: "Make the repo", exact: true }).click();
+    await see(form.locator("[data-part=state-line]"), "A folder with this name is on your server.", "The card does not say that the folder is there");
+    await form.getByRole("button", { name: "Try again", exact: true }).waitFor({ timeout: 10_000 });
+    must(await form.getByRole("button", { name: "Use GitHub", exact: true }).isVisible(), "The refusal has no link “Use GitHub” in its state line.");
+    must(!C.has(`home/workspace/${LOCAL_REPO}/.git`), "The refused press made a repo in the folder that was there.");
+    await picture(pg, r, "The refusal: a folder my-project is on the server. The card says so, and its button says “Try again”.");
+    rmdirSync(repoDir);
+    await form.getByRole("button", { name: "Try again", exact: true }).click();
+    await f.state("github", "done", "The step Connect GitHub is not done after “Make the repo”");
+    await f.state("repo", "done", "The step Pick a repo is not done after “Make the repo”");
+    const all = await steps(pg);
+    mustHave(all.github?.text ?? "", "No GitHub", "The GitHub step of the server");
+    // Opened again from "All steps": each step names the repo; no second "Make the repo", no list.
+    const again = async (id, line, what) => {
+      await f.open(id);
+      const card = pg.locator(`section[data-step=${id}]`);
+      const said = await see(card, line, `${what} opened again does not name the repo`);
+      mustHave(said, "Done", `${what} opened again`);
+      must(!/Make the repo|No GitHub\?|GitHub did not|Use this repo/.test(said), `${what} opened again shows more than its line:\n${said}`);
+      must((await card.locator("input").count()) === 0, `${what} opened again has a field.`);
+      return card;
+    };
+    const five = await again("github", `No GitHub. Your code is in ${LOCAL_REPO} on your server.`, "Step 5");
+    must(await five.getByRole("button", { name: "Connect GitHub", exact: true }).isVisible(), "Step 5 opened again has no link “Connect GitHub”.");
+    await picture(pg, five, "Step 5 opened again after “Make the repo”: Done, where the code is, and the quiet link “Connect GitHub”.");
+    const six = await again("repo", `Your repo: ${LOCAL_REPO}, on your server.`, "Step 6");
+    await picture(pg, six, "Step 6 opened again after “Make the repo”: Done and the repo on the server.");
+    await six.getByRole("button", { name: "Back", exact: true }).click();
+    await pg.locator("section[data-step=github], section[data-step=repo]").waitFor({ state: "detached", timeout: 10_000 });
+  }, { needs: ["c3"] });
+
+  await S.step("c5", "C · The repo is on the server: the branch main, one first commit with the name ChoiBot, no remote", async () => {
+    const head = (await git("symbolic-ref --short HEAD")).out.trim();
+    must(head === "main", `The branch of the new repo is “${head}”, not main.`);
+    const first = (await git("log --max-parents=0 --format='%an <%ae>|%cn <%ce>' main")).out.trim().split("\n");
+    must(first.length === 1 && first[0] === `${NEUTRAL}|${NEUTRAL}`, `The first commit of the repo has the author and committer “${first.join(" / ")}”, not “${NEUTRAL}”.`);
+    const remotes = (await git("remote")).out.trim();
+    must(remotes === "", `The new repo has a remote: ${remotes}`);
+    const cfg = C.read("home/.gitconfig");
+    must(/name = ChoiBot/.test(cfg) && /email = console@noreply\.invalid/.test(cfg), "git on the server has no name for commits after “Make the repo”.");
+  }, { needs: ["c4"] });
+
+  await S.step("c6", "C · The lead and its helper: a commit on the helper's branch and its branch ticket, with no push", async () => {
+    C.set("agent-mode", "local");
+    await f.startAgent();
+    item = await until(async () => (await tickets()).find((i) => i.kind === "pr" && i.pr && "local" in i.pr) ?? false,
+      `No branch ticket came to the Queue.\n--- the fake agents said:\n${C.read("state/agent.log").slice(-800)}`, 60_000, 500);
+    branch = item.pr.local.branch;
+    must(item.title === PR_TITLE, `The branch ticket has the title “${item.title}”.`);
+    mustHave(C.read("state/agent.log"), `branch ${branch}: its ticket was added`, "The log of the fake agents");
+    must((await git(`log -1 --format=%s '${branch}'`)).out.trim() === commit, `The branch ${branch} has no commit of the helper.`);
+    must((await git(`merge-base --is-ancestor '${branch}' main`)).code !== 0, `The branch ${branch} is in main before the merge.`);
+    tip = (await git(`rev-parse '${branch}'`)).out.trim();
+    await f.state("agent", "done", "The step Start the first agent is not done after the branch ticket", 60_000);
+  }, { needs: ["c5"] });
+
+  await S.step("c7", "C · The set-up card of the first merge: the branch ticket, with branch words and no GitHub words", async () => {
+    const r = await f.open("merge");
+    const card = r.locator("[data-part=ticket]");
+    await see(card, PR_TITLE, "The step Merge the first PR does not show the branch ticket");
+    const head = (await text(card.locator("[data-part=where]").first())).replace(/\s+/g, " ").trim();
+    must(/^Branch /.test(head) && head.includes(branch), `The line under the title says “${head}”, not “Branch ${branch}”.`);
+    must(!/Pull request|GitHub/.test(head), `The line under the title has GitHub words: “${head}”.`);
+    must(!(await text(card)).includes("Open on GitHub"), "The ticket card has a link to GitHub.");
+    const btn = card.locator("[data-merge] button").first();
+    await until(async () => (await btn.innerText({ timeout: 2000 }).catch(() => "")).includes("Merge into main") || false, "The ticket card has no button “Merge into main”", 20_000, 300);
+    await picture(pg, card, `Set-up, the step “Merge the first PR”: the card of the branch ticket. The line under its title says “Branch ${branch}”; its button says “Merge into main”.`, { n: 8 });
+  }, { needs: ["c6"] });
+
+  const mergeButton = () => detail.getByRole("button", { name: `Merge branch ${branch} into main`, exact: true });
+  await S.step("c8", "C · The Queue: the branch ticket names its branch, shows its diff from git on the server, and has “Merge into main”", async () => {
+    await pg.locator('button[title="Decisions waiting on you"]').click();
+    await until(async () => {
+      if ((await detail.count()) && (await text(detail).catch(() => "")).includes(PR_TITLE)) return true;
+      await pg.getByRole("listbox", { name: "Open" }).getByText(PR_TITLE).first().click({ timeout: 3000 }).catch(() => {});
+      return false;
+    }, "The Queue does not open the branch ticket", 30_000, 500);
+    await seeFlat(detail, `Branch ${branch}`, "The ticket in the Queue does not name its branch");
+    // The shown word of a branch ticket is "Branch" in the pane head and "branch" in its row, not "PR".
+    const paneSaid = await text(detail);
+    must(paneSaid.includes("Branch · ") && !/\bPR · /.test(paneSaid), `The head of the branch ticket does not say “Branch”:\n${paneSaid.slice(0, 400)}`);
+    const rowSaid = await text(pg.getByRole("listbox", { name: "Open" }));
+    must(rowSaid.includes("branch · ") && !/\bpr · /.test(rowSaid), `The row of the branch ticket does not say “branch”:\n${rowSaid.slice(0, 400)}`);
+    await until(async () => ((await mergeButton().count()) > 0 && (await mergeButton().innerText({ timeout: 2000 })).includes("Merge into main")) || false,
+      "The ticket in the Queue has no button “Merge into main”", 20_000, 300);
+    await picture(pg, null, `The Queue: the branch ticket. Its row says “branch”, its head says “Branch”. The facts row says “Branch ${branch}” with “Diff”; the foot has “Merge into main”.`);
+    await detail.getByRole("button", { name: "Diff", exact: true }).click();
+    const said = await seeFlat(detail, `branch ${branch} · base main · 1 changed file`, "The diff of the branch does not show");
+    mustHave(said, "README.md", "The diff of the branch");
+    await picture(pg, detail, `The diff of the branch ticket: “branch ${branch} · base main · 1 changed file”, README.md, from git on the server.`);
+    await detail.getByRole("button", { name: "Close the diff" }).click({ timeout: 5000 }).catch(() => {});
+  }, { needs: ["c6"] });
+
+  await S.step("c9", "C · “Merge into main”: the confirm names the head, the press sends that head, main gets the helper's commit, and the ticket says “Branch merged”", async () => {
+    let posted = null;
+    const seen = (req) => {
+      try { if (req.method() === "POST" && /^\/api\/queue\/[^/]+\/merge$/.test(new URL(req.url()).pathname)) posted = req.postDataJSON(); } catch { /* not JSON */ }
+    };
+    pg.on("request", seen);
+    try {
+      await mergeButton().click();
+      const box = detail.locator("[data-merge][data-confirm]");
+      const said = await seeFlat(box, "Merge into main?", "The press does not show the confirm");
+      const head7 = new RegExp(`Branch ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} · 1 commit · ([0-9a-f]{7})(?![0-9a-f])`).exec(said)?.[1];
+      must(head7 === tip.slice(0, 7), `The confirm names the head “${head7}”; the branch is at ${tip.slice(0, 7)}.\n${said}`);
+      await picture(pg, detail, `The confirm line: “Merge into main?” over “Branch ${branch} · 1 commit · ${head7}”, with Merge and Cancel.`);
+      await box.getByRole("button", { name: "Merge", exact: true }).click();
+      await until(() => posted, "The press sent no merge to the console", 15_000, 100);
+      must(posted.method === "merge" && typeof posted.head === "string", `The merge request has the body ${JSON.stringify(posted)}.`);
+      must(posted.head.slice(0, 7) === head7 && posted.head === tip, `The merge request sends the head ${posted.head}; the confirm showed ${head7}.`);
+      await until(async () => (await git(`merge-base --is-ancestor ${tip} main`)).code === 0, "main does not have the helper's commit", 20_000, 300);
+      mustHave((await git("log main --format=%s")).out, commit, "git log main");
+      await until(async () => (await tickets()).some((i) => i.id === item.id && i.status === "withdrawn" && i.lastError === "merged"),
+        "The branch ticket is not closed as merged", 30_000, 300);
+      // The merged state: the ticket leaves the open list at once, so it is under "Done today",
+      // with branch words. A closed ticket opens in its own pane (no data-queue-detail), with a closed foot.
+      const fold = pg.getByRole("group", { name: "Done today" });
+      const btn = fold.getByRole("button", { name: /^Done today/ });
+      if ((await btn.getAttribute("aria-expanded", { timeout: 5000 })) === "false") await btn.click({ timeout: 5000 });
+      const row = fold.locator("[data-done]").filter({ hasText: PR_TITLE }).first();
+      const rowSaid = await seeFlat(row, "Branch merged", "The merged ticket under “Done today” does not say “Branch merged”");
+      must(!rowSaid.includes("PR merged"), `The merged branch ticket says “PR merged”: “${rowSaid}”.`);
+      try {
+        await row.click({ timeout: 5000 });
+        const pane = pg.locator('section[aria-label="Item detail"]').filter({ has: pg.locator("[data-closed]") }).filter({ hasText: PR_TITLE }).first();
+        await pane.waitFor({ timeout: 10_000 });
+        const closed = (await text(pane.locator("[data-closed]"))).replace(/\s+/g, " ").trim();
+        await picture(pg, null, `After the merge: the Queue has no open ticket; the ticket is open from “Done today”, and its foot says “${closed}”.`);
+      } catch (e) {
+        console.log(`  (no picture of the merged state: ${e?.message?.split("\n")[0]})`);
+      }
+    } finally {
+      pg.off("request", seen);
+    }
+  }, { needs: ["c8"] });
+
+  await S.step("c10", "C · The set-up is done: the done screen, and each step that is not optional is done", async () => {
+    await f.setupPage();
+    const done = pg.locator("[data-end]");
+    await until(async () => {
+      if (await done.count()) return true;
+      const all = pg.getByRole("button", { name: /^All steps/ });
+      if ((await all.getAttribute("aria-expanded", { timeout: 2000 }).catch(() => null)) === "false") await all.click({ timeout: 3000 }).catch(() => {});
+      await pg.getByRole("button", { name: "Check again" }).first().click({ timeout: 3000 }).catch(() => {});
+      await sleep(2000);
+      return false;
+    }, "No done screen after the merge, also not after “Check again”", 40_000, 200);
+    mustHave(await text(done), "Set-up is done", "The done screen");
+    // Each step that is not optional (path C does not add a phone or Telegram).
+    const all = await steps(pg);
+    const open = Object.values(all).filter((s) => !s.optional && s.state !== "done").map((s) => s.title);
+    must(open.length === 0, `These steps are not done at the end of the path: ${open.join(", ")}`);
+    must(!/uncaughtException/.test(C.read("state/choibot.log")), "The log of the console has an “uncaughtException” line.");
+  }, { needs: ["c9"] });
+
+  await S.step("c11", "C · No GitHub work: no gh call for a repo, a push or a pull request (only the reads of the login)", async () => {
+    // The console reads the login with gh in each run: no log means the trap gh did not run.
+    must(C.has("state/calls.log"), "state/calls.log is missing: the gh of install C (the trap) did not run.");
+    const calls = C.read("state/calls.log").split("\n").filter((l) => /^gh( |$)/.test(l));
+    const other = calls.filter((l) => !LOGIN_READS.some((re) => re.test(l)));
+    must(other.length === 0, `The console or an agent called gh for GitHub work:\n  ${[...new Set(other)].slice(0, 10).join("\n  ")}`);
+    if (calls.length) S.note(`Install C: ${calls.length} gh calls, each a read of the login (${[...new Set(calls)].join(" | ")})`);
+    must(C.has(`home/workspace/${LOCAL_REPO}`), "The repo is not there.");
+    const remotes = await git("remote");
+    must(remotes.code === 0, `git did not read the remotes of the repo: ${remotes.out.trim()}`);
+    must(remotes.out.trim() === "", "The repo has a remote at the end of the path.");
+  }, { needs: ["c1"] });
+
+  await ctx.close().catch(() => {});
+  S.pages.delete("laptop C");
 }
 
 // ------------------------------------------------------------- the end of a run
@@ -1154,8 +1478,10 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     await browser?.close().catch(() => {});
     await A.down().catch(() => {});
     await B.down().catch(() => {});
+    await C.down().catch(() => {});
     A.remove();
     B.remove();
+    C.remove();
     process.exit(130);
   });
 }
@@ -1164,12 +1490,12 @@ let crashed = null;
 try { await main(); } catch (e) { crashed = e; }
 
 await S.step("z1", "Every port of the test listens on 127.0.0.1 only", async () => {
-  const l = await listenersOf([...A.pids(), ...B.pids(), process.pid]);
+  const l = await listenersOf([...A.pids(), ...B.pids(), ...C.pids(), process.pid]);
   must(l.open.length === 0, `These ports of the test are open to other machines: ${l.open.join(", ")}`);
 });
 
 await S.step("z2", "No process of the test called another console of this machine", async () => {
-  const tried = `${A.read("state/net.log")}${B.read("state/net.log")}`.split("\n").filter(Boolean);
+  const tried = `${A.read("state/net.log")}${B.read("state/net.log")}${C.read("state/net.log")}`.split("\n").filter(Boolean);
   const outside = [...new Set(tried.map((l) => l.split(" ")[0]))];
   if (outside.length) S.note(`The guard stopped these connections (the product tried them): ${outside.join(", ")}`);
   const local = tried.filter((l) => /^(localhost|127\.0\.0\.1|\[?::1\]?):/.test(l));
@@ -1177,20 +1503,22 @@ await S.step("z2", "No process of the test called another console of this machin
 });
 
 if (KEEP) {
-  console.log(`\n--keep: the test roots stay. A: ${A.dir} (${P} → port ${A.port}), B: ${B.dir} (${B.base}).`);
-  console.log(`To stop them: scripts/install-test/run.sh down ${A.dir}; scripts/install-test/run.sh down ${B.dir}`);
+  console.log(`\n--keep: the test roots stay. A: ${A.dir} (${P} → port ${A.port}), B: ${B.dir} (${B.base}), C: ${C.dir} (${C.base}).`);
+  console.log(`To stop them: scripts/install-test/run.sh down ${A.dir}; scripts/install-test/run.sh down ${B.dir}; scripts/install-test/run.sh down ${C.dir}`);
 } else {
   await browser?.close().catch(() => {});
   await A.down();
   await B.down();
+  await C.down();
   await address?.close();
   await tg?.close();
   await S.step("z3", "The throwaway folders are gone, and no process of the test is left", async () => {
     A.remove();
     B.remove();
-    const left = [...A.pids(), ...B.pids()];
+    C.remove();
+    const left = [...A.pids(), ...B.pids(), ...C.pids()];
     must(left.length === 0, `Processes of the test are left: ${left.join(", ")}`);
-    must(!A.has("") && !B.has(""), "A folder of the test is left.");
+    must(!A.has("") && !B.has("") && !C.has(""), "A folder of the test is left.");
     // The holder of the lead with no terminal ends with its program; systemd then drops the scope.
     if (HEADLESS_LEADS) await until(async () => !(await scopeLive()), `The systemd scope of the lead is left: ${LEAD_SCOPE}. Stop it: ${STOP_SCOPE}`, 20_000, 500);
   });

@@ -9,8 +9,13 @@
 // The merge itself is gh/actions.ts mergePullRequest, the function the GitHub tab's merge route
 // runs. After it, the ticket closes through QueueActions.answerUser(approve), the path of
 // "I merged it": the merged notice goes to the agent and the decision line is written.
+// A branch ticket (a repo with no remote, item.pr.local) merges on the same two routes: the
+// branch into its base in the console repo (the user's repo folder), through
+// agents/localrepo.ts. The same binding: the POST carries the commit id the confirm showed, and
+// the merge refuses ("moved") when the branch no longer points at it.
 // Only these two routes hold a merge dependency: QueueActions, AutoAnswer, the recommend route,
 // the Telegram card and the CLI have none.
+import { MERGE_FAILED, readFailed, type LocalBranchView, type LocalMergeResult, type localBranchView, type mergeLocalBranch } from "../../agents/localrepo.js";
 import { MERGE_METHODS, type GhWriteResult, type MergeMethod } from "../../gh/actions.js";
 import type { CheckCounts, PrMergeFacts } from "../../gh/status.js";
 import { deadline } from "../deadline.js";
@@ -29,6 +34,10 @@ export type QueueMergeDeps = {
   closeMerged: (id: string) => Promise<ActionResult>;
   // After a merge: PrWatch.checkNow (other tickets of the same PR, the cockpit's pr rows).
   onPrChange?: () => void;
+  // A branch ticket: the record of its agent (the console repo and the base, as PrWatch reads
+  // them), the branch facts and the one merge (agents/localrepo.ts). Absent: a branch ticket
+  // cannot merge here (400, as a ticket with no GitHub PR).
+  local?: { agent: (id: string) => Promise<{ repo?: string; branch: string; baseBranch: string } | null>; view: typeof localBranchView; merge: typeof mergeLocalBranch };
   callTimeoutMs?: number; retryMs?: number; log?: (s: string) => void; now?: () => number;
 };
 
@@ -36,6 +45,8 @@ export type QueueMergeDeps = {
 // wait); every other reason stays until something changes on GitHub.
 export type MergeBlock = { why: "merged" | "closed" | "state" | "draft" | "conflicts" | "unknown"; text: string };
 export type MergeView = { facts: PrMergeFacts; blocked: MergeBlock | null; checks: string | null };
+// The GET of a branch ticket: the branch facts, and why it cannot merge now. No checks exist.
+export type LocalMergeView = { local: LocalBranchView; blocked: MergeBlock | null; checks: null };
 // 200: GET gives a MergeView, POST { merged: true, item, note? }. Any other code: { error, reason?, item? }.
 // `note`: the merge went another way than gh's merge command (GitHub's GraphQL API failed, the
 // merge went through its REST API); the ticket keeps it as `mergeNote`.
@@ -86,9 +97,23 @@ export function checksAsk(c: Pick<CheckCounts, "failed" | "pending">): string | 
   return null;
 }
 
+// A branch ticket merges only the branch of its own agent's record: repo, base and branch all come
+// from that one record. A ticket that names another branch gets this fixed line (409), and no merge.
+export const BRANCH_NOT_OWN = "The branch of this ticket is not the branch of its helper. Merge is off.";
+
+// Why a branch cannot merge now: it is not in the repo folder, or it is in its base already.
+const notThere = (branch: string): MergeBlock => ({ why: "state", text: `The branch ${branch} is not in your repo folder.` });
+function branchBlock(v: LocalBranchView): MergeBlock | null {
+  if (v.head === null) return notThere(v.branch);
+  if (v.merged || v.ahead === 0) return { why: "merged", text: `Branch ${v.branch} is already in ${v.base}.` };
+  return null;
+}
+
 type Target = { item: QueueItem; url: string; number: number; repoPath: string };
+type BranchItem = QueueItem & { pr: { local: { repo: string; branch: string } } };
 type Refusal = MergeResult;
 const isRefusal = <T extends object>(v: T | Refusal): v is Refusal => "code" in v && "body" in v;
+const isBranchItem = (i: QueueItem | null): i is BranchItem => !!i && i.kind === "pr" && !!i.pr && "local" in i.pr;
 
 export class QueueMerge {
   private readonly running = new Set<string>();
@@ -102,6 +127,8 @@ export class QueueMerge {
 
   // The facts the confirm step shows (GET). The pills of the ticket take the fresh read.
   async view(id: string): Promise<MergeResult> {
+    const branch = await this.branchItem(id);
+    if (branch) return this.viewBranch(branch);
     const t = await this.target(id);
     if (isRefusal(t)) return t;
     const f = await this.read(t);
@@ -116,6 +143,7 @@ export class QueueMerge {
   // The merge (POST). `device`: the paired device that pressed (the log line).
   async merge(id: string, body: unknown, device: string): Promise<MergeResult> {
     const b = isObj(body) ? body : {};
+    if (await this.branchItem(id)) return this.mergeBranch(id, b, device);
     const method = b.method as MergeMethod;
     if (!MERGE_METHODS.includes(method)) return { code: 400, body: { error: "method must be squash|merge|rebase" } };
     if (b.checks !== undefined && b.checks !== "accept") return { code: 400, body: { error: 'checks must be "accept"' } };
@@ -151,6 +179,94 @@ export class QueueMerge {
       const item = await this.close(id, t.item);
       try { this.d.onPrChange?.(); } catch { /* PrWatch's own timer still runs */ }
       return { code: 200, body: { merged: true, item, ...(r.note ? { note: r.note } : {}) } };
+    } finally {
+      this.running.delete(id);
+    }
+  }
+
+  // The ticket when it is a branch ticket and the local merge is set; null for any other ticket
+  // (the GitHub path answers it, as before).
+  private async branchItem(id: string): Promise<BranchItem | null> {
+    if (!this.d.local) return null;
+    const item = await this.d.store.get(id);
+    return isBranchItem(item) ? item : null;
+  }
+
+  // The console repo of a branch ticket: the repo of the ticket's agent (an agent record that is
+  // gone, or has no repo: null), and the base and the branch of that agent.
+  private async branchRepo(item: BranchItem): Promise<{ repo: string | null; base: string; own: boolean }> {
+    const rec = await this.d.local!.agent(item.agentId);
+    return { repo: rec?.repo || null, base: rec?.baseBranch ?? "", own: !!rec?.branch && rec.branch === item.pr.local.branch };
+  }
+
+  // GET of a branch ticket: the branch facts read fresh from the console repo.
+  private async viewBranch(item: BranchItem): Promise<MergeResult> {
+    const branch = item.pr.local.branch;
+    if (!isLive(item)) return { code: 409, body: { error: "The ticket is closed.", reason: "closed", item } };
+    const { repo, base, own } = await this.branchRepo(item);
+    if (repo === null) {
+      const view: LocalMergeView = {
+        local: { branch, base, head: null, ahead: 0, behind: 0, merged: false }, blocked: notThere(branch), checks: null,
+      };
+      return { code: 200, body: view };
+    }
+    if (!own) return { code: 409, body: { error: BRANCH_NOT_OWN, reason: "mismatch", item } };
+    let facts: LocalBranchView;
+    try {
+      // console account, console repo (agents/localrepo.ts localBranchView): the branch's commit
+      // and its place against the base.
+      facts = await deadline(this.d.local!.view(repo, branch, base), this.ms, "git rev-list");
+    } catch (e) {
+      // A fixed line, git's text only in the log; 500, not 502 (the hosted edge hides a 502 body).
+      this.log(`[queue] ${item.id}: read of branch ${branch} failed: ${short(errText(e))}`);
+      return { code: 500, body: { error: readFailed(branch), reason: "read" } };
+    }
+    const view: LocalMergeView = { local: facts, blocked: branchBlock(facts), checks: null };
+    return { code: 200, body: view };
+  }
+
+  // POST of a branch ticket: { method: "merge", head }. A branch has one way to merge (git's own
+  // merge, a fast-forward when it can), so no other method, and no checks.
+  private async mergeBranch(id: string, b: Record<string, unknown>, device: string): Promise<MergeResult> {
+    if (b.method !== "merge") return { code: 400, body: { error: "method must be merge for a branch" } };
+    const head = typeof b.head === "string" && SHA_RE.test(b.head) ? b.head.toLowerCase() : null;
+    if (!head) return { code: 400, body: { error: "head must be the 40-hex head commit the confirm showed" } };
+    // One merge per ticket at a time (two devices, a double press): the set of the GitHub path.
+    if (this.running.has(id)) return { code: 409, body: { error: "A merge of this branch already runs.", reason: "running" } };
+    this.running.add(id);
+    try {
+      const item = await this.branchItem(id);
+      if (!item) return { code: 404, body: { error: "not found" } };
+      if (!isLive(item)) return { code: 409, body: { error: "The ticket is closed.", reason: "closed", item } };
+      const branch = item.pr.local.branch;
+      const { repo, base, own } = await this.branchRepo(item);
+      if (repo === null) return { code: 409, body: { error: notThere(branch).text, reason: "state", item } };
+      if (!own) return { code: 409, body: { error: BRANCH_NOT_OWN, reason: "mismatch", item } };
+      const current = async () => (await this.d.store.get(id)) ?? item;
+      let r: LocalMergeResult;
+      try {
+        // console account, console repo (agents/localrepo.ts mergeLocalBranch): the merge of the
+        // commit `head` the confirm showed into the base; refused, with the folder as before, when
+        // the branch is no longer at that commit, or the folder is not ready, or on a conflict.
+        r = await this.d.local!.merge(repo, { branch, base, head });
+      } catch (e) {
+        // A throw comes before any write (mergeLocalBranch): the fixed line that says so. git's
+        // text only in the log; 500, not 502 (the hosted edge hides a 502 body).
+        this.log(`[queue] ${id}: merge of branch ${branch} failed: ${short(errText(e))}`);
+        return { code: 500, body: { error: MERGE_FAILED, reason: "failed", item: await current() } };
+      }
+      if (!r.ok) {
+        // git's text (detail) goes only to the log, never to the body.
+        if (r.reason === "failed" || r.detail !== undefined) this.log(`[queue] ${id}: merge of branch ${branch} failed: ${short(r.detail ?? r.error)}`);
+        return { code: 409, body: { error: r.error, reason: r.reason, item: await current() } };
+      }
+      this.log(`[queue] ${id}: branch ${branch} merged into ${base} (head ${head.slice(0, 7)}) from the ticket by device ${device}`);
+      // The branch is in its base now: "I merged it" reads that (prgate.ts: git merge-base, console
+      // account, console repo) and closes the ticket under its lock with PrWatch's own close
+      // (closedMerged), so a PrWatch run and this press never both close it.
+      const closed = await this.close(id, item);
+      try { this.d.onPrChange?.(); } catch { /* PrWatch's own timer still runs */ }
+      return { code: 200, body: { merged: true, item: closed } };
     } finally {
       this.running.delete(id);
     }

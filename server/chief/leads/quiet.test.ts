@@ -461,10 +461,13 @@ describe("a lead's digest: a pull request with no message", () => {
         const rec = { id: W, label: "Fix login", repo: "/ws/app-shop", spawnedBy: LEAD, sessionId: null,
           turnAt: 900_000, prUrl: PR, prNumber: 12, prAt: 950_000 } as AgentRecord;
         const agents = { load: async (id: string) => (id === W ? rec : null) };
-        // The real lead policy; the test only counts its ends, to wait for the file reads.
+        // The real lead policy; the test counts its ends and waits for the first one: its file
+        // reads can take longer than any fixed count of turns on a busy machine.
         const lq = leadQuiet({ agents, userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent", messages: s });
         let checked = 0;
-        const lead = { explained: (id: string) => lq.lead!.explained(id).finally(() => { checked++; }) };
+        let ended = (): void => {};
+        const firstEnd = new Promise<void>((r) => { ended = r; });
+        const lead = { explained: (id: string) => lq.lead!.explained(id).finally(() => { checked++; ended(); }) };
         const q = new EventQueue({
           hub, agents, issues: { list: async () => [] }, acted: { recent: () => false },
           accept: async (r) => r.spawnedBy === LEAD,
@@ -483,7 +486,7 @@ describe("a lead's digest: a pull request with no message", () => {
         hub.emitEvent({ type: "agent-hook", agentId: LEAD, event: "Stop" });
         t += 60_000;
         hub.emitEvent({ type: "agent-status", agentId: W, status: "idle" });
-        for (let i = 0; i < 2000 && checked === 0; i++) await flush();
+        await firstEnd;
         expect(checked).toBe(1);
         for (let i = 0; i < 5; i++) await flush();
         await inbox.tick();

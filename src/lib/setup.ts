@@ -11,7 +11,13 @@ import { chiefFetch } from "./chief";
 // githubApp: the ChoiBot GitHub app switch is on: "Connect GitHub" and "Pick a repo" are one row.
 // tour: the console has a tour (a new console): the list of the tour, the lead before the first
 // helper. Every other console keeps the old list.
-export type SetupAnswer = { steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean; next?: NextLine | null };
+// `commitName`: git on the server has a name and an e-mail for commits (server/setup/api.ts).
+// `gitTooOld`: the server's git is older than 2.38: the server's line for the card "Make the repo".
+export type SetupAnswer = {
+  steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean; next?: NextLine | null;
+  commitName?: boolean;
+  gitTooOld?: string;
+};
 
 // done: its check passes. turn: open, and nothing is in its way. waits: a step before it is
 // open. optional: open, and the set-up is done without it. checking: no answer yet.
@@ -29,7 +35,20 @@ export type SetupRow = {
   // The row is a step of the tour order (answer.tour): its card can differ ("agent": the lead
   // starts the helper, SetupList TourHelperStep).
   tour?: true;
+  // The GitHub row only: git on the server has a name for commits (answer.commitName). The card's
+  // second way (a repo on the server with no GitHub, LocalRepo) says the name commits then get.
+  commitName?: boolean;
+  // The GitHub row only: the server's git is too old for a repo with no GitHub (answer.gitTooOld,
+  // the server's line). The second way then shows that line in place of its button.
+  gitTooOld?: string;
+  // A done row of "Connect GitHub" or "Pick a repo" with a repo on the server that has no GitHub:
+  // its name. The card then says where the code is, in its one line (`why`).
+  local?: string;
 };
+
+// The one line of a done step with a repo on the server that has no GitHub.
+export const noGithubLine = (repo: string): string => `No GitHub. Your code is in ${repo} on your server.`;
+export const localRepoLine = (repo: string): string => `Your repo: ${repo}, on your server.`;
 
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -44,7 +63,12 @@ export function setupRows(answer: SetupAnswer | null): SetupRow[] {
     const base = { id: step.id, title: step.title, why: step.why, optional, ...(answer?.tour === true ? { tour: true as const } : {}) };
     if (!s || !str(s.text)) return { ...base, state: "checking", text: "" };
     const state: RowState = s.state === "done" ? "done" : s.state === "blocked" ? "waits" : optional ? "optional" : "turn";
-    return { ...base, state, text: s.text, ...(str(s.error) ? { error: s.error } : {}) };
+    const named = step.id === "github" && typeof answer?.commitName === "boolean" ? { commitName: answer.commitName } : {};
+    const old = step.id === "github" && str(answer?.gitTooOld) ? { gitTooOld: answer.gitTooOld } : {};
+    const local = state === "done" && str(s.local) && (step.id === "github" || step.id === "repo")
+      ? { local: s.local, why: step.id === "github" ? noGithubLine(s.local) : localRepoLine(s.local) }
+      : {};
+    return { ...base, state, text: s.text, ...(str(s.error) ? { error: s.error } : {}), ...named, ...old, ...local };
   });
   return answer?.githubApp === true ? oneGithubStep(rows) : rows;
 }
@@ -117,6 +141,8 @@ export async function fetchSetup(deps: { fetch?: typeof chiefFetch } = {}): Prom
     protection: body.protection === "strong" ? "strong" : "basic",
     ...(body.githubApp === true ? { githubApp: true } : {}),
     ...(body.tour === true ? { tour: true } : {}),
+    ...(typeof body.commitName === "boolean" ? { commitName: body.commitName } : {}),
+    ...(str(body.gitTooOld) ? { gitTooOld: body.gitTooOld } : {}),
     // The next line of the tour: an object, or null (no line, or anything else).
     ...("next" in body ? { next: body.next && typeof body.next === "object" ? body.next : null } : {}),
   };

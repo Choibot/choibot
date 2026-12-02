@@ -1,113 +1,73 @@
 // src/app/pair/page.tsx — the pairing screen of one more device. A paired device pressed "Add a
 // device" and shows a code picture; this device opened the address of the picture, so the code
-// is in the fragment of the address and fills the field. The user gives the device a short name
-// and confirms with one press. With no picture, the user opens this page and types the code.
+// is in the fragment of the address. The page claims it at once with auto: a console behind the
+// ChoiBot door pairs the phone with no press (the phone confirmed on the account site); any other
+// console answers "press", and the page shows one button. With no code in the address, the user
+// types the code. The name of the new device is its kind ("phone", then "phone-2"…).
 //
 // The code never goes into a request line: the fragment stays in the browser, this page takes it
 // out of the address at once, and the claim sends it in a POST body (server/chief/adddevice.ts).
 "use client";
-import { useEffect, useState, type FormEvent } from "react";
-import { BrandMark } from "../../components/BrandMark";
-import { claimAddDevice, codeFromHash, deviceKind, deviceName, pairedDevices, type AddClaimError } from "../../lib/addDevice";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { codeFromHash, deviceKind, pairedDevices } from "../../lib/addDevice";
 import { hasUserToken } from "../../lib/chief";
-import { DISPLAY_NAME } from "../../../server/brand";
-import s from "../first-run/page.module.css";
+import { pairClaim, PairScreen, type Kind, type LineError, type View } from "./PairScreen";
 
-const AGAIN = "Press “Add a device” again on a paired device.";
-const ERRORS: Record<AddClaimError, string> = {
-  wrong: "This code is not correct. Check it and try again.",
-  gone: `This code does not work now. It was used, or it is older than 5 minutes. ${AGAIN}`,
-  spent: `Too many wrong codes, so this code stopped. ${AGAIN}`,
-  storage: "This browser cannot keep the pairing. Open this page in Safari or Chrome, not inside another app.",
-  failed: "The pairing did not work. Try again.",
-  name: "Use letters, digits and - for the name, 32 at most.",
-  off: "This console does not pair a device with a code from a paired device.",
-};
-
+// After the "added" line, the console opens by itself.
+const OPEN_AFTER_MS = 2000;
 const openConsole = (): void => window.location.replace("/");
 
 export default function PairPage() {
+  const [view, setView] = useState<View>("wait");
+  // null until the browser runs the page: then the title has the right noun from the start.
+  const [kind, setKind] = useState<Kind | null>(null);
   const [code, setCode] = useState("");
-  const [name, setName] = useState("");
-  // What this browser says it is. Known in the browser only, so it is set after the first paint.
-  const [kind, setKind] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<AddClaimError | null>(null);
-  // "as": the name the server gave. "already": this browser was paired before it came here.
-  const [paired, setPaired] = useState<{ as: string } | "already" | null>(null);
+  const [error, setError] = useState<LineError | null>(null);
+  // React runs an effect two times in development: the code of the link is claimed one time.
+  const started = useRef(false);
+
+  // `typed`: the code is from the field, not from the link.
+  const claim = async (c: string, label: string, auto: boolean, typed: boolean): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    const o = await pairClaim(c, label, { auto, typed });
+    setBusy(false);
+    setError(o.error);
+    if (o.view) setView(o.view);
+  };
 
   useEffect(() => {
+    if (started.current) return;
+    started.current = true;
     const fromLink = codeFromHash(window.location.hash);
-    if (fromLink) setCode(fromLink);
     // The code goes out of the address bar and out of the history of this browser.
     if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
-    setKind(deviceKind());
-    setName(deviceKind());
-    // A browser with a token that still works needs no second pairing: its code stays unused.
-    let live = true;
-    if (hasUserToken()) void pairedDevices().then((list) => { if (live && list) setPaired("already"); });
-    return () => { live = false; };
-  }, []);
+    const k = deviceKind();
+    setKind(k);
+    setCode(fromLink);
+    void (async () => {
+      // A browser with a token that still works needs no second pairing: its code stays unused.
+      if (hasUserToken() && (await pairedDevices())) { setView("already"); return; }
+      if (!fromLink) { setView("type"); return; }
+      await claim(fromLink, k, true, false);
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- one time, at the start
+
+  useEffect(() => {
+    if (view !== "added") return;
+    const t = setTimeout(openConsole, OPEN_AFTER_MS);
+    return () => clearTimeout(t);
+  }, [view]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || !code.trim()) return;
-    const label = deviceName(name) || kind || deviceKind();
-    setBusy(true);
-    const r = await claimAddDevice(code, label);
-    setBusy(false);
-    if (r.ok) setPaired({ as: r.label || label });
-    else setError(r.error);
+    if (busy || !code.trim() || !kind) return;
+    await claim(code, kind, false, view === "type");
   };
 
   return (
-    <main className={s.screen}>
-      <div className={s.card}>
-        <div className={s.head}>
-          <BrandMark size={36} />
-          <h1 className={s.title}>Add this device to {DISPLAY_NAME}</h1>
-          <p className={s.lead}>
-            {paired ? "Only paired devices can use this console." : "Pair this device to open the console. Only paired devices can use it."}
-          </p>
-        </div>
-        {paired ? (
-          <div className={s.form}>
-            <p className={s.done} role="status">
-              <i className={s.dot} aria-hidden />
-              {paired === "already" ? "This device is paired already." : <>This device is paired as {paired.as}.</>}
-            </p>
-            <button type="button" className={s.btn} onClick={openConsole} autoFocus>Open {DISPLAY_NAME}</button>
-          </div>
-        ) : (
-          <form className={s.form} onSubmit={(e) => void submit(e)} aria-label="Pair this device">
-            <label className={s.field}>
-              <span className={s.label}>Code from the paired device</span>
-              <input
-                className={s.input} value={code} placeholder="XXXX-XXXX" maxLength={24}
-                autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} enterKeyHint="go"
-                aria-invalid={error === "wrong" ? true : undefined} aria-describedby={error ? "pair-error" : undefined}
-                onChange={(e) => { setCode(e.target.value); setError(null); }}
-              />
-            </label>
-            <label className={s.field}>
-              <span className={s.label}>Name of this device</span>
-              <input
-                className={`${s.input} ${s.name}`} value={name} placeholder={kind} maxLength={32}
-                autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} enterKeyHint="go"
-                aria-invalid={error === "name" ? true : undefined} aria-describedby={error ? "pair-error" : undefined}
-                onChange={(e) => { setName(e.target.value); setError(null); }}
-              />
-            </label>
-            {error && <p id="pair-error" className={s.err} role="alert">{ERRORS[error]}</p>}
-            <button type="submit" className={s.btn} disabled={busy || !code.trim()}>Pair this device</button>
-          </form>
-        )}
-        {!paired && (
-          <p className={s.note}>
-            The code comes from a device that is paired: in Settings, Devices, press “Add a device”. It works one time, for 5 minutes.
-          </p>
-        )}
-      </div>
-    </main>
+    <PairScreen kind={kind} view={view} error={error} code={code} busy={busy}
+      onCode={(c) => { setCode(c); setError(null); }} onSubmit={(e) => void submit(e)} onOpen={openConsole} />
   );
 }

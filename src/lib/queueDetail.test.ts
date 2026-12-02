@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
-import { detailActions, githubUrl, localPrHref, openLinkAttrs, PR_WAIT_TEXT, prFacts, prSlug, prWait, recommendLine, replyValue } from "./queueDetail";
+import { branchOf, detailActions, githubUrl, localPrHref, openLinkAttrs, PR_WAIT_TEXT, prFacts, prSlug, prWait, recommendLine, replyValue } from "./queueDetail";
 
 const OPTS = [{ key: "A", label: "a" }, { key: "B", label: "b" }];
 const item = (o: Partial<QueueItem>): QueueItem => ({ id: "q1", kind: "choice", agentId: "worker-1", choice: { options: OPTS }, ...o }) as QueueItem;
@@ -155,5 +155,17 @@ describe("prFacts / localPrHref", () => {
   it("no pr payload", () => {
     expect(prFacts(item({ kind: "question" }))).toBeNull();
     expect(localPrHref(item({ kind: "pr", pr: { url: "https://x/1", number: 1 } }))).toBeNull();
+  });
+});
+
+describe("branchOf: the branch of a ticket with no PR url", () => {
+  it("a branch ticket gives its repo folder and branch; a GitHub ticket and no pr give null", () => {
+    const local = item({ kind: "pr", agentId: "w1", pr: { local: { repo: "my-project", branch: "agent/x" } } });
+    expect(branchOf(local)).toEqual({ repo: "my-project", branch: "agent/x" });
+    expect(branchOf(item({ kind: "pr", pr: { url: "https://github.com/o/r/pull/3", number: 3 } }))).toBeNull();
+    expect(branchOf(item({}))).toBeNull();
+    // The facts and the wait of a branch ticket stay as they are.
+    expect(prFacts(local)).toEqual({ branch: "agent/x" });
+    expect(prWait(local)).toEqual({ what: "branch agent/x", hint: "This item closes when the branch is merged.", open: "Open Reconcile", href: "/#agent=w1&reconcile" });
   });
 });

@@ -25,6 +25,9 @@ function hasHttpUrl(f: QueueItem): boolean {
   return [f.pr && "url" in f.pr ? f.pr.url : undefined, f.preview?.url].some((u) => typeof u === "string" && /^https?:\/\//i.test(u));
 }
 
+// A pr ticket of a branch (a repo with no GitHub): its link is the Reconcile panel in the console.
+const isBranchPr = (f: QueueItem): boolean => f.kind === "pr" && !!f.pr && "local" in f.pr;
+
 const PICK = ["A", "B", "C", "D", "E", "F"] as const;
 
 export function keyToAction(key: string, o: {
@@ -55,9 +58,9 @@ export function keyToAction(key: string, o: {
     case "r": return f && (f.kind === "choice" || f.kind === "question") && !isPin(f) ? { t: "reply" } : null;
     case "p": return f && isPin(f) ? { t: "pin" } : null;
     case "n": return f && isPin(f) ? { t: "no" } : null;
-    case "o": return f && hasHttpUrl(f) ? { t: "open" } : null;
-    // `m` opens the Merge confirm step of a pr ticket; it never merges by itself.
-    case "m": return f && f.kind === "pr" && !!f.pr && "url" in f.pr ? { t: "merge" } : null;
+    case "o": return f && (hasHttpUrl(f) || isBranchPr(f)) ? { t: "open" } : null;
+    // `m` opens the Merge confirm step of a pr ticket (a PR or a branch); it never merges by itself.
+    case "m": return f && f.kind === "pr" && !!f.pr && ("url" in f.pr || "local" in f.pr) ? { t: "merge" } : null;
     case "Enter":
       if (o.targetIsButton || !f) return null;
       return canAccept(f) ? { t: "accept" } : null; // decision 39: one rule with the bar and planAction

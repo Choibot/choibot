@@ -9,6 +9,7 @@ import { claudeAgentEnv, claudeRuntime, LEAD_STREAM_ENV, LEAD_STREAM_FLAGS, noPr
 import type { Preset } from "./runtimes/types.js";
 import { agentPrompt, type ChiefPromptOpts } from "./argv.js";
 import { specFirst } from "./method.js";
+import { isLocalRepo } from "./localrepo.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { ensureChoiBotExcluded } from "./upload.js";
 import { fleetMasterSystemPrompt } from "../master/prompt.js";
@@ -314,7 +315,7 @@ async function resumeAgentNow(
   // is not this workspace's, fails the launch (workdir.ts workerLaunchRole), as does an
   // areas.json that cannot be read.
   const preset: Preset = (await masterPreset(rec, chiefPrompt, ctx.workspaceDir))
-    ?? { systemPrompt: agentPrompt(rec, resolveWidgetsDataDir(), chiefPrompt, (await workerLaunchRole(rec, ctx.workspaceDir)) ?? undefined, specFirst()) };
+    ?? { systemPrompt: agentPrompt(rec, resolveWidgetsDataDir(), chiefPrompt, (await workerLaunchRole(rec, ctx.workspaceDir)) ?? undefined, specFirst(), { noRemote: rec.repo ? await isLocalRepo(rec.repo).catch(() => false) : false }) };
   let env: Record<string, string> | undefined;
   let settingsPath: string | undefined;
   // The seam is Claude-shaped (see RecoveryCtx) — every other runtime keeps its

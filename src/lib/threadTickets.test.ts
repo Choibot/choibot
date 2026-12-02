@@ -152,6 +152,12 @@ describe("kindWord", () => {
     expect(kindWord(ticket("q1", T0, { kind: "doc" }))).toBe("Document");
     expect(kindWord(ticket("q1", T0, { kind: "preview" }))).toBe("Preview");
   });
+  it("a branch ticket (a repo with no GitHub) shows Branch; a GitHub pr ticket shows PR", () => {
+    const branch = ticket("q1", T0, { kind: "pr", pr: { local: { repo: "my-project", branch: "agent/x" } } });
+    expect(kindWord(branch)).toBe("Branch");
+    expect(branch.kind).toBe("pr");
+    expect(kindWord(ticket("q2", T0, { kind: "pr", pr: { url: "https://github.com/o/r/pull/1", number: 1 } }))).toBe("PR");
+  });
 });
 
 describe("closedText", () => {
@@ -183,6 +189,10 @@ describe("closedText", () => {
   it("says why a ticket closed with no answer", () => {
     expect(closedText(ticket("q1", T0, { status: "withdrawn" }))).toBe("Withdrawn");
     expect(closedText(ticket("q1", T0, { status: "withdrawn", lastError: "merged" }))).toBe("PR merged");
+    const gh = { url: "https://github.com/o/r/pull/7", number: 7 } as QueueItem["pr"];
+    expect(closedText(ticket("q1", T0, { kind: "pr", pr: gh, status: "withdrawn", lastError: "merged" }))).toBe("PR merged");
+    const branch = { local: { repo: "shop", branch: "agent/b1" } } as QueueItem["pr"];
+    expect(closedText(ticket("q1", T0, { kind: "pr", pr: branch, status: "withdrawn", lastError: "merged" }))).toBe("Branch merged");
     expect(closedText(ticket("q1", T0, { status: "withdrawn", lastError: "closed" }))).toBe("PR closed");
     expect(closedText(ticket("q1", T0, { status: "withdrawn", lastError: "agent-gone" }))).toBe("Agent gone");
   });

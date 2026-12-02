@@ -12,6 +12,7 @@ import { run, which } from "../../bin/lib/exec.js";
 import { accountPaths, listAccounts } from "../agents/accounts.js";
 import { agentAuthOf, agentLoginStatus, type LoginRead } from "../agents/agentlogin.js";
 import { runGit } from "../agents/git.js";
+import { listLocalRepos } from "../agents/repos.js";
 import { isPersistentKind, type AgentRecord } from "../agents/store.js";
 import type { DeviceView } from "../chief/auth.js";
 import { deadline } from "../chief/deadline.js";
@@ -25,6 +26,7 @@ import { telegramConfig, type BotInfo } from "../settings/telegram.js";
 import { parseIssuesUserId } from "../issues/paths.js";
 import { readProxySettings } from "../frontproxy.js";
 import type { TourFacts } from "./next.js";
+import { commitPair } from "./commitname.js";
 import type { BoxFacts, Probes } from "./steps.js";
 
 // No tool call of a probe waits longer than this.
@@ -32,8 +34,9 @@ const TOOL_MS = 15_000;
 // A GitHub login: letters, digits and single hyphens.
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 // Repos asked for push access: this many at a time, this many in all.
+// A repo of the work folder with no remote (a set-up with no GitHub) is read up to REPO_MAX too.
 const REPO_BATCH = 5;
-const REPO_MAX = 30;
+export const REPO_MAX = 30;
 
 function executable(path: string): boolean {
   try { accessSync(path, constants.X_OK); return true; } catch { return false; }
@@ -60,6 +63,17 @@ export async function pushRepos(env: Env, o: { first?: boolean } = {}): Promise<
     if (o.first && names.length) return { onBox: all.length, names: names.slice(0, 1) };
   }
   return { onBox: all.length, names };
+}
+
+// The repos of the work folder with no remote and a first commit (agents/repos.ts listLocalRepos).
+export const localRepos = (env: Env): Promise<{ name: string; path: string }[]> => listLocalRepos(resolveWorkspaceDir(env), REPO_MAX);
+
+// The repos the first task can run in (firstagent.ts): the ones GitHub lets this login push to,
+// and the ones with no remote (they get no push: the work stays on the server). By name.
+export async function firstTaskRepos(env: Env): Promise<{ name: string; path: string }[]> {
+  const ws = resolveWorkspaceDir(env);
+  const [push, local] = await Promise.all([pushRepos(env), localRepos(env)]);
+  return [...push.names.map((name) => ({ name, path: join(ws, name) })), ...local].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // The private address in the answer of `tailscale serve status`.
@@ -96,6 +110,8 @@ export type BoxDeps = {
   // The first-repo read of this run, shared with the tour's facts (consoleStepProbes): one read
   // of the repos for a run. Absent: this probe reads for itself.
   firstRepos?: () => Promise<{ onBox: number; names: string[] }>;
+  // The same for the repos with no remote (localRepos).
+  localRepos?: () => Promise<{ name: string; path: string }[]>;
 };
 
 export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" | "github" | "repos"> {
@@ -132,12 +148,11 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
     // git run through the console's own helpers (gh/exec.ts, agents/git.ts), as every call of
     // the server does.
     async github() {
-      const set = async (key: string): Promise<boolean> => {
-        try {
-          return (await runGit(process.cwd(), ["config", "--global", "--get", key], { timeout: TOOL_MS })).stdout.trim() !== "";
-        } catch {
-          return false; // git gives exit 1 for a key that is not set
-        }
+      // A name and an e-mail for commits. The exact neutral pair (a set-up with no GitHub)
+      // counts as none: the step then asks for the GitHub name.
+      const commits = async (): Promise<{ commitName: boolean; neutral?: true }> => {
+        const pair = await commitPair();
+        return pair.neutral ? { commitName: false, neutral: true } : { commitName: pair.name !== "" && pair.email !== "" };
       };
       let unsaved = false;
       if (d.githubApp) {
@@ -160,14 +175,18 @@ export function boxProbes(d: BoxDeps): Pick<Probes, "box" | "claude" | "access" 
         if (/ENOENT/.test(text)) return { installed: false, login: null, commitName: false };
         problem = (e instanceof GhError && e.kind === "not_authed") || /bad credentials|HTTP 401/i.test(text) ? "signed-out" : "no-answer";
       }
-      return { installed: true, login, ...(problem ? { problem } : {}), ...(unsaved ? { unsaved } : {}), commitName: (await set("user.name")) && (await set("user.email")) };
+      return { installed: true, login, ...(problem ? { problem } : {}), ...(unsaved ? { unsaved } : {}), ...(await commits()) };
     },
 
     // The repos of the workspace with a GitHub address, and the first one (by name) that has a
-    // commit and that GitHub lets this login push to.
+    // commit and that GitHub lets this login push to. Also the repos with no remote that have a
+    // commit (a set-up with no GitHub), and the first of them by name.
     async repos() {
-      const r = await (d.firstRepos ?? (() => pushRepos(env, { first: true })))();
-      return { onBox: r.onBox, canPush: r.names[0] ?? null };
+      const [r, local] = await Promise.all([
+        (d.firstRepos ?? (() => pushRepos(env, { first: true })))(),
+        (d.localRepos ?? (() => localRepos(env)))(),
+      ]);
+      return { onBox: r.onBox, canPush: r.names[0] ?? null, local: local.length, firstLocal: local[0]?.name ?? null };
     },
   };
 }
@@ -177,6 +196,8 @@ export type ConsoleDeps = {
   // The first-repo read of this run, shared with the `repos` probe (consoleStepProbes): one
   // read of the repos for a run. Absent: each probe reads for itself.
   firstRepos?: () => Promise<{ onBox: number; names: string[] }>;
+  // The same for the repos with no remote (localRepos).
+  localRepos?: () => Promise<{ name: string; path: string }[]>;
   agents: { list(): Promise<AgentRecord[]>; exists(id: string): Promise<boolean> };
   // The chief of staff (the Queue, device pairing), when it is on. `problem`: why it does not
   // run, or null.
@@ -278,7 +299,9 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
     // What the tour's next line reads (next.ts). Each part that fails gives null or false.
     async tourFacts() {
       const part = async <T>(read: () => Promise<T>, none: T): Promise<T> => { try { return await read(); } catch { return none; } };
-      const repo = await part(async () => (await (d.firstRepos ?? (() => pushRepos(d.env, { first: true })))()).names[0] ?? null, null);
+      // A GitHub repo with push access first, else the first repo with no remote.
+      const repo = await part(async () => (await (d.firstRepos ?? (() => pushRepos(d.env, { first: true })))()).names[0] ?? null, null)
+        ?? await part(async () => (await (d.localRepos ?? (() => localRepos(d.env)))())[0]?.name ?? null, null);
       const records = await part(() => d.agents.list(), [] as AgentRecord[]);
       const lead = await part(async () => {
         if (!d.areas) return null;

@@ -20,6 +20,8 @@ export const ACCESS_READY = "The private address is ready";
 export const ACCESS_TUNNEL = "Open through the SSH tunnel";
 // A hosted console: the web address of the service is the way in. No private address is needed.
 export const ACCESS_HOSTED = "Opens at your web address";
+// The step "Connect GitHub" with no GitHub login and a repo with no remote on the server.
+export const NO_GITHUB = "No GitHub: your code stays on your server. You can connect GitHub later in Settings.";
 
 // A probe that this reader does not have (the CLI has no probe of the running console).
 export class NotChecked extends Error {}
@@ -70,13 +72,15 @@ export type Probes = {
   access(): Promise<{ state: "ready" | "no-address" | "signed-out" | "none"; hosted?: boolean }>;
   // With the GitHub app switch on: app-none (the app is not connected), app-refused (GitHub
   // refused its refresh), app-ended (its key ran out); unsaved: a new key lives in memory only.
+  // neutral: git has exactly the neutral pair of a set-up with no GitHub (commitName is false).
   github(): Promise<{
     installed: boolean; login: string | null; commitName: boolean;
-    problem?: "signed-out" | "no-answer" | "app-none" | "app-refused" | "app-ended"; unsaved?: boolean;
+    problem?: "signed-out" | "no-answer" | "app-none" | "app-refused" | "app-ended"; unsaved?: boolean; neutral?: boolean;
   }>;
   // onBox: repos on the box with a GitHub address. canPush: the first one GitHub lets this
-  // login push to (it has 1 commit or more), else null.
-  repos(): Promise<{ onBox: number; canPush: string | null }>;
+  // login push to (it has 1 commit or more), else null. local: repos of the work folder with no
+  // remote and 1 commit or more (a set-up with no GitHub); firstLocal: the first one by name.
+  repos(): Promise<{ onBox: number; canPush: string | null; local: number; firstLocal: string | null }>;
   devices(): Promise<{ pairing: boolean; count: number }>;
   // tickets: the console keeps tickets (the Queue is on), so a pull request can be on record.
   agents(): Promise<{ started: number; running: number; pullRequests: number; tickets: boolean }>;
@@ -116,8 +120,9 @@ export type StepId =
   | "install" | "claude" | "access" | "pair" | "github" | "repo" | "agent" | "merge"
   | "phone" | "telegram" | "lead" | "persistent";
 
-// The result of one check. `error`: the last error the check saw, in plain words.
-export type Outcome = { done: true; note: string } | { done: false; reason: string; error?: string };
+// The result of one check. `error`: the last error the check saw, in plain words. `local`: the
+// step is done with a repo on the server that has no GitHub (its name).
+export type Outcome = { done: true; note: string; local?: string } | { done: false; reason: string; error?: string };
 
 // What completes a step: an action (a button, or a command of the CLI) or a form. `built`:
 // the part exists in the product today. A part that is not built is a name only: tests see it,
@@ -241,14 +246,22 @@ export const STEPS: Step[] = [
     completes: { kind: "action", name: "github-login", built: true },
     async check(p) {
       const g = await p.github();
+      // No GitHub login, and a repo with no remote on the server: the set-up goes on with no
+      // GitHub. A key of the app that broke shows its own line below. A read of the repos that
+      // fails: the check as below.
+      const broke = g.problem === "app-refused" || g.problem === "app-ended";
+      const r = !g.login && !broke ? await p.repos().catch(() => null) : null;
+      if (r && r.local >= 1) return { ...ok(NO_GITHUB), ...(r.firstLocal ? { local: r.firstLocal } : {}) };
       if (!g.installed) return no("The GitHub tool is not on your server.");
       // Not connected yet: the normal start, not a failure. The row's own part says what to do.
       if (g.problem === "app-none") return no("GitHub is not connected.");
       if (g.problem === "app-refused") return no("GitHub no longer takes the key of your server.", "Connect GitHub again.");
       if (g.problem === "app-ended") return no("The GitHub key of your server ran out.", "Connect GitHub again.");
-      if (!g.login) {
-        return no("GitHub is not connected.", g.problem === "signed-out" ? "GitHub answered: not logged in." : "GitHub did not answer.");
-      }
+      // Signed out is the normal start: no warning before the first try (the card shows the
+      // warning of a try that failed).
+      if (!g.login) return g.problem === "signed-out" ? no("GitHub is not connected.") : no("GitHub is not connected.", "GitHub did not answer.");
+      // The page keys its name form on the words "for commits" (needsCommitName).
+      if (g.neutral) return no(`GitHub is connected as ${g.login}. Your commits get the name ChoiBot. Use your GitHub name and e-mail for commits.`);
       if (!g.commitName) return no(`GitHub is connected as ${g.login}. Your server has no name and e-mail for commits yet.`);
       return ok(g.unsaved ? `Connected as ${g.login}. Your server could not save the new key: after a restart, connect GitHub again.` : `Connected as ${g.login}`);
     },
@@ -262,6 +275,8 @@ export const STEPS: Step[] = [
     completes: { kind: "form", name: "repo-picker", built: true },
     async check(p) {
       const r = await p.repos();
+      // No GitHub repo with push access: a repo with no remote does (its work stays on the server).
+      if (r.local >= 1 && r.firstLocal && (r.onBox < 1 || !r.canPush)) return { ...ok(r.firstLocal), local: r.firstLocal };
       if (r.onBox < 1) return no("No repo is on your server yet.");
       if (!r.canPush) return no("GitHub gives no push access to the repos on your server. Agents cannot open pull requests there.");
       return ok(r.onBox === 1 ? r.canPush : `${r.canPush} and ${r.onBox - 1} more`);
@@ -433,7 +448,7 @@ export const LEAD_NONE = "No lead yet.";
 export const LEAD_NEEDS_CLAUDE = "Your lead needs one more approval. Same plan.";
 export const HELPER_NONE = "Your lead has not started a helper yet.";
 export const HELPER_WAITS = "Your lead's helper waits for a Claude login.";
-export const HELPER_STOPPED = "Your lead's helper stopped with no pull request.";
+export const HELPER_STOPPED = "Your lead's helper stopped with no ticket.";
 // Done with no helper at work: a pull request of a helper, or of the lead itself, is on record (the
 // lead's prompt does not say who does the work: a lead may do a small task alone). Lead review N2 of #186.
 export const HELPER_PR = "The helper sent its change.";
@@ -531,6 +546,8 @@ export type StepStatus = {
   error?: string;
   // The action or the form that completes the step. Absent while it is not built.
   completes?: { kind: Completes["kind"]; name: string };
+  // done: the step is done with a repo on the server that has no GitHub (its name).
+  local?: string;
 };
 
 export const NOT_CHECKED = "This step is not checked here.";
@@ -588,7 +605,7 @@ export async function runSteps(
     }
     if (outcome.done === true) {
       doneIds.add(step.id);
-      out.push({ ...base, state: "done", text: plain(outcome.note) });
+      out.push({ ...base, state: "done", text: plain(outcome.note), ...(outcome.local ? { local: plain(outcome.local) } : {}) });
       continue;
     }
     out.push({ ...base, state: "todo", text: plain(outcome.reason), ...(outcome.error ? { error: plain(outcome.error) } : {}) });

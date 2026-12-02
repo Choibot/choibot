@@ -2,7 +2,7 @@
 // rule that only a passing check makes a step done.
 import { describe, expect, it, vi } from "vitest";
 import { CLI_NAME, DISPLAY_NAME } from "../brand.js";
-import { ACCESS_READY, ACCESS_TUNNEL, PERSISTENT_NOT_READY,
+import { ACCESS_READY, ACCESS_TUNNEL, NO_GITHUB, PERSISTENT_NOT_READY,
   CHECK_FAILED, NOT_CHECKED, STEPS, cli, plain, runSteps, stepOf,
   type BoxFacts, type Probes, type StepId, type StepStatus,
 } from "./steps.js";
@@ -22,7 +22,7 @@ function good(over: Partial<Probes> = {}): Probes {
     claude: async () => ({ installed: true, loggedIn: true }),
     access: async () => ({ state: "ready" }),
     github: async () => ({ installed: true, login: "ada-dev", commitName: true }),
-    repos: async () => ({ onBox: 2, canPush: "shop" }),
+    repos: async () => ({ onBox: 2, canPush: "shop", local: 0, firstLocal: null }),
     devices: async () => ({ pairing: true, count: 2 }),
     agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
     leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
@@ -181,12 +181,14 @@ describe("runSteps", () => {
   it("says which step comes first when an earlier step is open", async () => {
     const steps = await runSteps(good({
       github: async () => ({ installed: true, login: null, problem: "signed-out", commitName: false }),
-      repos: async () => ({ onBox: 0, canPush: null }),
+      repos: async () => ({ onBox: 0, canPush: null, local: 0, firstLocal: null }),
       agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }),
       merged: async () => ({ count: 0 }),
       leads: async () => ({ on: true, live: 0 }),
     }));
-    expect(by(steps, "github")).toMatchObject({ state: "todo", text: "GitHub is not connected.", error: "GitHub answered: not logged in." });
+    expect(by(steps, "github")).toMatchObject({ state: "todo", text: "GitHub is not connected." });
+    // Signed out is the normal start: no warning.
+    expect(by(steps, "github").error).toBeUndefined();
     expect(by(steps, "repo")).toMatchObject({ state: "blocked", blockedBy: "github", text: "First: Connect GitHub." });
     expect(by(steps, "agent")).toMatchObject({ state: "blocked", blockedBy: "repo", text: "First: Pick a repo." });
     expect(by(steps, "merge")).toMatchObject({ state: "blocked", blockedBy: "agent" });
@@ -226,15 +228,15 @@ describe("each check", () => {
     ["pair", "pairing off", { devices: async () => ({ pairing: false, count: 0 }) }, "Device pairing is off on this console."],
     ["pair", "no device", { devices: async () => ({ pairing: true, count: 0 }) }, "No device is paired yet."],
     ["github", "no tool", { github: async () => ({ installed: false, login: null, commitName: true }) }, "The GitHub tool is not on your server."],
-    ["github", "signed out", { github: async () => ({ installed: true, login: null, problem: "signed-out", commitName: true }) }, "GitHub is not connected.", "GitHub answered: not logged in."],
+    ["github", "signed out", { github: async () => ({ installed: true, login: null, problem: "signed-out", commitName: true }) }, "GitHub is not connected."],
     ["github", "no answer", { github: async () => ({ installed: true, login: null, problem: "no-answer", commitName: true }) }, "GitHub is not connected.", "GitHub did not answer."],
     ["github", "no commit name", { github: async () => ({ installed: true, login: "ada-dev", commitName: false }) }, "GitHub is connected as ada-dev. Your server has no name and e-mail for commits yet."],
     // The GitHub app switch is on: only the app's key makes the step done.
     ["github", "app not connected", { github: async () => ({ installed: true, login: null, problem: "app-none", commitName: true }) }, "GitHub is not connected."],
     ["github", "app refused", { github: async () => ({ installed: true, login: null, problem: "app-refused", commitName: true }) }, "GitHub no longer takes the key of your server.", "Connect GitHub again."],
     ["github", "app key ended", { github: async () => ({ installed: true, login: null, problem: "app-ended", commitName: true }) }, "The GitHub key of your server ran out.", "Connect GitHub again."],
-    ["repo", "no repo", { repos: async () => ({ onBox: 0, canPush: null }) }, "No repo is on your server yet."],
-    ["repo", "read only", { repos: async () => ({ onBox: 2, canPush: null }) }, "GitHub gives no push access to the repos on your server. Agents cannot open pull requests there."],
+    ["repo", "no repo", { repos: async () => ({ onBox: 0, canPush: null, local: 0, firstLocal: null }) }, "No repo is on your server yet."],
+    ["repo", "read only", { repos: async () => ({ onBox: 2, canPush: null, local: 0, firstLocal: null }) }, "GitHub gives no push access to the repos on your server. Agents cannot open pull requests there."],
     ["agent", "none", { agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }) }, "No agent has started yet."],
     ["merge", "none", { merged: async () => ({ count: 0 }) }, "No pull request of an agent is merged yet."],
     ["phone", "pairing off", { devices: async () => ({ pairing: false, count: 0 }) }, "First: Pair this device."],
@@ -303,7 +305,7 @@ describe("each check", () => {
   });
 
   it("says one repo by its name", async () => {
-    expect((await one("repo", { repos: async () => ({ onBox: 1, canPush: "shop" }) })).text).toBe("shop");
+    expect((await one("repo", { repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }) })).text).toBe("shop");
   });
 });
 
@@ -332,11 +334,77 @@ describe("what a user reads", () => {
   it("drops a path or a settings key that comes in with a fact", async () => {
     const steps = await runSteps(good({
       github: async () => ({ installed: true, login: "/home/you/.config/gh", commitName: true }),
-      repos: async () => ({ onBox: 1, canPush: "TELEGRAM_BOT_TOKEN" }),
+      repos: async () => ({ onBox: 1, canPush: "TELEGRAM_BOT_TOKEN", local: 0, firstLocal: null }),
     }));
     expect(by(steps, "github").text).toBe("Connected as a file");
     expect(by(steps, "repo").text).toBe("a setting");
     expect(plain("see ~/.config/x and /tmp, key=CHIEF_ENABLED")).toBe("see a file and a file, key=a setting");
     expect(plain("Open github.com/login/device or https://box.example.ts.net/#claim=K7QF")).toBe("Open github.com/login/device or https://box.example.ts.net/#claim=K7QF");
+  });
+});
+
+// A set-up with no GitHub: a repo of the server with no remote and a first commit.
+describe("a repo with no remote", () => {
+  const LOCAL = { repos: async () => ({ onBox: 0, canPush: null, local: 1, firstLocal: "my-project" }) };
+
+  it("github step ok with a local repo and no GitHub", async () => {
+    expect(NO_GITHUB).toBe("No GitHub: your code stays on your server. You can connect GitHub later in Settings.");
+    const noLogin: Probes["github"][] = [
+      async () => ({ installed: true, login: null, problem: "app-none", commitName: false }),
+      async () => ({ installed: true, login: null, problem: "signed-out", commitName: true }),
+      async () => ({ installed: true, login: null, problem: "no-answer", commitName: false }),
+      async () => ({ installed: false, login: null, commitName: false }),
+    ];
+    for (const github of noLogin) {
+      const steps = await runSteps(good({ ...LOCAL, github }));
+      expect(by(steps, "github")).toMatchObject({ state: "done", text: NO_GITHUB, local: "my-project" });
+      expect(by(steps, "github").error).toBeUndefined();
+      // The next step is not blocked by GitHub.
+      expect(by(steps, "repo")).toMatchObject({ state: "done", text: "my-project", local: "my-project" });
+    }
+    // No local repo: as before.
+    expect(await one("github", { github: noLogin[0] })).toMatchObject({ state: "todo", text: "GitHub is not connected." });
+    // A connected GitHub keeps its line, with no local name.
+    expect((await one("github", LOCAL)).text).toBe("Connected as ada-dev");
+    expect("local" in (await one("github", LOCAL))).toBe(false);
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: "ada-dev", commitName: false }) }))
+      .toMatchObject({ state: "todo", text: "GitHub is connected as ada-dev. Your server has no name and e-mail for commits yet." });
+    // A repos read that fails: the GitHub check as before, and it still runs.
+    expect(await one("github", { github: noLogin[0], repos: async () => { throw new Error("no folder"); } })).toMatchObject({ state: "todo", text: "GitHub is not connected." });
+  });
+
+  it("a GitHub key that broke shows its own line, also with a local repo", async () => {
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: null, problem: "app-ended", commitName: false }) }))
+      .toMatchObject({ state: "todo", text: "The GitHub key of your server ran out.", error: "Connect GitHub again." });
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: null, problem: "app-refused", commitName: false }) }))
+      .toMatchObject({ state: "todo", text: "GitHub no longer takes the key of your server.", error: "Connect GitHub again." });
+    // The app is not connected, or the GitHub tool is not there: no GitHub.
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: null, problem: "app-none", commitName: false }) }))
+      .toMatchObject({ state: "done", text: NO_GITHUB });
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: false, login: null, commitName: false }) }))
+      .toMatchObject({ state: "done", text: NO_GITHUB });
+  });
+
+  it("a GitHub login on a server with the neutral pair asks for the GitHub name", async () => {
+    const neutral = await one("github", { ...LOCAL, github: async () => ({ installed: true, login: "ada-dev", commitName: false, neutral: true }) });
+    expect(neutral).toMatchObject({ state: "todo", text: "GitHub is connected as ada-dev. Your commits get the name ChoiBot. Use your GitHub name and e-mail for commits." });
+    // The page keys its name form on these words.
+    expect(neutral.text).toMatch(/for commits/);
+    // The user's own pair, or the neutral name with another e-mail (the probe gives no neutral): done.
+    expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: "ada-dev", commitName: true }) }))
+      .toMatchObject({ state: "done", text: "Connected as ada-dev" });
+  });
+
+  it("repo step ok with a local repo", async () => {
+    const repo = (r: Awaited<ReturnType<Probes["repos"]>>) => one("repo", { repos: async () => r });
+    expect(await repo({ onBox: 0, canPush: null, local: 1, firstLocal: "my-project" })).toMatchObject({ state: "done", text: "my-project" });
+    expect(await repo({ onBox: 2, canPush: null, local: 2, firstLocal: "my-project" })).toMatchObject({ state: "done", text: "my-project" });
+    // A GitHub repo with push access: today's result, with no local name.
+    expect(await repo({ onBox: 1, canPush: "shop", local: 1, firstLocal: "my-project" })).toMatchObject({ state: "done", text: "shop" });
+    expect("local" in (await repo({ onBox: 1, canPush: "shop", local: 1, firstLocal: "my-project" }))).toBe(false);
+    expect(await repo({ onBox: 3, canPush: "shop", local: 1, firstLocal: "my-project" })).toMatchObject({ state: "done", text: "shop and 2 more" });
+    // No local repo: today's lines.
+    expect(await repo({ onBox: 0, canPush: null, local: 0, firstLocal: null })).toMatchObject({ state: "todo", text: "No repo is on your server yet." });
+    expect((await repo({ onBox: 2, canPush: null, local: 0, firstLocal: null })).text).toMatch(/^GitHub gives no push access/);
   });
 });

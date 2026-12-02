@@ -7,8 +7,9 @@
 // output, --no-textconv --no-ext-diff. No safe.directory (ruling 2c-6-a): a
 // repo, gitdir or worktree dir the console does not own fails closed with
 // git's own "dubious ownership" refusal, since config keys no override covers
-// (filter, merge drivers, protocol, ...) would still run its code. A
-// gitlink's nested repo is never asked (fix round 2, item 1): git asks it
+// (filter, merge drivers, protocol, ...) would still run its code.
+// A filter or merge driver of the console account's own global config is inside the trust boundary.
+// A gitlink's nested repo is never asked (fix round 2, item 1): git asks it
 // through a child git under an explicit GIT_DIR, which skips the ownership
 // check. Where the call site knows the main repo, GIT_COMMON_DIR pins the
 // common dir (ruling 2c-6-d): a planted <gitdir>/commondir file would move
@@ -229,6 +230,17 @@ export async function withPrivateIndex<T>(
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// Serialize console git work per repo: two runs against the same repo must not interleave (the
+// /api/pr routes: one fetch's FETCH_HEAD clobbers the other's; the local merge of localrepo.ts:
+// a console git write between its checks and its merge). Keyed by the path as given.
+const repoLocks = new Map<string, Promise<unknown>>();
+export function withRepoLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = repoLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  repoLocks.set(key, next.catch(() => {}));
+  return next;
 }
 
 // The main repo of `dir` for a route given only a path (the files routes,

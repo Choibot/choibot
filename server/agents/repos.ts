@@ -1,10 +1,18 @@
 // server/agents/repos.ts
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { gitHardened, runGit } from "./git.js";
+import { isLocalRepo } from "./localrepo.js";
 import { WORK_FOLDER } from "../chief/leads/workfolder.js";
 
 export type RepoInfo = { name: string; path: string; branch: string };
+
+// Validate a directory name: no traversal, no separators.
+export function safeRepoName(n: string): string | null {
+  const t = (n ?? "").trim();
+  if (!t || t === "." || t === ".." || /[\\/]/.test(t) || !/^[\w.-]+$/.test(t)) return null;
+  return t;
+}
 
 // Rewrite a credential-less GitHub HTTPS clone URL to its SSH equivalent so the
 // clone authenticates with the machine's SSH key instead of prompting for a
@@ -51,6 +59,40 @@ export async function listRepos(workspaceDir: string): Promise<RepoInfo[]> {
   }
   repos.sort((a, b) => a.name.localeCompare(b.name));
   return repos;
+}
+
+// The repos of the work folder with no remote and a first commit (a repo of the server with no
+// GitHub), by name, at most `max`: the walk of listRepos (WORK_FOLDER skipped). A folder with no
+// .git folder of its own (a plain folder, a linked worktree) gets no git run.
+export async function listLocalRepos(workspaceDir: string, max: number): Promise<{ name: string; path: string }[]> {
+  let names: string[];
+  try {
+    names = (await readdir(workspaceDir, { withFileTypes: true }))
+      .filter((e) => e.isDirectory() && e.name !== WORK_FOLDER)
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+  const out: { name: string; path: string }[] = [];
+  for (const name of names) {
+    if (out.length >= max) break;
+    const path = join(workspaceDir, name);
+    try {
+      if (!(await lstat(join(path, ".git"))).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (!(await isLocalRepo(path))) continue;
+    try {
+      // console account, console repo (a folder of the work folder): is there a first commit?
+      await runGit(path, ["-C", path, "rev-parse", "--verify", "-q", "HEAD"], undefined, path);
+    } catch {
+      continue;
+    }
+    out.push({ name, path });
+  }
+  return out;
 }
 
 // Best-effort `git fetch` of every remote so tracking refs are current. A

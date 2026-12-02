@@ -523,10 +523,12 @@ describe("a removal", () => {
       [{ measure: async () => ({ bytes: 500 * MB, newest: NOW - DAY }) }, `${join(T, "tmp")}/chief-old`, "A program changed these files after the audit. Run the audit again."],
       [{ measure: async () => null }, `${W}tool/target`, "It took too long to measure. Try again later."],
     ];
+    // Each case is refused, so its row stays as it was: the one audit above serves them all (an
+    // audit for each was 13 audits, over 5 s on a busy machine).
     for (const [over, where, why] of cases) {
-      const x = await ready(over);
-      expect([where, await x.remove(where)]).toEqual([where, why]);
-      expect([x.fakes.rmd, x.fakes.worktreesRemoved, x.fakes.agentsDeleted]).toEqual([[], [], []]);
+      a1.setNow(over);
+      expect([where, await a1.remove(where)]).toEqual([where, why]);
+      expect([a1.fakes.rmd, a1.fakes.worktreesRemoved, a1.fakes.agentsDeleted]).toEqual([[], [], []]);
     }
   });
 
@@ -567,9 +569,10 @@ describe("a removal", () => {
     expect(await y.remove(`${TMP}: 150 small folders of other programs, not changed for 7 days or more`)).toBeNull();
     expect(y.fakes.rmd).toHaveLength(147);
     for (const kept of ["tmp/api-003", "tmp/api-004", "tmp/api-005"]) expect(y.fakes.rmd).not.toContain(kept);
-    // The facts cannot be read: nothing is removed.
+    // The facts cannot be read: nothing is removed. The first case removes nothing, so one audit
+    // serves both.
+    const z = await ready();
     for (const over of [{ inUse: () => null }, { marks: async () => null }] as Partial<AuditDeps>[]) {
-      const z = await ready();
       z.setNow(over);
       expect(await z.remove(`${TMP}: 150 small folders of other programs, not changed for 7 days or more`)).toBe("ChoiBot cannot see now if a program uses it: it is not removed.");
       expect(await z.remove(`${W}tool/target`)).toBe("ChoiBot cannot see now if a program uses it: it is not removed.");

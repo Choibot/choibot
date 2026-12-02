@@ -315,6 +315,64 @@ describe("the claim", () => {
   });
 });
 
+describe("the claim with no press (auto)", () => {
+  const claimAuto = (code: unknown, auto: unknown = true, label: unknown = "phone", headers: Record<string, string> = {}) =>
+    app.inject({ method: "POST", url: ADD_CLAIM_ROUTE, headers, payload: { code, label, auto } });
+  const triesOnDisk = (): number => JSON.parse(readFileSync(codeFile, "utf8")).tries as number;
+  beforeEach(() => build());
+
+  it("a claim with auto is refused with no try spent when the console is not behind the door", async () => {
+    // No account site: no value, and a value of null.
+    for (const account of [undefined, () => null]) {
+      await build({ account });
+      const seen = changes;
+      const code = await newCode();
+      // The code is not read: the right code, more wrong codes than the try limit, no code.
+      for (const c of [code, ...Array.from({ length: BOX_CODE_TRIES + 1 }, () => other(code)), undefined]) {
+        const res = await claimAuto(c);
+        expect([res.statusCode, res.json()], c === code ? "the right code" : c ? "a wrong code" : "no code").toEqual([409, { error: "press" }]);
+      }
+      expect(triesOnDisk()).toBe(0);
+      expect(changes).toBe(seen);
+      // The checks before it stay first: an agent header, then a name that is not valid.
+      expect((await claimAuto(code, true, "phone", asAgent)).json()).toEqual({ error: ADD_DEVICE_ERR.agentHeaders });
+      expect((await claimAuto(code, true, "My Phone")).json()).toEqual({ error: ADD_DEVICE_ERR.name });
+      // The code that is open stays: a claim without auto and the right code pairs.
+      const res = await claim(code);
+      expect(res.statusCode).toBe(200);
+      expect(await levelOf(res.json().token)).toBe("user");
+    }
+    expect((await labels()).sort()).toEqual(["computer", "phone", "phone-2"]);
+  });
+
+  it("behind the door a claim with auto pairs as 'phone'", async () => {
+    await build({ account: () => "https://app.example.test/" });
+    const first = await claimAuto(await newCode());
+    expect(first.statusCode).toBe(200);
+    expect(first.json().label).toBe("phone");
+    expect(await levelOf(first.json().token)).toBe("user");
+    const second = await claimAuto(await newCode());
+    expect(second.json().label).toBe("phone-2");
+    expect(await labels()).toEqual(["computer", "phone", "phone-2"]);
+    expect(changes).toBe(2);
+    // Behind the door the code is still checked: a wrong code spends a try and pairs nothing.
+    const code = await newCode();
+    expect((await claimAuto(other(code))).json()).toEqual({ error: ADD_DEVICE_ERR.wrong });
+    expect(triesOnDisk()).toBe(1);
+    expect(await labels()).toEqual(["computer", "phone", "phone-2"]);
+  });
+
+  it("auto must be exactly true", async () => {
+    // Not behind the door: any other value is a claim without auto, so the code is read.
+    for (const auto of ["yes", "true", 1, false, null, {}]) {
+      const code = await newCode();
+      const res = await claimAuto(code, auto);
+      expect(res.statusCode, JSON.stringify(auto)).toBe(200);
+    }
+    expect(await labels()).toHaveLength(7);
+  });
+});
+
 describe("with the lock of a new install", () => {
   it("a console with no paired device makes no code and takes no claim", async () => {
     await build({ lock: true, paired: false });

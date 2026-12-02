@@ -230,14 +230,16 @@ export function linkFromHash(hash: string): string {
 // storage: this browser cannot keep the token. failed: any other answer.
 export type FirstRunError = "wrong" | "gone" | "spent" | "storage" | "failed";
 // The claim of a typed code, on a route of the server. off: this console has no such route.
-// name: the server does not take the name of the device.
-export type CodeClaimError = FirstRunError | "off" | "name";
+// name: the server does not take the name of the device. press: the server takes a claim with
+// auto only behind the ChoiBot door, so the page asks for one press (server/chief/adddevice.ts).
+export type CodeClaimError = FirstRunError | "off" | "name" | "press";
 type ClaimDeps = { fetch?: typeof fetch; storage?: Pick<Storage, "setItem"> | null };
 
-// Claim a typed code (only from the [Pair this device] tap). Stores the token. `field`: "claim"
-// for the secret of a claim link (the same route as the code of the box).
+// Claim a code: a typed code (from a press), or the code of a link with auto (src/app/pair).
+// Stores the token. `field`: "claim" for the secret of a claim link (the same route as the code
+// of the box). `extra`: auto, only for the claim of "Add a device".
 export async function claimCode(
-  route: string, code: string, label: string, deps: ClaimDeps = {}, field: "code" | "claim" = "code",
+  route: string, code: string, label: string, deps: ClaimDeps = {}, field: "code" | "claim" = "code", extra: { auto?: true } = {},
 ): Promise<{ ok: true; label: string } | { ok: false; error: CodeClaimError }> {
   const doFetch = deps.fetch ?? ((i: string, o?: RequestInit) => fetch(i, o));
   // Resolve storage before the POST: the code is single-use, so never spend it with nowhere to keep the token.
@@ -250,12 +252,13 @@ export async function claimCode(
     const res = await doFetch(route, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ [field]: code, label }),
+      body: JSON.stringify({ [field]: code, label, ...extra }),
     });
     if (res.status === 410) return { ok: false, error: "gone" };
     if (res.status === 429) return { ok: false, error: "spent" };
     if (res.status === 404) return { ok: false, error: "off" };
     if (res.status === 400) return { ok: false, error: "name" };
+    if (res.status === 409 && ((await res.json()) as { error?: string }).error === "press") return { ok: false, error: "press" };
     if (res.status === 403 && /^wrong-(code|link)$/.test(((await res.json()) as { error?: string }).error ?? "")) return { ok: false, error: "wrong" };
     if (!res.ok) return { ok: false, error: "failed" };
     const body = (await res.json()) as { token?: unknown; label?: unknown };
@@ -276,5 +279,5 @@ export async function claimFirstRun(
 ): Promise<{ ok: true; label: string } | { ok: false; error: FirstRunError }> {
   const r = await claimCode(FIRST_RUN_ROUTE, code, label, deps, field);
   if (r.ok) return r;
-  return { ok: false, error: r.error === "off" || r.error === "name" ? "failed" : r.error };
+  return { ok: false, error: r.error === "off" || r.error === "name" || r.error === "press" ? "failed" : r.error };
 }

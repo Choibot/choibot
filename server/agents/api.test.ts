@@ -348,6 +348,29 @@ describe("agents api", () => {
     await rm(workspaceDir, { recursive: true, force: true });
   });
 
+  it("POST /api/repos init makes main with one empty commit", async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "ws-init-main-"));
+    // A global config of its own: the route writes no name into it.
+    const globalCfg = join(workspaceDir, "gitconfig");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", globalCfg);
+    try {
+      const app = Fastify();
+      registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir });
+      const res = await app.inject({ method: "POST", url: "/api/repos", payload: { name: "newproj" } });
+      expect(res.statusCode).toBe(201);
+      const dest = join(workspaceDir, "newproj");
+      expect(res.json().repo).toEqual({ name: "newproj", path: dest, branch: "main" });
+      const git = async (...args: string[]) => (await run("git", ["-C", dest, ...args])).stdout.trim();
+      expect(await git("rev-list", "--count", "HEAD")).toBe("1");
+      expect(await git("ls-tree", "HEAD")).toBe("");
+      expect(await git("log", "-1", "--format=%s")).toBe("First commit");
+      expect(existsSync(globalCfg)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
   it("POST /api/repos clones from a (local) url", async () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "ws-clone-"));
     const srcDir = await mkdtemp(join(tmpdir(), "src-"));

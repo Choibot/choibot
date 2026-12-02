@@ -87,6 +87,23 @@ export function clonePushPrompt(cli: string, base: string): string {
     `For the newest ${base} from GitHub: \`${cli} agents fetch-base\`, then \`git fetch console && git merge console/${base}\`.`;
 }
 
+// A clone of a repo with no remote: no push and no pull request; the console takes the branch.
+export function cloneLocalPrompt(cli: string, base: string): string {
+  return `Your repo folder is your own copy of the repo. The repo has no remote: there is no \`git push\` and no pull request. ` +
+    `Commit your work on your branch, then run \`${cli} agents pr --ticket | ${cli} queue add\`: the console takes your branch and adds its \`pr\` ticket. ` +
+    `For a title and a body: \`echo '{"title":"…","body":"…"}' | ${cli} agents pr --ticket | ${cli} queue add\`. ` +
+    `For new commits later, run \`${cli} agents pr\` again (the ticket stays). ` +
+    `For the newest ${base}: \`git fetch console ${base}\`, then \`git merge FETCH_HEAD\`.`;
+}
+
+// A worktree agent of a repo with no remote (with the chief).
+export function localRepoPrompt(cli: string, base: string): string {
+  return `The repo has no remote: there is no \`git push\` and no pull request. ` +
+    `Commit your work on your branch, then run \`${cli} agents pr --ticket | ${cli} queue add\`: it adds the \`pr\` ticket of your branch. ` +
+    `For a title and a body: \`echo '{"title":"…","body":"…"}' | ${cli} agents pr --ticket | ${cli} queue add\`. ` +
+    `For the newest ${base}: \`git merge ${base}\`.`;
+}
+
 export function agentPrompt(
   rec: { kind?: string; repo?: string; id: string; clone?: boolean; baseBranch?: string; spawnedBy?: string },
   widgetsRoot: string,
@@ -96,16 +113,23 @@ export function agentPrompt(
   // The build method (method.ts): only `true` adds it, for an agent with a repo. The callers pass
   // specFirst(); absent or false, the prompt is today's, byte for byte.
   method?: boolean,
+  // The repo has no remote (`noRemote: true`): the push and pull request texts change. Absent or
+  // not `true`: today's prompt, byte for byte.
+  repo?: { noRemote?: boolean },
 ): string {
+  const noRemote = repo?.noRemote === true && !!rec.repo;
   const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { pin: !!chief });
   const withMethod = method === true && !!rec.repo;
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;
-  const base = rec.repo && rec.clone === true && chief ? `${withDocs}\n\n${clonePushPrompt(chief.cli, rec.baseBranch || "main")}` : withDocs;
+  const baseBranch = rec.baseBranch || "main";
+  const base = rec.repo && rec.clone === true && chief
+    ? `${withDocs}\n\n${noRemote ? cloneLocalPrompt(chief.cli, baseBranch) : clonePushPrompt(chief.cli, baseBranch)}`
+    : noRemote && chief && rec.repo ? `${withDocs}\n\n${localRepoPrompt(chief.cli, baseBranch)}` : withDocs;
   // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> messages
   // -> build method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents.
   // Without the chief the build method comes last, and there are no messages (they need the core).
-  if (!chief) return withMethod ? `${base}\n\n${buildMethodWorker({ chief: false })}` : base;
+  if (!chief) return withMethod ? `${base}\n\n${buildMethodWorker({ chief: false, noRemote })}` : base;
   // The report line only for a starter that the worker may write to (the master or its lead).
   const report = workerMsgLineFor(chief.cli, rec.spawnedBy);
   const messages = `## Messages\n${msgPrompt(chief.cli)}${report ? `\n${report}` : ""}`;
@@ -115,6 +139,6 @@ export function agentPrompt(
   const withQueue = role && !rec.repo
     ? `${base}\n\n${TOKEN_RULES}\n\n${NO_OUTWARD_RULE}\n\n${role.workerRules}\n\n${queueRolePrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}\n\n${messages}`
     : `${base}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt(chief.cli)}\n\n${remindAgentPrompt(chief.cli)}\n\n${messages}` +
-      (withMethod ? `\n\n${buildMethodWorker({ chief: true })}` : "");
+      (withMethod ? `\n\n${buildMethodWorker({ chief: true, noRemote })}` : "");
   return chief.brain !== "" ? `${withQueue}\n\n${brainPrompt(chief.brain)}` : withQueue;
 }

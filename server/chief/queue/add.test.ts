@@ -7,7 +7,7 @@ import type { AgentRecord } from "../../agents/store.js";
 import type { Caller } from "../auth.js";
 import { QueueStore } from "./store.js";
 import { ALREADY_PAGE } from "../../pages/store.js";
-import { addItem, createdByOf, QueueAddError, type AddDeps } from "./add.js";
+import { addItem, createdByOf, LOCAL_PR_OWN_BRANCH, QueueAddError, type AddDeps } from "./add.js";
 
 const URL1 = "https://github.com/example-org/app-shop/pull/7";
 const rec = (o: Partial<AgentRecord> = {}): AgentRecord => ({
@@ -81,6 +81,23 @@ describe("addItem", () => {
     const e = await addItem(d, "a1", { kind: "pr", ...base, pr: { branch: "agent/x" } }, { agentId: "a1", kind: "worker" }).catch((x) => x);
     expect(e).toBeInstanceOf(QueueAddError);
     expect(e).toMatchObject({ status: 400, message: "no repo for a local pr" });
+  });
+  it("a branch that is not the filer's own record branch is an error, nothing stored", async () => {
+    const { d, store, isAncestor } = mk();
+    for (const branch of ["agent/other", "main", "agent/x2"]) {
+      const e = await addItem(d, "a1", { kind: "pr", ...base, pr: { branch } }, { agentId: "a1", kind: "worker" }).catch((x) => x);
+      expect(e).toBeInstanceOf(QueueAddError);
+      expect(e).toMatchObject({ status: 400, message: LOCAL_PR_OWN_BRANCH });
+    }
+    expect(isAncestor).not.toHaveBeenCalled();
+    expect(await store.list()).toEqual([]);
+  });
+  it("a lead (a record with no repo) that names its worker's branch: no branch ticket, as before", async () => {
+    const lead = rec({ id: "lead-1", kind: "lead", repo: "", branch: "", baseBranch: "", area: "ops" });
+    const { d, store } = mk({ rec: lead });
+    const e = await addItem(d, "lead-1", { kind: "pr", ...base, pr: { branch: "agent/x" } }, { agentId: "lead-1", kind: "lead" }).catch((x) => x);
+    expect(e).toMatchObject({ status: 400, message: "no repo for a local pr" });
+    expect(await store.list()).toEqual([]);
   });
   it("unknown agent is an error", async () => {
     const { d } = mk({ rec: null });

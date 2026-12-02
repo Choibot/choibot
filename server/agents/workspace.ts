@@ -14,18 +14,14 @@ import { gitHardened, runGit, withPrivateIndex } from "./git.js";
 import { unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { listRepos } from "./repos.js";
-import type { ChangedFile } from "./worktree.js";
+import { INFRA_DIRS, type ChangedFile } from "./worktree.js";
 import { names } from "../names.mjs";
 
 const HOOK = names().hooksFile;
 
-// Console/agent infrastructure that lives inside repos but isn't real work:
-// other agents' worktrees, the per-agent hook dir, and agent skill caches.
-// These are typically not gitignored, so without this a workspace agent's
-// change list floods with hundreds of untracked infra files. Matched on the
-// first path segment.
-const INFRA_DIRS = new Set([".agent-worktrees", names().agentsFolder, ".agents"]);
-
+// Console/agent infrastructure (INFRA_DIRS, worktree.ts) is typically not
+// gitignored, so without this a workspace agent's change list floods with
+// hundreds of untracked infra files. Matched on the first path segment.
 // True for the internal hook file or anything under an infra directory.
 function isInfra(sub: string): boolean {
   return sub === HOOK || INFRA_DIRS.has(sub.split("/")[0]);

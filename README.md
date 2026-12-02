@@ -127,7 +127,7 @@ systemd service, see [Install](#install).
 - **Node ≥ 22**.
 - **pnpm** — `corepack enable`. This is the one prerequisite setup cannot install for
   you, since setup is launched through pnpm.
-- **git**.
+- **git**. A repo with no GitHub ("Make the repo" in Set-up) needs git 2.38 or newer.
 - **[Tailscale](https://tailscale.com)** — remote access runs over your tailnet
   (`tailscale serve`). Without it the console is loopback-only (SSH port-forward works
   in a pinch).

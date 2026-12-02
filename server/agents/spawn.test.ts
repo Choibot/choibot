@@ -33,6 +33,8 @@ async function setup() {
   const repo = join(workspaceDir, "myrepo");
   await run("git", ["init", "-b", "main", repo]);
   await run("git", ["-C", repo, "commit", "--allow-empty", "-m", "init"]);
+  // A repo with a remote: a repo with no remote gets other prompt texts.
+  await run("git", ["-C", repo, "remote", "add", "origin", "https://example.invalid/app.git"]);
   const storeDir = await mkdtemp(join(tmpdir(), "spawn-store-"));
   const store = new SessionStore(storeDir);
   const hub = new EventHub();

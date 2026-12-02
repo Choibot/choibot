@@ -138,6 +138,13 @@ describe("notMerged / rowMeta", () => {
     const i = item({ id: "q1", kind: "pr", repo: "choibot", createdAt: NOW - 6 * MIN, pr: { url, number: 5, checks: "none" } });
     expect(rowMeta(i, NOW)).toEqual([{ text: "pr" }, { text: "choibot" }, { text: "not merged", warn: true }, { text: "6 min" }]);
   });
+  it("row meta and chip: a branch ticket says branch, a GitHub pr ticket says pr", () => {
+    const b = item({ id: "q1", kind: "pr", repo: "my-project", blocking: false, createdAt: NOW - 6 * MIN, pr: { local: { repo: "my-project", branch: "agent/x" } } });
+    expect(rowMeta(b, NOW)[0]).toEqual({ text: "branch" });
+    expect(kindChip(b, NOW).text).toBe("branch · for review");
+    expect(kindChip({ ...b, status: "withdrawn", lastError: "merged" }, NOW).text).toMatch(/^branch · /);
+    expect(kindChip(item({ id: "q2", kind: "pr", blocking: false, pr: { url, number: 5 } }), NOW).text).toBe("pr · for review");
+  });
   it("row meta: a preview ticket gives its image count", () => {
     const one = item({ id: "q1", kind: "preview", preview: { images: ["a.png"] } });
     const two = item({ id: "q2", kind: "preview", preview: { images: ["a.png", "b.png"] } });

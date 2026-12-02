@@ -33,6 +33,7 @@ import { agentExitHandler } from "./agents/exit.js";
 import { bootOneSignIn, reattachSignCheck, startHeldOne } from "./agents/onesignin-wiring.js";
 import { headless, hookPoster, setupHeadless, startHeadless } from "./agents/headless/wiring.js";
 import { reopenIfClosed, resumeClosedWithPrompt, startClosedPurge } from "./agents/closed.js";
+import { localBranchView, mergeLocalBranch } from "./agents/localrepo.js";
 import { getUsage, peekUsage, registerUsageApi, usageWithin } from "./usage.js";
 import { fixedPlaces, makeHealth, registerHealthApi } from "./health/api.js";
 import { registerBrowseApi } from "./files/browse.js";
@@ -88,7 +89,7 @@ import { readRecurring, USED_DAYS, usedRepos } from "./gh/appused.js";
 import { listAppRepos } from "./gh/apprepos.js";
 import { setupGitForApp } from "./gh/appsetup.js";
 import { setGithubTokenSource } from "./gh/handoff.js";
-import { consoleAddress, isLeadHelper, pushRepos } from "./setup/probes.js";
+import { consoleAddress, firstTaskRepos, isLeadHelper } from "./setup/probes.js";
 import { RepoPick } from "./setup/repopick.js";
 import { guideDir, guideOn, registerGuideApi } from "./guide/api.js";
 import { Guide } from "./guide/guide.js";
@@ -871,8 +872,9 @@ async function main() {
   const setupFirst = new FirstAgent({
     file: join(resolveAppDataDir(), "setup", "first-agent.json"),
     agents: store,
-    // The repos of the "Pick a repo" check: the ones GitHub lets the login push to.
-    repos: async () => (await pushRepos(process.env)).names.map((name) => ({ name, path: join(issuesWorkspace, name) })),
+    // The repos of the "Pick a repo" check: the ones GitHub lets the login push to, and the ones
+    // with no remote (a set-up with no GitHub).
+    repos: () => firstTaskRepos(process.env),
     spawn: (req) => spawnAgent(spawnDeps, req),
     tickets: async () => (chief ? chief.queue.list() : []),
     // The first agent's dialog, as its prompt card reads it (the set-up card shows that card).
@@ -884,6 +886,8 @@ async function main() {
   const agentIdentity = agentAuth ? (name: string, email: string) => agentGitIdentity(agentAuth, name, email) : undefined;
   registerSetupActions(app, {
     gate: chief?.gate, login: stepLogin(), repos: setupRepos, first: setupFirst, changed: () => setupSteps.forget(),
+    // "Make a repo on your server" (a set-up with no GitHub) makes it in this folder.
+    workspaceDir: issuesWorkspace,
     ...(githubAppOn ? { githubApp: { appUrl: githubAppOn.appUrl } } : {}),
     ...(agentIdentity ? { agentIdentity } : {}),
   });
@@ -1250,12 +1254,15 @@ async function main() {
     const prWatch = new PrWatch({ ...addDeps, onMerged: (id) => deliverer.kick(id) });
     // The Merge button of a pr ticket (USER only): the GitHub tab's merge function, then the
     // close of "I merged it" (answerUser approve reads the PR's state and closes the ticket).
+    // A branch ticket (a repo with no remote): the merge of agents/localrepo.ts, console account
+    // in the console repo of the ticket's agent record (as PrWatch reads it), then the same close.
     const queueMerge = new QueueMerge({
       store: chief.queue, workspaceDir: addDeps.workspaceDir, listRepos: addDeps.listRepos,
       facts: (repoPath, pr) => fetchPrMergeFacts(repoPath, pr, ghJson),
       merge: (repoPath, pr, method, headSha) => mergePullRequest(gh, repoPath, pr, method, headSha),
       closeMerged: (id) => queueActions.answerUser(id, { value: "approve" }, "tab"),
       onPrChange: () => onPrChange?.(),
+      local: { agent: (id) => addDeps.agents.load(id), view: localBranchView, merge: mergeLocalBranch },
     });
     registerQueueApi(app, {
       gate: chief.gate, undoMs: chief.tunables.undoMs, store: chief.queue, actions: queueActions, autoAnswer, merge: queueMerge,

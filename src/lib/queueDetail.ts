@@ -115,5 +115,11 @@ export function openLinkAttrs(w: PrWait | null): OpenLinkAttrs | null {
   return w.newTab ? { href: w.href, target: "_blank", rel: "noopener noreferrer" } : { href: w.href };
 }
 
+// The branch of a pr ticket with no PR url (a repo with no GitHub): its repo folder and branch.
+export function branchOf(i: QueueItem): { repo: string; branch: string } | null {
+  const p = i.kind === "pr" ? i.pr : undefined;
+  return p && "local" in p ? { repo: p.local.repo, branch: p.local.branch } : null;
+}
+
 // The Reconcile panel route for a local pr (hashRoute `#agent=<id>&reconcile`).
 export const localPrHref = (i: QueueItem): string | null => (i.pr && "local" in i.pr ? `/#agent=${i.agentId}&reconcile` : null);

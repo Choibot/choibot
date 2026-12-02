@@ -42,7 +42,8 @@ import { fetchLeadsState, useLeadsOn } from "../lib/leads";
 import { leadHeadless, useLiveLead } from "../lib/useLiveLead";
 import { ExampleTask } from "../components/setup/ExampleTask";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
-import { deviceCodeForward, parseHashRoute } from "../lib/hashRoute";
+import { applyHashRoute, deviceCodeForward } from "../lib/hashRoute";
+import { markPhoneBack, setupBackWay } from "../lib/phoneBack";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { AccountLine } from "../components/AccountBar";
 import { UsageMeter } from "../components/UsageMeter";
@@ -243,24 +244,27 @@ export default function Page() {
   // The Server page: the dot of its sidebar row, and "open its thread" on an agent's row.
   const serverLevel = useServerLevel();
   const openFromServer = (id: string) => { setTab("agents"); openTicketAgent(id); };
-  // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #page=, #brain=diff): act, then clear the hash.
+  // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #page=, #setup=phone,
+  // #settings=devices, #brain=diff): act, then clear the hash.
   useEffect(() => {
-    const apply = () => {
-      const route = parseHashRoute(location.hash);
-      if (!route) return;
-      history.replaceState(null, "", location.pathname + location.search);
-      if (route.kind === "pair") { holdPairLink(true); setPairCode(route.code); }
+    const apply = () => void applyHashRoute(location.hash, {
+      clear: () => history.replaceState(null, "", location.pathname + location.search),
+      pair: (code) => { holdPairLink(true); setPairCode(code); },
       // The code of "Add a device" (a new device that came here from the account page): the pair
       // page takes it, with no new history entry. The hold keeps an unpaired answer of the front
       // proxy (lib/chief openPairPage) from opening the pair page with no code in its place.
-      else if (route.kind === "device-code") { holdPairLink(true); location.replace(deviceCodeForward(route.code)); }
-      else if (route.kind === "reconcile") { setTab("agents"); selectAgent(route.agentId); setReviewing(true); }
-      else if (route.kind === "pr") seePr({ slug: route.slug, number: route.number });
+      deviceCode: (code) => { holdPairLink(true); location.replace(deviceCodeForward(code)); },
+      reconcile: (agentId) => { setTab("agents"); selectAgent(agentId); setReviewing(true); },
+      pr: seePr,
       // The link of a run's Telegram message: the task's page (a name not in the list shows the list's own "not in the list" state).
-      else if (route.kind === "recurring") { setRecurringTask(route.name); setTab("recurring"); }
-      else if (route.kind === "page") setPendingPage(route.id);
-      else openSettings("rules"); // #brain=diff (an old Telegram card): the rules are in Settings now
-    };
+      recurring: (name) => { setRecurringTask(name); setTab("recurring"); },
+      page: setPendingPage,
+      // The way back from the account page of "Add your phone" (lib/phoneBack): the place the
+      // person left. The set-up step waits for the answer on the set-up home (below: phoneWay).
+      // The way back to Settings > Devices marks its place in applyHashRoute.
+      setupPhone: () => setPhoneWay(viewNow.current),
+      settings: openSettings,
+    });
     apply();
     window.addEventListener("hashchange", apply);
     return () => window.removeEventListener("hashchange", apply);
@@ -292,10 +296,31 @@ export default function Page() {
   // merged (lib/useSetup; always false on a console of today, which then asks for no step list).
   // Desktop: it fills the center while nothing is open. Phone: it is the first screen until the
   // user goes back to the home list, whose first row opens it again.
-  const { home: setupHome, known: setupHomeKnown, leave: leaveSetup } = useSetupHome();
+  const { home: setupHome, known: setupHomeKnown, answered: setupHomeAnswered, leave: leaveSetup } = useSetupHome();
   const setup = useSetup({ on: setupHome, pollMs: 30_000 });
   const setupCount = progress(setupRows(setup.answer));
   const [setupLeft, setSetupLeft] = useState(false);
+  // The way back to the set-up step of the phone (#setup=phone): the view at the time the address
+  // came, until the answer on the set-up home is there (the one request of useSetupHome). The
+  // step is on the Set-up page while that page is the home, else in Settings > Set-up; both read
+  // the mark and open it. The mark comes after the answer, so a Set-up page that shows only from
+  // the hint of the last load does not take it. A person who went to another view meanwhile
+  // stays there.
+  const [phoneWay, setPhoneWay] = useState<string | null>(null);
+  const viewAt = [tab, center, agentId ?? "", leadSel?.id ?? "", settingsAt ?? "", setupLeft ? "left" : ""].join("|");
+  const viewNow = useRef(viewAt);
+  viewNow.current = viewAt;
+  useEffect(() => {
+    if (phoneWay === null) return;
+    const way = setupBackWay({ answered: setupHomeAnswered, home: setupHome, moved: phoneWay !== viewAt });
+    if (way === "wait") return;
+    setPhoneWay(null);
+    if (way === "drop") return;
+    if (way === "stage") { setTab("agents"); selectAgent(null); setSetupLeft(false); }
+    else openSettings("setup");
+    markPhoneBack("setup");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phoneWay, setupHomeAnswered, setupHome, viewAt]);
   // The rooms of the console (design C2–C5; lib/useRooms): a console with no tour has every room.
   // Each new step list can open a room (the server takes its done steps).
   const rooms = useRooms({ stepsAt: setup.answer?.checkedAt });

@@ -103,6 +103,66 @@ describe("one step for GitHub with the ChoiBot app (githubApp)", () => {
   });
 });
 
+describe("the name for commits on the GitHub row (commitName)", () => {
+  it("fetchSetup keeps a true or a false, and nothing else", async () => {
+    const read = (v: unknown) => fetchSetup({ fetch: (async () => json(200, { steps: [], checkedAt: 1, home: true, commitName: v })) as never });
+    expect((await read(true)).commitName).toBe(true);
+    expect((await read(false)).commitName).toBe(false);
+    expect((await read("no")).commitName).toBeUndefined();
+    expect("commitName" in (await fetchSetup({ fetch: (async () => json(200, { steps: [] })) as never }))).toBe(false);
+  });
+
+  it("only the GitHub row gets it, also as the one row of the ChoiBot app", () => {
+    const rows = setupRows({ ...HALF, commitName: false });
+    expect(rows.find((r) => r.id === "github")?.commitName).toBe(false);
+    expect(rows.filter((r) => r.id !== "github").every((r) => !("commitName" in r))).toBe(true);
+    expect(setupRows({ ...HALF, commitName: true }).find((r) => r.id === "github")?.commitName).toBe(true);
+    expect(setupRows({ ...HALF, commitName: true, githubApp: true }).find((r) => r.id === "github")).toMatchObject({ app: true, part: "github", commitName: true });
+    // An answer with no fact (an older server): the row has none.
+    expect("commitName" in (setupRows(HALF).find((r) => r.id === "github") ?? {})).toBe(false);
+  });
+});
+
+describe("a done step with a repo on the server that has no GitHub (local)", () => {
+  const LOCAL = answer([
+    ...HALF.steps.filter((x) => x.id !== "github" && x.id !== "repo"),
+    step("github", "done", "No GitHub: your code stays on your server. You can connect GitHub later in Settings.", { local: "my-project" }),
+    step("repo", "done", "my-project", { local: "my-project" }),
+  ]);
+  it("the GitHub row and the repo row name the repo in their one line", () => {
+    const rows = setupRows(LOCAL);
+    expect(rows.find((r) => r.id === "github")).toMatchObject({ state: "done", local: "my-project", why: "No GitHub. Your code is in my-project on your server." });
+    expect(rows.find((r) => r.id === "repo")).toMatchObject({ state: "done", local: "my-project", why: "Your repo: my-project, on your server." });
+    expect(rows.filter((r) => r.id !== "github" && r.id !== "repo").every((r) => !("local" in r))).toBe(true);
+  });
+  it("the one row of the ChoiBot app keeps it", () => {
+    expect(setupRows({ ...LOCAL, githubApp: true }).find((r) => r.id === "github")).toMatchObject({ app: true, local: "my-project", why: "No GitHub. Your code is in my-project on your server." });
+  });
+  it("an open row, or a done row with a GitHub repo, keeps its own line", () => {
+    expect("local" in (setupRows(HALF).find((r) => r.id === "github") ?? {})).toBe(false);
+    const gh = setupRows(answer([...HALF.steps.filter((x) => x.id !== "github"), step("github", "todo", "GitHub is not connected.", { local: "my-project" })]));
+    expect(gh.find((r) => r.id === "github")).toMatchObject({ why: "Your agents open pull requests with your GitHub account." });
+    expect("local" in (gh.find((r) => r.id === "github") ?? {})).toBe(false);
+  });
+});
+
+describe("a git too old for a repo with no GitHub (gitTooOld)", () => {
+  const LINE = "Your server's git is too old for a repo with no GitHub. It needs git 2.38 or newer.";
+  it("fetchSetup keeps a line, and nothing else", async () => {
+    const read = (v: unknown) => fetchSetup({ fetch: (async () => json(200, { steps: [], checkedAt: 1, home: true, gitTooOld: v })) as never });
+    expect((await read(LINE)).gitTooOld).toBe(LINE);
+    for (const v of [true, "", 7]) expect("gitTooOld" in (await read(v)), String(v)).toBe(false);
+  });
+
+  it("only the GitHub row gets it, also as the one row of the ChoiBot app", () => {
+    const rows = setupRows({ ...HALF, commitName: true, gitTooOld: LINE });
+    expect(rows.find((r) => r.id === "github")?.gitTooOld).toBe(LINE);
+    expect(rows.filter((r) => r.id !== "github").every((r) => !("gitTooOld" in r))).toBe(true);
+    expect(setupRows({ ...HALF, commitName: true, gitTooOld: LINE, githubApp: true }).find((r) => r.id === "github")).toMatchObject({ app: true, gitTooOld: LINE });
+    expect("gitTooOld" in (setupRows({ ...HALF, commitName: true }).find((r) => r.id === "github") ?? {})).toBe(false);
+  });
+});
+
 describe("the Set-up row of Settings", () => {
   it("is green only when every required step is done, and quiet when steps are open", () => {
     expect(setupStatus(8, 8, true, false)).toEqual({ tone: "ok", text: "Set-up is done" });

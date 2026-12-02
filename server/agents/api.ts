@@ -4,13 +4,7 @@ import { rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, join, dirname, resolve } from "node:path";
 import { runGit } from "./git.js";
-
-// Validate a directory name: no traversal, no separators.
-function safeRepoName(n: string): string | null {
-  const t = (n ?? "").trim();
-  if (!t || t === "." || t === ".." || /[\\/]/.test(t) || !/^[\w.-]+$/.test(t)) return null;
-  return t;
-}
+import { initLocalRepo } from "./localrepo.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isPersistentKind, type SessionStore, type AgentRecord } from "./store.js";
 import type { ChiefWait } from "../chief/chiefwait.js";
@@ -21,7 +15,7 @@ import { pick } from "./runtimes/index.js";
 import type { HookPayload } from "./runtimes/types.js";
 import { claudeHooksPath } from "./runtimes/claude.js";
 import { diffPatch, merge, discard } from "./reconcile.js";
-import { listRepos, listBranches, defaultBranch, normalizeCloneUrl, cloneArgv } from "./repos.js";
+import { listRepos, listBranches, defaultBranch, normalizeCloneUrl, cloneArgv, safeRepoName } from "./repos.js";
 import { workspaceChangedFiles, workspaceDiff, workspaceDiscardFile } from "./workspace.js";
 import { saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER } from "./upload.js";
 import { moveLeadHost, resumeAgent, switchAccount, waitUntilGone, type RecoveryCtx } from "./recovery.js";
@@ -379,7 +373,11 @@ export function registerAgentApi(
         const argv = cloneArgv(normalizeCloneUrl(url), dest);
         if (!argv) return reply.code(400).send({ error: "clone url must be https://, ssh:// or user@host:path" });
         await runGit(dest, argv, { timeout: 180000 });
-      } else await runGit(dest, ["init", dest], { timeout: 15000 });
+      } else {
+        // console account, the new repo in the work folder: main with one empty commit. No
+        // neutral pair in the global config here: the commit gets it with -c only when needed.
+        await initLocalRepo(dest);
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return reply.code(400).send({ error: msg.slice(0, 400) });
@@ -489,7 +487,7 @@ export function registerAgentApi(
     // A new login: the kept answer of the old state goes.
     // The agents that wait for this sign-in start now, not at the next minute.
     // Only where a worker can wait for this sign-in (strong protection: agentStatus).
-    onDone: (a) => { agentStatus?.forget(); deps.onClaudeLogin?.(a); void startHeld(); if (agentStatus) void checkWaiting().catch(() => {}); },
+    onDone: (a) => { agentStatus?.forget(); deps.onClaudeLogin?.(a); void startHeld(); if (agentStatus) checkWaitingSoon(); },
   });
   app.addHook("onClose", async () => claudeLogin.stop());
   // The second sign-in's own flow, through its own helper (never the first one's).
@@ -507,7 +505,7 @@ export function registerAgentApi(
     deps.chiefStatus?.forget();
     deps.onClaudeLogin?.(DEFAULT_ACCOUNT);
     void deps.chiefWait?.signedInNow?.().catch(() => {});
-    void checkWaiting().catch(() => {});
+    checkWaitingSoon();
     void startHeld();
   }) : null;
   if (ones) app.addHook("onClose", async () => ones.mint.stop());
@@ -891,9 +889,17 @@ export function registerAgentApi(
       }
     }
   }
-  const waiter = setInterval(() => { void checkWaiting().catch(() => {}); }, 60_000);
+  // A check that nothing awaits (the end of a sign-in, the minute's): close waits for it, so no
+  // record write of a start lands after the server closed.
+  const checksRunning = new Set<Promise<void>>();
+  function checkWaitingSoon(): void {
+    const run = checkWaiting().catch(() => {});
+    checksRunning.add(run);
+    void run.then(() => checksRunning.delete(run));
+  }
+  const waiter = setInterval(checkWaitingSoon, 60_000);
   waiter.unref?.();
-  app.addHook("onClose", async () => clearInterval(waiter));
+  app.addHook("onClose", async () => { clearInterval(waiter); await Promise.all([...checksRunning]); });
 
   // A lead or the fleet master that a move gave a new login and whose relaunch waits for a quiet
   // moment: its id and the login its Claude still runs on.

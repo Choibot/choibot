@@ -5,7 +5,7 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isStuckAnswer } from "../../server/chief/queue/sections";
 import { sortOpen } from "../../server/chief/queue/priority";
 import type { QueueAction } from "./useQueueKeys";
-import { canAccept, githubUrl, isPin, replyValue } from "./queueDetail";
+import { canAccept, githubUrl, isPin, localPrHref, replyValue } from "./queueDetail";
 
 export type ActionPlan =
   | { t: "answer"; item: QueueItem; value: string; text?: string; images?: string[]; sent?: true }
@@ -14,7 +14,9 @@ export type ActionPlan =
   | { t: "checkPr"; item: QueueItem }
   | { t: "snooze"; item: QueueItem; minutes: number }
   | { t: "open"; url: string }
-  // `m` on a pr item with a GitHub PR: the Merge button's confirm step opens (QueueMerge.tsx).
+  // `o` on a branch ticket: its Reconcile panel, in this tab (an in-app link, as the menu's link).
+  | { t: "go"; href: string }
+  // `m` on a pr item (a GitHub PR or a branch): the Merge button's confirm step opens (QueueMerge.tsx).
   | { t: "mergeAsk"; item: QueueItem }
   | { t: "focusReply" };
 
@@ -52,13 +54,16 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
       return { t: "snooze", item: f, minutes: c.snoozeMin };
     case "open": {
       // The `o` key opens what the "Open PR #n" link opens: the PR on GitHub (a GitHub url only).
+      // A branch ticket: what "Open Reconcile" opens.
+      const href = localPrHref(f);
+      if (href) return { t: "go", href };
       const url = f.pr && "url" in f.pr ? githubUrl(f.pr.url) : f.preview?.url;
       return url ? { t: "open", url } : null;
     }
     case "changes": case "reply":
       return { t: "focusReply" };
     case "merge":
-      return f.kind === "pr" && f.pr && "url" in f.pr ? { t: "mergeAsk", item: f } : null;
+      return f.kind === "pr" && f.pr && ("url" in f.pr || "local" in f.pr) ? { t: "mergeAsk", item: f } : null;
     case "send": {
       const text = c.draft.trim();
       const images = c.images ?? [];

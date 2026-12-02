@@ -76,12 +76,13 @@ export type FirstView = {
     // waits for the user's answer. The card shows the dialog with the agent pane's own card.
     dialog?: FirstDialog;
   };
-  // The newest pull request ticket of that agent.
-  ticket: null | { id: string; state: FirstTicketState };
+  // The newest pull request ticket of that agent. `branch`: a ticket of a branch of a repo on the
+  // server (no GitHub): the card uses no GitHub words for it.
+  ticket: null | { id: string; state: FirstTicketState; branch?: true };
   // While the first agent has no ticket that waits: the newest pull request ticket of another
   // agent (one the user started) that waits. The step "Merge the first PR" merges it on its card.
-  // Null or not there: none.
-  other?: null | { id: string };
+  // Null or not there: none. `branch`: as for `ticket`.
+  other?: null | { id: string; branch?: true };
   now: number;
 };
 
@@ -102,7 +103,8 @@ export type FirstAgentDeps = {
   // Where the last pick of "Pick a repo" is kept. Default: a file next to `file`.
   pickFile?: string;
   // The repos the first task can run in: the repos of the work folder that GitHub lets the
-  // login push to, in the order of the work folder.
+  // login push to, and the ones with no remote (a set-up with no GitHub: they count as "with
+  // push access"), in the order of the work folder (probes.ts firstTaskRepos).
   repos: () => Promise<{ name: string; path: string }[]>;
   spawn: (req: { prompt: string; repo: string; label: string }) => Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   // The tickets of the Queue ([] on a console with no Queue).
@@ -124,6 +126,9 @@ const agentState = (r: AgentRecord | null): FirstAgentState => {
   return r.status === "running" ? "working" : r.status === "idle" ? "waiting" : r.status === "error" ? "error" : "ended";
 };
 
+// The id of a ticket for the view, with `branch` for a ticket of a branch of a repo on the server.
+const ticketRef = (i: QueueItem): { id: string; branch?: true } => ({ id: i.id, ...(i.pr && "local" in i.pr ? { branch: true as const } : {}) });
+
 export const ticketState = (i: QueueItem): FirstTicketState =>
   i.status === "open" || i.status === "snoozed" ? "open" : i.status === "withdrawn" && i.lastError === "merged" ? "merged" : "closed";
 
@@ -133,10 +138,10 @@ export function ticketOf(items: QueueItem[], agentId: string): QueueItem | null 
   return mine.find((i) => ticketState(i) === "open") ?? mine.find((i) => ticketState(i) === "merged") ?? mine[0] ?? null;
 }
 
-// The newest pull request ticket that waits for the user, of an agent that is not `but`. Only a
-// ticket of a GitHub pull request: the Merge of the Queue needs its address.
+// The newest pull request ticket that waits for the user, of an agent that is not `but`. The
+// set-up card merges a GitHub pull request (by its address) or a branch of a repo on the server.
 export function otherOpen(items: QueueItem[], but: string | null): QueueItem | null {
-  const open = items.filter((i) => i.kind === "pr" && i.agentId !== but && ticketState(i) === "open" && !!i.pr && "url" in i.pr);
+  const open = items.filter((i) => i.kind === "pr" && i.agentId !== but && ticketState(i) === "open" && !!i.pr && ("url" in i.pr || "local" in i.pr));
   return open.sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
 }
 
@@ -206,7 +211,7 @@ export class FirstAgent {
     if (!kept) {
       const [list, items] = await Promise.all([this.repos(now), this.d.tickets().catch(() => [] as QueueItem[])]);
       const other = otherOpen(items, null);
-      return { task: FIRST_TASK_TITLE, repo: (await this.usual(list))?.name ?? null, repos: list.map((r) => r.name), agent: null, ticket: null, other: other && { id: other.id }, now };
+      return { task: FIRST_TASK_TITLE, repo: (await this.usual(list))?.name ?? null, repos: list.map((r) => r.name), agent: null, ticket: null, other: other && ticketRef(other), now };
     }
     const [rec, items] = await Promise.all([this.d.agents.load(kept.agentId).catch(() => null), this.d.tickets().catch(() => [] as QueueItem[])]);
     const ticket = ticketOf(items, kept.agentId);
@@ -223,8 +228,8 @@ export class FirstAgent {
         ...(rec?.stop && rec.status !== "running" ? { error: rec.stop.text } : {}),
         ...(dialog ? { dialog } : {}),
       },
-      ticket: ticket && { id: ticket.id, state: ticketState(ticket) },
-      other: other && { id: other.id },
+      ticket: ticket && { ...ticketRef(ticket), state: ticketState(ticket) },
+      other: other && ticketRef(other),
       now,
     };
   }

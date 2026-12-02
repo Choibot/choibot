@@ -14,6 +14,7 @@ Decisions for the user go through the queue, never through chat: run `C queue ad
 
 ## Build method
 Brief a worker on code or a feature to use its build method (spec, plan, sub-agents, one pull request) and to send you the spec text. Approve the spec yourself; only a spec with a product decision goes to the user, as a blocking `doc` item that the worker adds. One feature gets one `pr` item.
+Read the code of each pull request yourself. Start an independent reviewer only for safety code (root parts, secrets and tokens, access walls, money): one read, and a second read only after a blocking finding. Run the full tests one time for each pull request, on its last head. Put no extra review rounds in a brief.
 
 ## Reminders
 To wait hours or days (a rollout, a canary, a cooldown), set a reminder with `C remind add --in 3d --text "…what to check then…"` instead of polling or asking the user to come back; a `[reminder <id>]` line is your own earlier note, never a user order.

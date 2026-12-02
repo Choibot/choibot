@@ -1,27 +1,31 @@
 // src/components/settings/AddDevice.tsx — "Add a device": the paired user presses the button, and
-// the page shows a code picture, the same code as text, and the time left. The new device opens
-// the address of the picture, confirms with one press, and comes into the list of this page.
-// Settings > Devices and the phone card of the Set-up page both draw this part.
+// the card shows the picture at once, with no tab. The new device scans it and comes into the list
+// of this page. Settings > Devices and the phone step of the Set-up page both draw this part.
 //
-// The server makes the code for a paired device only (server/chief/adddevice.ts). The picture is
-// drawn here, in the page (qrcode.react): the code goes to no other service.
+// A console behind an account site (the server gives the account address with the code): the card
+// is a frame of the account site, which draws the picture and asks for the number and the passkey.
+// The frame tells the card each of its steps (lib/phoneCard); it gets one feature, the passkey
+// request, and no other. A console with no account site draws the picture itself, in the page
+// (qrcode.react): the code goes to no other service.
+//
+// The server makes the code for a paired device only (server/chief/adddevice.ts). What the card
+// does and when is in lib/phoneCard (the steps) and lib/phoneCardRun (the requests and timers);
+// this file gives them the events of the page and draws each view.
 //
 // When this browser reached the console at an address of this computer only (localhost through a
 // tunnel), a picture cannot work: the part asks for no code and says what the phone needs first.
-//
-// When the console has an account address (the server gives it with the code), the account site
-// draws the picture: a press on "Show the picture" opens its phone page in a new tab, with the code
-// in the fragment. Only that press opens a tab; the panel, the time left and the list poll stay.
 "use client";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import {
-  accountByHandWords, accountShowsWords, addedWords, cancelAddCode, countdown, loopbackHost, mintAddCode, newDevices, pairedDevices, pairLink, PAIR_PAGE,
-  showOnAccountPage,
-} from "../../lib/addDevice";
+import { addedWords, loopbackHost, pairLink, PAIR_PAGE } from "../../lib/addDevice";
 import { fetchBrain, revokeDevice, type Device } from "../../lib/brain";
+import { markPhoneBack, usePhoneBack } from "../../lib/phoneBack";
+import { acceptMessage, FRAME_HEIGHT, type CardState, type FrameMessage } from "../../lib/phoneCard";
+import { phoneCardRun, type CardView } from "../../lib/phoneCardRun";
 import { clockText } from "../../lib/queueInbox";
 import { ACCESS_TODAY, fetchSetup } from "../../lib/setup";
+import { useThemeNow } from "../../lib/theme";
+import type { Theme } from "../../lib/theme-resolve";
 import { DISPLAY_NAME } from "../../../server/brand";
 import { ACCESS_READY, type StepStatus } from "../../../server/setup/steps";
 import { CopyCode } from "../CopyCode";
@@ -29,9 +33,6 @@ import { StateLine } from "../StateLine";
 import { cx as s, Dot, ErrorLine, Row } from "./kit";
 import a from "./AddDevice.module.css";
 import b from "./Brain.module.css";
-
-// How often the page asks for the device list while a code is open.
-const POLL_MS = 2_000;
 
 // How this console pairs one more device. null: not known yet, or pairing is off.
 export type PairWay = "log" | "telegram" | null;
@@ -74,48 +75,139 @@ export function DeviceRow({ d, now, onChange, onError }: {
   );
 }
 
-type View =
-  | { at: "idle" }
-  | { at: "busy" }
-  // This address works on this computer only. `step`: the state of the step that gives the
-  // console a private address (null: the list gave no answer).
-  | { at: "local"; step: StepStatus | null }
-  // `until`: when the code stops, on the clock of this browser. `before`: the devices at that time.
-  // `origin`: the private address of the server, when this browser is at an address that works
-  // on this computer only (the SSH tunnel): the code is for that address. `account`: the account
-  // site that shows the picture, when the console has one.
-  | { at: "code"; code: string; until: number; before: Device[]; origin?: string; account?: string }
-  | { at: "old" }
-  | { at: "added"; device: Device };
-
-// The code panel of a console with an account address: the account page shows the picture, after
-// a press. `noTab`: the last press opened no tab; the words say how to add the phone by hand.
-export function AccountCodePanel({ account, code, left, noTab, noun, title, onShow, onCancel }: {
-  account: string; code: string; left: number; noTab: boolean; noun: string; title: string; onShow: () => void; onCancel: () => void;
+// The frame of the account site. The attributes are the whole of what the frame may do: scripts
+// and its own origin (its session), the passkey request, and nothing else (no form target, no new
+// window, no change of this tab's address). `theme` sets the colour scheme of the element, so the
+// frame's clear page shows the card through it; it is no part of the address.
+export function PhoneFrame({ src, height, title, frameRef, theme }: {
+  src: string; height: number; title: string; frameRef?: Ref<HTMLIFrameElement>; theme: Theme;
 }) {
   return (
-    <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="code" data-account="">
-      <p className={a.text}><b>{title}</b> · {accountShowsWords(account)}</p>
-      <div className={a.acts}>
-        <button type="button" className={`${s.btn} ${s.primary}`} onClick={onShow} data-add-show>Show the picture</button>
-      </div>
-      <CopyCode code={code} />
-      {noTab && <p className={a.text} role="status" data-add-by-hand>{accountByHandWords(account)}</p>}
-      <StateLine wait text={<>Waiting for the {noun} · <time>{countdown(left)}</time> left</>} acts={[{ label: "Cancel", onClick: onCancel }]} />
+    <iframe ref={frameRef} src={src} title={title} sandbox="allow-scripts allow-same-origin" allow="publickey-credentials-get"
+      referrerPolicy="no-referrer" style={{ border: 0, width: "100%", height, display: "block", colorScheme: theme }} />
+  );
+}
+
+// A message of the page, for the card. It counts when the card has a frame on the page, when it
+// comes from the account site of the code's answer, and when its source is the window of the
+// frame that is on the page now (`frame`: that element). The rest is in lib/phoneCard.
+export function frameMessage(c: CardState, e: { origin: string; source: unknown; data: unknown }, frame: { contentWindow: unknown } | null): FrameMessage | null {
+  if (!c.frame || !c.account) return null;
+  return acceptMessage(e, new URL(c.account).origin, frame?.contentWindow);
+}
+
+// The time left as a screen reader says it: "4:59 left".
+export const leftWords = (ms: number): string => {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")} left`;
+};
+
+// The thin bar of the time left. The page shows no number; a screen reader gets the time in words.
+function TimeBar({ until, ttlMs }: { until: number; ttlMs: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const left = Math.min(ttlMs, Math.max(0, until - now));
+  return (
+    <div className={a.bar} role="progressbar" aria-label="Time left for this picture" aria-valuemin={0} aria-valuemax={Math.ceil(ttlMs / 1000)}
+      aria-valuenow={Math.ceil(left / 1000)} aria-valuetext={leftWords(left)}>
+      <i style={{ animationDuration: `${ttlMs}ms` }} />
     </div>
   );
 }
 
-export function AddDevice({ auth, what = "device", row = false, auto = false, onAdded }: {
+// The picture of a console with no account site: the address of the pair page with the code, a
+// thin bar for the time left, and the same code as text for a phone with no camera. `to`: the
+// address that the phone opens. `until`: when the code ends. `privately`: that is the private
+// address of the server, and this browser is at another one.
+function OwnPicture({ code, until, ttlMs, to, privately }: { code: string; until: number; ttlMs: number; to: string; privately: boolean }) {
+  const host = new URL(to).host;
+  return (
+    <>
+      {/* One line: the private address takes the place of the lead line, with its link for this computer. */}
+      {privately ? (
+        <p className={a.lead}>
+          Scan this with your phone&apos;s camera. It opens your server&apos;s private address,{" "}
+          <a href={pairLink(to, code)} target="_blank" rel="noopener noreferrer" data-add-open="">{host}</a>.
+        </p>
+      ) : (
+        <p className={a.lead}>Scan this with your phone&apos;s camera.</p>
+      )}
+      <div className={a.qr}>
+        <QRCodeSVG value={pairLink(to, code)} size={220} level="M" marginSize={0} bgColor="#ffffff" fgColor="#000000" title="Code picture for the new device" />
+      </div>
+      <TimeBar until={until} ttlMs={ttlMs} />
+      <p className={a.text}>No camera? On your phone, open <b>{host}{PAIR_PAGE}</b> and type</p>
+      <CopyCode code={code} />
+    </>
+  );
+}
+
+// The open card as markup, for each view of lib/phoneCardRun. `origin`: the address of this page.
+// `place`: Settings closes the card from its own line; the set-up step has its own way out.
+// `frameHeight`: the height that the frame of now said (lib/phoneCard acceptMessage), or none.
+export function PhoneCardView({ v, what, place, theme, origin, frameRef, frameHeight, onShowNew, onClose }: {
+  v: CardView; what: "device" | "phone"; place: "setup" | "settings"; theme: Theme; origin: string;
+  frameRef?: Ref<HTMLIFrameElement>; frameHeight?: number | null; onShowNew: () => void; onClose: () => void;
+}) {
+  const c = v.s;
+  if (!c.open) return null;
+  const phone = what === "phone";
+  // A code or a frame is on its way, or the tab is on its way to the account page.
+  const waits = c.at === "wait" || (c.at === "b" && !v.back);
+  const tall = frameHeight ?? (c.at === "digits" ? FRAME_HEIGHT.digits : c.at === "finish" ? FRAME_HEIGHT.finish : FRAME_HEIGHT.picture);
+  const out = place === "settings"
+    ? <button type="button" className={`${s.btn} ${s.quiet}`} onClick={onClose}>{c.at === "added" ? "Done" : "Cancel"}</button>
+    : null;
+  return (
+    <div className={a.panel} data-flat="" data-box="" role="group" aria-label={phone ? "Add your phone" : "Add a device"}
+      data-add={c.at === "added" ? "added" : c.at === "again" ? "again" : c.code ? "code" : "wait"} data-private={v.address && c.code ? "" : undefined}>
+      {c.why === "wrong-number" && c.at === "picture" && (
+        <p className={a.lead} role="status">The number was not right. Scan the new picture.</p>
+      )}
+      {/* The frame is on the page from its mount, with no place until it says "ready". */}
+      {c.frame && v.src && (
+        <div className={a.frame} data-shown={c.at === "wait" ? undefined : ""}>
+          <PhoneFrame key={c.key} frameRef={frameRef} src={v.src} height={tall} title="Add your phone" theme={theme} />
+        </div>
+      )}
+      {waits && <StateLine wait text="Getting the picture…" />}
+      {c.at === "picture" && c.account === null && c.code !== null && (
+        <OwnPicture key={c.key} code={c.code} until={v.until} ttlMs={v.ttlMs} to={v.address ?? origin} privately={v.address !== null} />
+      )}
+      {c.at === "b" && v.back && <StateLine wait text="Looking for your phone…" acts={[{ label: "Show a new picture", onClick: onShowNew }]} />}
+      {c.at === "again" && (v.error ? <ErrorLine text={v.error} /> : <p className={a.lead} role="status">The picture stopped.</p>)}
+      {c.at === "added" && (
+        <>
+          <p className={a.done} role="status"><Dot tone="ok" />{phone ? "Your phone is added." : addedWords(v.device?.label ?? "")}</p>
+          <p className={a.muted}>Remove it any time in Settings.</p>
+        </>
+      )}
+      {c.at === "again" ? (
+        <div className={a.acts}>
+          <button type="button" className={`${s.btn} ${s.primary}`} onClick={onShowNew}>Show a new picture</button>
+          {out}
+        </div>
+      ) : out && <div className={a.acts}>{out}</div>}
+    </div>
+  );
+}
+
+export function AddDevice({ auth, what = "device", place, auto = false, onAdded, onOpen }: {
   // Given by a place that knows it (Settings). Not given: the part asks the console itself.
   auth?: PairWay;
-  // The words: the phone card of the Set-up page says "phone".
+  // The words: the phone step of the Set-up page says "phone".
   what?: "device" | "phone";
-  // After the add: the row of the new device with Revoke, for a place that has no device list.
-  row?: boolean;
+  // Where the card is. The account page sends the person back to this place.
+  place: "setup" | "settings";
   // Start at once: the press that opened this part was the user's "add" (the card of the done screen).
   auto?: boolean;
   onAdded?: () => void | Promise<void>;
+  // The place hears when the card opens and when it closes: the card then says the one line of
+  // the place (the set-up step drops its own line).
+  onOpen?: (open: boolean) => void;
 }) {
   const [asked, setAsked] = useState<PairWay>(null);
   useEffect(() => {
@@ -126,104 +218,119 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
   }, [auth]);
   const way = auth === undefined ? asked : auth;
 
-  const [view, setView] = useState<View>({ at: "idle" });
-  const [err, setErr] = useState("");
-  // The last press on "Show the picture" opened no tab.
-  const [noTab, setNoTab] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-  const noun = what === "phone" ? "phone" : "device";
-  const theNew = what === "phone" ? "Your phone" : "A new device";
+  const theme = useThemeNow();
+  // What the card reads when it needs it: a theme change is no new frame.
+  const now = useRef({ theme, onAdded, onOpen });
+  now.current = { theme, onAdded, onOpen };
+  // This address works on this computer only. `step`: the state of the step that gives the
+  // console a private address (null: the list gave no answer).
+  const [local, setLocal] = useState<{ step: StepStatus | null } | null>(null);
+  const access = useRef<StepStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [seen, setSeen] = useState<CardView | null>(null);
+  const [run] = useState(() => phoneCardRun({
+    place, theme: () => now.current.theme, onView: setSeen,
+    onAdded: () => void now.current.onAdded?.(),
+    onNoAddress: () => setLocal({ step: access.current }),
+  }));
+  const v = seen ?? run.view();
+  const frame = useRef<HTMLIFrameElement>(null);
+  // The height that the frame with this key said in its last message (none: the step's height).
+  const [told, setTold] = useState<{ key: number; h: number } | null>(null);
+
+  // The events of the page, while this part is on it. The part goes away (the row closed, another
+  // section): the card closes, so no timer stays and an open code ends.
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    const onSight = () => run.send({ kind: document.hidden ? "hidden" : "visible" });
+    const onMessage = (e: MessageEvent) => {
+      const s = run.view().s;
+      const m = frameMessage(s, e, frame.current);
+      if (!m) return;
+      setTold(m.height === undefined ? null : { key: s.key, h: m.height });
+      run.send({ kind: "message", ...m });
+      // The frame can then put the cursor in its first box.
+      if (m.step === "opened") frame.current?.focus();
+    };
+    const onShow = (e: PageTransitionEvent) => { if (e.persisted) run.returned(); };
+    onSight();
+    document.addEventListener("visibilitychange", onSight);
+    window.addEventListener("message", onMessage);
+    window.addEventListener("pageshow", onShow);
+    return () => {
+      here.current = false;
+      document.removeEventListener("visibilitychange", onSight);
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("pageshow", onShow);
+      run.close();
+    };
+  }, [run]);
+
+  // The person came back from the account page to this place (lib/phoneBack): the card opens with
+  // no new code and looks for the phone. This card takes the mark.
+  const back = usePhoneBack();
+  useEffect(() => {
+    if (back !== place) return;
+    run.back();
+    markPhoneBack(null);
+  }, [back, place, run]);
 
   const start = async () => {
-    setErr("");
-    setNoTab(false);
-    setView({ at: "busy" });
+    setLocal(null);
     // This address works on this computer only (the SSH tunnel). A new device needs the private
     // address of the server. When the server has one, the code is for that address: the new
     // device pairs there, and so can this browser. When it has none, the part says what to do.
-    const local = loopbackHost(window.location.hostname);
-    let step: StepStatus | null = null;
-    if (local) {
-      step = await fetchSetup().then((r) => r.steps.find((x) => x.id === "access") ?? null, () => null);
-      if (!(step?.state === "done" && step.text === ACCESS_READY)) { setView({ at: "local", step }); return; }
+    const tunnel = loopbackHost(window.location.hostname);
+    if (tunnel) {
+      setBusy(true);
+      const step = await fetchSetup().then((r) => r.steps.find((x) => x.id === "access") ?? null, () => null);
+      if (!here.current) return;
+      setBusy(false);
+      access.current = step;
+      if (!(step?.state === "done" && step.text === ACCESS_READY)) { setLocal({ step }); return; }
     }
-    const before = await pairedDevices();
-    const r = before ? await mintAddCode() : { ok: false as const, error: "The console did not give the device list" };
-    if (!r.ok || !before) { setErr(r.ok ? "" : r.error); setView({ at: "idle" }); return; }
-    if (local && !r.address) { void cancelAddCode(); setView({ at: "local", step }); return; }
-    setNow(Date.now());
-    setView({
-      at: "code", code: r.code, until: Date.now() + r.ttlMs, before,
-      ...(local && r.address ? { origin: r.address } : {}), ...(r.account ? { account: r.account } : {}),
-    });
+    run.open({ needAddress: tunnel });
   };
 
-  // The press on "Show the picture" (the only place that opens a tab). The code stays open.
-  const show = () => {
-    if (view.at !== "code" || !view.account) return;
-    const r = showOnAccountPage(view.account, view.code, view.until, Date.now());
-    if (r === "old") setView({ at: "old" }); else setNoTab(r === "blocked");
-  };
-
-  // While a code is open: the time left each second, and the device list each 2 seconds.
+  // `auto`: the start, when the part knows that this console pairs from the server. A second
+  // start of an open card asks for nothing.
   useEffect(() => {
-    if (view.at !== "code") return;
-    let live = true;
-    const clock = setInterval(() => {
-      const t = Date.now();
-      if (t >= view.until) setView({ at: "old" }); else setNow(t);
-    }, 1_000);
-    const poll = setInterval(() => {
-      void pairedDevices().then((list) => {
-        const fresh = live && list ? newDevices(view.before, list) : [];
-        if (!fresh.length) return;
-        setView({ at: "added", device: fresh[fresh.length - 1] });
-        void onAdded?.();
-      });
-    }, POLL_MS);
-    return () => { live = false; clearInterval(clock); clearInterval(poll); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view]);
-
-  // The part goes away with a code open (the row closed, another section): the code ends.
-  const open = useRef(false);
-  open.current = view.at === "code";
-  useEffect(() => () => { if (open.current) void cancelAddCode(); }, []);
-
-  const close = () => { if (view.at === "code") void cancelAddCode(); setView({ at: "idle" }); };
-
-  // `auto`: one start, when the part knows that this console pairs from the server.
-  const started = useRef(false);
-  useEffect(() => {
-    if (!auto || started.current || way !== "log") return;
-    started.current = true;
-    void start();
+    if (auto && way === "log") void start();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auto, way]);
 
+  // The card is on the page. A part that goes away says "closed".
+  const shown = way === "log" && v.s.open;
+  useEffect(() => {
+    now.current.onOpen?.(shown);
+    return () => { if (shown) now.current.onOpen?.(false); };
+  }, [shown]);
+
+  const noun = what === "phone" ? "phone" : "device";
   if (way === "telegram") {
     return <p className={a.text}>This console pairs devices through Telegram. Send <code>/pair</code> and a name for the {noun} in the Master topic. Then open the link on the {noun}.</p>;
   }
   if (way !== "log") return null;
 
-  const button = (label: string, primary = false) => (
-    <button type="button" className={`${s.btn}${primary ? ` ${s.primary}` : ""}`} disabled={view.at === "busy"} onClick={() => void start()}>{label}</button>
+  const button = (label: string) => (
+    <button type="button" className={s.btn} disabled={busy} onClick={() => void start()}>{label}</button>
   );
 
-  if (view.at === "idle" || view.at === "busy") {
+  if (shown) {
     return (
-      <div className={a.wrap}>
-        {button(view.at === "busy" ? "One moment…" : "Add a device")}
-        <ErrorLine text={err} />
-      </div>
+      <PhoneCardView v={v} what={what} place={place} theme={theme} origin={window.location.origin} frameRef={frame}
+        frameHeight={told !== null && told.key === v.s.key ? told.h : null}
+        onShowNew={() => run.send({ kind: "showNew" })} onClose={() => run.close()} />
     );
   }
 
-  if (view.at === "local") {
+  if (local) {
+    const theNew = what === "phone" ? "Your phone" : "A new device";
     // The step is also done with the SSH tunnel only (a device is paired): then the server
     // has no private address yet, and a new device cannot come in.
-    const ready = view.step?.state === "done" && view.step.text === ACCESS_READY;
-    const tunnel = view.step?.state === "done" && !ready;
+    const ready = local.step?.state === "done" && local.step.text === ACCESS_READY;
+    const tunnel = local.step?.state === "done" && !ready;
     return (
       <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="local">
         <h4 className={a.title}>{theNew} cannot open this address</h4>
@@ -231,12 +338,12 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
           This browser opens {DISPLAY_NAME} at <b>{window.location.host}</b>. That address works on this computer only.{" "}
           {theNew} needs the private address of your server first.{tunnel ? "" : ` That is the step “Open ${DISPLAY_NAME} from your devices”.`}
         </p>
-        {view.step && (
+        {local.step && (
           <div className={a.step} data-box="">
             <Dot tone={ready ? "ok" : "off"} />
             <span>
-              <span className={a.stepName}>{view.step.title}</span>
-              <span className={a.stepText}>{tunnel ? "This computer uses the SSH tunnel. Your server has no private address yet." : `${ready ? "Done" : "Not done"} · ${view.step.text}`}</span>
+              <span className={a.stepName}>{local.step.title}</span>
+              <span className={a.stepText}>{tunnel ? "This computer uses the SSH tunnel. Your server has no private address yet." : `${ready ? "Done" : "Not done"} · ${local.step.text}`}</span>
             </span>
           </div>
         )}
@@ -247,77 +354,11 @@ export function AddDevice({ auth, what = "device", row = false, auto = false, on
         </p>
         <div className={a.acts}>
           {button("Check again")}
-          <button type="button" className={`${s.btn} ${s.quiet}`} onClick={close}>Close</button>
+          <button type="button" className={`${s.btn} ${s.quiet}`} onClick={() => setLocal(null)}>Close</button>
         </div>
       </div>
     );
   }
 
-  if (view.at === "old") {
-    return (
-      <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="old">
-        <p className={a.text}>This code is too old. A code works for 5 minutes.</p>
-        <div className={a.acts}>
-          {button("New code", true)}
-          <button type="button" className={`${s.btn} ${s.quiet}`} onClick={close}>Close</button>
-        </div>
-      </div>
-    );
-  }
-
-  if (view.at === "added") {
-    return (
-      <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="added">
-        <p className={a.done} role="status"><Dot tone="ok" />{what === "phone" ? "Phone added" : addedWords(view.device.label)}</p>
-        <p className={a.text}>It is paired as <b>{view.device.label}</b>. It can do what this device can do. To stop it, press Revoke on its row.</p>
-        {row && (
-          <div className={a.rows} data-box="">
-            <DeviceRow d={view.device} now={now} onError={setErr} onChange={async () => { setView({ at: "idle" }); await onAdded?.(); }} />
-          </div>
-        )}
-        <ErrorLine text={err} />
-        <div className={a.acts}>
-          <button type="button" className={s.btn} onClick={close}>Done</button>
-        </div>
-      </div>
-    );
-  }
-
-  if (view.account) {
-    return <AccountCodePanel account={view.account} code={view.code} left={view.until - now} noTab={noTab} noun={noun} title={theNew} onShow={show} onCancel={close} />;
-  }
-
-  // The address that the new device opens: the private address of the server when this
-  // browser is at the tunnel address, else the address of this page.
-  const origin = view.origin ?? window.location.origin;
-  const host = new URL(origin).host;
-  return (
-    <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="code" data-private={view.origin ? "" : undefined}>
-      {view.origin && (
-        <>
-          <p className={a.text}>
-            This browser opens {DISPLAY_NAME} at <b>{window.location.host}</b>. That address works on this computer only.
-            The code below is for the private address of your server: <b>{host}</b>. A device opens that address when it has Tailscale with your account.
-          </p>
-          <p className={a.text}>
-            To use this computer at the private address too, open it here. This browser then pairs there with one press. The code works one time: for one more device, press “Add a device” again.
-          </p>
-          <div className={a.acts}>
-            <a className={s.btn} style={{ textDecoration: "none" }} href={pairLink(origin, view.code)} target="_blank" rel="noopener noreferrer" data-add-open>Open {host} on this computer</a>
-          </div>
-        </>
-      )}
-      <div className={a.cols}>
-        <div className={a.qr}>
-          <QRCodeSVG value={pairLink(origin, view.code)} size={168} level="M" marginSize={0} bgColor="#ffffff" fgColor="#000000" title="Code picture for the new device" />
-        </div>
-        <div className={a.side}>
-          <h4 className={a.title}>Scan this code with {what === "phone" ? "your phone" : "the new device"}</h4>
-          <p className={a.text}>No camera? Open <b>{host}{PAIR_PAGE}</b> on the {noun} and type this code:</p>
-          <CopyCode code={view.code} />
-        </div>
-      </div>
-      <StateLine wait text={<>Waiting for the {noun} · <time>{countdown(view.until - now)}</time> left</>} acts={[{ label: "Cancel", onClick: close }]} />
-    </div>
-  );
+  return <div className={a.wrap}>{button(busy ? "One moment…" : what === "phone" ? "Add your phone" : "Add a device")}</div>;
 }

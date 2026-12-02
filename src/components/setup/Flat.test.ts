@@ -12,7 +12,8 @@ import { describe, expect, it, vi } from "vitest";
 import { STEPS, type StepStatus } from "../../../server/setup/steps";
 import type { SetupAnswer } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
-import { AccountCodePanel } from "../settings/AddDevice";
+import { newCard, nextCard } from "../../lib/phoneCard";
+import { PhoneCardView } from "../settings/AddDevice";
 import { Block } from "../settings/kit";
 import { WaitsForSignIn } from "../WaitsForSignIn";
 import { SetupStage } from "./Stage";
@@ -47,8 +48,11 @@ describe("the flat rule", () => {
   });
 
   it("the code panel of Add a device: a frame with its box, the code with Copy in it", () => {
-    const html = renderToStaticMarkup(createElement(AccountCodePanel, {
-      account: "https://app.example.com/", code: "K7QF-2M9X", left: 299_000, noTab: false, noun: "phone", title: "Your phone", onShow: () => {}, onCancel: () => {},
+    // A console with no account site draws the picture and the code itself.
+    const s = nextCard(nextCard(newCard(false), { kind: "open" }).s, { kind: "minted", code: "K7QF-2M9X", ttlMs: 300_000 }).s;
+    const html = renderToStaticMarkup(createElement(PhoneCardView, {
+      v: { s, src: null, until: 300_000, ttlMs: 300_000, address: null, device: null, error: "", back: false },
+      what: "phone", place: "setup", theme: "dark", origin: "https://console.example.com", onShowNew: () => {}, onClose: () => {},
     }));
     expect(html).toMatch(/^<div class="[^"]*" data-flat="" data-box=""/);
     expect(html).toMatch(/<output[^>]*>K7QF-2M9X<\/output><button[^>]*aria-label="Copy the code"/);
