@@ -462,6 +462,14 @@ describe("GET /api/messages/peers", () => {
     ]);
   });
 
+  it("an idle agent with a sub-agent at work is running; with an old command it is idle", async () => {
+    records.set("w-free", rec("w-free", { label: "Free worker", status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] }));
+    records.set("w-m", rec("w-m", { label: "Worker M", runtime: "codex", status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] }));
+    const list = await peers(userHdr);
+    expect(list.find((p) => p.id === "w-free")?.state).toBe("running");
+    expect(list.find((p) => p.id === "w-m")?.state).toBe("idle");
+  });
+
   it("an agent: only the agents it may write to, never itself", async () => {
     const ids = async (id: string) => (await peers(agentHdr(id))).map((p) => p.id);
     expect(await ids("w-a")).toEqual(["lead-a"]);

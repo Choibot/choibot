@@ -152,6 +152,31 @@ describe("CardPoster posts", () => {
     expect(edits(h)[0]).toMatchObject({ chat_id: USER_ID, message_id: cardId });
   });
 
+  it("a notice: plain text with no format and no link preview, at the post and at the edit", async () => {
+    const h = setup();
+    const signs = "*b* _i_ [x](http://y) <b>x</b> `c`";
+    const { id } = await h.store.add({
+      kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", title: signs, body: signs, blocking: false,
+    });
+    await h.poster.idle();
+    const [card] = h.bot.sent("sendMessage");
+    expect(card.text).toBe(`? notice · from a script of this console · now\n${signs}\n${signs}`);
+    expect(buttons(card.reply_markup)).toEqual(["Done", "Reply…", "Snooze 1h"]);
+    await patch(h, id, (it) => ({ ...answered(it), answer: { ...userAnswer(), value: "approve" } }));
+    await h.poster.idle();
+    const [edit] = edits(h);
+    expect(edit.text).toContain(`\n${signs}\n${signs}\n✓ done · you · `);
+    for (const b of [card, edit]) {
+      expect(b.link_preview_options).toEqual({ is_disabled: true });
+      expect(b).not.toHaveProperty("parse_mode");
+      expect(b).not.toHaveProperty("entities");
+    }
+    // The card of another ticket is as before.
+    await h.store.add(choice());
+    await h.poster.idle();
+    expect(h.bot.sent("sendMessage")[1]).not.toHaveProperty("link_preview_options");
+  });
+
   it("a preview with 3 images posts one media group (no caption, mime from the name), then the card", async () => {
     const h = setup();
     const { id } = await h.store.add(preview(["1.png", "2.jpg", "3.webp"]));

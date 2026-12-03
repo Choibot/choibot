@@ -1,14 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import vm from "node:vm";
 import {
-  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, formatUpdated, handleFrameCall,
+  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, handleFrameCall,
   injectBootstrap, mergeHistory, newNonce, onFrameLoad, PAGE_POLICY, readCollapsed, stripVisible, writeCollapsed,
-  WidgetApiError, type RefreshReply, type WidgetApi, type WidgetInfo,
+  WidgetApiError, widgetAction, type RefreshReply, type WidgetApi, type WidgetInfo,
 } from "./widgets";
 
 function info(over: Partial<WidgetInfo> = {}): WidgetInfo {
   return {
-    id: "w", title: "W", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0,
+    id: "w", kind: "html", title: "W", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0,
     hasRefresh: false, htmlMtime: 1, dataMtime: null, status: null, ...over,
   };
 }
@@ -397,8 +397,21 @@ describe("small helpers", () => {
     expect(() => writeCollapsed(broken, "a1", false)).not.toThrow();
     expect(readCollapsed(null, "a1")).toBe(true);
   });
-  it("formatUpdated gives HH:MM, empty for no time", () => {
-    expect(formatUpdated(new Date(2026, 9, 22, 14, 4).getTime())).toBe("14:04");
-    expect(formatUpdated(null)).toBe("");
+});
+
+describe("widgetAction: confirmed only when given", () => {
+  const real = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = real; });
+
+  it("sends confirmed only when the caller gives it", async () => {
+    const bodies: unknown[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ result: { text: "ok" } }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    expect(await widgetAction("a1", "w1", "restart", {})).toEqual({ text: "ok" });
+    expect(await widgetAction("a1", "w1", "restart", { n: 1 }, { confirmed: true })).toEqual({ text: "ok" });
+    expect(bodies).toEqual([{ name: "restart", args: {} }, { name: "restart", args: { n: 1 }, confirmed: true }]);
+    expect(Object.hasOwn(bodies[0] as object, "confirmed")).toBe(false);
   });
 });

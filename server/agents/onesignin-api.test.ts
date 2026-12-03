@@ -70,20 +70,25 @@ afterEach(async () => {
   await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
-// What the fake terminal of `claude setup-token` does when a code is typed in. Default: it echoes
+// What the fake terminal of `claude setup-token` does when a code is sent. Default: it echoes
 // the code and prints the marker token.
 type Play = { code?: (t: FakeTerm, code: string) => void };
 class FakeTerm {
   private data: ((d: Buffer) => void)[] = [];
   private exits: ((e: { exitCode: number }) => void)[] = [];
   private ended = false;
+  private typed = "";
   constructor(private play: Play) {
     setImmediate(() => this.send(`Use the url below to sign in:\r\n${LINK}\r\n`, "Paste code here if prompted > "));
   }
   onData = (cb: (d: Buffer) => void) => { this.data.push(cb); return { dispose: () => {} }; };
   onExit = (cb: (e: { exitCode: number }) => void) => { this.exits.push(cb); return { dispose: () => {} }; };
+  // As the real command: an Enter counts only as a write of its own.
   write(d: string | Buffer): void {
-    const code = String(d).replace(/\r$/, "");
+    if (String(d) !== "\r") { this.typed += String(d).replace(/\r/g, ""); return; }
+    const code = this.typed;
+    this.typed = "";
+    if (!code) return;
     (this.play.code ?? ((t: FakeTerm, c: string) => { t.send(`${c}\r\n`, `\r\n${MARKER}\r\n`, "Store this token securely.\r\n"); t.exit(0); }))(this, code);
   }
   kill(): void { this.exit(143); }
@@ -187,6 +192,7 @@ async function oneApp(o: Opts = {}) {
         file, hold, ...(o.gate ? { gate: o.gate } : {}),
         clear: async () => { helper.push("clear"); tokens.chief = false; tokens.agent = false; return { chief: true, agent: true }; },
         mint: {
+          enterMs: 5,
           dataDir, bin: "/bin/sh", env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" }, now: () => MINTED, log: () => {},
           ptySpawn: (() => { const t = new FakeTerm(o.play ?? {}); terms.push(t); return t as unknown as pty.IPty; }) as unknown as typeof pty.spawn,
           store: async (acct: TokenAccount) => { helper.push(`store ${acct}`); await o.storeWait; const ok = o.storeOk?.[acct] ?? true; if (ok) tokens[acct] = true; return ok; },

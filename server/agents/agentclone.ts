@@ -13,7 +13,7 @@
 // The console checks its own two folders (lstat: its owner, a real folder, no group or other
 // write) before each use, and refuses else.
 import { execFile } from "node:child_process";
-import { lstat, mkdir, rm } from "node:fs/promises";
+import { lstat, mkdir, rm, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { isAgentId } from "../ids.js";
 import { agentHomeRoot } from "../chief/homes.js";
@@ -94,6 +94,13 @@ export async function ownFolderProblem(dir: string, uid: number = process.getuid
   if (st.uid !== uid) return `${dir} is not the console's (owner uid ${st.uid})`;
   if ((st.mode & 0o022) !== 0) return `${dir} is writable by its group or others`;
   return null;
+}
+
+// The same rule on an OPEN folder (it is a real folder by then): its path can name another one by now.
+export async function ownOpenOrThrow(dir: FileHandle, shown: string): Promise<void> {
+  const st = await dir.stat();
+  if (st.uid !== process.getuid?.()) throw new Error(`${shown} is not the console's (owner uid ${st.uid})`);
+  if ((st.mode & 0o022) !== 0) throw new Error(`${shown} is writable by its group or others`);
 }
 
 // A new folder of the console's below one of its own (uploads/<id>): checked, then made 2750.

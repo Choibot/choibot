@@ -511,6 +511,25 @@ describe("index v2: built from the stage, and checked", () => {
     expect(i.rootCopy).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it("security: false in both when not given; given, true in v2 only, and index.json keeps false", () => {
+    const o = { rootFloor: 0, rootRevoked: [] };
+    expect(checkIndexV2(indexV2(f, join(out, name), stage, o)).security).toBe(false);
+    expect(checkIndexV2(indexV2(f, join(out, name), stage, { ...o, security: false })).security).toBe(false);
+    const i = checkIndexV2(indexV2(f, join(out, name), stage, { ...o, security: true }));
+    const v1 = checkIndex(indexJson(f, join(out, name), stage));
+    expect(v1.security).toBe(false);
+    expect(i).toEqual({ ...v1, v: 2, security: true, rootCopy: sha(copyManifest(stage)), rootFloor: 0, rootRevoked: [] });
+    expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked"]);
+    // v1 takes no other value; v2 takes true or false, and no other type.
+    for (const bad of [true, "false", 0, null]) expect(() => checkIndex({ ...v1, security: bad })).toThrow("a field of a later phase is set");
+    for (const bad of ["true", 1, 0, null, undefined]) expect(() => checkIndexV2(v2({ security: bad }))).toThrow("security is not true or false");
+    // The other fields of a later phase stay refused in both.
+    for (const bad of [{ minFrom: 1 }, { claude: "1.2.3" }, { hold: true }, { revoke: [3] }]) {
+      expect(() => checkIndex({ ...v1, ...bad })).toThrow("a field of a later phase is set");
+      expect(() => checkIndexV2(v2({ security: true, ...bad }))).toThrow("a field of a later phase is set");
+    }
+  });
+
   it("updater: only when the stage has the file, and then it needs the commit", () => {
     expect(() => indexV2(f, join(out, name), stage, { rootFloor: 0, rootRevoked: [], updaterCommit: UPDATER_COMMIT })).toThrow("an updater commit is given, and the stage has no app/deploy/choibot-update");
     put("app/deploy/choibot-update", "#!/usr/bin/python3\n", 0o755);
@@ -922,8 +941,18 @@ describe("the join of several signatures", () => {
       const raw = readFileSync(join(out, "index-v2.json"));
       const i = JSON.parse(raw.toString("utf8"));
       expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "trust"]);
-      expect(i).toMatchObject({ v: 2, rootFloor: 3, rootRevoked: [5, 7], rootCopy: sha(copyManifest(stage)), trust: { seq: 1, minSignatures: 2 } });
+      expect(i).toMatchObject({ v: 2, security: false, rootFloor: 3, rootRevoked: [5, 7], rootCopy: sha(copyManifest(stage)), trust: { seq: 1, minSignatures: 2 } });
       expect(existsSync(join(out, "index.json"))).toBe(false);
+
+      // --security has no value, and it sets that one field.
+      const index2 = (...args: string[]) => run("index-v2", out, join(out, "facts.json"), stage, "--root-floor", "3", "--revoke", "5,7", ...args, "--trust", trust);
+      expect(index2("--security", "--security")).toMatchObject({ status: 1, stderr: expect.stringContaining("--security is given twice") });
+      expect(index2("--security", "true")).toMatchObject({ status: 1, stderr: expect.stringContaining("usage: release.mjs index-v2") });
+      expect(readFileSync(join(out, "index-v2.json"))).toEqual(raw);
+      expect(index2("--security")).toMatchObject({ status: 0 });
+      expect(JSON.parse(readFileSync(join(out, "index-v2.json"), "utf8"))).toEqual({ ...i, security: true });
+      expect(index2()).toMatchObject({ status: 0 });
+      expect(readFileSync(join(out, "index-v2.json"))).toEqual(raw);
 
       // root-copy: the stage, and a tar of it as build.sh makes it, give the rootCopy of the index.
       const tarFile = join(keys, name);

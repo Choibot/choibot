@@ -21,6 +21,7 @@ import { AREA_RE, leadId } from "../leads/areas.js";
 import { receiverNow, type MessageDeliverer } from "./deliver.js";
 import { cleanText, indentText, MAX_BODY, oneLineTitle } from "./lines.js";
 import type { Message, MessageStore } from "./store.js";
+import { bgWorks } from "../../../src/lib/bgWork.js";
 
 export type MessagesApiDeps = {
   gate: ChiefGate;
@@ -199,7 +200,7 @@ export function registerMessagesApi(app: FastifyInstance, d: MessagesApiDeps): v
       const reason = r.reason;
       out.push({
         id: rec.id, title: titleOf(rec), kind: party.kind, runtime: rec.runtime ?? "claude",
-        state: reason !== null ? `stopped (${reason})` : rec.status === "running" ? "running" : "idle",
+        state: reason !== null ? `stopped (${reason})` : rec.status === "running" || bgWorks(rec) ? "running" : "idle",
       });
     }
     return out.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));

@@ -74,7 +74,9 @@ export function readForm(body: unknown, mode: "new" | "change", name?: string): 
   // The runner gives the text to the Claude program as one argument: a dash at the start would be read as an option.
   if (what.startsWith("-")) return no("what", "The text cannot start with a dash.");
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(what)) return no("what", "The text has a character that a task cannot have.");
+  // The text rule of a Claude argv word (claude-commands.ts claudeTextOk; cronspec.ts validateSpec): no control
+  // character other than LF and TAB, also no CR.
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(what)) return no("what", "The text has a character that a task cannot have.");
   let when: Schedule | null = null;
   if (b.when === null || b.when === undefined) {
     if (mode === "new") return no("when", "Say when the task runs.");

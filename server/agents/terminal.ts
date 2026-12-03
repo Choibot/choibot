@@ -199,7 +199,7 @@ export const SUDO_ENV_KEEP: readonly string[] = [
 // strips them, so they never reach the helper or the agent.
 const USER_MANAGER_ENV = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
-export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "home-remove" | "alive" | "env-check" | "claude-token" | "spawn-claude"
+export type HelperVerb = "spawn" | "attach" | "kill" | "kill-clients" | "pids" | "probe" | "run" | "claude-auth" | "claude-print" | "repo-clone" | "repo-remove" | "repo-read" | "read-file" | "git-identity" | "claude-task" | "upload-pack" | "read-thread" | "session-ensure" | "read-tasks" | "git-safe" | "home-remove" | "alive" | "env-check" | "core-check" | "claude-token" | "spawn-claude"
   | "caps" | "hspawn" | "hspawn-claude" | "hsend" | "hstream" | "hkill" | "halive" | "hread";
 
 // The full argv (argv[0] is sudo) of one helper call as the agent uid. The keys of SUDO_ENV_KEEP
@@ -326,15 +326,17 @@ async function envCheckReason(x: AgentExec, run: HelperRun, note: (s: string) =>
 
 // What the helper of one account can do (its caps verb). hverbs: it has the h-verbs of the
 // headless host (false: its conf key or its folder is missing or bad). tools: the tools on its
-// AGENT_PATH. old: a helper with no caps verb. failed: no answer (a timeout, a sudo fault).
+// AGENT_PATH. old: a helper with no caps verb. failed: no answer (a timeout, a sudo fault), or
+// CAPS_OTHER_FORM: an answer (exit 0) in a form that this console cannot read.
 export type Caps = { hverbs: boolean; tools: string[] } | { hverbs: false; old: true } | { hverbs: false; failed: string };
+export const CAPS_OTHER_FORM = "caps gave a line in another form";
 export async function helperCaps(x: AgentExec, timeoutMs = PROBE_TIMEOUT_MS): Promise<Caps> {
   const [cmd, ...args] = helperArgv(x, "caps", []);
   const r = await execHelper(timeoutMs)(cmd, args);
   if (r.code === 0) {
     const m = /^hverbs=([01]) tools=([a-z,]*)$/.exec(firstLine(r.stdout) ?? "");
     if (m) return { hverbs: m[1] === "1", tools: m[2] ? m[2].split(",").filter(Boolean) : [] };
-    return { hverbs: false, failed: "caps gave a line in another form" };
+    return { hverbs: false, failed: CAPS_OTHER_FORM };
   }
   if (/unknown verb: caps\b/.test(r.stderr)) return { hverbs: false, old: true };
   return { hverbs: false, failed: reasonLine(r) };

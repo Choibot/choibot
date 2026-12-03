@@ -7,6 +7,8 @@ describe("one names table", () => {
       legacy: false,
       unit: "choibot.service",
       cronUnitPrefix: "choibot-cron-",
+      svcUnitPrefix: "choibot-svc-",
+      svcSlice: "choibot-services.slice",
       dataDir: "choibot",
       configDir: "choibot",
       envPrefix: "CHOIBOT_",

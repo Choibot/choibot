@@ -3,16 +3,19 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hostOf } from "../agents/host.js";
-import { endHeadless, headless, setupHeadless } from "../agents/headless/wiring.js";
+import { WHY_TERMINAL, endHeadless, headless, headlessOffWhy, setupHeadless } from "../agents/headless/wiring.js";
+import type { ScopeProbe } from "../agents/headless/local.js";
 import { helperRig } from "../agents/testdata/headless/helper-rig.js";
 import { COARSE_STEP_MS, FINE_KEEP_MS, History } from "./history.js";
 import { HealthMonitor, nameOf } from "./monitor.js";
 import { Places } from "./places.js";
 import { isBuild, parseProcStat, ProcScan, programName, sessionOf } from "./procs.js";
 import { cpuPercent, diskOf, parseCpu, parseLoad, parseMeminfo, parseMounts, parseOsName, parseUptime, pickMounts, readDisks } from "./sys.js";
-import { CPU_HELD_MS, HEADLESS_HELPER_OLD, levelOf, MEMORY_HELD_MS, warningsOf } from "./warn.js";
+import { CPU_HELD_MS, HEADLESS_HELPER_NO_ANSWER, HEADLESS_HELPER_OLD, HEADLESS_NO_SCOPE, HEADLESS_OLD_CLAUDE, levelOf, MEMORY_HELD_MS, warningsOf, type Warning } from "./warn.js";
+import { registerHealthApi } from "./api.js";
+import Fastify from "fastify";
 import { diskName, percent, size, span } from "./words.js";
 
 const GB = 1024 ** 3;
@@ -318,11 +321,123 @@ describe("the helper of the agents with no terminal", () => {
     const hr = helperRig(tmp, { FAKE_HELPER_OLD: "1" });
     const logs: string[] = [];
     const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "headless") };
-    const r = await setupHeadless({ env, agentExec: hr.exec, deps: deps(logs) });
+    const scopeProbe = vi.fn(async (): Promise<ScopeProbe> => ({ ok: true }));
+    const r = await setupHeadless({ env, agentExec: hr.exec, deps: deps(logs), scopeProbe });
     expect(r.warning).toBeNull();
     expect(r.wiring).not.toBeNull();
     expect(headless()).toBe(r.wiring);
     expect(hr.calls()).toEqual([]);
+    // The probe of a user scope said yes: the local transport, as before the probe.
+    expect(scopeProbe).toHaveBeenCalledTimes(1);
+    // (Only a helper runs an own clone: the reason of a clone names the local transport.)
+    expect(r.wiring!.whyTerminal({ clone: true })).toBe(WHY_TERMINAL.clone);
+    expect(r.wiring!.eligible({ kind: "lead" })).toBe(true);
+    expect(logs).toEqual(["[headless] on: new workers and leads start headless"]);
+  });
+
+  it("basic protection with no user scope: a wiring that holds new starts, the warning of the Server page, one log line", async () => {
+    const logs: string[] = [];
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "headless") };
+    const scopeProbe = vi.fn(async (): Promise<ScopeProbe> => ({ ok: false, why: "Failed to connect to bus: No medium found" }));
+    const r = await setupHeadless({ env, deps: deps(logs), scopeProbe });
+    expect(scopeProbe).toHaveBeenCalledTimes(1);
+    // The wiring stays (an agent that lives in a scope is reconnected); every new agent (a worker,
+    // a lead) starts in a terminal (spawn.ts and recovery.ts read whyTerminal).
+    expect(r.wiring).not.toBeNull();
+    expect(headless()).toBe(r.wiring);
+    expect(r.wiring!.hold).toBe("noScope");
+    for (const rec of [{}, { kind: "lead" as const }]) expect(r.wiring!.whyTerminal(rec)).toBe(WHY_TERMINAL.noScope);
+    for (const id of ["lead-shop", "w1"]) expect(hostOf(id)).toBeNull();
+    expect(r.warning).toEqual({
+      id: "headless-no-scope", level: "warn",
+      title: "This server cannot start agents with no terminal.",
+      text: "The console cannot start a systemd user scope. Agents start in a terminal.",
+      todo: "Run the console as a service of its user's systemd (the install does this), then restart the console. If the console is already a service, restart the console to check again.",
+    });
+    expect(r.warning).toEqual(HEADLESS_NO_SCOPE);
+    expect(logs).toEqual(["[headless] the console's account: no systemd user scope (Failed to connect to bus: No medium found). Agents start in a terminal; an agent that runs with no terminal now goes on."]);
+    // A wiring: no "switch on and no wiring" reason.
+    expect(headlessOffWhy()).toBeNull();
+    // A probe that throws: the same answer.
+    endHeadless();
+    const thrown = await setupHeadless({ env, deps: deps(logs), scopeProbe: async () => { throw new Error("no systemd-run in /usr/bin or /bin"); } });
+    expect(thrown.warning).toEqual(HEADLESS_NO_SCOPE);
+    expect(thrown.wiring?.hold).toBe("noScope");
+    expect(logs.at(-1)).toBe("[headless] the console's account: no systemd user scope (no systemd-run in /usr/bin or /bin). Agents start in a terminal; an agent that runs with no terminal now goes on.");
+  });
+
+  it("a Claude below the floor of the stream path: the warning of the Server page, in its words", async () => {
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "headless") };
+    const r = await setupHeadless({ env, deps: deps([]), scopeProbe: async () => ({ ok: true }), claudeVersion: async () => "2.1.0" });
+    expect(r.warning).toEqual({
+      id: "headless-old-claude", level: "warn",
+      title: "Claude on your server is too old for agents with no terminal.",
+      text: "Agents start in a terminal.",
+      todo: "Update Claude, then restart the console.",
+    });
+    expect(r.warning).toBe(HEADLESS_OLD_CLAUDE);
+    expect(r.wiring?.hold).toBe("oldClaude");
+  });
+
+  it("basic protection with both switches off: no probe at all", async () => {
+    const scopeProbe = vi.fn(async (): Promise<ScopeProbe> => ({ ok: false, why: "x" }));
+    for (const off of [{}, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "" }]) {
+      expect(await setupHeadless({ env: { ...off, AGENT_HEADLESS_DIR: join(tmp, "headless") }, deps: deps([]), scopeProbe })).toEqual({ wiring: null, warning: null });
+    }
+    // Strong protection never probes a user scope of the console: the helper runs the scopes.
+    const hr = helperRig(tmp);
+    await setupHeadless({ env: { ...strong(), AGENT_HEADLESS: "1" }, agentExec: hr.exec, deps: deps([]), scopeProbe });
+    expect(scopeProbe).not.toHaveBeenCalled();
+  });
+
+  // As index.ts: the warning of setupHeadless goes to the monitor (extraWarnings), and the Server
+  // page reads it from GET /api/server/health.
+  it("the Health route gives the warning of each case, and no two are the same", async () => {
+    const p = join(tmp, "proc");
+    mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, "stat"), "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 1 1 1 1\n");
+    writeFileSync(join(p, "meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 6000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+    writeFileSync(join(p, "loadavg"), "0.10 0.20 0.30 1/5 99\n");
+    writeFileSync(join(p, "uptime"), "7200.00 1.00\n");
+    writeFileSync(join(p, "mounts"), "");
+    const answer = async (warning: Warning | null) => {
+      const places = new Places({ input: async () => ({ workDir: tmp, worktreeDir: ".agent-worktrees", agents: [], fixed: [] }) });
+      const monitor = new HealthMonitor({
+        workDir: tmp, procRoot: p, facts: { name: "box-1", system: "Made-up OS 1", kernel: "1.0" },
+        scan: new ProcScan({ procRoot: p, cgroupRoot: join(tmp, "cgroup"), selfPid: 50, pageSize: 4096 }),
+        places, agents: async () => [], sessionName: (id) => `choibot-${id}`,
+        extraWarnings: () => (warning ? [warning] : []),
+      });
+      const app = Fastify();
+      registerHealthApi(app, { monitor, places });
+      try {
+        monitor.sample();
+        const res = await app.inject({ method: "GET", url: "/api/server/health" });
+        expect(res.statusCode).toBe(200);
+        return (res.json() as { warnings: Warning[] }).warnings.filter((w) => w.id.startsWith("headless-"));
+      } finally { await app.close(); }
+    };
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_DIR: join(tmp, "headless") };
+    const noScope = await setupHeadless({ env, deps: deps([]), scopeProbe: async () => ({ ok: false, why: "no bus" }) });
+    const scopeWords = await answer(noScope.warning);
+    endHeadless();
+    const hr = helperRig(tmp, { FAKE_HELPER_OLD: "1" });
+    const old = await setupHeadless({ env: { ...strong(), AGENT_HEADLESS: "1" }, agentExec: hr.exec, deps: deps([]) });
+    const oldWords = await answer(old.warning);
+    endHeadless();
+    // A helper that does not answer its caps (two tries): its own warning, never "too old".
+    const quiet = helperRig(join(tmp, "quiet"));
+    quiet.fault("caps", "sleep", "sleep");
+    const noAnswer = await setupHeadless({ env: { ...strong(), AGENT_HEADLESS: "1" }, agentExec: quiet.exec, deps: deps([]), capsTimeoutMs: 300 });
+    const quietWords = await answer(noAnswer.warning);
+    expect(scopeWords).toEqual([HEADLESS_NO_SCOPE]);
+    expect(oldWords).toEqual([HEADLESS_HELPER_OLD]);
+    expect(quietWords).toEqual([HEADLESS_HELPER_NO_ANSWER]);
+    const all = [...scopeWords, ...oldWords, ...quietWords];
+    expect(new Set(all.map((w) => w.id)).size).toBe(3);
+    expect(new Set(all.map((w) => w.title)).size).toBe(3);
+    expect(`${quietWords[0]!.title} ${quietWords[0]!.text}`).not.toMatch(/old/);
+    for (const w of all) expect(`${w.title} ${w.text} ${w.todo}`).not.toMatch(/\//);
   });
 
   it("the monitor shows the extra warnings with the others, and their level", () => {

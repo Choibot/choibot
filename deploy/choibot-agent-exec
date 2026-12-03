@@ -4,7 +4,9 @@
 # (root, 0755). The console runs it as the agent user through sudo:
 #
 #   sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec <verb> ...
-#   (the env keys arrive by the sudoers line's env_keep; never --preserve-env, whose values sudo logs)
+#   (the env keys arrive by the sudoers line's env_keep; never --preserve-env, whose values sudo logs;
+#   sudo gives each command a hard core limit of 0, and of 1 byte with the sudoers setting
+#   rlimit_core=1 for this path: the core rule below)
 #
 # so every dtach session (master, socket, agent CLI) belongs to the agent uid.
 # Verbs (fixed):
@@ -16,6 +18,8 @@
 #   alive <socket>                            live, dead (a connect is refused) or unknown: one word
 #   probe                                     check the config; prints "ok"
 #   env-check                                 the NAMES of the env keys of ENV_KEEP that arrived, one a line
+#   core-check                                prove on the kernel that a crash of Claude gives its memory to
+#                                             nothing (the core rule): a small shell ends on SIGSEGV; prints "ok"
 #   run <file> <cwd>                          run a widget script (stdin passed through), killed at RUN_TIMEOUT;
 #                                             its process group is killed when it ends
 #   claude-auth login|status|logout           the Claude login of the agent user: `claude auth <sub>` with
@@ -61,15 +65,69 @@
 #                                             account's own Claude folder, read AS this account:
 #                                             "tasks <n>", then per file "<name> <bytes>", the bytes,
 #                                             a newline; "absent" for no such folder
+#   home-remove <area>                        the files of a removed lead's home that this account
+#                                             made: AGENT_HOME_ROOT[/chief]/leads/<area>/{agent,memory}
+#                                             (the console deletes the rest). A link at each level is
+#                                             refused; the delete never follows a link
+#   claude-token set|clear|status             the Claude sign-in of this account (one sign-in): set
+#                                             writes the token from stdin to
+#                                             $HOME/.config/choibot/claude-token (0600 in a 0700
+#                                             folder); clear removes it; status prints "set <mtime>"
+#                                             or "none". The helper never reads the file
+#   spawn-claude <socket> <cwd> <clone|-> -- <claude args...>
+#                                             a dtach session of Claude on the token of this account:
+#                                             the helper picks claude on AGENT_PATH, checks each
+#                                             argument against a fixed flag list, and starts the
+#                                             onboard step, then LAUNCH_SH (which alone reads the token)
+#   claude-print --token ..., claude-task --token ..., claude-auth --token status
+#                                             the forms above on the token of this account; exit 78
+#                                             when this account has no sign-in
+#   caps                                      one line "hverbs=<0|1> tools=<names>": 1 when the
+#                                             headless folder of this account is good; the tools
+#                                             (claude, codex, grok) found on AGENT_PATH
+#   hspawn <id> <cwd> stream -- <tool> [args...]
+#                                             a headless session of a tool of AGENT_PATH (--bare
+#                                             refused): a holder (HOLDER_SH) in <headless dir>/<id>
+#                                             keeps its FIFO stdin open and writes its stdout to a
+#                                             file of the session; exit 4 when a holder of the id lives
+#   hspawn-claude <id> <cwd> <clone|-> -- <claude args...>
+#                                             the same for Claude on the token of this account, with
+#                                             the checks of spawn-claude (exit 78: no sign-in)
+#   hsend <id>                                one frame from stdin to the session's FIFO (exit 3: no
+#                                             holder; exit 5: the lock or the write took 30 s while
+#                                             the holder lived)
+#   hstream <id> <gen|-> <offset>             the bytes of the session's output from <offset>, after
+#                                             one header line {"gen","size","from"}
+#   hkill <id> [int|purge]                    stop the session (int: SIGINT first; purge: then remove
+#                                             its folder, a link never followed)
+#   halive <id>                               one JSON line: holder, tool, gen, exit
+#   hread <id> passed|err|exit                the bytes of one small file of the session
+#   (the h-verbs: HEADLESS_DIR, or CHIEF_HEADLESS_DIR for the second account, a real folder of
+#   this account, 0700, no ACL, no link on its path; else they refuse and caps says hverbs=0)
+#
+# The key rule: the helper never takes a token or an API key from its caller (KEY_NAMES): the new
+# verbs and the --token forms refuse a call that has one of them in its environment, and the
+# old verbs drop them (env -i). Only the last /bin/sh of a Claude launch reads the token file of
+# the account, and only Claude gets it in its environment; never spawn or a tool that is not Claude.
+#
+# The core rule: the memory of Claude holds the token. When a program crashes, the kernel gives its
+# memory to a file, a program ("|") or a socket ("@"), as kernel.core_pattern says. A core limit of 0
+# stops only the file. A limit of exactly 1 byte stops the file and the program. No limit stops the
+# socket. So a launch on the token, and claude-token set, run with 1 byte, soft and hard. They are
+# refused (exit 2, one line, before the token is read) for a socket, and for a program when the limit
+# cannot be 1 byte.
 #
 # The second account of strong protection (server/chief/chiefaccount.ts): with CHIEF_UID and
 # CHIEF_DTACH_DIR in the config, the helper that runs as CHIEF_UID (the fleet master, the leads
 # and the Coordinator) takes its sockets ONLY in CHIEF_DTACH_DIR (where the workers' account can
 # make no entry), its cwd ONLY in AGENT_HOME_ROOT/chief (its homes), and only the verbs probe,
-# spawn, attach, kill, kill-clients, pids, claude-auth (its own sign-in), read-thread,
-# session-ensure and read-tasks (its own session files), and git-safe (one of its homes named in its own git
-# config). The helper of any other uid never takes a cwd in AGENT_HOME_ROOT/chief. Without the
-# two keys everything is as before. AGENT_UID (the workers' uid; strong-setup writes it): git-safe
+# env-check, core-check, spawn, attach, kill, kill-clients, pids, claude-auth (its own sign-in),
+# claude-token and spawn-claude (its own token), read-thread, session-ensure and read-tasks (its own
+# session files), git-safe (one of its homes named in its own git config), home-remove (the files of
+# a removed lead's home that it made), and caps and the h-verbs but hspawn (its headless sessions
+# of Claude, in CHIEF_HEADLESS_DIR). The helper of
+# any other uid never takes a cwd in AGENT_HOME_ROOT/chief. Without the two keys everything is as
+# before. AGENT_UID (the workers' uid; strong-setup writes it): git-safe
 # refuses a folder of that account. CHIEF_TMP_DIR and CHIEF_TSCONFIG: that account's own temp
 # folder and the console's tsconfig.json, which its processes get as TMPDIR and TSX_TSCONFIG_PATH;
 # without them (or not as chief_env says) it starts nothing (probe, spawn, attach, claude-auth and
@@ -104,6 +162,8 @@ readonly RUN_ENV_KEEP=(LANG TZ CHOIBOT_WIDGET_DIR CHOIBOT_AGENT_ID)
 readonly DTACH_OPTS=(-E -z -r winch)
 # Grace between SIGTERM and SIGKILL (KILL_GRACE_MS in terminal.ts), in 0.1 s steps.
 readonly KILL_GRACE_STEPS=50
+# hkill: after the SIGKILL, the longest wait (0.1 s steps) until the processes are gone.
+readonly KILL_WAIT_STEPS=20
 # claude-auth: the longest a login may live (the link time of the page, 15 min, + the check of a
 # code, 1 min, + a margin; server/agents/claudelogin.ts LINK_MS, CHECK_MS) and a status read (a
 # little under the console's wait, STATUS_MS 20 s). Then SIGTERM, and SIGKILL 5 s later.
@@ -116,6 +176,28 @@ readonly CLAUDE_PRINT_LIMIT=660
 # user, project or local settings (hooks, plugins), no MCP server, nothing kept. The same list as
 # the console's own calls (server/guide/model.ts GUIDE_ARGV, server/chief/brain/distill.ts DISTILL_ARGV).
 readonly CLAUDE_PRINT_FLAGS=(-p --output-format json --tools "" --restricted --strict-mcp-config --no-session-persistence)
+# spawn-claude: the forms of a prompt that an interactive claude can take as something other than
+# the first user turn. A prompt whose text, trimmed, has one of these forms is refused:
+#  - PROMPT_WORD_RE: one plain word of small letters, digits and "-", the form of each Claude
+#    command name (an interactive claude whose one positional word is a command name runs that
+#    command, also after "--"). A rule, so that a name of a later version is refused too.
+#    CLAUDE_COMMANDS (the names of claude 2.1.332 at every level) only gives the more exact message.
+#  - PROMPT_URL_RE: an address of the form scheme:// at the start (claude can take it as the
+#    address of a session to connect to, and then takes another start path).
+#  - a leading "-" (claude looks for some option words in its whole argv, also after "--").
+# The same rules and names as the console's (server/agents/runtimes/claude-commands.ts; a test
+# holds both equal).
+readonly PROMPT_WORD_RE='^[a-z][a-z0-9-]*$'
+readonly PROMPT_URL_RE='^[A-Za-z][A-Za-z0-9+.-]*://'
+readonly CLAUDE_COMMANDS=(
+  add add-from-claude-desktop add-json agents auth auto-mode clear config configure critique
+  defaults design-login details disable doctor edit-chrome-settings edit-hook edit-memory-settings
+  edit-permission-rules edit-sandbox-settings edit-skill-overrides enable eval gateway get import
+  import-conversations init install kill list login logout marketplace mcp migrate-installer
+  plugin plugins project prune purge rc remote-control remove reset reset-project-choices
+  restore-set-aside sandbox serve setup setup-token show status tag test ultrareview uninstall
+  update upgrade validate workspace-trust worktree-hook xaa
+)
 # claude-task: the runner stops a task at its own time (TERM, relayed by sudo); the helper ends it
 # this many seconds later in any case. A task takes 1 to 1440 minutes.
 readonly CLAUDE_TASK_MARGIN=60
@@ -140,8 +222,69 @@ readonly REPO_READ_LIST_MAX=1048576
 readonly REPO_READ_DIFF_MAX=4194304
 # upload-pack: the longest fetch of an agent's branch by the console.
 readonly UPLOAD_PACK_LIMIT=300
+# home-remove: the longest delete of a lead home (the console waits HOME_REMOVE_MS, 120 s, in
+# server/agents/agentlogin.ts). What is not deleted then goes at the next call.
+readonly HOME_REMOVE_LIMIT=110
 # The shape of an agent id (server/ids.ts RECORD_ID_RE).
 readonly AGENT_ID_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+# The key names that the helper never takes from its caller. A new verb (claude-token,
+# spawn-claude) and each --token form refuse a call with one of them in its environment; the old
+# verbs drop them (env -i).
+readonly KEY_NAMES=(CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY XAI_API_KEY CLAUDE_CODE_SIMPLE)
+# claude-token set: the longest token. spawn-claude: the largest --settings file, and the longest
+# text of --append-system-prompt and of a prompt (one argument of the kernel: 128 KiB less 1).
+readonly TOKEN_MAX=512
+readonly SETTINGS_MAX=1048576
+readonly TEXT_MAX=131071
+# The longest word of an argv that exec takes (Linux MAX_ARG_STRLEN: 32 pages, with its NUL).
+readonly ARG_STRLEN_MAX=131071
+# The h-verbs (headless sessions): the longest frame JSON (HEADLESS_MAX_BYTES in stream.ts, MAX in
+# holder.sh), the longest hsend input (a frame with its 2 LFs, its length and its id), the
+# windows of hread passed and hread err, the step of the disk blocks that hstream frees in
+# out.jsonl (outTrimBytes in host.ts), the time limit of the lock and the write of hsend, the gen
+# form and the stream flags of hspawn-claude.
+readonly FRAME_JSON_MAX=1048576
+readonly FRAME_MAX=$((FRAME_JSON_MAX + 128))
+readonly PASSED_MAX=1048576 ERR_MAX=65536
+readonly HEADLESS_TRIM=$((64 * 1024 * 1024))
+readonly HSEND_LIMIT=30
+readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+readonly -a STREAM_FLAGS=(-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages)
+# The core rule in /bin/sh: the part of LAUNCH_SH in front of the token read, and the check of
+# core_ready. Its limit comes from /proc/self/limits (bytes; `ulimit -c` shows 1 byte as 0). A limit
+# that is not 1 byte, soft and hard, becomes 0: that is enough when the pattern is a file. A refusal
+# is one line on stderr and exit 2. It keeps "$@" and exports nothing.
+readonly CORE_SH='choi_core_one=
+while read -r choi_core_a choi_core_b choi_core_c choi_core_d choi_core_soft choi_core_hard choi_core_e; do
+  case "$choi_core_a $choi_core_b $choi_core_soft $choi_core_hard" in "Max core 1 1") choi_core_one=1 ;; esac
+done 2>/dev/null < /proc/self/limits
+[ -n "$choi_core_one" ] || ulimit -c 0 2>/dev/null || { echo "the core limit of this process cannot be set" >&2; exit 2; }
+choi_core_to=
+{ IFS= read -r choi_core_to < /proc/sys/kernel/core_pattern; } 2>/dev/null || { echo "the crash setting of this server cannot be read (kernel.core_pattern)" >&2; exit 2; }
+case "$choi_core_to" in
+  "@"*) echo "a crash of Claude would give its memory to a socket of this server (kernel.core_pattern): no limit stops that. Change kernel.core_pattern." >&2; exit 2 ;;
+  "|"*) [ -n "$choi_core_one" ] || { echo "a crash of Claude would give its memory to another program of this server (kernel.core_pattern). Run strong-setup again, or its --homes step on a hosted server." >&2; exit 2; } ;;
+esac'
+# The test crash of core-check, for /bin/bash -p -c: bash says on stderr how the /bin/sh ended.
+readonly CORE_CRASH_SH='/bin/sh -c "kill -SEGV \$\$"; exit $?'
+# The last shell of a Claude launch on the token of this account (run as `sh -c "$LAUNCH_SH" sh
+# <claude> <args...>`): it reads the token file with the read builtin and execs Claude with the
+# token in Claude's own environment only. A file that is not there, a link, not a regular file,
+# empty or not readable: one line on stderr, exit 78, and no Claude. A file with no final newline
+# still gives its line. CORE_SH is first: it can refuse (exit 2), then the token is not read.
+readonly LAUNCH_SH="$CORE_SH"'
+t=$HOME/.config/choibot/claude-token
+[ -f "$t" ] && [ ! -L "$t" ] || { echo "no Claude sign-in for this account" >&2; exit 78; }
+CLAUDE_CODE_OAUTH_TOKEN=
+{ IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < "$t"; } 2>/dev/null
+[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "the Claude sign-in of this account cannot be read" >&2; exit 78; }
+export CLAUDE_CODE_OAUTH_TOKEN
+exec "$@"'
+# The shell of spawn-claude (as the console's onboardedLaunch, server/agents/runtimes/claude-trust.ts):
+# `sh -c "$CLAUDE_SH" "$ONBOARD_JS" <clone or ""> <home or ""> <claude> <args...>`: the onboard step
+# with the Node of AGENT_PATH (before the token is read: Node never has it), then LAUNCH_SH.
+readonly CLAUDE_SH='node -e "$0" -- "$1" "$2" </dev/null >/dev/null 2>&1; shift 2
+'"$LAUNCH_SH"
 # The trust of the clones' folder in the agents' Claude config (repo-clone): ONE key of ONE file,
 # <CLAUDE_CONFIG_DIR>/.claude.json projects["<real clones folder>"].hasTrustDialogAccepted = true
 # (and the empty fields that Claude Code gives a new project entry). Claude checks the parents of a
@@ -162,6 +305,191 @@ const tmp = `${file}.trust-${process.pid}`;
 fs.writeFileSync(tmp, JSON.stringify(j, null, 2), { mode: 0o600 });
 fs.renameSync(tmp, file);
 '
+# The onboard step of spawn-claude: the console's ONBOARD_JS (server/agents/runtimes/claude-trust.ts),
+# its own copy here (the helper reads no file of the console). scripts/embed-helper.ts writes the
+# part between the two marks; server/chief/agent-exec.test.ts fails while the two differ.
+# Only spawn-claude and hspawn-claude load it: `read -d ''` takes a here-document from a pipe one
+# byte per call, so a load at the top cost each call of the helper about 6 ms.
+load_onboard_js() {
+# BEGIN ONBOARD_JS
+IFS= read -r -d '' ONBOARD_JS <<'ONBOARD_JS_END' || :
+
+const fs = require("fs"), path = require("path"), os = require("os"), crypto = require("crypto");
+const dir = process.env.CLAUDE_CONFIG_DIR || "";
+const file = dir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json");
+const legacy = path.join(dir || path.join(os.homedir(), ".claude"), ".config.json");
+// A folder is marked only when it is the cwd itself (its real path), never a parent of it: an
+// absolute path, never "/". One real path for the check and the key.
+const own = (p) => { try {
+  if (!p || !path.isAbsolute(p)) return "";
+  const c = fs.realpathSync(process.cwd());
+  return c !== "/" && fs.realpathSync(p) === c ? c : "";
+} catch { return ""; } };
+const clone = own(process.argv[1] || "");
+const home = own(process.argv[2] || "");
+const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const trusted = (j, k) => isObj(j.projects) && isObj(j.projects[k]) && j.projects[k].hasTrustDialogAccepted === true;
+const change = (j) => {
+  let changed = false;
+  if (j.hasCompletedOnboarding !== true) { j.hasCompletedOnboarding = true; changed = true; }
+  if (clone && trusted(j, path.dirname(clone)) && !trusted(j, clone)) {
+    const cur = isObj(j.projects[clone]) ? j.projects[clone] : {};
+    j.projects[clone] = { allowedTools: [], mcpContextUris: [], mcpServers: {}, enabledMcpjsonServers: [], disabledMcpjsonServers: [],
+      hasClaudeMdExternalIncludesApproved: false, hasClaudeMdExternalIncludesWarningShown: false, ...cur, hasTrustDialogAccepted: true };
+    changed = true;
+  }
+  if (home && j.projects === undefined) j.projects = {};
+  if (home && isObj(j.projects) && !trusted(j, home)) {
+    const cur = isObj(j.projects[home]) ? j.projects[home] : {};
+    j.projects[home] = { allowedTools: [], mcpContextUris: [], mcpServers: {}, enabledMcpjsonServers: [], disabledMcpjsonServers: [],
+      hasClaudeMdExternalIncludesApproved: false, hasClaudeMdExternalIncludesWarningShown: false, ...cur, hasTrustDialogAccepted: true };
+    changed = true;
+  }
+  return changed;
+};
+let tmp = "";
+try {
+  for (let i = 0; i < 5; i++) {
+    let target;
+    try { target = fs.realpathSync(file); } catch (e) {
+      if (e.code !== "ENOENT" || fs.existsSync(legacy)) break;
+      try { fs.writeFileSync(file, JSON.stringify({ hasCompletedOnboarding: true }, null, 2), { flag: "wx", mode: 0o600 }); continue; }
+      catch (e2) { if (e2.code === "EEXIST") continue; break; }
+    }
+    const before = fs.statSync(target);
+    if (!before.isFile()) break;
+    const j = JSON.parse(fs.readFileSync(target, "utf8"));
+    if (!isObj(j) || !change(j)) break;
+    const t = path.join(path.dirname(target), "." + path.basename(target) + ".onboard-" + process.pid + "-" + crypto.randomBytes(4).toString("hex") + ".tmp");
+    fs.writeFileSync(t, JSON.stringify(j, null, 2), { flag: "wx", mode: before.mode & 0o777 });
+    tmp = t;
+    fs.chmodSync(tmp, before.mode & 0o777);
+    const now = fs.statSync(target);
+    if (now.ino !== before.ino || now.mtimeMs !== before.mtimeMs || now.size !== before.size) { fs.unlinkSync(tmp); tmp = ""; continue; }
+    fs.renameSync(tmp, target);
+    tmp = "";
+  }
+} catch { if (tmp) { try { fs.unlinkSync(tmp); } catch {} } }
+ONBOARD_JS_END
+# END ONBOARD_JS
+  readonly ONBOARD_JS
+}
+# The holder of one headless session with its relay: the console's holder.sh
+# (server/agents/headless/holder.sh), its own copy here, run as `bash -p -c "$HOLDER_SH" holder
+# <folder> <command> [args...]`. scripts/embed-helper.ts writes the part between the two marks;
+# server/chief/agent-exec.test.ts fails while the two differ. Only h_launch loads it (as ONBOARD_JS).
+load_holder_sh() {
+# BEGIN HOLDER_SH
+IFS= read -r -d '' HOLDER_SH <<'HOLDER_SH_END' || :
+#!/bin/bash -p
+# server/agents/headless/holder.sh — the holder of one headless worker, with its relay.
+#   /bin/bash -p holder.sh <dir> <command> [args…]
+# host.ts starts it in the worker's systemd user scope, in a new session (setsid), with a fixed
+# environment, so a restart of the console does not end it. `bash -p`: no BASH_ENV, ENV, imported
+# functions, SHELLOPTS or BASHOPTS. The files in <dir> (an absolute path):
+#   in.fifo    the console's framed lines: "\n<bytes> <id> <json>\n"
+#   env        the program's environment, NUL-separated NAME=VALUE (host.ts removes it after start)
+#   out.jsonl  the program's stdout, appended; the console reads it from its own offset
+#   err.log    the program's stderr and the relay's notes
+#   passed     the ids that the relay gave to the program (this start only), one per line
+#   pid        "<pid> <starttime> <boot id>" of the program, written when it starts (the boot id:
+#              a pid file of a boot before is not a live program)
+#   exit       its exit code, written when it ends
+#
+# The relay gives the program only whole frames of the console's 2 shapes: claude ends at once on
+# an input line that is not JSON (measured on 2.1.332). A line that a write cut (the console
+# stopped in the middle) has the wrong length, and the relay drops it: the "\n" in front of the
+# next frame ends it. A frame with an id that the relay gave already is dropped too (a resend).
+# The console writes only printable ASCII (stream.ts escapes the rest), so a byte that is not
+# printable ASCII is a fault. The relay does not parse the JSON: with one writer (the console's
+# lock in host.ts) a frame of the right length is a frame that the console wrote whole.
+# No program that a fresh install lacks: bash and its builtins, mv and env.
+PATH=/usr/bin:/bin
+um=$(umask) # the console's: the program gets it back (a terminal agent has it too)
+umask 077   # the holder's own files: 0600
+MAX=1048576 # the longest frame JSON, in bytes: HEADLESS_MAX_BYTES in stream.ts
+dir=$1
+shift
+
+relay() {
+  LC_ALL=C # ${#var} and read -n count bytes, as the console does (this subshell only)
+  local line len rest id json lim=$((MAX + 128))
+  local -A seen=()
+  if [ -f "$dir/passed" ]; then
+    while IFS= read -r id; do [ -n "$id" ] && seen[$id]=1; done < "$dir/passed"
+  fi
+  exec 4>> "$dir/passed"
+  while IFS= read -r -n "$lim" line; do
+    if [ "${#line}" -ge "$lim" ]; then # longer than any frame: drop it, to its end
+      while IFS= read -r -n "$lim" line && [ "${#line}" -ge "$lim" ]; do :; done
+      echo "relay: dropped a line above $MAX bytes" >&2
+      continue
+    fi
+    [ -n "$line" ] || continue
+    len=${line%% *}
+    rest=${line#* }
+    id=${rest%% *}
+    json=${rest#* }
+    case $len in
+      '' | *[!0-9]* | ????????*) echo "relay: dropped a line that is not a frame (${#line} bytes)" >&2; continue ;;
+    esac
+    if [ "$len" -gt "$MAX" ] || [ "${#json}" -ne "$len" ] || [[ ! $id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+      echo "relay: dropped a cut line (${#line} bytes)" >&2
+      continue
+    fi
+    case $json in
+      '{"type":"user",'*'}' | '{"type":"control_request",'*'}') ;;
+      *) echo "relay: dropped a frame that is not a message (${#line} bytes)" >&2; continue ;;
+    esac
+    if [[ $json == *[![:print:]]* ]]; then
+      echo "relay: dropped a frame with a byte that is not printable ASCII (${#line} bytes)" >&2
+      continue
+    fi
+    [ -z "${seen[$id]-}" ] || continue
+    seen[$id]=1
+    printf '%s\n' "$id" >&4
+    printf '%s\n' "$json" || return # the program is gone
+  done
+}
+
+case $dir in
+  /*) ;;
+  *) echo "holder: the folder is not an absolute path" >&2; exit 70 ;;
+esac
+if [ ! -d "$dir" ] || [ -L "$dir/in.fifo" ] || [ ! -p "$dir/in.fifo" ] || [ ! -f "$dir/env" ]; then
+  echo "holder: no FIFO or no env file in the worker's folder" >&2
+  exit 70
+fi
+envs=()
+mapfile -d '' -t envs < "$dir/env" || exit 70
+# Read-write: the open never waits for a writer, and the FIFO keeps its bytes while this holder
+# lives (a FIFO drops its buffer when its last fd closes).
+exec 3<> "$dir/in.fifo" || exit 70
+# Ends a line that an earlier program cut (the console also starts a new file at each start).
+printf '\n' >> "$dir/out.jsonl"
+# Not a pipeline: `wait` on a pipe's last pid waits for the relay too, and the relay waits on the
+# FIFO for ever. The program gets only the env file's environment, and the console's umask.
+(umask "$um" && exec env -i -- "${envs[@]}" "$@") < <(relay <&3 2>> "$dir/err.log") 3<&- >> "$dir/out.jsonl" 2>> "$dir/err.log" & # 3<&- after <(…)
+pid=$!
+# Start time 0: the program ended before this read (the console then waits for the exit file).
+stat=
+read -r stat < "/proc/$pid/stat" 2> /dev/null
+read -r -a f <<< "${stat##*) }"
+boot=
+read -r boot < /proc/sys/kernel/random/boot_id 2> /dev/null
+printf '%s %s %s\n' "$pid" "${f[19]:-0}" "${boot:--}" > "$dir/pid.tmp" && mv -f "$dir/pid.tmp" "$dir/pid"
+wait "$pid"
+code=$?
+printf '%s\n' "$code" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"
+# The relay waits on the FIFO: end it, and this holder with it. A process of the program in
+# another session lives on: the console stops the whole scope when it sees the exit.
+trap '' TERM
+kill 0
+exit "$code"
+HOLDER_SH_END
+# END HOLDER_SH
+  readonly HOLDER_SH
+}
 
 
 # One reason line on stderr, exit 2.
@@ -181,7 +509,7 @@ CONF=${CHOIBOT_AGENT_EXEC_CONF:-/etc/choibot-agent-exec.conf}
 # Set only from the conf file (never from the env: these names are not env keys).
 cf_dtach_dir='' cf_dtach_bin='' cf_worktree_root='' cf_workspace_dir='' cf_agent_home_root=''
 cf_run_timeout='' cf_agent_path='' cf_chief_uid='' cf_chief_dtach_dir='' cf_agent_uid='' cf_read_tasks_limit=''
-cf_chief_tmp_dir='' cf_chief_tsconfig=''
+cf_chief_tmp_dir='' cf_chief_tsconfig='' cf_headless_dir='' cf_chief_headless_dir=''
 
 # Plain KEY=VALUE lines, never sourced or evaluated. Blank lines, comments,
 # unknown keys and other lines are ignored; the last value of a key wins.
@@ -196,6 +524,7 @@ load_conf() {
     val=${val#"${val%%[![:space:]]*}"}
     val=${val%"${val##*[![:space:]]}"}
     case $key in
+      SERVICES_DIR) cf_services_dir=$val ;;
       DTACH_DIR) cf_dtach_dir=$val ;;
       DTACH_BIN) cf_dtach_bin=$val ;;
       WORKTREE_ROOT) cf_worktree_root=$val ;;
@@ -209,6 +538,8 @@ load_conf() {
       READ_TASKS_LIMIT) cf_read_tasks_limit=$val ;;
       CHIEF_TMP_DIR) cf_chief_tmp_dir=$val ;;
       CHIEF_TSCONFIG) cf_chief_tsconfig=$val ;;
+      HEADLESS_DIR) cf_headless_dir=$val ;;
+      CHIEF_HEADLESS_DIR) cf_chief_headless_dir=$val ;;
       *) ;;
     esac
   done < "$CONF"
@@ -251,6 +582,8 @@ load_conf() {
 
   RUN_TIMEOUT=${cf_run_timeout:-30}
   [[ $RUN_TIMEOUT =~ ^[1-9][0-9]{0,5}$ ]] || die "config: RUN_TIMEOUT must be a whole number of seconds"
+  # AGENT_PATH must hold only folders that the agents' accounts cannot write: node, git, timeout
+  # and the old forms' claude come from it (only the claude of claude_bin is checked).
   AGENT_PATH=${cf_agent_path:-/usr/local/bin:/usr/bin:/bin}
   READ_TASKS_LIMIT=${cf_read_tasks_limit:-10}
   [[ $READ_TASKS_LIMIT =~ ^[1-9][0-9]?$ ]] && (( READ_TASKS_LIMIT <= 60 )) || die "config: READ_TASKS_LIMIT must be 1 to 60 seconds"
@@ -364,12 +697,18 @@ chief_env() {
   [[ ${l:10:1} != + ]] || die "CHIEF_TMP_DIR has an access list: $d $again"
   [[ $(realpath -e -- "$t" 2>/dev/null) == "$t" ]] || die "CHIEF_TSCONFIG is not there, or not its own real path (a link in the path): $t $again"
   [[ -f $t && ! -L $t && -r $t ]] || die "CHIEF_TSCONFIG is not a file that this account reads: $t $again"
-  WORKER_GIDS=" $(id -G -- "$cf_agent_uid" 2>/dev/null || :) "
-  SELF_GIDS=" $(id -G) "
-  [[ $WORKER_GIDS != '  ' ]] || die "the workers' account (AGENT_UID $cf_agent_uid) is not on this server"
+  chain_ids
   safe_chain CHIEF_TMP_DIR "${d%/*}" 1
   safe_chain CHIEF_TSCONFIG "$t" 0
   CHIEF_ENV=("TMPDIR=$d" "TSX_TSCONFIG_PATH=$t")
+}
+
+# The groups of the workers' account (AGENT_UID) and of this account, for safe_chain.
+chain_ids() {
+  [[ $cf_agent_uid =~ ^[1-9][0-9]{0,9}$ ]] || die "config: AGENT_UID missing in $CONF (run strong-setup again, or its --homes step on a hosted server)"
+  WORKER_GIDS=" $(id -G -- "$cf_agent_uid" 2>/dev/null || :) "
+  SELF_GIDS=" $(id -G) "
+  [[ $WORKER_GIDS != '  ' ]] || die "the workers' account (AGENT_UID $cf_agent_uid) is not on this server"
 }
 
 # Each entry from $2 up to /: not of the workers' account (and, when $3 is 0, not of this
@@ -637,6 +976,32 @@ cmd_env_check() {
     if [[ -n ${came[$k]-} ]]; then printf '%s\n' "$k"; fi
   done
 }
+
+# The core rule, then its proof: in a new empty folder a /bin/sh ends itself on SIGSEGV, under the
+# limit that core_ready left. Ok only when bash says "Segmentation fault" and not "core dumped" (the
+# kernel gave the memory to no program), and no file is in the folder. Nothing of the caller's
+# environment is there, and no token.
+CORE_TMP=''
+core_tmp_gone() {
+  if [[ -n $CORE_TMP ]]; then rm -rf -- "$CORE_TMP"; fi
+}
+cmd_core_check() {
+  [[ $# -eq 0 ]] || die "usage: core-check"
+  local said left rc=0
+  core_ready
+  # From here on every exit (a refusal, a signal) removes the temp folder.
+  trap core_tmp_gone EXIT
+  trap 'exit 143' TERM HUP INT
+  CORE_TMP=$(mktemp -d /tmp/choibot-core.XXXXXX 2>/dev/null) || die "core-check: no temp folder"
+  said=$(cd -P -- "$CORE_TMP" && exec /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/timeout -k 2 10 /bin/bash -p -c "$CORE_CRASH_SH" 2>&1 </dev/null) || rc=$?
+  left=$(ls -A -- "$CORE_TMP") || die "core-check: the temp folder cannot be read"
+  if [[ $said == *"core dumped"* || -n $left ]]; then
+    die "core-check: a test crash gave its memory to a program or a file of this server (kernel.core_pattern)"
+  fi
+  [[ $rc == 139 && $said == *"Segmentation fault"* ]] || die "core-check: the test crash did not run (exit code $rc)"
+  printf 'ok\n'
+}
+
 cmd_probe() {
   [[ $# -eq 0 ]] || die "usage: probe"
   need_dtach
@@ -719,7 +1084,23 @@ cmd_run() {
 # The command has a hard time limit: Claude Code does not end when its stdin closes, and a stop
 # of the console must never leave a login that waits (`timeout` leads its own process group and
 # ends it whole; there is no terminal here: the console is a service).
+# --token status: `claude auth status` on the token of this account (exit 78 with no sign-in), with
+# the checked claude of claude_bin (the token goes to no other file).
 cmd_claude_auth() {
+  if [[ ${1-} == --token ]]; then
+    # `claude auth status` on the token of this account (no sign-in file of its own).
+    no_keys claude-auth
+    [[ $# -eq 2 && $2 == status ]] || die "usage: claude-auth --token status"
+    agent_claude claude-auth
+    claude_bin
+    if (( IS_CHIEF )); then chief_env; CLAUDE_ENV+=("${CHIEF_ENV[@]}"); fi
+    token_ready || no_signin
+    core_ready
+    runtime_dir
+    token_env
+    cd -P -- "$AGENT_HOME_REAL" 2>/dev/null || die "cannot enter the agent's home"
+    exec /usr/bin/env -i -- "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$CLAUDE_STATUS_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" auth status
+  fi
   [[ $# -eq 1 ]] || die "usage: claude-auth login|status|logout"
   local limit
   case $1 in
@@ -760,19 +1141,32 @@ agent_claude() {
 # the system prompt; the prompt comes on stdin and the JSON answer goes to stdout. It runs in a
 # new empty folder in /tmp (no CLAUDE.md of a repo above it), which goes when the call ends. A
 # TERM, HUP or INT (sudo relays the console's stop) reaches the command, as in `run`.
+# --token: on the token of this account (exit 78 with no sign-in; the system prompt as text_ok
+# says), through LAUNCH_SH, with the fixed keys of token_env and API_TIMEOUT_MS=120000.
 cmd_claude_print() {
-  [[ $# -eq 1 || $# -eq 2 ]] || die "usage: claude-print <model> [<system prompt>]"
+  local token=0
+  if [[ ${1-} == --token ]]; then token=1; shift; no_keys claude-print; fi
+  [[ $# -eq 1 || $# -eq 2 ]] || die "usage: claude-print [--token] <model> [<system prompt>]"
   [[ $1 =~ ^[a-z][a-z0-9.-]{0,63}$ ]] || die "claude-print: model name refused: $1"
   local -a args=("${CLAUDE_PRINT_FLAGS[@]}" --model "$1")
-  if [[ $# -eq 2 ]]; then args+=(--system-prompt "$2"); fi
+  if [[ $# -eq 2 ]]; then
+    if (( token )); then text_ok claude-print "the system prompt" "$2"; fi
+    one_arg claude-print "the system prompt" "--system-prompt=$2"
+    args+=("--system-prompt=$2")
+  fi
   agent_claude claude-print
+  if (( token )); then claude_bin; token_ready || no_signin; core_ready; runtime_dir; token_env; fi
   local dir status
   dir=$(mktemp -d /tmp/choibot-print.XXXXXX) || die "claude-print: no folder for the run"
   cd -P -- "$dir" || die "claude-print: cannot enter the folder of the run"
   trap 'run_forward TERM' TERM
   trap 'run_forward HUP' HUP
   trap 'run_forward INT' INT
-  /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" claude "${args[@]}" 0<&0 &
+  if (( token )); then
+    /usr/bin/env -i -- "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" API_TIMEOUT_MS=120000 /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}" 0<&0 &
+  else
+    /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" claude "${args[@]}" 0<&0 &
+  fi
   RUN_PID=$!
   if [[ -n $RUN_SIG ]]; then kill -s "$RUN_SIG" "$RUN_PID" 2>/dev/null || :; fi
   while :; do
@@ -790,17 +1184,29 @@ cmd_claude_print() {
 # login: in strong protection the console has no login of its own, and a task works in a repo with
 # every tool, so it is agent work and runs as the agent user. The cwd is checked as for spawn. The
 # argv must be `-p <prompt>` and then only the flags the runner uses: the merge rule and the brain
-# (--append-system-prompt), the model, the effort, --dangerously-skip-permissions,
-# --setting-sources user and --strict-mcp-config. The env: as for spawn (env_keep: the cron agent
-# id, PORT, CRON_DATA_DIR, …), with the checked config dir. stdout goes back to the runner.
+# (--append-system-prompt, which goes on as one word: --append-system-prompt=<text>), the model,
+# the effort, --dangerously-skip-permissions, --setting-sources user and --strict-mcp-config. The
+# prompt must not start with an address (scheme://) or with "-" (not_address), and it goes to
+# claude last, after "--": `-p <flags> -- <prompt>`. A joined text that is too long for one
+# argument is refused before the exec (one_arg).
+# The env: as for spawn (env_keep: the cron agent id, PORT, CRON_DATA_DIR, …), with the checked
+# config dir. stdout goes back to the runner.
+# --token: on the token of this account (exit 78 with no sign-in; the prompt and the
+# --append-system-prompt text as text_ok says), through LAUNCH_SH, with the keys of token_env.
 cmd_claude_task() {
-  [[ $# -ge 5 && $3 == -- ]] || die "usage: claude-task <cwd> <minutes> -- -p <prompt> [flags...]"
+  local token=0
+  if [[ ${1-} == --token ]]; then token=1; shift; no_keys claude-task; fi
+  [[ $# -ge 5 && $3 == -- ]] || die "usage: claude-task [--token] <cwd> <minutes> -- -p <prompt> [flags...]"
   local cwd=$1 minutes=$2
   shift 3
   check_cwd "$cwd"
   [[ $minutes =~ ^[1-9][0-9]{0,3}$ ]] && (( minutes <= 1440 )) || die "claude-task: minutes refused: $minutes"
   [[ $1 == -p ]] || die "claude-task: the first argument must be -p"
-  local -a args=(-p "$2")
+  local prompt=$2
+  if (( token )); then text_ok claude-task prompt "$prompt"; fi
+  not_address claude-task "$prompt"
+  # The prompt goes on last, after "--" (the option scans of claude stop there): -p <flags> -- <prompt>.
+  local -a args=(-p)
   shift 2
   while (( $# > 0 )); do
     case $1 in
@@ -814,13 +1220,25 @@ cmd_claude_task() {
       --setting-sources)
         [[ $# -ge 2 && $2 == user ]] || die "claude-task: setting sources other than user refused"
         args+=("$1" "$2"); shift 2 ;;
-      --append-system-prompt)
-        [[ $# -ge 2 ]] || die "claude-task: --append-system-prompt needs a text"
-        args+=("$1" "$2"); shift 2 ;;
+      --append-system-prompt|--append-system-prompt=*)
+        # The text goes on in the word of its option (claude looks for some option words in its
+        # whole argv). A runner before this rule sends it in a word of its own.
+        local text
+        if [[ $1 == --append-system-prompt ]]; then
+          [[ $# -ge 2 ]] || die "claude-task: --append-system-prompt needs a text"
+          text=$2; shift 2
+        else
+          text=${1#--append-system-prompt=}; shift
+        fi
+        if (( token )); then text_ok claude-task --append-system-prompt "$text"; fi
+        one_arg claude-task "the --append-system-prompt text" "--append-system-prompt=$text"
+        args+=("--append-system-prompt=$text") ;;
       *) die "claude-task: argument refused: $1" ;;
     esac
   done
+  args+=(-- "$prompt")
   agent_claude claude-task
+  if (( token )); then token_ready || no_signin; core_ready; runtime_dir; token_env; fi
   agent_env
   local -a env=()
   local kv
@@ -828,7 +1246,14 @@ cmd_claude_task() {
     if [[ $kv != CLAUDE_CONFIG_DIR=* ]]; then env+=("$kv"); fi
   done
   env+=("CLAUDE_CONFIG_DIR=$CLAUDE_DIR_REAL")
+  if (( token )); then claude_bin; fi
   cd -P -- "$CWD_REAL" 2>/dev/null || die "cannot enter cwd: $cwd"
+  # The folder that check_cwd saw is the folder Claude starts in (as spawn-claude).
+  [[ $(pwd -P) == "$CWD_REAL" ]] || die "cwd changed: $cwd"
+  if (( token )); then
+    local limit=$(( minutes * 60 + CLAUDE_TASK_MARGIN ))
+    exec /usr/bin/env -i -- "${env[@]}" "${TOKEN_ENV[@]}" /usr/bin/timeout -s TERM -k 30 "$limit" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}"
+  fi
   exec /usr/bin/env -i -- "${env[@]}" /usr/bin/timeout -s TERM -k 30 "$(( minutes * 60 + CLAUDE_TASK_MARGIN ))" claude "${args[@]}"
 }
 
@@ -1241,21 +1666,1040 @@ cmd_git_safe() {
   exec /usr/bin/env -i -- "${env[@]}" git config --global --add safe.directory "$p"
 }
 
+# The delete of a removed lead (server/chief/leads/purge.ts): the files of its home that this
+# account made, which the console cannot delete. The home is <root>/leads/<area>, with <root>
+# AGENT_HOME_ROOT, or its chief folder as the second account; only its agent and memory folders.
+# All leads share one account, so a lead can put a link in its own home that points into the home
+# of another lead: a link at each level (leads, <area>, agent, memory) is refused, the real path
+# of the home must be <root>/leads/<area>, and find -P never follows a link (a link goes, its
+# target stays). Only entries of this account go, and a folder only when it is empty; the folders
+# agent and memory stay. The console deletes the rest and checks the end. find's errors go to
+# stderr and are not a failure; the time limit is.
+cmd_home_remove() {
+  [[ $# -eq 1 ]] || die "usage: home-remove <area>"
+  local area=$1 root home d rc=0
+  local -a dirs=()
+  no_cntrl area "$area"
+  [[ $area =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "home-remove: area refused: $area"
+  if (( IS_CHIEF )); then root=$CHIEF_HOMES_REAL; else root=$AGENT_HOME_ROOT_REAL; fi
+  home=$root/leads/$area
+  [[ ! -L $root/leads ]] || die "home-remove: the leads folder is a link"
+  [[ ! -L $home ]] || die "home-remove: the lead home is a link: $area"
+  [[ -d $home ]] || die "home-remove: no lead home: $area"
+  cd -P -- "$home" 2>/dev/null || die "home-remove: cannot enter the lead home: $area"
+  [[ $(pwd -P) == "$home" ]] || die "home-remove: the lead home is not its own real path: $area"
+  for d in agent memory; do
+    [[ ! -L $d ]] || die "home-remove: $d is a link: $area"
+    if [[ -e $d ]]; then dirs+=("./$d"); fi
+  done
+  (( ${#dirs[@]} )) || exit 0
+  /usr/bin/timeout -k 5 "$HOME_REMOVE_LIMIT" find -P "${dirs[@]}" -mindepth 1 -depth -user "$(id -u)" \( ! -type d -o -empty \) -delete || rc=$?
+  case $rc in
+    0|1) exit 0 ;;
+    124|137) die "home-remove: time limit ($HOME_REMOVE_LIMIT s): $area" ;;
+    *) die "home-remove: find failed ($rc): $area" ;;
+  esac
+}
+
+# ---- one sign-in: the token of this account ----------------------------------------------------
+# The key rule: a new verb or a --token form refuses a call with a key of KEY_NAMES in its env.
+no_keys() {
+  local k
+  for k in "${KEY_NAMES[@]}"; do
+    if [[ -v $k ]]; then die "$1: the key $k in the environment of the call is refused"; fi
+  done
+}
+
+# Exit 78: this account has no Claude sign-in (the verb's own check, before any start).
+no_signin() {
+  printf '%s: no Claude sign-in for this account\n' "$ME" >&2
+  exit 78
+}
+
+# The core rule for the helper's own process, and so for each process that it starts. core_limit: 1
+# byte, soft and hard, where the hard limit permits it. core_ready: the check of CORE_SH before any
+# start; a refusal is exit 2 with its line.
+core_limit() {
+  /usr/bin/prlimit --core=1:1 --pid "$$" </dev/null >/dev/null 2>&1 || :
+}
+core_ready() {
+  local why
+  core_limit
+  why=$(/bin/sh -c "$CORE_SH" 2>&1 >/dev/null </dev/null) || die "${why:-the core limit cannot be checked}"
+}
+
+# The word $1 as a refusal line shows it: at most 64 bytes, a control character as "?".
+shown() {
+  local w=${1:0:64}
+  printf '%s' "${w//[[:cntrl:]]/?}"
+}
+
+# The token file of this account is there and ours: $HOME/.config a real folder of this account
+# that no group or other can write, $HOME/.config/choibot a real folder of this account with mode
+# 0700 (the permission bits), claude-token a regular file (no link) of this account, readable, not
+# empty. It reads nothing of the file. Sets TOKEN_MTIME. Returns 1 when one of these fails.
+token_ready() {
+  local c=$AGENT_HOME/.config d f u m s y
+  [[ -d $c && ! -L $c ]] || return 1
+  read -r u m < <(stat -c '%u %a' -- "$c" 2>/dev/null) || return 1
+  [[ $u == "$SELF_UID" ]] && (( (8#$m & 8#022) == 0 )) || return 1
+  d=$c/choibot
+  [[ -d $d && ! -L $d ]] || return 1
+  read -r u m < <(stat -c '%u %a' -- "$d" 2>/dev/null) || return 1
+  [[ $u == "$SELF_UID" ]] && (( (8#$m & 8#777) == 8#700 )) || return 1
+  f=$d/claude-token
+  [[ -f $f && ! -L $f && -r $f ]] || return 1
+  read -r u s y < <(stat -c '%u %s %Y' -- "$f" 2>/dev/null) || return 1
+  [[ $u == "$SELF_UID" ]] && (( s > 0 )) || return 1
+  TOKEN_MTIME=$y
+}
+
+# Moves the entry $2 of the cwd aside to <name>.bad-<epoch> (<name>.bad-<epoch>-<pid> when that
+# name is taken). The move never replaces an entry; the entry must be gone after it.
+aside() {
+  local to=$2.bad-$EPOCHSECONDS
+  if [[ -e $to || -L $to ]]; then to=$to-$$; fi
+  mv -n -T -- "$2" "$to" 2>/dev/null || :
+  [[ ! -e $2 && ! -L $2 ]] || die "$1: cannot move $2 aside"
+}
+
+# Before a folder of the token path goes aside: its token file and the temp files of a write
+# (a file or a link: the remove never follows a link) are removed, so that no token copy stays
+# in the folder that moved aside. $1: the token folder (a real folder, else nothing).
+scrub_token() {
+  local f
+  [[ -d $1 && ! -L $1 ]] || return 0
+  rm -f -- "$1/claude-token" 2>/dev/null || :
+  for f in "$1"/.claude-token.*; do
+    if [[ -f $f || -L $f ]]; then rm -f -- "$f" 2>/dev/null || :; fi
+  done
+}
+
+# One folder of the token path, in the cwd: $1 the name, $2 1 = strict (the token folder itself:
+# mode 0700, no access list), $3 make|keep. A link or an entry that is not a folder goes aside.
+# A folder of another account or with group or other write (strict: also another mode or an
+# access list) goes aside after scrub_token. A missing folder is made with mode 0700 (make) or
+# ends the walk (keep: return 1). Then cd -P into it, and the same checks on the folder entered.
+token_level() {
+  local name=$1 strict=$2 how=$3 u m l bad=0
+  if [[ -L $name || ( -e $name && ! -d $name ) ]]; then
+    aside claude-token "$name"
+  elif [[ -d $name ]]; then
+    read -r u m < <(stat -c '%u %a' -- "$name" 2>/dev/null) || die "claude-token: $name cannot be read"
+    if [[ $u != "$SELF_UID" ]] || (( (8#$m & 8#022) != 0 )); then bad=1; fi
+    if (( strict )); then
+      if (( (8#$m & 8#777) != 8#700 )); then bad=1; fi
+      l=$(ls -ld -- "$name" 2>/dev/null) || die "claude-token: $name cannot be read"
+      if [[ ${l:10:1} == + ]]; then bad=1; fi
+    fi
+    if (( bad )); then
+      if (( strict )); then scrub_token "$name"; else scrub_token "$name/choibot"; fi
+      aside claude-token "$name"
+    fi
+  fi
+  if [[ ! -e $name && ! -L $name ]]; then
+    [[ $how == make ]] || return 1
+    mkdir -m 0700 -- "$name" 2>/dev/null || [[ -d $name && ! -L $name ]] || die "claude-token: cannot make $name"
+  fi
+  cd -P -- "$name" 2>/dev/null || die "claude-token: cannot enter $name"
+  read -r u m < <(stat -c '%u %a' -- . 2>/dev/null) || die "claude-token: $name cannot be read"
+  [[ $u == "$SELF_UID" ]] || die "claude-token: $name is not a folder of this account"
+  (( (8#$m & 8#022) == 0 )) || die "claude-token: $name can be written by a group or others"
+  if (( strict )); then
+    (( (8#$m & 8#777) == 8#700 )) || die "claude-token: $name does not have mode 0700"
+  fi
+}
+
+# cd into the token folder $HOME/.config/choibot of this account ($1 = make|keep), with a pwd -P
+# check after each level. keep: returns 1 when a level is not there (or went aside).
+token_dir() {
+  local home
+  cd -P -- "$AGENT_HOME" 2>/dev/null || die "claude-token: cannot enter the home of this account"
+  home=$(pwd -P) || die "claude-token: the home of this account cannot be resolved"
+  token_level .config 0 "$1" || return 1
+  [[ $(pwd -P) == "$home/.config" ]] || die "claude-token: the folder .config moved"
+  token_level choibot 1 "$1" || return 1
+  [[ $(pwd -P) == "$home/.config/choibot" ]] || die "claude-token: the folder .config/choibot moved"
+}
+
+# claude-token set: one line on stdin, printable ASCII with no space (^[!-~]{1,512}$), one final
+# LF or none. It is read with the read builtin and written with printf (no other program sees it),
+# to a new temp file (umask 077, then 0600) that replaces claude-token by a rename. core_ready is
+# first: the token is in the memory of this shell.
+TOKEN_TMP=''
+token_set() {
+  local data='' rc=0
+  IFS= read -r -d '' -n $(( TOKEN_MAX + 3 )) data || rc=$?
+  (( rc == 1 )) || die "claude-token: the token is refused (too long, or a NUL byte)"
+  data=${data%$'\n'}
+  [[ $data != *$'\n'* ]] || die "claude-token: the token is refused (more than one line)"
+  [[ -n $data ]] || die "claude-token: the token is refused (empty)"
+  (( ${#data} <= TOKEN_MAX )) || die "claude-token: the token is refused (more than $TOKEN_MAX bytes)"
+  [[ $data =~ ^[!-~]+$ ]] || die "claude-token: the token is refused (a space, a control character or a byte that is not ASCII)"
+  token_dir make
+  if [[ ! -L claude-token && -e claude-token && ! -f claude-token ]]; then aside claude-token claude-token; fi
+  umask 077
+  TOKEN_TMP=$(mktemp -- .claude-token.XXXXXX) || die "claude-token: cannot write the token file"
+  trap 'rm -f -- "$TOKEN_TMP"' EXIT
+  printf '%s\n' "$data" > "$TOKEN_TMP" || die "claude-token: cannot write the token file"
+  chmod 0600 -- "$TOKEN_TMP" || die "claude-token: cannot write the token file"
+  mv -T -f -- "$TOKEN_TMP" claude-token || die "claude-token: cannot write the token file"
+  trap - EXIT
+  exit 0
+}
+
+# claude-token clear: no token file stays (a folder of the path that goes aside is scrubbed
+# first); also the temp files of a write. Exit 0 also when there is no file.
+token_clear() {
+  local f
+  token_dir keep || exit 0
+  if [[ -d claude-token && ! -L claude-token ]]; then
+    aside claude-token claude-token
+  else
+    rm -f -- claude-token 2>/dev/null || die "claude-token: cannot remove the token file"
+  fi
+  for f in .claude-token.*; do
+    if [[ -f $f || -L $f ]]; then rm -f -- "$f" 2>/dev/null || :; fi
+  done
+  exit 0
+}
+
+cmd_claude_token() {
+  no_keys claude-token
+  [[ $# -eq 1 ]] || die "usage: claude-token set|clear|status"
+  agent_identity
+  case $1 in
+    set) core_ready; token_set ;;
+    clear) token_clear ;;
+    status)
+      if token_ready; then printf 'set %s\n' "$TOKEN_MTIME"; else printf 'none\n'; fi
+      exit 0 ;;
+    *) die "usage: claude-token set|clear|status" ;;
+  esac
+}
+
+# XDG_RUNTIME_DIR of a Claude launch on the token: $HOME/.r, a folder of this account with mode
+# 0700 (a link, an entry that is not a folder, a folder of another account or with another mode
+# goes aside first; then a new one).
+runtime_dir() {
+  local u m
+  cd -P -- "$AGENT_HOME" 2>/dev/null || die "cannot enter the home of this account"
+  if [[ -L .r || ( -e .r && ! -d .r ) ]]; then
+    aside runtime .r
+  elif [[ -d .r ]]; then
+    read -r u m < <(stat -c '%u %a' -- .r 2>/dev/null) || die "the runtime folder cannot be read"
+    if [[ $u != "$SELF_UID" ]] || (( (8#$m & 8#777) != 8#700 )); then aside runtime .r; fi
+  fi
+  if [[ ! -e .r && ! -L .r ]]; then
+    mkdir -m 0700 -- .r 2>/dev/null || [[ -d .r && ! -L .r ]] || die "cannot make the runtime folder"
+  fi
+}
+
+# The fixed keys of a one-shot launch on the token (claude-print, claude-task, claude-auth).
+token_env() {
+  TOKEN_ENV=("XDG_RUNTIME_DIR=$AGENT_HOME/.r" "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+}
+
+# The Claude binary: the first entry of AGENT_PATH (absolute) with an executable claude. Sets
+# CLAUDE_BIN; exit 127 when there is none. That file must be a regular file (no link), of the
+# owner of the config file (root on a server: strong-setup puts a root copy first on AGENT_PATH),
+# and writable by no group and no other account; else the helper stops with one line. Used by the
+# launches on the token only (spawn-claude, hspawn-claude, the --token forms); the old forms of
+# claude-print and claude-task keep the first claude on AGENT_PATH, a link too, as before. AGENT_PATH
+# must hold only folders that the agents' accounts cannot write (the other tools are not checked).
+claude_bin() {
+  local -a dirs=()
+  local d f u a owner
+  owner=$(stat -c %u -- "$CONF") || die "config: $CONF cannot be read"
+  IFS=: read -r -a dirs <<<"$AGENT_PATH"
+  for d in "${dirs[@]}"; do
+    f=$d/claude
+    if [[ $d == /* && ( -L $f || ( -f $f && -x $f ) ) ]]; then
+      [[ ! -L $f && -f $f ]] || die "$f is a link, not a regular file (run strong-setup again)"
+      read -r u a < <(stat -c '%u %a' -- "$f") || die "$f cannot be read"
+      [[ $u == "$owner" ]] || die "$f is not of the owner of $CONF (run strong-setup again)"
+      (( (8#$a & 8#022) == 0 )) || die "$f is writable by a group or by every account (run strong-setup again)"
+      CLAUDE_BIN=$f
+      return 0
+    fi
+  done
+  printf '%s: no claude on AGENT_PATH\n' "$ME" >&2
+  exit 127
+}
+
+# The clone of a Claude launch (the onboard step marks it as trusted): "-" for none (CLONE_ARG
+# empty), else AGENT_HOME_ROOT/clones/<agent id>, a real folder. The second account: "-" only.
+clone_ok() {
+  local verb=$1 c=$2
+  if [[ $c == - ]]; then CLONE_ARG=''; return 0; fi
+  (( ! IS_CHIEF )) || die "$verb: a clone is refused for this account"
+  no_cntrl clone "$c"
+  clones_root
+  [[ $c == "$CLONES"/* ]] || die "$verb: clone outside the clones folder: $c"
+  agent_id_ok "${c#"$CLONES"/}"
+  [[ -d $c && ! -L $c ]] || die "$verb: the clone is not a folder: $c"
+  CLONE_ARG=$c
+}
+
+# The home of a Claude launch (the onboard step marks it as trusted, ONBOARD_JS argv[2]): the
+# helper takes it from its own settings, never from a word of the caller. Only for the second
+# account, and only when the real cwd (check_cwd) is the agent folder of a home that the console
+# makes there (server/chief/homes.ts persistentHome): <CHIEF_HOMES>/fleet-master/agent,
+# <CHIEF_HOMES>/coordinator/agent or <CHIEF_HOMES>/leads/<area>/agent. Else empty (no home mark).
+# ONBOARD_JS marks it only when it is Claude's real cwd. Sets HOME_ARG.
+home_arg() {
+  HOME_ARG=''
+  (( IS_CHIEF )) || return 0
+  [[ -n $CHIEF_HOMES_REAL && $CWD_REAL == "$CHIEF_HOMES_REAL"/* ]] || return 0
+  local rel=${CWD_REAL#"$CHIEF_HOMES_REAL"/}
+  # The area: the lead rule (server/chief/leads/areas.ts AREA_RE), as git-safe and home-remove.
+  if [[ $rel == fleet-master/agent || $rel == coordinator/agent || $rel =~ ^leads/[a-z0-9][a-z0-9-]{0,31}/agent$ ]]; then
+    HOME_ARG=$CWD_REAL
+  fi
+}
+
+# --settings <file>: absolute, a regular file (no link) that this account reads, at most SETTINGS_MAX.
+# The second account runs the hooks of this file: the file and each folder above it must be as
+# safe_chain says (not of the workers' account, not writable by it, no access list).
+settings_ok() {
+  local verb=$1 f=$2 s
+  no_cntrl "$verb: --settings" "$f"
+  [[ $f == /* ]] || die "$verb: --settings must be an absolute path"
+  [[ -f $f && ! -L $f && -r $f ]] || die "$verb: --settings is not a regular file that this account reads: $f"
+  s=$(stat -c %s -- "$f" 2>/dev/null) || die "$verb: --settings cannot be read: $f"
+  (( s <= SETTINGS_MAX )) || die "$verb: --settings is larger than $SETTINGS_MAX bytes"
+  if (( IS_CHIEF )); then
+    chain_ids
+    safe_chain "$verb: --settings" "$f" 1
+  fi
+}
+
+# A text argument (--append-system-prompt, a prompt): at most TEXT_MAX bytes, no control
+# character other than LF and TAB.
+text_ok() {
+  local verb=$1 what=$2 t=$3
+  (( ${#t} <= TEXT_MAX )) || die "$verb: $what is longer than $TEXT_MAX bytes"
+  t=${t//$'\n'/}
+  t=${t//$'\t'/}
+  if [[ $t == *[[:cntrl:]]* ]]; then die "$verb: $what holds a control character other than LF and TAB"; fi
+}
+
+# The prompt ($2) of $1, trimmed of white space, must have none of the forms above.
+not_command() {
+  local verb=$1 t=$2 c
+  t=${t#"${t%%[![:space:]]*}"}
+  t=${t%"${t##*[![:space:]]}"}
+  if [[ $t =~ $PROMPT_WORD_RE ]]; then
+    for c in "${CLAUDE_COMMANDS[@]}"; do
+      [[ $t != "$c" ]] || die "$verb: the prompt is the name of a Claude command"
+    done
+    die "$verb: the prompt is one word of the form of a Claude command"
+  fi
+  not_address "$verb" "$t"
+}
+
+# The prompt ($2) of $1, trimmed of white space, must not start with an address (scheme://) or
+# with "-". claude-task (print mode takes one word as a prompt) has only this part of the rule.
+not_address() {
+  local verb=$1 t=$2
+  t=${t#"${t%%[![:space:]]*}"}
+  [[ ! $t =~ $PROMPT_URL_RE ]] || die "$verb: the prompt starts with an address (scheme://)"
+  [[ $t != -* ]] || die "$verb: the prompt starts with a hyphen"
+}
+
+# The joined word $3 (an option and its text, which goes to claude as one argument) of $1 fits in
+# one argument of exec (ARG_STRLEN_MAX bytes; LC_ALL=C: ${#} counts bytes); else exit 2 with one
+# line, before the exec.
+one_arg() {
+  local verb=$1 what=$2 n=${#3}
+  (( n <= ARG_STRLEN_MAX )) || die "$verb: $what is too long for one argument ($n bytes with its option; at most $ARG_STRLEN_MAX)"
+}
+
+# The Claude arguments of spawn-claude / hspawn-claude ($1), each against the flag list, each flag
+# at most once. The text of --append-system-prompt and the id of --resume (a UUID) come in the
+# word of their option (--x=<value>) and go on so: claude looks for some option words in its whole
+# argv, and a value in a word of its own could be one of them; the joined word of
+# --append-system-prompt fits in one argument (one_arg). spawn-claude: "--" and one last
+# word, the prompt (text_ok, not_command), which goes on after "--". The second account:
+# `--setting-sources user` is added when it is absent. Sets CLAUDE_ARGS.
+claude_args() {
+  local verb=$1 w k n seen=' ' prompt='' has_prompt=0
+  shift
+  CLAUDE_ARGS=()
+  while (( $# > 0 )); do
+    w=$1
+    if [[ $verb == spawn-claude && $w == -- ]]; then
+      [[ $# -eq 2 ]] || die "$verb: \"--\" must come just before the prompt, the last argument"
+      [[ -n $2 ]] || die "$verb: the prompt is empty"
+      text_ok "$verb" prompt "$2"
+      not_command "$verb" "$2"
+      prompt=$2 has_prompt=1
+      shift 2
+      continue
+    fi
+    k=${w%%=*}
+    case $w in
+      --dangerously-skip-permissions) n=1 ;;
+      --model)
+        [[ $# -ge 2 && $2 =~ ^[a-z][a-z0-9.-]{0,63}$ ]] || die "$verb: model name refused"
+        n=2 ;;
+      --effort)
+        [[ $# -ge 2 && $2 =~ ^[a-z]{1,16}$ ]] || die "$verb: effort refused"
+        n=2 ;;
+      --resume=*)
+        [[ ${w#--resume=} =~ $UUID_RE ]] || die "$verb: session id refused"
+        n=1 ;;
+      --settings)
+        [[ $# -ge 2 ]] || die "$verb: --settings needs a file"
+        settings_ok "$verb" "$2"
+        n=2 ;;
+      --append-system-prompt=*)
+        text_ok "$verb" --append-system-prompt "${w#--append-system-prompt=}"
+        # The joined word goes to claude as one argument: with its option it fits in one.
+        one_arg "$verb" --append-system-prompt "$w"
+        n=1 ;;
+      --system-prompt-snapshot)
+        [[ $# -ge 2 && $2 == off ]] || die "$verb: --system-prompt-snapshot other than off refused"
+        n=2 ;;
+      --setting-sources)
+        [[ $# -ge 2 && $2 == user ]] || die "$verb: setting sources other than user refused"
+        n=2 ;;
+      --disallowedTools)
+        [[ $verb == hspawn-claude ]] || die "$verb: argument refused: --disallowedTools"
+        [[ $# -ge 2 && $2 =~ ^[A-Za-z]+(,[A-Za-z]+)*$ ]] || die "$verb: tool names refused"
+        n=2 ;;
+      *) die "$verb: argument refused: $(shown "$w")" ;;
+    esac
+    [[ $seen != *" $k "* ]] || die "$verb: $k given twice"
+    seen+="$k "
+    CLAUDE_ARGS+=("${@:1:n}")
+    shift "$n"
+  done
+  if (( IS_CHIEF )) && [[ $seen != *" --setting-sources "* ]]; then CLAUDE_ARGS+=(--setting-sources user); fi
+  if (( has_prompt )); then CLAUDE_ARGS+=(-- "$prompt"); fi
+}
+
+# The env of a Claude launch: agent_env (HOME, PATH, the keep-list keys, the second account's
+# CHIEF_ENV) with the checked config dir, plus XDG_RUNTIME_DIR and the fixed marketplace key.
+# Sets LAUNCH_ENV.
+claude_launch_env() {
+  local kv
+  agent_env
+  LAUNCH_ENV=()
+  for kv in "${AGENT_ENV[@]}"; do
+    if [[ $kv != CLAUDE_CONFIG_DIR=* ]]; then LAUNCH_ENV+=("$kv"); fi
+  done
+  LAUNCH_ENV+=("CLAUDE_CONFIG_DIR=$CLAUDE_DIR_REAL" "XDG_RUNTIME_DIR=$AGENT_HOME/.r" "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1")
+}
+
+# A dtach session of Claude on the token of this account (one sign-in, no terminal step): the
+# checks of spawn, the clone, the flag list, the config dir and the token file (exit 78 before any
+# start); then dtach -A of `/bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS" <clone or ""> <home or "">
+# <claude> <args>` (the home of home_arg).
+cmd_spawn_claude() {
+  no_keys spawn-claude
+  [[ $# -ge 4 && $4 == -- ]] || die "usage: spawn-claude <socket> <cwd> <clone|-> -- <claude args...>"
+  local sock=$1 cwd=$2 clone=$3
+  shift 4
+  check_socket "$sock"
+  check_cwd "$cwd"
+  clone_ok spawn-claude "$clone"
+  home_arg
+  claude_args spawn-claude "$@"
+  need_dtach
+  agent_claude spawn-claude
+  token_ready || no_signin
+  core_ready
+  claude_bin
+  runtime_dir
+  claude_launch_env
+  load_onboard_js
+  cd -P -- "$CWD_REAL" 2>/dev/null || die "cannot enter cwd: $cwd"
+  # The folder that the clone and home words name is the folder Claude starts in (a link put in
+  # place of a folder after check_cwd: no start, so no trust mark on its target).
+  [[ $(pwd -P) == "$CWD_REAL" ]] || die "cwd changed: $cwd"
+  exec /usr/bin/env -i -- "${LAUNCH_ENV[@]}" "$cf_dtach_bin" -A "$sock" "${DTACH_OPTS[@]}" /bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS" "$CLONE_ARG" "$HOME_ARG" "$CLAUDE_BIN" "${CLAUDE_ARGS[@]}"
+}
+
+# ---- headless sessions (no terminal): the h-verbs ------------------------------------------------
+# The folder of this account's headless sessions comes from the conf only (HEADLESS_DIR for the
+# workers' account, CHIEF_HEADLESS_DIR for the second account). A session is <dir>/<id>, never a
+# path from the caller. Each h-verb enters the folder with cd -P and a pwd -P check, then uses
+# names in it only: a link at <id> or at a file name is refused, never followed. The files of a
+# session are the holder's (server/agents/headless/holder.sh) plus "gen" (the id of this start),
+# "gen.1" and "out.1.jsonl" (the start before) and "holder" (the holder's pid, start time, boot
+# id and cgroup). The tool runs as this account and can write each of them: their bytes are
+# untrusted (hstream and hread give them as they are, the helper adds no text after them).
+
+# True when $1 (a name in the folder of the shell) is a real folder (no link) of this account
+# with mode 0700 (the permission bits) and no access list.
+own_folder() {
+  local u m l
+  [[ -d $1 && ! -L $1 ]] || return 1
+  read -r u m < <(stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
+  [[ $u == "$SELF_UID" ]] && (( (8#$m & 8#777) == 8#700 )) || return 1
+  l=$(ls -ld -- "$1" 2>/dev/null) || return 1
+  [[ ${l:10:1} != + ]]
+}
+
+# The headless folder of this account: an absolute path in the conf that is its own real path, a
+# folder as own_folder says. It enters it and sets HDIR. Returns 1 (the reason in HDIR_WHY) when
+# one of these fails.
+headless_ok() {
+  local d k
+  if (( IS_CHIEF )); then d=$cf_chief_headless_dir k=CHIEF_HEADLESS_DIR; else d=$cf_headless_dir k=HEADLESS_DIR; fi
+  HDIR='' HDIR_WHY="config: $k missing in $CONF"
+  [[ -n $d ]] || return 1
+  HDIR_WHY="config: $k holds a control character"
+  [[ $d != *[[:cntrl:]]* ]] || return 1
+  HDIR_WHY="config: $k must be an absolute path"
+  [[ $d == /* ]] || return 1
+  HDIR_WHY="$k is not a real folder: $d"
+  [[ -d $d && ! -L $d ]] || return 1
+  HDIR_WHY="cannot enter $k: $d"
+  cd -P -- "$d" 2>/dev/null || return 1
+  HDIR_WHY="$k is not its own real path: $d"
+  [[ $(pwd -P) == "$d" ]] || return 1
+  HDIR_WHY="$k is not a 0700 folder of this account: $d"
+  own_folder . || return 1
+  HDIR=$d
+}
+
+# The session folder of id $1 in the headless folder: when it is there, a folder as own_folder
+# says, entered with cd -P and a pwd -P check. $2 = make: made (0700) when it is not there;
+# keep: returns 1 when it is not there. Sets IDIR.
+id_dir() {
+  local id=$1 how=$2
+  headless_ok || die "$VERB: $HDIR_WHY"
+  IDIR=$HDIR/$id
+  if [[ -L $id ]]; then die "$VERB: the session folder is a link: $id"; fi
+  if [[ ! -e $id ]]; then
+    [[ $how == make ]] || return 1
+    mkdir -m 0700 -- "$id" 2>/dev/null || [[ -d $id && ! -L $id ]] || die "$VERB: cannot make the session folder: $id"
+  fi
+  own_folder "$id" || die "$VERB: the session folder is not a 0700 folder of this account: $id"
+  cd -P -- "$id" 2>/dev/null || die "$VERB: cannot enter the session folder: $id"
+  [[ $(pwd -P) == "$IDIR" ]] || die "$VERB: the session folder is not its own real path: $id"
+}
+
+# Opens the file $1 of the entered session folder for reading: not a link, a regular file, and
+# the open file is that same entry (a swap between the check and the open is refused). Sets HFD;
+# returns 1 when the file is not there.
+hopen() {
+  local f=$1 p
+  if [[ -L $f ]]; then die "$VERB: $f is a link"; fi
+  [[ -e $f ]] || return 1
+  [[ -f $f ]] || die "$VERB: $f is not a regular file"
+  exec {HFD}< "$f" || die "$VERB: cannot open $f"
+  p=$(readlink -- "/proc/$$/fd/$HFD") || die "$VERB: cannot check $f"
+  [[ $p == "$IDIR/$f" && -f /proc/$$/fd/$HFD ]] || die "$VERB: $f changed while it was opened"
+}
+
+# The gen (a UUID) in the file $1 of the entered session folder. Sets GEN_V (empty when the file
+# is not there or holds no UUID).
+gen_of() {
+  local line=''
+  GEN_V=''
+  hopen "$1" || return 0
+  IFS= read -r -n 64 line <&"$HFD" || :
+  exec {HFD}<&-
+  if [[ $line =~ $UUID_RE ]]; then GEN_V=$line; fi
+}
+
+# The first line of the file $1 (pid or holder): "<pid> <start> <boot id> [<rest>]". Sets RD_PID,
+# RD_START, RD_BOOT and RD_REST; returns 1 when the file is not there or not of this form.
+read_pidfile() {
+  local line=''
+  RD_PID='' RD_START='' RD_BOOT='' RD_REST=''
+  hopen "$1" || return 1
+  IFS= read -r -n 4096 line <&"$HFD" || :
+  exec {HFD}<&-
+  read -r RD_PID RD_START RD_BOOT RD_REST <<<"$line" || :
+  [[ $RD_PID =~ ^[1-9][0-9]{0,9}$ && $RD_START =~ ^[0-9]{1,20}$ && $RD_BOOT =~ ^[0-9a-f-]{1,64}$ ]]
+}
+
+# True when the process RD_PID lives: this boot, the same start time (0: not known, not live),
+# this account.
+rd_alive() {
+  local now
+  [[ $RD_START != 0 && $RD_BOOT == "$BOOT_ID" ]] || return 1
+  now=$(start_of "$RD_PID") || return 1
+  [[ $now == "$RD_START" ]] && own_uid "$RD_PID"
+}
+
+# The holder and the tool of the entered session folder (from the holder and pid files). Sets
+# H_PID H_START H_BOOT H_CG H_LIVE and T_PID T_START T_LIVE (1 or 0).
+session_facts() {
+  H_PID='' H_START='' H_BOOT='' H_CG='' H_LIVE=0 T_PID='' T_START='' T_LIVE=0
+  if read_pidfile holder; then
+    H_PID=$RD_PID H_START=$RD_START H_BOOT=$RD_BOOT H_CG=$RD_REST
+    if rd_alive; then H_LIVE=1; fi
+  fi
+  if read_pidfile pid; then
+    T_PID=$RD_PID T_START=$RD_START
+    if rd_alive; then T_LIVE=1; fi
+  fi
+}
+
+# True while process $1 is still the one that started at $2, of this account.
+still() {
+  [[ $(start_of "$1" || true) == "$2" ]] && own_uid "$1"
+}
+
+# The start of each h-verb: the key rule, the id, the identity of this account and the boot id.
+h_begin() {
+  no_keys "$VERB"
+  no_cntrl id "$1"
+  agent_id_ok "$1"
+  agent_identity
+  { read -r BOOT_ID < /proc/sys/kernel/random/boot_id; } 2>/dev/null || die "$VERB: no boot id"
+}
+
+# The env of the tool of a session (the env file): the array named $1 without a
+# CLAUDE_CODE_ENABLE_TODO_TOOLS key, then CLAUDE_CODE_ENABLE_TODO_TOOLS=1: a fixed value of the
+# helper (claude gives its task tools in -p stream mode only with it); a value of the caller
+# never changes it. Sets H_ENV.
+h_env() {
+  local -n src=$1
+  local kv
+  H_ENV=()
+  for kv in "${src[@]}"; do
+    if [[ $kv != CLAUDE_CODE_ENABLE_TODO_TOOLS=* ]]; then H_ENV+=("$kv"); fi
+  done
+  H_ENV+=(CLAUDE_CODE_ENABLE_TODO_TOOLS=1)
+}
+
+# The last $1 bytes of err.log of the entered session folder (untrusted bytes) on stderr, with
+# no control bytes but tab and line end (the text can reach a log or a terminal): no C0 byte, no
+# DEL, and no C1 control in its UTF-8 form (C2 80 to C2 9F; the loop drops a pair that a drop
+# joins).
+err_tail() {
+  if hopen err.log; then
+    tail -c "$1" <&"$HFD" | tr -d '\000-\010\013-\037\177' | sed -e ':a' -e 's/\xc2[\x80-\x9f]//g' -e 'ta' >&2 || :
+    exec {HFD}<&-
+  fi
+}
+
+# A new temp file (0600) in the entered session folder; sets TMPF.
+h_tmp() {
+  TMPF=$(mktemp -p . .h-XXXXXXXX) || die "$VERB: cannot make a temp file"
+}
+
+# The start of a session (hspawn, hspawn-claude) with the command $2...: the session folder of
+# id $1 (made when it is not there) under a lock of the folder; a holder or a tool of this id that
+# lives: exit 4. Then a new FIFO (the frames that were left go), out.jsonl to out.1.jsonl and gen
+# to gen.1, a new gen, no pid, exit, passed, env or holder; the env file (H_ENV); the holder in a
+# new session (setsid) in the cgroup of the caller, in CWD_REAL; the holder file; then the wait
+# for the holder's pid file (10 s: else exit 5 with the end of err.log) and the env file goes.
+h_launch() {
+  local id=$1 i ok=0 cg hpid hstat uuid
+  local -a f
+  shift
+  id_dir "$id" make
+  exec {LOCK}< . || die "$VERB: cannot open the session folder"
+  if ! flock -w 10 "$LOCK"; then
+    printf '%s: %s: another start of this id runs: %s\n' "$ME" "$VERB" "$id" >&2
+    exit 4
+  fi
+  session_facts
+  if (( H_LIVE || T_LIVE )); then
+    printf '%s: %s: a holder runs for this id: %s\n' "$ME" "$VERB" "$id" >&2
+    exit 4
+  fi
+  rm -f -- in.fifo pid pid.tmp exit exit.tmp passed env holder .h-* || die "$VERB: cannot clean the session folder"
+  mkfifo -m 0600 -- in.fifo || die "$VERB: cannot make the FIFO"
+  if [[ -L err.log ]]; then rm -f -- err.log || die "$VERB: cannot remove the link err.log"; fi
+  if [[ -e out.jsonl || -L out.jsonl ]]; then
+    mv -fT -- out.jsonl out.1.jsonl || die "$VERB: cannot move out.jsonl"
+  else
+    rm -f -- out.1.jsonl || die "$VERB: cannot remove out.1.jsonl"
+  fi
+  if [[ -e gen || -L gen ]]; then
+    mv -fT -- gen gen.1 || die "$VERB: cannot move gen"
+  else
+    rm -f -- gen.1 || die "$VERB: cannot remove gen.1"
+  fi
+  { read -r uuid < /proc/sys/kernel/random/uuid; } 2>/dev/null || die "$VERB: no random id"
+  h_tmp
+  { printf '%s\n' "$uuid" > "$TMPF" && mv -fT -- "$TMPF" gen; } || die "$VERB: cannot write gen"
+  h_tmp
+  { printf '%s\0' "${H_ENV[@]}" > "$TMPF" && mv -fT -- "$TMPF" env; } || die "$VERB: cannot write env"
+
+  # err.log of this account only (the holder appends to it; the helper's umask may be wider).
+  if [[ ! -e err.log ]]; then (umask 077 && : >> err.log) || die "$VERB: cannot make err.log"; fi
+  cg=$(cgroup_of $$) || cg=-
+  load_holder_sh
+  ( cd -P -- "$CWD_REAL" 2>/dev/null || exit 70
+    [[ $(pwd -P) == "$CWD_REAL" ]] || exit 70
+    exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/setsid /bin/bash -p -c "$HOLDER_SH" holder "$IDIR" "$@"
+  ) </dev/null >/dev/null 2>>err.log {LOCK}<&- &
+  hpid=$!
+  # Read at once: a holder that already ended gives start time 0 (never live).
+  hstat=''
+  { read -r hstat < "/proc/$hpid/stat"; } 2>/dev/null || :
+  read -r -a f <<<"${hstat##*") "}" || :
+  h_tmp
+  { printf '%s %s %s %s\n' "$hpid" "${f[19]:-0}" "$BOOT_ID" "$cg" > "$TMPF" && mv -fT -- "$TMPF" holder; } \
+    || die "$VERB: cannot write the holder file"
+
+  for (( i = 0; i < 500; i++ )); do
+    if [[ -f pid && ! -L pid ]]; then ok=1; break; fi
+    hstat=''
+    { read -r hstat < "/proc/$hpid/stat"; } 2>/dev/null || :
+    f=()
+    read -r -a f <<<"${hstat##*") "}" || :
+    if [[ ${f[0]-Z} == Z ]]; then
+      if [[ -f pid && ! -L pid ]]; then ok=1; fi
+      break
+    fi
+    sleep 0.02
+  done
+  rm -f -- env
+  if (( ! ok )); then
+    kill -KILL -- "-$hpid" 2>/dev/null || kill -KILL "$hpid" 2>/dev/null || :
+    wait "$hpid" 2>/dev/null || : # reaped here: no "Killed" line of bash on stderr
+    printf '%s: %s: the holder wrote no pid file in 10 s: %s\n' "$ME" "$VERB" "$id" >&2
+    err_tail 2048
+    exit 5
+  fi
+}
+
+# The command of hspawn on AGENT_PATH: a bare name that an absolute entry of AGENT_PATH holds
+# (the first one), or an absolute path whose folder is an entry of AGENT_PATH; an executable
+# regular file. Sets TOOL_BIN.
+tool_on_path() {
+  local c=$1 d
+  local -a dirs=()
+  [[ -n $c ]] || die "hspawn: the command is empty"
+  [[ $c != -* ]] || die "hspawn: the command starts with -: $(shown "$c")"
+  no_cntrl command "$c"
+  IFS=: read -r -a dirs <<<"$AGENT_PATH" || :
+  if [[ $c == */* ]]; then
+    [[ $c == /* ]] || die "hspawn: a command path must be absolute: $c"
+    for d in "${dirs[@]}"; do
+      if [[ $d == /* && ${c%/*} == "$d" && -f $c && -x $c ]]; then TOOL_BIN=$c; return 0; fi
+    done
+    die "hspawn: the command is not on AGENT_PATH: $c"
+  fi
+  for d in "${dirs[@]}"; do
+    if [[ $d == /* && -f $d/$c && -x $d/$c ]]; then TOOL_BIN=$d/$c; return 0; fi
+  done
+  die "hspawn: the command is not on AGENT_PATH: $c"
+}
+
+# What this helper can do for the console: the h-verbs (1 when the headless folder of this
+# account is as headless_ok says, else 0) and the tools on AGENT_PATH.
+cmd_caps() {
+  no_keys caps
+  [[ $# -eq 0 ]] || die "usage: caps"
+  agent_identity
+  local h=0 t d
+  local -a dirs=() found=()
+  if (headless_ok); then h=1; fi
+  IFS=: read -r -a dirs <<<"$AGENT_PATH" || :
+  # claude: the check of the launch (claude_bin: a regular file of the conf's owner that no group
+  # or other account can write), so that caps never names a claude that spawn-claude refuses.
+  if (claude_bin) >/dev/null 2>&1; then found+=(claude); fi
+  for t in codex grok; do
+    for d in "${dirs[@]}"; do
+      if [[ $d == /* && -f $d/$t && -x $d/$t ]]; then found+=("$t"); break; fi
+    done
+  done
+  local IFS=,
+  printf 'hverbs=%s tools=%s\n' "$h" "${found[*]}"
+}
+
+# A headless session of a tool: `hspawn <id> <cwd> stream -- <command> [args...]`. The command
+# from AGENT_PATH, each argument a text as text_ok says (--bare refused), the env of agent_env.
+cmd_hspawn() {
+  [[ $# -ge 5 ]] || die "usage: hspawn <id> <cwd> stream -- <command> [args...]"
+  local id=$1 cwd=$2 mode=$3 a
+  h_begin "$id"
+  no_cntrl mode "$mode"
+  [[ $mode == stream ]] || die "hspawn: mode refused: $(shown "$mode")"
+  [[ $4 == -- ]] || die "usage: hspawn <id> <cwd> stream -- <command> [args...]"
+  shift 4
+  check_cwd "$cwd"
+  tool_on_path "$1"
+  shift
+  for a in "$@"; do
+    [[ $a != --bare ]] || die "hspawn: argument refused: --bare"
+    text_ok hspawn argument "$a"
+  done
+  agent_env
+  h_env AGENT_ENV
+  h_launch "$id" "$TOOL_BIN" "$@"
+}
+
+# A headless session of Claude on the token of this account: the checks of spawn-claude (the
+# clone, the flag list with --disallowedTools and no prompt, the config dir, the token file: exit
+# 78 before any folder change), then the holder runs `/bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS"
+# <clone or ""> "" <claude> <stream flags> <args>`: no home mark (claude -p asks no folder
+# question; as the console's hspawn). The first message comes through hsend.
+cmd_hspawn_claude() {
+  [[ $# -ge 4 && $4 == -- ]] || die "usage: hspawn-claude <id> <cwd> <clone|-> -- <claude args...>"
+  local id=$1 cwd=$2 clone=$3
+  shift 4
+  h_begin "$id"
+  check_cwd "$cwd"
+  clone_ok hspawn-claude "$clone"
+  claude_args hspawn-claude "$@"
+  agent_claude hspawn-claude
+  token_ready || no_signin
+  core_ready
+  claude_bin
+  runtime_dir
+  claude_launch_env
+  h_env LAUNCH_ENV
+  load_onboard_js
+  h_launch "$id" /bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS" "$CLONE_ARG" "" "$CLAUDE_BIN" "${STREAM_FLAGS[@]}" "${CLAUDE_ARGS[@]}"
+}
+
+# One frame on stdin to the session's FIFO: "\n<len> <frame id> <json>\n", at most FRAME_MAX
+# bytes, printable ASCII and LF only (the console escapes the rest as \uXXXX). Exit 3 when no
+# holder of this id lives; exit 5 when the lock or the write does not end in HSEND_LIMIT s while
+# the holder lives (a holder that ended during the wait: exit 3; with no reader the open of the
+# FIFO blocks until the time limit).
+cmd_hsend() {
+  [[ $# -eq 1 ]] || die "usage: hsend <id>"
+  local id=$1 data inner len rest fid json rc=0 ok=$'\n'' -~'
+  h_begin "$id"
+  # One byte more than the limit shows a frame above it. A NUL becomes \x01, which the byte
+  # check refuses (a command substitution would drop it).
+  data=$(head -c $((FRAME_MAX + 1)) | tr '\0' '\001'; printf .)
+  data=${data%.}
+  (( ${#data} <= FRAME_MAX )) || die "hsend: the frame is larger than $FRAME_MAX bytes"
+  if [[ $data == *[!$ok]* ]]; then die "hsend: the frame holds a byte that is not printable ASCII or LF"; fi
+  [[ $data == $'\n'*$'\n' ]] || die "hsend: not a frame"
+  inner=${data:1:${#data}-2}
+  [[ $inner != *$'\n'* ]] || die "hsend: more than one frame"
+  len=${inner%% *}
+  rest=${inner#* }
+  fid=${rest%% *}
+  json=${rest#* }
+  if [[ $inner == *' '*' '* && $len =~ ^(0|[1-9][0-9]{0,6})$ && $fid =~ ^[A-Za-z0-9-]{1,64}$ ]] \
+    && (( 10#$len <= FRAME_JSON_MAX && ${#json} == 10#$len )); then :
+  else die "hsend: not a frame"; fi
+  if ! id_dir "$id" keep; then
+    printf '%s: hsend: no holder for this id: %s\n' "$ME" "$id" >&2
+    exit 3
+  fi
+  session_facts
+  if (( ! H_LIVE )) || [[ -L in.fifo || ! -p in.fifo ]]; then
+    printf '%s: hsend: no holder for this id: %s\n' "$ME" "$id" >&2
+    exit 3
+  fi
+  exec {LOCK}< . || die "hsend: cannot open the session folder"
+  if ! flock -w "$HSEND_LIMIT" "$LOCK"; then
+    session_facts
+    if (( ! H_LIVE )); then
+      printf '%s: hsend: no holder for this id: %s\n' "$ME" "$id" >&2
+      exit 3
+    fi
+    printf '%s: hsend: another write of this id did not end in %s s: %s\n' "$ME" "$HSEND_LIMIT" "$id" >&2
+    exit 5
+  fi
+  # dd opens the FIFO itself: no link followed, no file made, nothing cut.
+  printf '%s' "$data" | timeout -k 2 "$HSEND_LIMIT" dd of=in.fifo oflag=nofollow,append conv=nocreat,notrunc bs=65536 status=none 2>/dev/null || rc=$?
+  (( rc != 0 )) || return 0
+  session_facts
+  if (( ! H_LIVE )); then
+    printf '%s: hsend: no holder for this id: %s\n' "$ME" "$id" >&2
+    exit 3
+  fi
+  if (( rc == 124 || rc == 137 )); then
+    printf '%s: hsend: the write did not end in %s s: %s\n' "$ME" "$HSEND_LIMIT" "$id" >&2
+    exit 5
+  fi
+  die "hsend: the write failed ($rc): $id"
+}
+
+# The tool's stdout of a session: one header line {"gen":...,"size":S,"from":F}, then the bytes
+# of the file from F (untrusted bytes, nothing after them). <gen> = gen.1: the rest of
+# out.1.jsonl, then the end. <gen> = gen: out.jsonl from <offset>, then the new bytes while the
+# tool lives. Another <gen> or "-": out.jsonl from 0. An offset above the size: from 0. At the
+# start the disk blocks below <offset> (in steps of HEADLESS_TRIM) are freed.
+cmd_hstream() {
+  [[ $# -eq 3 ]] || die "usage: hstream <id> <gen|-> <offset>"
+  local id=$1 want=$2 off=$3 cur old gen file follow size cut
+  T_LIVE=0
+  h_begin "$id"
+  no_cntrl gen "$want"
+  no_cntrl offset "$off"
+  [[ $want == - || $want =~ $UUID_RE ]] || die "hstream: gen refused: $(shown "$want")"
+  [[ $off =~ ^(0|[1-9][0-9]{0,17})$ ]] || die "hstream: offset refused: $(shown "$off")"
+  if ! id_dir "$id" keep; then printf '{"gen":null,"size":0,"from":0}\n'; return 0; fi
+  gen_of gen
+  cur=$GEN_V
+  if [[ -z $cur ]]; then printf '{"gen":null,"size":0,"from":0}\n'; return 0; fi
+  gen_of gen.1
+  old=$GEN_V
+  if [[ $want == "$old" && $old != "$cur" ]]; then
+    file=out.1.jsonl gen=$old follow=0
+  else
+    file=out.jsonl gen=$cur follow=1
+    if [[ $want != "$cur" ]]; then off=0; fi
+    session_facts
+  fi
+  if ! hopen "$file"; then printf '{"gen":"%s","size":0,"from":0}\n' "$gen"; return 0; fi
+  size=$(stat -L -c %s -- "/proc/$$/fd/$HFD") || die "hstream: cannot read the size of $file"
+  if (( off > size )); then off=0; fi
+  # The last LF before <offset> stays (as host.ts trimOut): a read from 0 skips the NULs to it.
+  cut=0
+  if (( off > 0 )); then cut=$(( (off - 1) / HEADLESS_TRIM * HEADLESS_TRIM )); fi
+  if (( cut > 0 )); then
+    timeout 2 fallocate --punch-hole --offset 0 --length "$cut" "/proc/$$/fd/$HFD" 2>/dev/null || :
+  fi
+  printf '{"gen":"%s","size":%s,"from":%s}\n' "$gen" "$size" "$off"
+  if (( follow && T_LIVE )); then
+    exec tail -c "+$((off + 1))" -f -s 0.2 --pid="$T_PID" - <&"$HFD" {HFD}<&-
+  fi
+  exec tail -c "+$((off + 1))" - <&"$HFD" {HFD}<&-
+}
+
+# SIGTERM to the holder's session (while the holder lives) and to the processes of this account
+# in the holder's cgroup (a scope of this id, never the helper's own cgroup), and to the tool;
+# SIGKILL after 5 s to what is still the same process, then a wait (at most 2 s) until it is gone.
+h_sweep() {
+  local id=$1 d pid stat self_cg m n s
+  local -a f members=()
+  local -A start=()
+  if (( H_LIVE )); then
+    for d in /proc/[0-9]*; do
+      pid=${d#/proc/}
+      stat=''
+      { read -r stat < "$d/stat"; } 2>/dev/null || continue
+      f=()
+      read -r -a f <<<"${stat##*") "}" || :
+      if [[ ${f[3]-} == "$H_PID" && ${f[0]-} != Z && -n ${f[19]-} ]] && own_uid "$pid"; then start[$pid]=${f[19]}; fi
+    done
+  fi
+  self_cg=$(cgroup_of $$) || self_cg=''
+  if [[ $H_BOOT == "$BOOT_ID" && $H_CG =~ ^/[^[:space:]]*/[^/]*headless-${id}\.scope$ && $H_CG != *..* && $H_CG != "$self_cg" ]]; then
+    { mapfile -t members < "/sys/fs/cgroup$H_CG/cgroup.procs"; } 2>/dev/null || members=()
+    for m in "${members[@]}"; do
+      if [[ $m =~ ^[0-9]+$ && $m != "$$" ]] && own_uid "$m" && s=$(start_of "$m"); then start[$m]=$s; fi
+    done
+  fi
+  if (( T_LIVE )); then start[$T_PID]=$T_START; fi
+  unset 'start[$$]'
+  for pid in "${!start[@]}"; do kill -TERM "$pid" 2>/dev/null || :; done
+  for (( n = 0; n < KILL_GRACE_STEPS; n++ )); do
+    if ! any_left start; then return 0; fi
+    sleep 0.1
+  done
+  for pid in "${!start[@]}"; do
+    if still "$pid" "${start[$pid]}"; then kill -KILL "$pid" 2>/dev/null || :; fi
+  done
+  # A KILL is sent at once, but the process goes only when it runs again (later on a busy
+  # server): wait for it, so that a halive right after hkill finds nothing that runs.
+  for (( n = 0; n < KILL_WAIT_STEPS; n++ )); do
+    if ! any_left start; then return 0; fi
+    sleep 0.1
+  done
+}
+
+# Stops a session: the sweep of h_sweep. int: SIGINT to the tool first, and the sweep only after
+# 10 s (when the holder or the tool still lives then). purge: then the session folder goes with
+# the discipline of home-remove (a link is never followed; only entries of this account).
+cmd_hkill() {
+  [[ $# -eq 1 || ( $# -eq 2 && ( $2 == int || $2 == purge ) ) ]] || die "usage: hkill <id> [int|purge]"
+  local id=$1 word=${2-} n rc=0
+  h_begin "$id"
+  if ! id_dir "$id" keep; then return 0; fi
+  session_facts
+  if [[ $word == int ]] && (( T_LIVE )); then
+    kill -INT "$T_PID" 2>/dev/null || :
+    for (( n = 0; n < 100; n++ )); do
+      if ! still "$T_PID" "$T_START" && { (( ! H_LIVE )) || ! still "$H_PID" "$H_START"; }; then break; fi
+      sleep 0.1
+    done
+    session_facts
+  fi
+  h_sweep "$id"
+  [[ $word == purge ]] || return 0
+  cd -P -- "$HDIR" 2>/dev/null || die "hkill: cannot enter the headless folder"
+  [[ $(pwd -P) == "$HDIR" ]] || die "hkill: the headless folder is not its own real path"
+  [[ ! -L $id ]] || die "hkill: the session folder is a link: $id"
+  [[ -d $id ]] || return 0
+  /usr/bin/timeout -k 5 "$HOME_REMOVE_LIMIT" find -P "./$id" -mindepth 1 -depth -user "$SELF_UID" \( ! -type d -o -empty \) -delete || rc=$?
+  case $rc in
+    0|1) ;;
+    124|137) die "hkill: purge time limit ($HOME_REMOVE_LIMIT s): $id" ;;
+    *) die "hkill: purge: find failed ($rc): $id" ;;
+  esac
+  rmdir -- "$id" 2>/dev/null || die "hkill: the session folder is not empty after the purge: $id"
+}
+
+# One line: {"holder":bool,"tool":bool,"gen":"<uuid>"|null,"exit":null|{"code":N,"signal":S|null,"at":ms}}.
+# A code above 128 is read as a signal (a tool that exits 130 itself looks the same).
+cmd_halive() {
+  [[ $# -eq 1 ]] || die "usage: halive <id>"
+  local id=$1 h=false t=false g=null x=null line='' at sig s code
+  h_begin "$id"
+  if id_dir "$id" keep; then
+    session_facts
+    if (( H_LIVE )); then h=true; fi
+    if (( T_LIVE )); then t=true; fi
+    gen_of gen
+    if [[ -n $GEN_V ]]; then g="\"$GEN_V\""; fi
+    if hopen exit; then
+      IFS= read -r -n 16 line <&"$HFD" || :
+      at=$(stat -L -c %.3Y -- "/proc/$$/fd/$HFD") || at=''
+      exec {HFD}<&-
+      if [[ $line =~ ^[0-9]{1,3}$ && $at =~ ^[0-9]{1,15}\.[0-9]{3}$ ]] && (( 10#$line <= 255 )); then
+        code=$((10#$line)) sig=null
+        if (( code > 128 )) && s=$(kill -l $((code - 128)) 2>/dev/null) && [[ $s =~ ^[A-Z0-9+-]{1,16}$ ]]; then sig="\"$s\""; fi
+        x="{\"code\":$code,\"signal\":$sig,\"at\":${at/./}}"
+      fi
+    fi
+  fi
+  printf '{"holder":%s,"tool":%s,"gen":%s,"exit":%s}\n' "$h" "$t" "$g" "$x"
+}
+
+# The bytes of one file of a session (untrusted bytes, as they are): passed the last PASSED_MAX
+# bytes from a line start, err the last ERR_MAX bytes of err.log, exit its first line. A missing
+# folder or file: nothing, exit 0.
+cmd_hread() {
+  [[ $# -eq 2 ]] || die "usage: hread <id> passed|err|exit"
+  local id=$1 what=$2 f size
+  case $what in
+    passed) f=passed ;;
+    err) f=err.log ;;
+    exit) f=exit ;;
+    *) die "hread: name refused: $(shown "$what")" ;;
+  esac
+  h_begin "$id"
+  id_dir "$id" keep || return 0
+  hopen "$f" || return 0
+  case $what in
+    passed)
+      size=$(stat -L -c %s -- "/proc/$$/fd/$HFD") || die "hread: cannot read the size of $f"
+      if (( size <= PASSED_MAX )); then exec cat <&"$HFD" {HFD}<&-; fi
+      # One byte more: when it is a LF, the window starts at a line start.
+      tail -c $((PASSED_MAX + 1)) <&"$HFD" | sed 1d ;;
+    err) exec tail -c "$ERR_MAX" <&"$HFD" {HFD}<&- ;;
+    exit) head -c 64 <&"$HFD" | head -n 1 ;;
+  esac
+}
+
 main() {
-  (( $# >= 1 )) || die "usage: $ME spawn|attach|kill|kill-clients|pids|probe|env-check|run|claude-auth|claude-print|repo-clone|repo-remove|repo-read|read-file|git-identity|claude-task|upload-pack|read-thread|session-ensure|read-tasks|git-safe ..."
+  (( $# >= 1 )) || die "usage: $ME spawn|attach|kill|kill-clients|pids|probe|env-check|core-check|run|claude-auth|claude-print|repo-clone|repo-remove|repo-read|read-file|git-identity|claude-task|upload-pack|read-thread|session-ensure|read-tasks|git-safe|home-remove|claude-token|spawn-claude|caps|hspawn|hspawn-claude|hsend|hstream|hkill|halive|hread ..."
   local verb=$1
+  VERB=$verb
   shift
   case $verb in
-    spawn|attach|kill|kill-clients|pids|alive|probe|env-check|run|claude-auth|claude-print|repo-clone|repo-remove|repo-read|read-file|git-identity|claude-task|upload-pack|read-thread|session-ensure|read-tasks|git-safe) ;;
+    spawn|attach|kill|kill-clients|pids|alive|probe|env-check|core-check|run|claude-auth|claude-print|repo-clone|repo-remove|repo-read|read-file|git-identity|claude-task|upload-pack|read-thread|session-ensure|read-tasks|git-safe|home-remove|claude-token|spawn-claude|caps|hspawn|hspawn-claude|hsend|hstream|hkill|halive|hread) ;;
     *) die "unknown verb: $verb" ;;
   esac
   load_conf
   # The persistent agents' account drives only its own sessions (no widget script, no model
-  # call, no clone, no file read, no Recurring task, no git but git-safe): a request for another
-  # verb as that account is refused.
+  # call, no clone, no file read, no Recurring task, no git but git-safe; home-remove for its leads'
+  # homes; its own token and Claude sessions on it): a request for another verb as that account is
+  # refused.
   if (( IS_CHIEF )); then
     case $verb in
-      probe|env-check|spawn|attach|kill|kill-clients|pids|alive|claude-auth|read-thread|session-ensure|read-tasks|git-safe) ;;
+      probe|env-check|core-check|spawn|attach|kill|kill-clients|pids|alive|claude-auth|read-thread|session-ensure|read-tasks|git-safe|home-remove|claude-token|spawn-claude|caps|hspawn-claude|hsend|hstream|hkill|halive|hread) ;;
       *) die "verb refused for the persistent agents' account: $verb" ;;
     esac
   fi
@@ -1268,6 +2712,7 @@ main() {
     alive) cmd_alive "$@" ;;
     probe) cmd_probe "$@" ;;
     env-check) cmd_env_check "$@" ;;
+    core-check) cmd_core_check "$@" ;;
     run) cmd_run "$@" ;;
     claude-auth) cmd_claude_auth "$@" ;;
     claude-print) cmd_claude_print "$@" ;;
@@ -1282,7 +2727,536 @@ main() {
     session-ensure) cmd_session_ensure "$@" ;;
     read-tasks) cmd_read_tasks "$@" ;;
     git-safe) cmd_git_safe "$@" ;;
+    home-remove) cmd_home_remove "$@" ;;
+    claude-token) cmd_claude_token "$@" ;;
+    spawn-claude) cmd_spawn_claude "$@" ;;
+    caps) cmd_caps "$@" ;;
+    hspawn) cmd_hspawn "$@" ;;
+    hspawn-claude) cmd_hspawn_claude "$@" ;;
+    hsend) cmd_hsend "$@" ;;
+    hstream) cmd_hstream "$@" ;;
+    hkill) cmd_hkill "$@" ;;
+    halive) cmd_halive "$@" ;;
+    hread) cmd_hread "$@" ;;
   esac
 }
 
+# ---- services ---------------------------------------------------------------
+# Three verbs for Services (server/svc), not through main(). The console runs an approved
+# program as a systemd user unit of its own account; the commands of that unit are this helper,
+# through sudo:
+#   svc-run <name>     start the program of the service <name> (ExecStart): only inside the unit
+#                      of that service; argv and settings from <SERVICES_DIR>/<name>/service.run,
+#                      which only the console writes; a clean env, the cwd
+#                      <SERVICES_DIR>/<name>/files, no new privileges
+#   svc-run --version  the version of the svc-run contract: "svc-run 1"
+#   svc-stop           end the processes of this account in the unit it runs in (ExecStop,
+#                      ExecStopPost): only inside the unit of a service; TERM, a wait, KILL; exit 0
+#   svc-pack <folder>  the content of an agent's folder as one stream on stdout, read as this
+#                      account, for the console's copy:
+#                        svcpack 1\n
+#                        d <path>\n   or   f <size> <path>\n and then <size> bytes   (each entry)
+#                        end <entries> <bytes>\n
+# None of them for the second account. Each needs SERVICES_DIR in the config.
+
+# Set only from the conf file (load_conf), as the cf_ values above.
+cf_services_dir=''
+
+readonly SVC_RUN_VERSION=1
+# The first word of the unit names: of a new install and of an old one (server/names.mjs).
+readonly SVC_TREES=(choibot choibot)
+# The console's rules (server/svc/rules.mjs); server/svc/helper.test.ts compares the two.
+readonly SVC_NAME_RE='^[a-z][a-z0-9-]{1,30}$'
+readonly SVC_RESERVED_NAMES=(console choibot choibot cron services agent agents)
+readonly SVC_KEY_RE='^[A-Z][A-Z0-9_]{0,63}$'
+readonly SVC_BARE_RE='^[A-Za-z0-9._+][A-Za-z0-9._+-]{0,63}$'
+# The refused keys are hygiene, not a wall: a program can set each of them for itself. The wall is
+# the account that the program runs as.
+readonly SVC_REFUSED_KEYS=(
+  PATH HOME LANG TZ SERVICE_NAME SERVICE_DATA BASH_ENV ENV SHELLOPTS BASHOPTS IFS CDPATH GLOBIGNORE PS4
+  GCONV_PATH LOCPATH NLSPATH CLASSPATH JAVA_TOOL_OPTIONS _JAVA_OPTIONS GEM_HOME GEM_PATH LUA_PATH LUA_CPATH
+  JDK_JAVA_OPTIONS OPENSSL_CONF DOTNET_STARTUP_HOOKS PHPRC PHP_INI_SCAN_DIR GIT_SSH_COMMAND GIT_EXEC_PATH
+  LESSOPEN LESSCLOSE
+)
+readonly SVC_REFUSED_PREFIXES=(LD_ DYLD_ PYTHON NODE_ NPM_CONFIG_ PERL RUBY MALLOC_ GLIBC_ LC_ GIT_CONFIG)
+readonly SVC_MAX_ARGS=64
+readonly SVC_MAX_ARG_BYTES=4096
+readonly SVC_MAX_SETTINGS=32
+readonly SVC_MAX_SETTING_BYTES=1024
+# The largest service.run that the limits above give, with a margin.
+readonly SVC_RUN_FILE_MAX=1048576
+readonly SVC_PACK_MAX_ENTRIES=2000
+readonly SVC_PACK_MAX_BYTES=104857600
+# svc-pack: the time for the read of one file, in seconds.
+readonly SVC_PACK_FILE_LIMIT=120
+# svc-stop: the wait between TERM and KILL, in 0.1 s steps (the unit gives a stop 20 s).
+readonly SVC_STOP_STEPS=100
+
+# Where the svc verbs read what a unit gives: the cgroup line of this process, the cgroup tree
+# and the home of this account.
+SVC_CG_FILE=/proc/self/cgroup
+SVC_CG_ROOT=/sys/fs/cgroup
+SVC_HOME=''
+SVC_CG=''
+SERVICES_REAL=''
+
+# CHOIBOT_AGENT_EXEC_TEST is a test hook only. It is not in the sudoers env_keep list, so sudo's
+# env_reset strips it: a caller going through sudo never sets it. It moves three places into a
+# folder of the test, and nothing else: the cgroup line comes from <dir>/cgroup, the cgroup tree
+# is <dir>/sys and the home of this account is <dir>/home. It turns no check off: the cgroup line
+# is compared as always, and every rule on owners, modes, names and content applies. The folder
+# must be its own real path, of this account, and closed to its group and to other accounts.
+svc_test_dir() {
+  [[ -v CHOIBOT_AGENT_EXEC_TEST ]] || return 0
+  local d=$CHOIBOT_AGENT_EXEC_TEST bad='CHOIBOT_AGENT_EXEC_TEST: not a folder of this account alone' u a
+  [[ $d == /* && $d != *[[:cntrl:]]* ]] || die "$bad"
+  [[ $(realpath -e -- "$d" 2>/dev/null) == "$d" && -d $d && ! -L $d ]] || die "$bad"
+  read -r u a < <(stat -c '%u %a' -- "$d" 2>/dev/null) || die "$bad"
+  [[ $u == "$(id -u)" ]] && (( (8#$a & 8#022) == 0 )) || die "$bad"
+  SVC_CG_FILE=$d/cgroup
+  SVC_CG_ROOT=$d/sys
+  SVC_HOME=$d/home
+}
+
+# True for a name that a service can have.
+svc_name_ok() {
+  local r
+  [[ $1 =~ $SVC_NAME_RE ]] || return 1
+  for r in "${SVC_RESERVED_NAMES[@]}"; do
+    if [[ $1 == "$r" ]]; then return 1; fi
+  done
+  return 0
+}
+
+# The cgroup of this process (the "0::" line) must be the unit of a service of the console's
+# account, the caller that sudo names: with $2, the unit of that service; without, the unit of
+# any name that a service can have. Sets SVC_CG.
+svc_unit_ok() {
+  local verb=$1 uid=${SUDO_UID-} line p base name
+  SVC_CG=''
+  [[ $uid =~ ^[0-9]{1,10}$ ]] || die "$verb: not in its own unit"
+  [[ -f $SVC_CG_FILE && -r $SVC_CG_FILE ]] || die "$verb: not in its own unit"
+  while IFS= read -r line; do
+    if [[ $line == 0::* ]]; then SVC_CG=${line#0::}; break; fi
+  done < "$SVC_CG_FILE"
+  for p in "${SVC_TREES[@]}"; do
+    base=/user.slice/user-$uid.slice/user@$uid.service/$p.slice/$p-services.slice/$p-svc-
+    if (( $# == 2 )); then
+      if [[ $SVC_CG == "$base$2.service" ]]; then return 0; fi
+    elif [[ $SVC_CG == "$base"*.service ]]; then
+      name=${SVC_CG#"$base"}
+      if svc_name_ok "${name%.service}"; then return 0; fi
+    fi
+  done
+  die "$verb: not in its own unit"
+}
+
+# What starts a service is not of this account and not of the workers' account, and neither of
+# them can change it (this account is the one that the program runs as).
+svc_chain() {
+  safe_chain "$1" "$2" 0
+}
+
+# No write bit for the group or for other accounts on $2 itself.
+svc_closed() {
+  local a
+  a=$(stat -c %a -- "$2" 2>/dev/null) || die "$1: $2 cannot be read"
+  (( (8#$a & 8#022) == 0 )) || die "$1: its group or every account can write $2"
+}
+
+# True for a relative path of plain parts (no empty part, no "." and no "..").
+svc_plain_rel() {
+  local p=/$1/
+  [[ $1 != /* && $p != *//* && $p != */./* && $p != */../* ]]
+}
+
+# Each folder of the agents' PATH (the program's PATH): an absolute path that only root, or an
+# account that is neither this one nor the workers', can change. For a folder that is not there,
+# the nearest folder above it counts. Sets SVC_PATH.
+SVC_PATH=()
+svc_path_ok() {
+  local bad="svc-run: AGENT_PATH holds an entry that is not an absolute path" e real
+  [[ $AGENT_PATH != :* && $AGENT_PATH != *: && $AGENT_PATH != *::* && $AGENT_PATH != *[[:cntrl:]]* ]] || die "$bad"
+  IFS=: read -r -a SVC_PATH <<<"$AGENT_PATH"
+  for e in "${SVC_PATH[@]}"; do
+    [[ $e == /* ]] || die "$bad"
+    real=$(realpath -m -- "$e") || die "$bad"
+    while [[ ! -e $real ]]; do
+      real=${real%/*}
+      real=${real:-/}
+    done
+    svc_chain "svc-run: AGENT_PATH" "$real"
+  done
+}
+
+# One setting "KEY=value" of service.run: the key and the value as the console's rules say.
+# SVC_KEYS holds the keys so far.
+SVC_KEYS=' '
+svc_setting_ok() {
+  local kv=$1 bad="svc-run: a setting is refused" k v r
+  [[ $kv == *=* ]] || die "$bad"
+  k=${kv%%=*}
+  v=${kv#*=}
+  [[ $k =~ $SVC_KEY_RE ]] || die "$bad"
+  for r in "${SVC_REFUSED_KEYS[@]}"; do
+    [[ $k != "$r" ]] || die "$bad: $k"
+  done
+  for r in "${SVC_REFUSED_PREFIXES[@]}"; do
+    [[ $k != "$r"* ]] || die "$bad: $k"
+  done
+  # Bytes: LC_ALL is C.
+  (( ${#v} <= SVC_MAX_SETTING_BYTES )) || die "$bad: $k"
+  [[ $v != *[[:cntrl:]]* ]] || die "$bad: $k"
+  [[ $SVC_KEYS != *" $k "* ]] || die "$bad: $k"
+  SVC_KEYS+="$k "
+}
+
+# True: the text holds a space character that is not the plain one, or a line break mark, as its
+# UTF-8 bytes (U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000).
+# The console refuses the same ones (argvShape of server/svc/rules.mjs).
+svc_other_space() {
+  case $1 in
+    *$'\xc2'[$'\x85\xa0']*|*$'\xe1\x9a\x80'*|*$'\xe2\x80'[$'\x80'-$'\x8a'$'\xa8\xa9\xaf']*|*$'\xe2\x81\x9f'*|*$'\xe3\x80\x80'*) return 0 ;;
+  esac
+  return 1
+}
+
+# service.run: fields that each end with a NUL byte: the version of the form, the count of
+# arguments, each argument, the count of settings, each setting, and then nothing more. A field
+# with no NUL at its end (a file that is not whole) and a field after the last one are refused.
+# Sets SVC_ARGV and SVC_SET.
+SVC_ARGV=()
+SVC_SET=()
+svc_read_run() {
+  local f=$1 form="svc-run: service.run is not in the known form" size ver n i a
+  [[ -r $f ]] || die "svc-run: $f cannot be read"
+  size=$(stat -c %s -- "$f" 2>/dev/null) || die "svc-run: $f cannot be read"
+  (( size <= SVC_RUN_FILE_MAX )) || die "$form"
+  {
+    IFS= read -r -d '' ver && [[ $ver == "$SVC_RUN_VERSION" ]] || die "svc-run: service.run has a version that this helper does not know"
+    IFS= read -r -d '' n && [[ $n =~ ^[1-9][0-9]?$ ]] && (( n <= SVC_MAX_ARGS )) || die "$form"
+    for (( i = 0; i < n; i++ )); do
+      IFS= read -r -d '' a || die "$form"
+      (( ${#a} <= SVC_MAX_ARG_BYTES )) || die "svc-run: an argument is refused"
+      [[ $a != *[[:cntrl:]]* ]] || die "svc-run: an argument is refused"
+      ! svc_other_space "$a" || die "svc-run: an argument is refused"
+      SVC_ARGV+=("$a")
+    done
+    IFS= read -r -d '' n && [[ $n =~ ^(0|[1-9][0-9]?)$ ]] && (( n <= SVC_MAX_SETTINGS )) || die "$form"
+    for (( i = 0; i < n; i++ )); do
+      IFS= read -r -d '' a || die "$form"
+      svc_setting_ok "$a"
+      SVC_SET+=("$a")
+    done
+    # The end: no more field, and no byte after the last NUL.
+    if IFS= read -r -d '' a || [[ -n $a ]]; then die "$form"; fi
+  } < "$f"
+}
+
+# One argument, or the value after its first "=": a path that starts with "/" names the copy
+# ($2, or $3: the same folder as the config spells it) or a plain path in it, and no part of a
+# path is "..". The same rule as checkArgv of server/svc/rules.mjs. It is hygiene, not a wall: the
+# program can open each file that its account can read. The wall is that account.
+svc_arg_ok() {
+  local c=$1 f in=0
+  if [[ $c == /* ]]; then
+    for f in "$2" "$3"; do
+      if [[ $c == "$f" ]]; then in=1; fi
+      if [[ $c == "$f"/* ]] && svc_plain_rel "${c#"$f"/}"; then in=1; fi
+    done
+    (( in )) || die "svc-run: an argument names a path outside the copy"
+  fi
+  [[ /$c/ != */../* ]] || die "svc-run: an argument names a path with a \"..\" part"
+}
+
+# The program (argument 0) is a plain name, found on the agents' PATH, or a relative path of a
+# file in the copy; never an absolute path. Each other argument, and the value after its first
+# "=", passes svc_arg_ok. Sets SVC_PROG, the real path of the program: the file that the checks
+# read is the file that runs. $1 = the copy (files/), its real path.
+SVC_PROG=''
+svc_program() {
+  local files=$1 p0=${SVC_ARGV[0]} e rel real a alt
+  if [[ $p0 != */* ]]; then
+    [[ $p0 =~ $SVC_BARE_RE && $p0 != . && $p0 != .. ]] || die "svc-run: the program is refused"
+    for e in "${SVC_PATH[@]}"; do
+      if [[ -f $e/$p0 && -x $e/$p0 ]]; then
+        real=$(realpath -e -- "$e/$p0" 2>/dev/null) || die "svc-run: the program is not on the agents' PATH"
+        svc_chain "svc-run: the program" "$real"
+        SVC_PROG=$real
+        break
+      fi
+    done
+    [[ -n $SVC_PROG ]] || die "svc-run: the program is not on the agents' PATH"
+  else
+    rel=${p0#./}
+    svc_plain_rel "$rel" || die "svc-run: the program is refused"
+    real=$(realpath -e -- "$files/$rel" 2>/dev/null) || die "svc-run: the program is not a file that this account can run"
+    [[ $real == "$files/$rel" && -f $real && ! -L $real && -x $real ]] || die "svc-run: the program is not a file that this account can run"
+    svc_chain "svc-run: the program" "$real"
+    svc_closed "svc-run: the program" "$real"
+    SVC_PROG=$real
+  fi
+  # The copy as the config spells it, too (the console writes its own spelling).
+  alt=${cf_services_dir%"${cf_services_dir##*[!/]}"}/${files#"$SERVICES_REAL"/}
+  for a in "${SVC_ARGV[@]:1}"; do
+    svc_arg_ok "$a" "$files" "$alt"
+    if [[ $a == *=* ]]; then svc_arg_ok "${a#*=}" "$files" "$alt"; fi
+  done
+}
+
+# The service's own folder for what it keeps: <home of this account>/services/<name>, made with
+# mode 0700 when it is not there. It and the folder that holds it: real folders of this account,
+# each set to mode 0700 when it has another mode.
+svc_data_dir() {
+  local d bad="svc-run: the data folder is not a folder of this account"
+  for d in "$SVC_HOME/services" "$SVC_HOME/services/$1"; do
+    if [[ ! -e $d && ! -L $d ]]; then mkdir -m 700 -- "$d" 2>/dev/null || :; fi
+    [[ -d $d && ! -L $d && -O $d ]] || die "$bad"
+    # Five digits: the set-group-ID bit of a folder goes, too.
+    if [[ $(stat -c %a -- "$d" 2>/dev/null) != 700 ]]; then chmod 00700 -- "$d" 2>/dev/null || die "$bad"; fi
+  done
+}
+
+svc_run() {
+  local name=$1 dir runf files home k
+  local -a env
+  svc_name_ok "$name" || die "svc-run: the name is refused"
+  dir=$SERVICES_REAL/$name
+  runf=$dir/service.run
+  files=$dir/files
+  home=$SERVICES_REAL/.home
+  [[ -x /usr/bin/setpriv ]] || die "svc-run: /usr/bin/setpriv is not on this server"
+  chain_ids
+  # service.run, and with it each folder from the service's own up to /. A link first: it gets
+  # its own line.
+  [[ ! -L $dir ]] || die "svc-run: the folder of the service is a link"
+  [[ ! -L $runf ]] || die "svc-run: service.run is a link"
+  [[ -e $runf ]] || die "svc-run: $runf cannot be read"
+  svc_chain svc-run "$runf"
+  [[ -f $runf && ! -L $runf ]] || die "svc-run: service.run is not a plain file"
+  svc_closed svc-run "$runf"
+  svc_closed svc-run "$dir"
+  svc_closed svc-run "$SERVICES_REAL"
+  svc_read_run "$runf"
+  # The copy.
+  [[ ! -L $files ]] || die "svc-run: files is a link"
+  [[ -e $files ]] || die "svc-run: $files cannot be read"
+  svc_chain svc-run "$files"
+  [[ -d $files && ! -L $files ]] || die "svc-run: files is not a folder"
+  svc_closed svc-run "$files"
+  # HOME: one empty folder that no account writes, for all services.
+  [[ ! -L $home ]] || die "svc-run: HOME is a link"
+  [[ -e $home ]] || die "svc-run: $home cannot be read"
+  svc_chain svc-run "$home"
+  [[ -d $home && ! -L $home ]] || die "svc-run: HOME is not an empty folder"
+  svc_closed svc-run "$home"
+  k=$(find "$home" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null) || die "svc-run: HOME is not an empty folder"
+  [[ -z $k ]] || die "svc-run: HOME is not an empty folder"
+
+  svc_path_ok
+  svc_program "$files"
+  if [[ -z $SVC_HOME ]]; then agent_identity; SVC_HOME=$AGENT_HOME; fi
+  svc_data_dir "$name"
+
+  # Only these keys, in this order; LANG and TZ as sudo keeps them, when set and plain.
+  env=("PATH=$AGENT_PATH" "HOME=$home")
+  for k in LANG TZ; do
+    if [[ -n ${!k-} && ${!k} != *[[:cntrl:]]* ]]; then env+=("$k=${!k}"); fi
+  done
+  env+=("SERVICE_NAME=$name" "SERVICE_DATA=$SVC_HOME/services/$name")
+  cd -P -- "$files" || die "svc-run: cannot enter files"
+  exec /usr/bin/env -i -- "${env[@]}" "${SVC_SET[@]}" /usr/bin/setpriv --no-new-privs -- "$SVC_PROG" "${SVC_ARGV[@]:1}"
+}
+
+# The parent of a process. Sets SVC_PPID.
+SVC_PPID=''
+svc_ppid() {
+  local stat
+  local -a f
+  SVC_PPID=''
+  { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+  read -r -a f <<<"${stat##*") "}"
+  [[ ${f[1]-} =~ ^[0-9]+$ ]] || return 1
+  SVC_PPID=${f[1]}
+}
+
+# True for the helper itself, a process above it (sudo, the unit's manager) and one below it.
+declare -A SVC_ABOVE=()
+svc_own_line() {
+  local p=$1 n=0
+  if [[ $p == "$$" || -n ${SVC_ABOVE[$p]-} ]]; then return 0; fi
+  while (( n++ < 64 )) && svc_ppid "$p"; do
+    p=$SVC_PPID
+    if (( p <= 1 )); then return 1; fi
+    if [[ $p == "$$" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# The processes to end: each line of the unit's process file that is a whole process number
+# above 1, of this account (never a process of another account), still live, and not in the
+# helper's own line. Sets SVC_LEFT.
+SVC_LEFT=()
+svc_targets() {
+  local line
+  SVC_LEFT=()
+  [[ -f $1 && -r $1 ]] || return 1
+  while IFS= read -r line; do
+    if [[ ! $line =~ ^[1-9][0-9]{0,9}$ ]] || (( line <= 1 )); then continue; fi
+    if svc_own_line "$line"; then continue; fi
+    if own_uid "$line" && start_of "$line" >/dev/null; then SVC_LEFT+=("$line"); fi
+  done < "$1"
+  return 0
+}
+
+svc_stop() {
+  local file=$SVC_CG_ROOT$SVC_CG/cgroup.procs step=0 pid
+  local -A sent=()
+  SELF_UID=$(id -u)
+  pid=$$
+  while svc_ppid "$pid" && (( SVC_PPID > 0 )); do
+    pid=$SVC_PPID
+    SVC_ABOVE[$pid]=1
+  done
+  # A unit with no process file has no process: nothing to end, and the unit's stop goes on.
+  if ! svc_targets "$file"; then
+    printf '%s: svc-stop: the processes of the unit cannot be read (nothing to end)\n' "$ME" >&2
+    exit 0
+  fi
+  # TERM once to each (a process that started later, too), then a wait for the end of all.
+  while (( ${#SVC_LEFT[@]} > 0 && step < SVC_STOP_STEPS )); do
+    for pid in "${SVC_LEFT[@]}"; do
+      if [[ -z ${sent[$pid]-} ]]; then
+        sent[$pid]=1
+        kill -s TERM "$pid" 2>/dev/null || :
+      fi
+    done
+    sleep 0.1
+    step=$((step + 1))
+    svc_targets "$file" || exit 0
+  done
+  # KILL for what is left (a few times: a process can start one more).
+  step=0
+  while (( ${#SVC_LEFT[@]} > 0 && step < 5 )); do
+    for pid in "${SVC_LEFT[@]}"; do
+      kill -s KILL "$pid" 2>/dev/null || :
+    done
+    sleep 0.1
+    step=$((step + 1))
+    svc_targets "$file" || exit 0
+  done
+  exit 0
+}
+
+# One pass of find over the folder, no link followed: "<type> <size> <path>" and a NUL for each
+# entry, then "= <find's exit status>" and a NUL.
+svc_pack_list() {
+  local rc=0
+  find -P "$1" -mindepth 1 -printf '%y %s %P\0' 2>/dev/null || rc=$?
+  printf '= %s\0' "$rc"
+}
+
+svc_pack() {
+  local rec type rest size path f stats rc n=0 bytes=0 i=0 whole=0
+  local changed="svc-pack: the folder changed during the read"
+  local -a types=() sizes=() paths=()
+  check_cwd "$1"
+  # First the whole list, checked: nothing goes out for a folder that is refused.
+  while IFS= read -r -d '' rec; do
+    type=${rec:0:1}
+    if [[ $type == '=' ]]; then
+      [[ $rec == '= 0' ]] || die "svc-pack: the folder cannot be read"
+      whole=1
+      break
+    fi
+    rest=${rec:2}
+    size=${rest%% *}
+    path=${rest#* }
+    [[ $path != *[[:cntrl:]]* ]] || die "svc-pack: a path holds a control character"
+    [[ $type == f || $type == d ]] || die "svc-pack: a link or special file: $path"
+    [[ $size =~ ^(0|[1-9][0-9]{0,17})$ && -n $path ]] || die "svc-pack: the folder cannot be read"
+    n=$((n + 1))
+    (( n <= SVC_PACK_MAX_ENTRIES )) || die "svc-pack: more than $SVC_PACK_MAX_ENTRIES entries"
+    if [[ $type == f ]]; then
+      bytes=$((bytes + size))
+      (( bytes <= SVC_PACK_MAX_BYTES )) || die "svc-pack: more than $SVC_PACK_MAX_BYTES bytes"
+      [[ -r $CWD_REAL/$path ]] || die "svc-pack: a file cannot be read: $path"
+    fi
+    types+=("$type")
+    sizes+=("$size")
+    paths+=("$path")
+  done < <(svc_pack_list "$CWD_REAL")
+  (( whole )) || die "svc-pack: the folder cannot be read"
+
+  printf 'svcpack 1\n'
+  for (( i = 0; i < n; i++ )); do
+    if [[ ${types[i]} == d ]]; then
+      printf 'd %s\n' "${paths[i]}"
+      continue
+    fi
+    f=$CWD_REAL/${paths[i]}
+    [[ -f $f && ! -L $f ]] || die "svc-pack: a file changed during the read: ${paths[i]}"
+    printf 'f %s %s\n' "${sizes[i]}" "${paths[i]}"
+    if (( sizes[i] > 0 )); then
+      # One open, which follows no link and waits for no writer, and a time limit. dd says on
+      # stderr how many bytes went out: a count other than the size in the line above stops
+      # the stream.
+      rc=0
+      { stats=$( { /usr/bin/timeout -k 2 "$SVC_PACK_FILE_LIMIT" dd if="$f" iflag=nofollow,nonblock,count_bytes count="${sizes[i]}" bs=65536 >&3; } 2>&1 ) || rc=$?; } 3>&1
+      (( rc == 0 )) || die "svc-pack: a file cannot be read: ${paths[i]}"
+      [[ $stats =~ (^|$'\n')([0-9]+)\ bytes?\  && ${BASH_REMATCH[2]} == "${sizes[i]}" ]] || die "svc-pack: a file changed during the read: ${paths[i]}"
+    fi
+  done
+  # The same list again: an entry that came, went or changed its size during the read stops
+  # the stream before its end line.
+  i=0
+  whole=0
+  while IFS= read -r -d '' rec; do
+    if [[ ${rec:0:1} == '=' ]]; then
+      [[ $rec == '= 0' ]] && (( i == n )) || die "$changed"
+      whole=1
+      break
+    fi
+    (( i < n )) || die "$changed"
+    [[ $rec == "${types[i]} ${sizes[i]} ${paths[i]}" ]] || die "$changed"
+    i=$((i + 1))
+  done < <(svc_pack_list "$CWD_REAL")
+  (( whole )) || die "$changed"
+  printf 'end %s %s\n' "$n" "$bytes"
+  exit 0
+}
+
+# The svc verbs. A service unit's two verbs first prove their unit, before the config is read;
+# then each verb needs the config, an account that is not the second one, and SERVICES_DIR.
+svc_main() {
+  local verb=$1
+  shift
+  case $verb in
+    svc-run) (( $# == 1 )) || die "usage: svc-run <name>" ;;
+    svc-stop) (( $# == 0 )) || die "usage: svc-stop" ;;
+    *) (( $# == 1 )) || die "usage: svc-pack <folder>" ;;
+  esac
+  svc_test_dir
+  case $verb in
+    svc-run) [[ $1 == --version ]] || svc_unit_ok svc-run "$1" ;;
+    svc-stop) svc_unit_ok svc-stop ;;
+  esac
+  load_conf
+  (( ! IS_CHIEF )) || die "verb refused for the persistent agents' account: $verb"
+  [[ -n $cf_services_dir ]] || die "config: SERVICES_DIR missing (run strong-setup again)"
+  no_cntrl SERVICES_DIR "$cf_services_dir"
+  [[ $cf_services_dir == /* ]] || die "config: SERVICES_DIR must be an absolute path"
+  SERVICES_REAL=$(root_real SERVICES_DIR "$cf_services_dir")
+  case $verb in
+    svc-run)
+      if [[ $1 == --version ]]; then printf 'svc-run %s\n' "$SVC_RUN_VERSION"; exit 0; fi
+      svc_run "$1"
+      ;;
+    svc-stop) svc_stop ;;
+    *) svc_pack "$1" ;;
+  esac
+  exit 0
+}
+
+case ${1-} in svc-pack|svc-run|svc-stop) svc_main "$@" ;; esac
 main "$@"

@@ -11,18 +11,20 @@
 #   $FAKE_STATE/exits.log         one line per Claude launch that had no token: "uid=<uid> <verb> 78"
 #   $FAKE_STATE/probe.count       the number of `probe` calls
 #   $FAKE_STATE/<uid>/token       the token of `claude-token set` (0600); .../token.at its time (ms)
-#   $FAKE_STATE/argv              the argv mode, when FAKE_ARGV is not in the env (the proofs
-#                                 write it): `today` (the default) or `contract`
 #   $FAKE_STATE/token-refused     a knob (or FAKE_TOKEN_REFUSED=1 in the env): with a token,
 #                                 `claude-auth --token status` says it is not signed in
 #                                 ({"loggedIn":false}, exit 1), as Claude does with a cut token
-# The argv modes of spawn-claude / hspawn-claude (the flag list of the piece H spec, section 2):
-#   today      the forms of today's builder (server/agents/runtimes/claude.ts): the two-word
-#              `--resume <uuid>` and `--append-system-prompt <text>`, a bare last prompt
-#   contract   the forms of the contract: `--resume=<uuid>` and `--append-system-prompt=<text>`
-#              one word only; spawn-claude: `--`, then one last word, the prompt
-#   Both: each flag at most once, the model / effort / tools / settings checks, the prompt forms,
-#   no other word, no control character (LF and TAB only in a text); hspawn-claude: no prompt.
+# The argv of spawn-claude / hspawn-claude: the forms of the contract only (the flag list of the
+# piece H spec, section 2; the real helper's claude_args, the console's buildClaudeArgs and its
+# pre-check in server/agents/launch.ts): `--resume=<uuid>` (small hex letters) and
+# `--append-system-prompt=<text>`, one word each (the two-word forms are refused); spawn-claude:
+# `--` only as the second-last word, then the prompt (not a bare prompt); hspawn-claude: no `--`
+# and no prompt. Each flag at most once (by its name up to "="), the model / effort / tools /
+# settings checks, the prompt forms, no other word, no control character (LF and TAB only in a
+# text), a text and the joined word of --append-system-prompt at most 131071 bytes. As the real
+# helper: LC_ALL=C (bytes, and [[:cntrl:]] = 0x00-0x1f and 0x7f only: a C1 character such as U+0085
+# passes), and a prompt of white space only passes (the console never sends one). FAKE_ARGV: unset
+# or `contract`; any other value (also the old `today`) exits 2.
 # Verbs (argv shapes of the console, server/agents/onesignin.ts and launch.ts):
 #   claude-token status | set | clear      status: "set <ms>" or "none"; set: one stdin line,
 #                                          at most 512 bytes, else exit 2
@@ -37,7 +39,25 @@
 #   a key name of the spec's section 1 in the caller's env.
 #   probe | env-check | spawn | attach | the rest          as today's fake: ok, the _AGENT_ names,
 #                                                          cat, exit 0
+#   core-check                                             ok
+# The knob $FAKE_STATE/<uid>/headless.conf (an instance with headless agents; without it nothing
+# below changes): the h-verbs (caps, hspawn, hspawn-claude, hsend, hstream, hkill, halive, hread)
+# go to the fake helper of the unit tests (server/agents/testdata/headless/fake-helper.mjs), which
+# starts the real holder.sh. The file is that helper's conf (HEADLESS_DIR, AGENT_PATH, AGENT_HOME,
+# HOLDER, FAKE_LOG_DIR) with two more lines: FAKE_NODE=<the node binary> and FAKE_HELPER=<the path
+# of fake-helper.mjs>. hspawn-claude keeps its checks here first (the argv, the token: exit 78, the
+# lines in accepted.log and exits.log); the token file stays the one source of the sign-in. With
+# the knob, `read-thread <path> <offset> <max bytes>` answers as the real helper for a file under
+# $CLAUDE_CONFIG_DIR/projects: "<size> <sec>.<ms> <dev> <ino>", a newline, the bytes; or "absent".
+# With the knob, `session-ensure <session id> <project>` answers as the real helper too: "present"
+# when $CLAUDE_CONFIG_DIR/projects/<project>/<session id>.jsonl is a real file, else "absent" (the
+# console resumes a session only on "present"; the link case of the real helper is not made here).
+# The knob $FAKE_STATE/task-hold (a number of seconds, 1 to 3 digits): a `claude-task` call with a
+# token sleeps that long before its exit 0, so that a test can read the marks of a run in progress.
+# The sleep ends at once when the file goes (the test releases the hold after its checks).
 set -u
+# The real helper's locale: ${#…} counts bytes, and the ranges and [[:cntrl:]] are ASCII only.
+export LC_ALL=C
 state=${FAKE_STATE:-"$(cd "$(dirname "$0")" && pwd)/state"}
 uid=${FAKE_UID:-0}
 mkdir -p "$state/$uid"
@@ -46,16 +66,20 @@ mkdir -p "$state/$uid"
 line="uid=$uid"; for w in "$@"; do printf -v q ' %q' "$w"; line+=$q; done
 { flock 9; printf '%s\n' "$line" >&9; } 9>>"$state/calls.log"
 dir=$state/$uid
-mode=${FAKE_ARGV:-$(cat "$state/argv" 2>/dev/null || echo today)}
-case $mode in today | contract) ;; *) echo "fake helper: FAKE_ARGV is today or contract" >&2; exit 2 ;; esac
+case ${FAKE_ARGV:-contract} in
+  contract) ;;
+  *) echo "fake helper: FAKE_ARGV must be unset or contract (the contract forms are the only argv mode)" >&2; exit 2 ;;
+esac
 
 KEY_NAMES="CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY CODEX_API_KEY XAI_API_KEY CLAUDE_CODE_SIMPLE"
-UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 MODEL_RE='^[a-z][a-z0-9.-]{0,63}$'
 EFFORT_RE='^[a-z]{1,16}$'
 TOOLS_RE='^[A-Za-z]+(,[A-Za-z]+)*$'
 PROMPT_WORD_RE='^[a-z][a-z0-9-]*$'
 PROMPT_URL_RE='^[A-Za-z][A-Za-z0-9+.-]*://'
+# The shape of a flag name that a refusal line may hold (launch.ts nameOf); any other word: <prompt>.
+FLAG_SHAPE_RE='^(--|--?[A-Za-z][A-Za-z0-9-]{0,61})$'
 
 # A refusal of a new verb: one line in refusals.log (a name, never a value), exit 2.
 refuse() {
@@ -76,16 +100,29 @@ if ((new_verb)); then
   done
 fi
 
+# The knob of an instance with headless agents (the head of this file).
+hconf=$dir/headless.conf
+hval() { sed -n "s/^$1=//p" "$hconf" | head -n 1; }
+# The call goes to the fake helper of the unit tests, with the same argv.
+hand_over() {
+  local node helper
+  node=$(hval FAKE_NODE)
+  helper=$(hval FAKE_HELPER)
+  [ -x "$node" ] && [ -f "$helper" ] || { echo "fake helper: headless.conf has no FAKE_NODE or no FAKE_HELPER" >&2; exit 2; }
+  CHOIBOT_AGENT_EXEC_CONF=$hconf exec "$node" "$helper" "$@"
+}
+
 # A text: no control character other than LF and TAB, at most 131071 bytes.
 text_ok() { local t=${1//[$'\n\t']/}; [[ $t != *[[:cntrl:]]* ]] && ((${#1} <= 131071)); }
 # The prompt of spawn-claude: a text that is not empty and, trimmed of white space, is not one
 # small word (the form of a Claude command), not an address at its start, not a leading hyphen.
+# White space only passes, as in the real helper (its not_command trims it to nothing).
 prompt_ok() {
   local t=$1
+  [[ -n $t ]] || return 1
   text_ok "$t" || return 1
   t=${t#"${t%%[![:space:]]*}"}
   t=${t%"${t##*[![:space:]]}"}
-  [[ -n $t ]] || return 1
   [[ $t =~ $PROMPT_WORD_RE || $t =~ $PROMPT_URL_RE || $t == -* ]] && return 1
   return 0
 }
@@ -96,7 +133,7 @@ settings_ok() {
 
 # The flag list of the Claude verbs (each flag at most once). $1 = terminal (spawn-claude) |
 # stream (hspawn-claude), then Claude's args. A refusal sets why=<name> (a flag's name up to its
-# "=", or <prompt>; never a value) and returns 2.
+# "=" when it has the shape of one, else <prompt>; never a value) and returns 2.
 check_args() {
   local host=$1; shift
   local seen=" " w name
@@ -105,33 +142,31 @@ check_args() {
     w=$1
     if [[ $w == -- ]]; then
       why=--
-      [[ $mode == contract && $host == terminal && $# -eq 2 ]] || return 2
+      [[ $host == terminal && $# -eq 2 ]] || return 2
       why="<prompt>"
       prompt_ok "$2" || return 2
       return 0
     fi
     if [[ $w != -* ]]; then
       why="<prompt>"
-      [[ $mode == today && $host == terminal && $# -eq 1 ]] && prompt_ok "$w" && return 0
       return 2
     fi
     name=${w%%=*}
+    if [[ $name =~ $FLAG_SHAPE_RE ]]; then why=$name; else why="<prompt>"; fi
+    [[ $w == *=* && $why != "<prompt>" ]] && why+="="
     [[ $w == *=* ]] && name+="="
-    why=${name:0:64}
     [[ $seen == *" $name "* ]] && return 2
     seen+="$name "
-    case $mode:$w in
-      *:--dangerously-skip-permissions) shift ;;
-      *:--model) [[ ${2:-} =~ $MODEL_RE ]] || return 2; shift 2 ;;
-      *:--effort) [[ ${2:-} =~ $EFFORT_RE ]] || return 2; shift 2 ;;
-      *:--settings) (($# >= 2)) && settings_ok "$2" || return 2; shift 2 ;;
-      *:--system-prompt-snapshot) [[ ${2:-} == off ]] || return 2; shift 2 ;;
-      *:--setting-sources) [[ ${2:-} == user ]] || return 2; shift 2 ;;
-      *:--disallowedTools) [[ $host == stream && ${2:-} =~ $TOOLS_RE ]] || return 2; shift 2 ;;
-      today:--resume) [[ ${2:-} =~ $UUID_RE ]] || return 2; shift 2 ;;
-      today:--append-system-prompt) (($# >= 2)) && text_ok "$2" || return 2; shift 2 ;;
-      contract:--resume=*) [[ ${w#--resume=} =~ $UUID_RE ]] || return 2; shift ;;
-      contract:--append-system-prompt=*) text_ok "$w" || return 2; shift ;;
+    case $w in
+      --dangerously-skip-permissions) shift ;;
+      --model) [[ ${2:-} =~ $MODEL_RE ]] || return 2; shift 2 ;;
+      --effort) [[ ${2:-} =~ $EFFORT_RE ]] || return 2; shift 2 ;;
+      --settings) (($# >= 2)) && settings_ok "$2" || return 2; shift 2 ;;
+      --system-prompt-snapshot) [[ ${2:-} == off ]] || return 2; shift 2 ;;
+      --setting-sources) [[ ${2:-} == user ]] || return 2; shift 2 ;;
+      --disallowedTools) [[ $host == stream && ${2:-} =~ $TOOLS_RE ]] || return 2; shift 2 ;;
+      --resume=*) [[ ${w#--resume=} =~ $UUID_RE ]] || return 2; shift ;;
+      --append-system-prompt=*) text_ok "${w#--append-system-prompt=}" && ((${#w} <= 131071)) || return 2; shift ;;
       *) return 2 ;;
     esac
   done
@@ -144,6 +179,7 @@ case ${1:-} in
     echo $((n + 1)) >"$state/probe.count"
     echo ok ;;
   env-check) env | cut -d= -f1 | grep -E "_AGENT_" ;;
+  core-check) echo ok ;;
   claude-token)
     case ${2:-} in
       status)
@@ -180,17 +216,43 @@ case ${1:-} in
     esac ;;
   spawn-claude | hspawn-claude)
     verb=$1
+    orig=("$@")
     (($# >= 5)) && [ "$5" = -- ] || refuse "$verb" "a wrong count of arguments"
     target=$2
     for a in "$2" "$3" "$4"; do [[ $a != *[[:cntrl:]]* ]] || refuse "$verb" "a control character in an argument"; done
     shift 5
     if [ "$verb" = spawn-claude ]; then host=terminal; else host=stream; fi
-    check_args "$host" "$@" || refuse "$verb" "not a flag of the Claude verbs (FAKE_ARGV=$mode): $why"
+    check_args "$host" "$@" || refuse "$verb" "not a flag of the Claude verbs: $why"
     [ -f "$dir/token" ] || { echo "uid=$uid $verb 78" >>"$state/exits.log"; echo "no Claude sign-in for this account" >&2; exit 78; }
     echo "uid=$uid accepted $verb $target" >>"$state/accepted.log"
+    [ "$verb" = hspawn-claude ] && [ -f "$hconf" ] && hand_over "${orig[@]}"
     exec /bin/cat ;;
   claude-task | claude-print)
     [ "${2:-}" = --token ] && [ ! -f "$dir/token" ] && exit 78
+    if [ "$1" = claude-task ] && [ -f "$state/task-hold" ]; then
+      h=$(head -c 8 "$state/task-hold" | tr -d '\n')
+      if [[ $h =~ ^[0-9]{1,3}$ ]]; then
+        i=0
+        while ((i < 10#$h)) && [ -f "$state/task-hold" ]; do sleep 1; i=$((i + 1)); done
+      fi
+    fi
+    exit 0 ;;
+  session-ensure)
+    [ -f "$hconf" ] || exit 0
+    (($# == 3)) && [[ $2 =~ $UUID_RE && $3 =~ ^[A-Za-z0-9_-]{1,255}$ && -n ${CLAUDE_CONFIG_DIR:-} ]] || { echo "choibot-agent-exec: session-ensure: wrong arguments" >&2; exit 2; }
+    f=$CLAUDE_CONFIG_DIR/projects/$3/$2.jsonl
+    if [ -f "$f" ] && [ ! -L "$f" ]; then echo present; else echo absent; fi
+    exit 0 ;;
+  caps | hspawn | hsend | hstream | hkill | halive | hread)
+    [ -f "$hconf" ] && hand_over "$@"
+    exit 0 ;;
+  read-thread)
+    [ -f "$hconf" ] || exit 0
+    (($# == 4)) && [[ $3 =~ ^[0-9]{1,15}$ && $4 =~ ^[0-9]{1,9}$ ]] || { echo "choibot-agent-exec: read-thread: wrong arguments" >&2; exit 2; }
+    [[ -n ${CLAUDE_CONFIG_DIR:-} && $2 == "$CLAUDE_CONFIG_DIR"/projects/* && $2 != *..* ]] || { echo "choibot-agent-exec: read-thread: not a session file of this account" >&2; exit 2; }
+    [ -f "$2" ] && [ ! -L "$2" ] || { echo absent; exit 0; }
+    stat -c '%s %.3Y %d %i' -- "$2"
+    tail -c "+$(($3 + 1))" -- "$2" | head -c "$4"
     exit 0 ;;
   spawn | attach) exec /bin/cat ;;
   *) exit 0 ;;

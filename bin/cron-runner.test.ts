@@ -616,9 +616,7 @@ describe("cron-runner", () => {
       await writeCaptureStub();
       await runRunner("j1", port, { CHIEF_ENABLED: "1", CHOIBOT_USER_TOKEN: "u" });
       const a = await argv();
-      const i = a.indexOf("--append-system-prompt");
-      expect(i).toBeGreaterThan(-1);
-      expect(a[i + 1]).toBe(NO_MERGE_RULE);
+      expect(a).toContain(`--append-system-prompt=${NO_MERGE_RULE}`);
       const e = await envLines();
       expect(e).toContain("CHOIBOT_AGENT_ID=cron:j1");
       expect(e.some((l) => l.startsWith("CHOIBOT_USER_TOKEN"))).toBe(false);
@@ -634,7 +632,7 @@ describe("cron-runner", () => {
       await writeFile(join(chief, "brain", "BRAIN.md"), BRAIN_FIXTURE);
       await runRunner("j1", port, { CHIEF_ENABLED: "1" });
       const a = await argv();
-      const text = a[a.indexOf("--append-system-prompt") + 1];
+      const text = a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
       expect(text).toContain(NO_MERGE_RULE);
       expect(text).toContain("- always keep it short [r_aaaaa]");
       expect(text).not.toContain("r_ccccc");
@@ -649,7 +647,7 @@ describe("cron-runner", () => {
       await writeCaptureStub();
       await runRunner("j1", port, { CHIEF_ENABLED: "1" });
       const a = await argv();
-      expect(a[a.indexOf("--append-system-prompt") + 1]).toBe(NO_MERGE_RULE);
+      expect(a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(NO_MERGE_RULE);
     }, TEST_TIMEOUT);
 
     it("a task with no model runs on the model of Settings", async () => {
@@ -674,7 +672,7 @@ describe("cron-runner", () => {
       await runRunner("j1", port, HARDENED);
       expect(await argv()).toEqual([
         "-p", PROMPT, "--dangerously-skip-permissions", "--model", "sonnet",
-        "--append-system-prompt", NO_MERGE_RULE, ...HARDEN_ARGS,
+        `--append-system-prompt=${NO_MERGE_RULE}`, ...HARDEN_ARGS,
       ]);
     }, TEST_TIMEOUT);
 
@@ -736,7 +734,7 @@ describe("cron-runner", () => {
         const d = await cfg(0o770, 0o666);
         const r = await runRunner("j1", port, { ...HARDENED, CHIEF_AGENT_UID: "", CLAUDE_CONFIG_DIR: d });
         expect(r.stderr).toBe("");
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", "--append-system-prompt", NO_MERGE_RULE]);
+        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
       }, TEST_TIMEOUT);
     });
 
@@ -788,7 +786,7 @@ describe("cron-runner", () => {
         { ...HARDENED, CHIEF_AGENT_UID: "" }, { ...HARDENED, CHIEF_AGENT_UID: "0" }, { ...HARDENED, CHIEF_CONSOLE_URL: "" },
       ]) {
         await runRunner("j1", port, env);
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", "--append-system-prompt", NO_MERGE_RULE]);
+        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
       }
     }, TEST_TIMEOUT);
 
@@ -851,7 +849,7 @@ exec "${binDir}/claude" "$@"
       expect(a.some((x) => x.startsWith("--preserve-env"))).toBe(false);
       const claude = a.slice(8);
       expect(claude.slice(0, 7)).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "sonnet", "--effort", "high"]);
-      expect(claude[7]).toBe("--append-system-prompt");
+      expect(claude[7]).toBe(`--append-system-prompt=${NO_MERGE_RULE}`);
       expect(claude.slice(-3)).toEqual(["--setting-sources", "user", "--strict-mcp-config"]);
       const env = await sudoEnv();
       for (const k of Object.keys(env)) expect([k, STRONG_ENV_KEEP.includes(k) || k === "PWD" || k === "SHLVL" || k === "_"]).toEqual([k, true]);

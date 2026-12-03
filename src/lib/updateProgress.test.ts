@@ -62,6 +62,7 @@ describe("progressOf: the steps from the ticket's run, the page's press and the 
       .toBe("failed: Failed at the health check. Back on version 848. Nothing lost. | The next release comes as a new ticket.");
     expect(at({ run: run("unreachable"), press: press(), link: NONE, now: T + 60_000 })).toBe("failed: The release could not be downloaded. Nothing changed. [again]");
     expect(at({ run: run("refused", { step: "download" }), press: press(), link: NONE, now: T + 60_000 })).toMatch(/^failed: Update refused at .*Nothing changed\. \[again\]$/);
+    expect(at({ run: run("refused", { step: "stop" }), press: press(), link: NONE, now: T + 60_000 })).toBe("failed: Your agents did not stop. Stop them, then press again. [again]");
     expect(at({ run: run("failed-stuck", { step: "start" }), press: press(), link: NONE, now: T + 60_000 })).toBe("failed: Update failed. The console needs help.");
   });
 

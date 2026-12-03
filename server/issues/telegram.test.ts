@@ -35,6 +35,20 @@ describe("telegram client", () => {
     expect(bot.sent("editMessageText")[0]).toEqual({ chat_id: 42, message_id: 9, text: "Dropped" });
   });
 
+  // The text of a notice is not the console's own: an address in it opens no preview.
+  it("turns the link preview off when asked, and only then", async () => {
+    const bot = fakeBotApi();
+    const tg = clientFor(bot);
+    await tg.sendMessage(42, "http://y", { noPreview: true });
+    await tg.sendMessage(42, "http://y");
+    await tg.editMessageText(42, 9, "http://y", undefined, { noPreview: true });
+    await tg.editMessageText(42, 9, "http://y");
+    expect(bot.sent()).toEqual([{ chat_id: 42, text: "http://y", link_preview_options: { is_disabled: true } }, { chat_id: 42, text: "http://y" }]);
+    expect(bot.sent("editMessageText")).toEqual([
+      { chat_id: 42, message_id: 9, text: "http://y", link_preview_options: { is_disabled: true } }, { chat_id: 42, message_id: 9, text: "http://y" },
+    ]);
+  });
+
   it("treats 'message is not modified' as success", async () => {
     const bot = fakeBotApi();
     bot.failNext(400, "Bad Request: message is not modified: specified new message content and reply markup are exactly the same");

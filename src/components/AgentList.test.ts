@@ -91,7 +91,7 @@ describe("the sidebar rows and the rooms of the tour", () => {
 
 describe("the Pages group", () => {
   const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
-    id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+    id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
     hasRefresh: true, htmlMtime: 1, dataMtime: 2, status: null, ...over,
   });
   const page = (over: Partial<PageView> = {}): PageView => ({
@@ -249,5 +249,67 @@ describe("an agent's row: the plain status dot, no worker avatar", () => {
     expect(existsSync(new URL("./WorkerRobot.tsx", import.meta.url))).toBe(false);
     const lib = readFileSync(new URL("../lib/leadAvatar.ts", import.meta.url), "utf8");
     expect(lib).not.toMatch(/workerRobot|WORKER_SEED|\bhat\b/i);
+  });
+});
+
+// The parts of a row never overlap: the name and its words share the room that the clock, the count
+// and the actions leave. The CSS holds the rule, and the markup puts each part in its box.
+describe("a narrow row: the name first, then the model, and the clock and the count whole", () => {
+  const css = readFileSync(new URL("./AgentSidebar.module.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  // The declarations of each block with exactly this selector (also the one in a media query).
+  const rule = (sel: string): string => {
+    const all = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => m[1].trim() === sel);
+    expect(all.length, sel).toBeGreaterThan(0);
+    return all.map((m) => m[2].replace(/\s+/g, " ")).join("");
+  };
+
+  it("one line: what has no room wraps to a second line, and that line does not show", () => {
+    const line = rule(".line");
+    for (const d of ["flex: 1;", "min-width: 0;", "height: 1lh;", "flex-wrap: wrap;", "align-content: flex-start;", "column-gap: inherit;", "overflow: hidden;"]) expect(line).toContain(d);
+    expect(rule(".pick")).toContain("overflow: hidden;");
+  });
+
+  it("the name gives no fixed width to the row: 8 characters (or all of a shorter name) come first", () => {
+    expect(rule(".nm")).toContain("min-width: 0;");
+    expect(rule(".line .nm")).toMatch(/flex: 1 1 8ch; max-width: max-content; margin-right: auto;/);
+  });
+
+  it("each word of the row gets shorter with …, the state words before the model", () => {
+    const tag = rule(".tag");
+    for (const d of ["flex: 9999 1 3ch;", "min-width: 0;", "max-width: max-content;", "overflow: hidden;", "text-overflow: ellipsis;", "white-space: nowrap;"]) expect(tag).toContain(d);
+    expect(rule(".tag[data-limit]")).toContain("flex-grow: 99;");
+  });
+
+  it("the clock, the count and the actions do not shrink", () => {
+    for (const sel of [".remind", ".cnt", ".pill", ".acts"]) expect(rule(sel), sel).toContain("flex: none;");
+  });
+
+  it("a lead's row and a worker's row: the name and all its words in the line; the clock and the count after the button", () => {
+    const worker: AgentSession = { id: "w1", label: "A long name of a worker", status: "idle", branch: "b", repo: "r", worktree: "/w", runModel: "claude-sonnet-5-5", runtime: "codex", stop: { why: "limit", text: "cut", at: 1 } };
+    const next = { id: "r1", dueAt: 4 * 3_600_000, text: "look again", count: 1 };
+    fake.leads = [{ id: "lead-shop", area: "shop", status: "idle", model: "fable" } as (typeof fake.leads)[number]];
+    fake.other = [worker];
+    let html = "";
+    try {
+      html = renderToStaticMarkup(createElement(AgentList, {
+        selected: null, onSelect: () => {}, fresh: "w1", master: row, leads: { selected: null, onSelect: () => {} },
+        queue: { ...row, open: 2, byAgent: { w1: 1, "lead-shop": 1 } },
+        reminders: { byAgent: { w1: next, "lead-shop": { ...next, id: "r2" } }, now: 0, paired: false },
+      }));
+    } finally { fake.leads = []; fake.other = []; }
+    const words = { "data-lead-row=\"lead-shop\"": ["shop", "fable"], "data-open-agent=\"w1\"": ["A long name of a worker", "sonnet-5-5", "New", "Codex", "at a limit"] };
+    for (const [at, want] of Object.entries(words)) {
+      const r = html.slice(html.indexOf(at));
+      const line = /<span class="[^"]*line[^"]*">((?:<span[^>]*>[^<]*<\/span>)+)<\/span><\/button>/.exec(r);
+      expect(line, at).toBeTruthy();
+      expect([...line![1].matchAll(/>([^<]+)</g)].map((m) => m[1])).toEqual(want);
+      // The next parts of the row, outside the button: the clock, then the count.
+      expect(r.slice(line!.index + line![0].length)).toMatch(/^<span class="[^"]*remind[^"]*"[^>]*data-remind="">[\s\S]*?4h<\/span><span class="[^"]*cnt[^"]*"><span class="[^"]*pill[^"]*"[^>]*>1<\/span><\/span>/);
+    }
+  });
+
+  it("a closed row: the name and its days in the line", () => {
+    const src = readFileSync(new URL("./AgentList.tsx", import.meta.url), "utf8");
+    expect(src).toMatch(/<StatusDot status=\{closedDot\(a\.status\)\} \/>\s*<span className=\{s\.line\}>\s*<span className=\{s\.nm\}>\{a\.label\}<\/span>\s*\{!held && <span className=\{s\.mt\}[^\n]*\n\s*<\/span>/);
   });
 });

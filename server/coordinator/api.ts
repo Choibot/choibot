@@ -8,6 +8,7 @@ import type { FastifyInstance } from "fastify";
 import type { SessionStore } from "../agents/store.js";
 import { gateRoute, pairRequired, type ChiefGate } from "../chief/gate.js";
 import { COORDINATOR_ID, COORDINATOR_MODEL } from "./paths.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
 
 // not-started: no record yet (it starts with the Master or with the first event).
 // starting: its session is up and did not say hello yet. asks: Claude shows a dialog on its
@@ -22,11 +23,11 @@ export type CoordinatorView = {
   waitsLogin?: true;
 };
 
-export function coordinatorState(status: string | undefined, o: { live?: boolean; blocked?: "dialog" | "starting" | null } = {}): CoordinatorState {
+export function coordinatorState(status: string | undefined, o: { live?: boolean; blocked?: "dialog" | "starting" | null; bgWorks?: boolean } = {}): CoordinatorState {
   if (status === undefined) return "not-started";
   if (o.live && o.blocked === "dialog") return "asks";
   if (o.live && o.blocked === "starting") return "starting";
-  if (status === "running") return "working";
+  if (status === "running" || (status === "idle" && o.bgWorks)) return "working";
   return status === "idle" ? "waiting" : "stopped";
 }
 
@@ -72,7 +73,7 @@ export function registerCoordinatorApi(app: FastifyInstance, d: {
     const waits = d.waitsSignIn?.() === true;
     return {
       id: COORDINATOR_ID,
-      state: waits ? "waits-sign-in" : coordinatorState(rec?.status, { live: d.live?.(), blocked: (await d.dialogOn?.().catch(() => false)) ? "dialog" : d.blocked?.() === "dialog" ? null : d.blocked?.() }),
+      state: waits ? "waits-sign-in" : coordinatorState(rec?.status, { bgWorks: rec ? bgWorks(rec) : false, live: d.live?.(), blocked: (await d.dialogOn?.().catch(() => false)) ? "dialog" : d.blocked?.() === "dialog" ? null : d.blocked?.() }),
       lastActivityAt: d.lastActivityAt(), queuedEvents: d.queuedEvents(), model: COORDINATOR_MODEL, droppedEvents: d.droppedEvents?.() ?? 0,
       ...(waits && d.waitsLogin?.() ? { waitsLogin: true as const } : {}),
     };

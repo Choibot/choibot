@@ -22,6 +22,7 @@ import { typeIntoAgentWhy, type ReplyTerminals } from "../../issues/reply.js";
 import { HEADLESS_MAX_BYTES, HOLDER_SCRIPT, HeadlessHost, type HeadlessOpts } from "./host.js";
 import { SendLog } from "./sendlog.js";
 import { HelperTransport } from "./helper.js";
+import { LocalTransport } from "./local.js";
 import { helperRig, type HelperRig } from "../testdata/headless/helper-rig.js";
 import { frame, userLine, type StreamEvent } from "./stream.js";
 
@@ -696,6 +697,51 @@ describe.skipIf(!userSystemd()).each(["local", "helper"] as const)("HeadlessHost
     expect(errLog("w1")).not.toMatch(/dropped/);
   });
 
+  it("set_model: the answer of the program, and the next turn has the new model", async () => {
+    const r = rig();
+    await startFake(r.h, "w1");
+    const inits = () => r.events.filter((e): e is Extract<StreamEvent, { kind: "init" }> => e.kind === "init").map((e) => e.model);
+    expect(await r.h.setModel("w1", "sonnet")).toEqual({ ok: true });          // idle, before any turn
+    await r.h.send("w1", "[fake sleep=1500] slow");
+    await until("the turn runs", () => inits().length === 1);
+    expect(await r.h.setModel("w1", "opus")).toEqual({ ok: true });            // a turn runs: it goes on
+    expect(results(r)).toEqual([]);
+    await until("its result", () => results(r).length === 1);
+    expect(results(r)[0]).toMatchObject({ subtype: "success", isError: false });
+    await r.h.send("w1", "next");
+    await until("the next result", () => results(r).length === 2);
+    expect(inits()).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]);
+    expect(r.h.pending("w1")).toEqual([]);                                     // never in the send log
+  });
+
+  it("set_model: a refusal gives its text as one clean line; no answer in time says so", async () => {
+    const r = rig({ modelWaitMs: 600 });
+    await startFake(r.h, "w1");
+    await r.h.send("w1", "[fake model=refuse] a");
+    await until("its result", () => results(r).length === 1);
+    expect(await r.h.setModel("w1", "fable")).toEqual({ ok: false, why: "refused", text: "Model fable is not available for this login" });
+    await r.h.send("w1", "[fake model=silent] b");
+    await until("its result", () => results(r).length === 2);
+    const t0 = Date.now();
+    expect(await r.h.setModel("w1", "haiku")).toEqual({ ok: false, why: "no-answer" });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("set_model: no program, or a program that ends before its answer", async () => {
+    const r = rig({ modelWaitMs: 8_000 });
+    expect(await r.h.setModel("w1", "opus")).toEqual({ ok: false, why: "not-live" });
+    expect(await r.h.setModel("../x", "opus")).toEqual({ ok: false, why: "not-live" });
+    await startFake(r.h, "w1");
+    await r.h.send("w1", "[fake model=silent] a");
+    await until("its result", () => results(r).length === 1);
+    const asked = r.h.setModel("w1", "opus");
+    await until("the program has it", () => fakeControls("w1") === 1);
+    const t0 = Date.now();
+    await r.h.stop("w1");
+    expect(await asked).toEqual({ ok: false, why: "no-answer" });
+    expect(Date.now() - t0).toBeLessThan(7_000);                               // at its end, not at the time limit
+  });
+
   it("an interrupt ends the turn: a control answer, then an error result", async () => {
     const r = rig();
     await startFake(r.h, "w1");
@@ -1175,6 +1221,38 @@ describe.skipIf(!userSystemd()).each(["local", "helper"] as const)("HeadlessHost
     expect(await e.h.reattach("w1")).toBe(true);        // the program lived on
     await e.h.send("w1", "x");
     await until("its result", () => results(e).length === 1);
+  });
+
+  it("a reattach whose alive throws once: one more try takes the program back, no stop; two throws: false, and it still lives (round 5)", async () => {
+    const a = rig();
+    await startFake(a.h, "w1");
+    a.h.shutdown();
+    const transport = () => (hrig ? helperTransport() : new LocalTransport({ runDir: join(tmp, "run"), unitPrefix: unitPrefix() }));
+    const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const t = transport();
+      const alive = vi.spyOn(t, "alive").mockRejectedValueOnce(new Error("a slow answer"));
+      const b = rig({ transport: t });
+      expect(await b.h.reattach("w1")).toBe(true);
+      expect(alive).toHaveBeenCalledTimes(2);
+      expect(b.exits).toEqual([]);                      // not stopped, no end
+      await b.h.send("w1", "x");
+      await until("its result", () => results(b).length === 1);
+      b.h.shutdown();
+
+      const t2 = transport();
+      vi.spyOn(t2, "alive").mockRejectedValueOnce(new Error("a slow answer")).mockRejectedValueOnce(new Error("a slow answer"));
+      const c = rig({ transport: t2 });
+      expect(await c.h.reattach("w1")).toBe(false);
+      expect(c.exits).toEqual([]);
+      expect(existsSync(lockOf("w1"))).toBe(false);
+      expect(await c.h.reattach("w1")).toBe(true);      // the program lived on
+      expect(warns.mock.calls.map((w) => String(w[0])).filter((s) => s.includes("reattach"))).toEqual([
+        "[headless] w1: reattach (one more try): a slow answer",
+        "[headless] w1: reattach (one more try): a slow answer",
+        "[headless] w1: reattach: a slow answer",
+      ]);
+    } finally { warns.mockRestore(); }
   });
 
   localOnly("a read from 0 through the freed part: its NULs are skipped with no warning; the line after them arrives (round 4, 6)", async () => {

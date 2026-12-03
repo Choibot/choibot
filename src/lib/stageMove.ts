@@ -59,14 +59,11 @@ export const SHELL_BOOT = `(function(){try{if(location.pathname!=="/"||matchMedi
 
 // After the move, the main area is the lead's thread, and it is empty on a new console (lead review
 // G2 of #188). While the tour's helper step is open, the lead's message box says the next act.
-// Else a lead with no terminal (headless: its row's host) says the commands that work in its box.
 export const TOUR_LEAD_HINT = "Tell your lead what to build.";
-export const HEADLESS_LEAD_HINT = "/model /compact /clear work here";
-export function leadComposerHint(rows: readonly SetupRow[], agentId: string, headless = false): string | undefined {
+export function leadComposerHint(rows: readonly SetupRow[], agentId: string): string | undefined {
   if (!agentId.startsWith("lead-")) return undefined;
   const helper = rows.find((r) => r.id === "agent");
-  if (helper?.tour === true && helper.state !== "done") return TOUR_LEAD_HINT;
-  return headless ? HEADLESS_LEAD_HINT : undefined;
+  return helper?.tour === true && helper.state !== "done" ? TOUR_LEAD_HINT : undefined;
 }
 
 // "still": no change. "move": the rooms opened while the user is on the Set-up screen. "now": at

@@ -57,6 +57,7 @@ import { cli } from "../../server/setup/steps.js";
 import { parseEnv } from "./env.js";
 import { checkAutoOpts, freePort, probePort, runSetup } from "./steps.js";
 import { UNIT_NAMES } from "./units.js";
+import { NO_TERMINAL_KEYS, noTerminalOn } from "../../server/agents/switches.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 let root: string, repo: string, home: string, oldHome: string | undefined;
@@ -118,6 +119,9 @@ describe("setup --auto on a new box", () => {
     expect(v.get("CHIEF_USER_AUTH")).toBe("log");
     expect(v.get("CHIEF_CONSOLE_URL")).toBe(`http://127.0.0.1:${port}`);
     expect(chiefActive(Object.fromEntries(v))).toBe(true);
+    // Agents with no terminal and the one Claude sign-in: on for a new install (server/agents/switches.mjs).
+    for (const k of NO_TERMINAL_KEYS) expect(v.get(k), k).toBe("1");
+    expect(noTerminalOn(Object.fromEntries(v))).toBe(true);
     // Telegram, Tailscale and GitHub are steps of the list, not questions of the installer.
     expect([...v.keys()].filter((k) => /TELEGRAM|TAILSCALE|GITHUB/.test(k))).toEqual([]);
     expect(box.calls.some((c) => c.startsWith("tailscale"))).toBe(false);
@@ -248,7 +252,7 @@ CODEX_EXECUTABLE=/opt/own/codex
     expect(box.calls.filter((c) => c.startsWith("pnpm"))).toEqual([]);
   });
 
-  it("never turns the Queue on, or the strict agent env, in a settings file from before", async () => {
+  it("never turns the Queue on, the strict agent env, or the agents with no terminal, in a settings file from before", async () => {
     const port = await aFreePort();
     // An older install: the paths of the tools are not written yet.
     writeFileSync(join(repo, ".env"), OWN(port).split("\n").filter((l) => !/^(AGENT_DTACH_BIN|CLAUDE_CODE_EXECUTABLE|CODEX_EXECUTABLE)=/.test(l)).join("\n"));
@@ -257,7 +261,7 @@ CODEX_EXECUTABLE=/opt/own/codex
     built();
     expect(await runSetup({ repoDir: repo, auto: {} })).toBe(0);
     const v = env();
-    expect([...v.keys()].filter((k) => k.startsWith("CHIEF_") || k === "AGENT_ENV_PASS")).toEqual([]);
+    expect([...v.keys()].filter((k) => k.startsWith("CHIEF_") || k === "AGENT_ENV_PASS" || (NO_TERMINAL_KEYS as readonly string[]).includes(k))).toEqual([]);
     expect(v.get("WORKSPACE_DIR")).toBe("/srv/own/workspace");
     expect(v.get("PORT")).toBe(String(port));
     expect(v.get("CODE_SERVER_BIND")).toBe("127.0.0.1:9191");

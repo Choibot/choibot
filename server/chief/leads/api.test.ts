@@ -37,6 +37,7 @@ let user: Record<string, string>;
 let addLead: ReturnType<typeof vi.fn>;
 let ensureRt: ReturnType<typeof vi.fn>;
 let ensureLead: ReturnType<typeof vi.fn>;
+let changed: ReturnType<typeof vi.fn>;
 const report = () => join(dir, "leads", "app-shop", "report.md");
 
 let waiting = new Set<string>();
@@ -59,6 +60,7 @@ async function build(misconfigured: string | null = null, o: { strong?: boolean;
   addLead = vi.fn();
   ensureRt = vi.fn();
   ensureLead = vi.fn(async (a: string) => `lead-${a}`);
+  changed = vi.fn();
   const removal: RemoveDeps = {
     areas,
     store: {
@@ -80,7 +82,7 @@ async function build(misconfigured: string | null = null, o: { strong?: boolean;
   if (o.access) expect(registerStrongAccess(app, { gate, agents, queue: { get: async () => null }, pageRoute: "/*", env: HARD })).toBe(true);
   registerLeadsApi(app, {
     gate, areas, agents, leadsDir: join(dir, "leads"), events: { addLead },
-    runtimes: { ensure: ensureRt }, ensureLead,
+    runtimes: { ensure: ensureRt }, ensureLead, changed,
     waits: (id) => waiting.has(id),
     ...(offer ? { noTerminal: offer } : {}),
     ...(leadsOn ? { leadsOn } : {}),
@@ -170,6 +172,19 @@ describe("POST /api/leads", () => {
     expect((await post("/api/leads", user, { area: "../x", repos: [] })).statusCode).toBe(400);
     expect((await post("/api/leads", user, { area: "x", repos: "a" })).statusCode).toBe(400);
     expect(ensureLead).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
+  // The kept answer of the step list is from before the lead: the page reads it right after this
+  // answer, and it must not read "no lead yet" (index.ts: setupSteps.forget).
+  it("says that the leads changed after the make, before its answer; also when the make fails part way", async () => {
+    let made = false;
+    ensureLead.mockImplementationOnce(async (a: string) => { await new Promise((r) => setTimeout(r, 5)); made = true; return `lead-${a}`; });
+    changed.mockImplementationOnce(() => { expect(made).toBe(true); });
+    expect((await post("/api/leads", user, { area: "shop", repos: ["shop"] })).statusCode).toBe(200);
+    expect(changed).toHaveBeenCalledTimes(1);
+    ensureLead.mockRejectedValueOnce(new Error("no start"));
+    expect((await post("/api/leads", user, { area: "shop", repos: ["shop"] })).statusCode).toBe(500);
+    expect(changed).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -239,6 +254,18 @@ describe("GET /api/leads", () => {
       expect(await row()).toMatchObject({ model: "opus" });
       RECORDS["lead-app-shop"] = { ...saved, account: "choibot" };
       expect(await row()).toMatchObject({ account: "choibot" });
+    } finally { RECORDS["lead-app-shop"] = saved; }
+  });
+
+  it("the row carries the lead's bg when the record has one; none when not known", async () => {
+    await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+    const row = async () => (await app.inject({ method: "GET", url: "/api/leads", headers: hdr("w1") })).json().find((x: any) => x.area === "app-shop");
+    expect(await row()).not.toHaveProperty("bg");
+    const saved = RECORDS["lead-app-shop"];
+    try {
+      const bg = [{ id: "s", kind: "sub" as const, at: 5 }];
+      RECORDS["lead-app-shop"] = { ...saved, bg };
+      expect(await row()).toMatchObject({ bg });
     } finally { RECORDS["lead-app-shop"] = saved; }
   });
 

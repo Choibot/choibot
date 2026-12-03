@@ -8,6 +8,11 @@ const rec = { value: "B", why: "w", ruleIds: ["r_ab12c"], by: "fleet-master", at
 const ids = (i: QueueItem, ro = false) => detailActions(i, ro).map((a) => a.id);
 
 describe("detailActions", () => {
+  it("a service ticket: its block has the buttons; only a failed one can be withdrawn", () => {
+    expect(ids(item({ kind: "service", choice: undefined, service: { what: "start", name: "web" } }))).toEqual([]);
+    expect(ids(item({ kind: "service", choice: undefined, service: { what: "failed", name: "web" } }))).toEqual(["withdraw"]);
+    expect(ids(item({ kind: "service", choice: undefined, service: { what: "failed", name: "web" } }), true)).toEqual([]);
+  });
   it("pr: no approve (decision 60): changes, snooze, withdraw", () => {
     expect(ids(item({ kind: "pr" }))).toEqual(["changes", "snooze", "withdraw"]);
     expect(ids(item({ kind: "pr", pr: { local: { repo: "r", branch: "agent/x" } } }))).toEqual(["changes", "snooze", "withdraw"]);
@@ -48,6 +53,17 @@ describe("detailActions", () => {
     // A suggestion never answers it: no accept, even with a recommend on the item.
     expect(ids(item({ kind: "question", choice: undefined, pin: { widget: "rate-x" }, recommend: rec }))).toEqual(["pin", "no", "snooze", "withdraw"]);
     expect(ids(pin, true)).toEqual([]);
+  });
+  it("a notice: Done first, then the reply; never an accept and no Withdraw; another question of the console has no Done", () => {
+    const notice = item({ kind: "question", choice: undefined, agentId: "console", createdBy: { agentId: "console", kind: "script" } });
+    expect(detailActions(notice, false)).toEqual([
+      { id: "approve", label: "Done", key: "a" },
+      { id: "reply", label: "Reply", key: "r" },
+      { id: "snooze", label: "Snooze 1 h", key: "s" },
+    ]);
+    expect(replyValue(notice)).toBe("reply");
+    expect(ids(notice, true)).toEqual([]);
+    expect(ids({ ...notice, createdBy: { agentId: "console", kind: "console" } })).toEqual(["reply", "snooze", "withdraw"]);
   });
   it("decision 39: no accept for a persistent agent's item", () => {
     expect(ids(item({ recommend: rec, agentId: "fleet-master" }))).not.toContain("accept");

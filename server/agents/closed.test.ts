@@ -10,6 +10,7 @@ import { SessionStore, type AgentRecord } from "./store.js";
 import { EventHub } from "../events.js";
 import { claudeTranscriptPath } from "./runtimes/claude.js";
 import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
+import { CLAUDE_CNTRL_LINE, CLAUDE_LONG_LINE } from "./runtimes/claude-commands.js";
 
 const rec = (id: string, extra: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "", worktree: "/tmp/none", branch: "", baseBranch: "",
@@ -212,8 +213,7 @@ describe("close / reopen / order routes", () => {
       expect(res.json().outcome).toBe("resumed");
       expect(spawned).toHaveLength(1);
       expect(spawned[0].cwd).toBe(worktree);
-      const i = spawned[0].args.indexOf("--resume");
-      expect(spawned[0].args[i + 1]).toBe("sess-r");
+      expect(spawned[0].args).toContain("--resume=sess-r");
       const r = await store.load("r");
       expect(r?.closedAt).toBeUndefined();
       expect(r?.sessionId).toBe("sess-r");
@@ -372,6 +372,27 @@ describe("resumeClosedWithPrompt (a new prompt for a closed agent)", () => {
     expect(emitted.filter((e) => e.type === "agent-status")).toEqual([]);
   });
 
+  // Second read N1: a one-word line ("continue", "yes", "ok"), an address or a leading "-" is never
+  // an argument of claude. The session resumes with no prompt, and the answer is "starting": the
+  // caller gives the line to the session as to any agent that starts. Never a throw.
+  it("a line that Claude can read as a command or an option resumes with no prompt: starting", async () => {
+    for (const line of ["continue", "yes", "ok", "cc://x", "-x", "  ok \n"]) {
+      const { store, emitted, resumed, deps } = await setup();
+      await store.save(rec("c", { closedAt: 5, status: "done", sessionId: "sess-c" }));
+      expect([line, await resumeClosedWithPrompt(deps, "c", line)]).toEqual([line, "starting"]);
+      expect(resumed).toEqual([{ id: "c", sessionId: "sess-c", prompt: undefined }]);
+      expect((await store.load("c"))?.closedAt).toBeUndefined();
+      expect(emitted).toContainEqual({ type: "agent-reopened", agentId: "c" });
+    }
+    // A headless worker and a Codex agent take a message, not an argument: as before.
+    for (const over of [{ host: "headless" as const }, { runtime: "codex" as const }]) {
+      const { store, resumed, deps } = await setup();
+      await store.save(rec("c", { closedAt: 5, status: "done", sessionId: "sess-c", ...over }));
+      expect(await resumeClosedWithPrompt(deps, "c", "ok")).toBe(true);
+      expect(resumed).toEqual([{ id: "c", sessionId: "sess-c", prompt: "ok" }]);
+    }
+  });
+
   // The helper's 78 at the start (recovery.ts "waits"): the hold keeps the line; the answer is "kept"
   // and no "idle" comes after the hold's "done".
   it("a closed worker whose start finds no Claude sign-in: \"kept\", reopened, no status event here", async () => {
@@ -398,5 +419,34 @@ describe("resumeClosedWithPrompt (a new prompt for a closed agent)", () => {
     // Up to the cap, in bytes: it is kept.
     expect(await resumeClosedWithPrompt(deps, "w", "abcdefgh")).toBe("kept");
     expect(Buffer.byteLength((await store.load("w"))!.waitsLogin!.prompt)).toBe(WAIT_PROMPT_MAX_BYTES);
+  });
+
+  // Review item 1b: a line that no Claude argv word can hold (runtimes/claude-commands.ts
+  // claudeTextProblem) is never typed and never an argument: { refused } with the user's line, and
+  // nothing starts, nothing is kept, the agent stays closed.
+  it("a line with a control character or of more than 131071 bytes for a terminal Claude agent: { refused }, and nothing changes", async () => {
+    for (const [line, want] of [["fix \u001b[31mthe bug", CLAUDE_CNTRL_LINE], ["ok\r", CLAUDE_CNTRL_LINE], ["é".repeat(65536), CLAUDE_LONG_LINE]] as const) {
+      const { store, emitted, resumed, deps } = await setup();
+      await store.save(rec("c", { closedAt: 5, status: "done", sessionId: "sess-c" }));
+      await store.save(rec("w", { closedAt: 5, status: "idle", waitsLogin: { until: null, prompt: "first task" } }));
+      expect(await resumeClosedWithPrompt(deps, "c", line)).toEqual({ refused: want });
+      expect(await resumeClosedWithPrompt(deps, "w", line)).toEqual({ refused: want });
+      expect(resumed).toEqual([]);
+      expect(emitted).toEqual([]);
+      expect((await store.load("c"))?.closedAt).toBe(5);
+      const w = await store.load("w");
+      expect([w?.closedAt, w?.waitsLogin]).toEqual([5, { until: null, prompt: "first task" }]);
+    }
+    // A headless worker and a Codex agent take a message, not an argument: as before.
+    for (const over of [{ host: "headless" as const }, { runtime: "codex" as const }]) {
+      const { store, resumed, deps } = await setup();
+      await store.save(rec("c", { closedAt: 5, status: "done", sessionId: "sess-c", ...over }));
+      expect(await resumeClosedWithPrompt(deps, "c", "fix \u001b[31mthe bug")).toBe(true);
+      expect(resumed).toEqual([{ id: "c", sessionId: "sess-c", prompt: "fix \u001b[31mthe bug" }]);
+    }
+    // A live session: false as before (the caller types the line into the live terminal).
+    const live = await setup(true);
+    await live.store.save(rec("l", { closedAt: 5, status: "idle" }));
+    expect(await resumeClosedWithPrompt(live.deps, "l", "fix \u001b[31mthe bug")).toBe(false);
   });
 });

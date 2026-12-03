@@ -38,6 +38,7 @@ import { parseEnv } from "./env.js";
 import { settingsFile } from "../../server/layout.js";
 import { freePort, runSetup, runUpdate } from "./steps.js";
 import { UNIT_NAMES } from "./units.js";
+import { NO_TERMINAL_KEYS } from "../../server/agents/switches.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 let root: string, repo: string, oldHome: string | undefined, servers: Server[];
@@ -144,6 +145,7 @@ describe("a release is never built again", () => {
     const written = parseEnv(readFileSync(join(root, "console.env"), "utf8"));
     expect(written.get("CHIEF_ENABLED")).toBe("1");
     expect(written.has("AGENT_ENV_PASS")).toBe(true);
+    for (const k of NO_TERMINAL_KEYS) expect(written.get(k), k).toBe("1");
     expect(existsSync(join(repo, ".env"))).toBe(false);
     const unit = readFileSync(join(root, "home", ".config", "systemd", "user", UNIT_NAMES[0]), "utf8");
     expect(unit).toContain(`EnvironmentFile=${join(root, "console.env")}`);

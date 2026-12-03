@@ -3,13 +3,19 @@
 // prompt once the agent can take it, so typing right after a reload is never
 // lost. The terminal above stays usable for direct typing.
 // A file pasted here, picked with the paperclip button or handed over by the pane (a
-// drop on the thread) is uploaded into the agent's worktree, and its path goes
-// into the text at the cursor. The user sends it with the message.
+// drop on the thread) goes to the files of the message (lib/composerFiles): the row
+// above the text. The user sends it with the message.
+// A text that starts with "/" opens the list of commands (lib/composerCommands), and
+// a long text gets the full width of the box (lib/composerForm).
 "use client";
-import { useImperativeHandle, useLayoutEffect, useReducer, useRef, useState, type Ref } from "react";
-import { useIsMobile } from "../lib/useIsMobile";
-import { composer, MAX_TEXT, type Composer, type ComposerItem } from "../lib/composer";
-import { insertPaths, uploadFile, uploadPath, UPLOAD_ACCEPT } from "../lib/upload";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useReducer, useRef, useState, type ReactNode, type Ref } from "react";
+import { composer, sendMessage, type Composer, type ComposerItem } from "../lib/composer";
+import { boxKey, commandMatches, type ComposerCommand } from "../lib/composerCommands";
+import { boxReady, composerFiles, useBoxFiles, useBoxNote } from "../lib/composerFiles";
+import { fitBox, watchWidths } from "../lib/composerForm";
+import { UPLOAD_ACCEPT } from "../lib/upload";
+import { CommandList, rowId } from "./ComposerCommands";
+import { FileRow } from "./ComposerFiles";
 import { CloseIcon, RefreshIcon } from "./SideIcons";
 import s from "./Composer.module.css";
 
@@ -37,44 +43,57 @@ export type ComposerHandle = { attach: (files: File[]) => void };
 // `queueList` false: the thread shows each message as a bubble with its state
 // (lib/outbox.ts), so the list of queued messages above the box is not drawn.
 // `hint`: the box's own line in place of the default (a lead's empty thread in the tour: lib/stageMove leadComposerHint).
-export function AgentComposer({ agentId, attachButton = false, queueList = true, hint, ref: handle }: {
-  agentId: string; attachButton?: boolean; queueList?: boolean; hint?: string; ref?: Ref<ComposerHandle>;
+// `tool`: a small control in the box, left of Send (the model of the agent). `toolError`: its line above the box.
+// `commands`: the agent's program takes the commands of lib/composerCommands (Claude does).
+export function AgentComposer({ agentId, attachButton = false, queueList = true, hint, tool, toolError, commands = false, ref: handle }: {
+  agentId: string; attachButton?: boolean; queueList?: boolean; hint?: string; tool?: ReactNode; toolError?: string | null; commands?: boolean;
+  ref?: Ref<ComposerHandle>;
 }) {
-  // Storage is browser-only: the draft and the queue load before the first
+  // Storage is browser-only: the draft, its files and the queue load before the first
   // paint (a layout effect), so the box opens at its size and does not grow
   // one frame later.
   const [c, setC] = useState<Composer | null>(null);
-  // Phone: the long hint does not fit one line of the box, so it is cut mid-word.
-  const mobile = useIsMobile();
   const [text, setText] = useState("");
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const [error, setError] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(0);
+  const files = useBoxFiles(agentId);
+  const note = useBoxNote(agentId);
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  const field = useRef<HTMLDivElement | null>(null);
+  const end = useRef<HTMLDivElement | null>(null);
   const picker = useRef<HTMLInputElement | null>(null);
-  // Where the cursor goes after a path insert, once the new text is in the box.
+  // Where the cursor goes after a pick, once the command is in the box.
   const cursor = useRef<number | null>(null);
+  // The list of commands: open while the text asks for it and the box has the focus. Esc closes it
+  // until the text changes.
+  const [focused, setFocused] = useState(false);
+  const [closed, setClosed] = useState(false);
+  const [marked, setMarked] = useState(0);
+  const listId = useId();
+  const rows = commands && focused && !closed ? commandMatches(text) : [];
 
   useLayoutEffect(() => {
     const inst = composer();
     setC(inst);
     setText(inst.draft(agentId));
+    composerFiles.load(agentId);
+    setError(null);
+    setClosed(false);
+    setMarked(0);
     const unsub = inst.subscribe(agentId, rerender);
     inst.kick(agentId);
     return unsub;
   }, [agentId]);
 
-  // Auto-grow up to the CSS max-height.
+  // The form and the height (up to the CSS max-height).
+  const fit = () => { if (field.current && ref.current) fitBox(field.current, ref.current); };
+  useLayoutEffect(fit, [text, files.length, attachButton]);
+  useEffect(() => watchWidths([field.current, end.current].filter((e) => e !== null), fit), []);
   useLayoutEffect(() => {
     const ta = ref.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${ta.scrollHeight}px`;
-    if (cursor.current === null) return;
+    if (!ta || cursor.current === null) return;
     ta.setSelectionRange(cursor.current, cursor.current);
     cursor.current = null;
-    // On a phone a focus opens the keyboard over the thread: leave it to the user.
-    if (!coarsePointer()) ta.focus();
   }, [text]);
 
   const items = c?.items(agentId) ?? [];
@@ -82,58 +101,70 @@ export function AgentComposer({ agentId, attachButton = false, queueList = true,
   const change = (v: string) => {
     setText(v);
     c?.setDraft(agentId, v);
-    if (error) setError(null);
+    setError(null);
+    composerFiles.clearNote(agentId);
+    setClosed(false);
+    setMarked(0);
   };
 
-  // Upload the files, then put the paths of the good ones at the cursor. A
-  // failed one adds no path: its reason shows above the box.
-  const attach = async (files: File[]) => {
-    if (files.length === 0) return;
+  // On a phone a focus opens the keyboard over the thread: leave it to the user.
+  const focusText = () => { if (!coarsePointer()) ref.current?.focus(); };
+
+  const attach = (added: File[]) => {
+    if (added.length === 0) return;
     setError(null);
-    setUploading((n) => n + files.length);
-    const results = await Promise.all(files.map((f) => uploadFile(uploadPath(agentId), f)));
-    setUploading((n) => n - files.length);
-    const paths = results.flatMap((r) => ("path" in r ? [r.path] : []));
-    const ta = ref.current;
-    if (ta) {
-      const next = insertPaths(ta.value, ta.selectionStart, ta.selectionEnd, paths);
-      if (paths.length) { cursor.current = next.cursor; change(next.text); }
-    } else if (paths.length) {
-      // The user went to another agent meanwhile: the paths wait in this agent's draft.
-      const inst = composer();
-      const draft = inst.draft(agentId);
-      inst.setDraft(agentId, insertPaths(draft, draft.length, draft.length, paths).text);
-    }
-    const failed = results.flatMap((r, i) => ("error" in r ? [`${files[i].name}: ${r.error}`] : []));
-    if (failed.length) setError(`Not uploaded — ${failed.join("; ")}`);
+    composerFiles.add(agentId, added);
+    focusText(); // Enter sends
   };
-  useImperativeHandle(handle, () => ({ attach: (files) => void attach(files) }));
+  useImperativeHandle(handle, () => ({ attach }));
+  const removeFile = (key: string, byKey: boolean) => {
+    setError(null);
+    composerFiles.remove(agentId, key);
+    if (byKey) ref.current?.focus();
+  };
+
+  // A command goes into the box, and the user sends it: /clear cannot be undone.
+  const pick = (cmd: ComposerCommand) => {
+    cursor.current = cmd.name.length;
+    change(cmd.name);
+  };
 
   // A pasted file (a screenshot, a copied image) is uploaded. Text stays a normal paste.
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(e.clipboardData.files);
-    if (files.length === 0) return;
+    const pasted = Array.from(e.clipboardData.files);
+    if (pasted.length === 0) return;
     e.preventDefault();
-    void attach(files);
+    attach(pasted);
   };
 
+  const ready = boxReady(text, files);
   const send = () => {
-    if (!c || !text.trim() || uploading > 0) return;
-    if (text.length > MAX_TEXT) { setError(`Too long: ${text.length} / ${MAX_TEXT} chars`); return; }
-    if (!c.add(agentId, text)) { setError("Could not queue: browser storage is blocked"); return; }
-    setText("");
-    c.setDraft(agentId, "");
+    if (!c) return;
+    const r = sendMessage(c, composerFiles, agentId, text);
+    if (r.sent) change(""); else if (r.error) setError(r.error);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (coarsePointer()) return;
+    const act = boxKey({
+      key: e.key, shift: e.shiftKey, mod: e.ctrlKey || e.metaKey || e.altKey,
+      composing: e.nativeEvent.isComposing || e.keyCode === 229, coarse: coarsePointer(),
+    }, marked, rows.length);
+    if (act === null) return;
     e.preventDefault();
-    send();
+    if (act === "send") { send(); return; }
+    // The list took the key: an Esc that closes it closes nothing else of the page.
+    e.stopPropagation();
+    e.nativeEvent.stopImmediatePropagation();
+    if (act === "pick") pick(rows[marked]!);
+    else if (act === "close") setClosed(true);
+    else setMarked(act);
   };
+  // The attach button and the model open something of their own at the place of the list.
+  const closeList = () => { if (rows.length > 0) setClosed(true); };
 
   const shown = items.slice(0, MAX_ROWS_SHOWN);
   const hidden = items.length - shown.length;
+  const line = error ?? note;
 
   return (
     <div className={s.composer} data-composer>
@@ -154,17 +185,22 @@ export function AgentComposer({ agentId, attachButton = false, queueList = true,
           {hidden > 0 && <li className={s.more}>+{hidden} more</li>}
         </ul>
       )}
-      {error && <div className={s.error} role="alert">{error}</div>}
-      {uploading > 0 && <div className={s.hint} role="status">Uploading {uploading === 1 ? "1 file" : `${uploading} files`}…</div>}
-      {!error && uploading === 0 && c?.hint(agentId) && <div className={s.hint} role="status">{c.hint(agentId)}</div>}
-      <div className={s.field}>
+      {line && <div className={s.error} role="alert">{line}</div>}
+      {toolError && <div className={s.error} role="alert">{toolError}</div>}
+      {!line && c?.hint(agentId) && <div className={s.hint} role="status">{c.hint(agentId)}</div>}
+      <div ref={field} className={s.field}>
+        {rows.length > 0 && <CommandList id={listId} rows={rows} index={marked} onPick={pick} onIndex={setMarked} />}
+        <FileRow files={files} onRemove={removeFile} />
         {attachButton && (
           <>
             <input
               ref={picker} type="file" multiple accept={UPLOAD_ACCEPT} hidden
-              onChange={(e) => { void attach(Array.from(e.target.files ?? [])); e.target.value = ""; }}
+              onChange={(e) => { attach(Array.from(e.target.files ?? [])); e.target.value = ""; }}
             />
-            <button type="button" className={s.attach} title="Attach an image or a file" aria-label="Attach an image or a file" onClick={() => picker.current?.click()}>
+            <button
+              type="button" className={s.attach} title="Attach an image or a file" aria-label="Attach an image or a file"
+              onMouseDown={(e) => e.preventDefault()} onClick={() => { closeList(); picker.current?.click(); }}
+            >
               <svg className={s.icon} viewBox="0 0 16 16" aria-hidden>
                 <path d="M13 7.5 8 12.5a3.2 3.2 0 0 1-4.5-4.5l5.3-5.3a2.1 2.1 0 0 1 3 3L6.6 10.9a1 1 0 0 1-1.5-1.5L10 4.5" />
               </svg>
@@ -176,22 +212,28 @@ export function AgentComposer({ agentId, attachButton = false, queueList = true,
           className={s.input}
           rows={1}
           value={text}
-          placeholder={hint ?? (mobile ? "Message the agent" : "Message the agent. It gets it when it is ready.")}
+          placeholder={hint ?? "Message the agent"}
           aria-label="Message the agent"
+          {...(rows.length > 0 ? { "aria-autocomplete": "list", "aria-controls": listId, "aria-activedescendant": rowId(listId, marked) } as const : {})}
           spellCheck
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           onChange={(e) => change(e.target.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
         />
-        {/* A press on Send does not take the focus out of the box: on a phone the
-            keyboard stays as it is (open while the user writes), so the thread
-            does not change its height at the moment of the send. */}
-        <button
-          type="button" className={s.send} onClick={send} onMouseDown={(e) => e.preventDefault()}
-          disabled={!text.trim() || uploading > 0} aria-label="Send" title="Send (Enter)"
-        >
-          <svg className={s.icon} viewBox="0 0 16 16" aria-hidden><path d="M8 13V3M4 7l4-4 4 4" /></svg>
-        </button>
+        <div ref={end} className={s.end} onClickCapture={closeList}>
+          {tool}
+          {/* A press on Send does not take the focus out of the box: on a phone the
+              keyboard stays as it is (open while the user writes), so the thread
+              does not change its height at the moment of the send. */}
+          <button
+            type="button" className={s.send} onClick={send} onMouseDown={(e) => e.preventDefault()}
+            disabled={!ready} aria-label="Send" title="Send (Enter)"
+          >
+            <svg className={s.icon} viewBox="0 0 16 16" aria-hidden><path d="M8 13V3M4 7l4-4 4 4" /></svg>
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -32,6 +32,16 @@ describe("planAction", () => {
     expect(planAction({ t: "approve" }, ctx(pr))).toEqual({ t: "checkPr", item: pr });
     expect(planAction({ t: "approve" }, ctx(item({})))).toBeNull();
   });
+  it("a notice: approve is Done, a typed text is the reply; no other question takes approve", () => {
+    const n = item({ kind: "question", choice: undefined, agentId: "console", createdBy: { agentId: "console", kind: "script" } });
+    expect(planAction({ t: "approve" }, ctx(n))).toEqual({ t: "answer", item: n, value: "approve" });
+    expect(planAction({ t: "send" }, ctx(n, { draft: " seen " }))).toEqual({ t: "answer", item: n, value: "reply", text: "seen", sent: true });
+    expect(planAction({ t: "send" }, ctx(n))).toBeNull();
+    expect(planAction({ t: "approve" }, ctx(n, { draft: "seen" })), "a typed text is not lost: the button is Send then").toBeNull();
+    expect(planAction({ t: "accept" }, ctx(n))).toBeNull();
+    expect(planAction({ t: "approve" }, ctx(n, { readOnly: true }))).toBeNull();
+    expect(planAction({ t: "approve" }, ctx(item({ kind: "question", choice: undefined })))).toBeNull();
+  });
   it("no action on a pr item plans an approve answer", () => {
     const pr = item({ kind: "pr", recommend: { value: "approve", why: "w", ruleIds: ["r_abc12"], by: "fleet-master", at: 1 } });
     const all = [{ t: "approve" }, { t: "accept" }, { t: "pick", key: "A" }, { t: "send" }, { t: "changes" }, { t: "reply" }, { t: "open" }, { t: "snooze" }] as const;
@@ -59,6 +69,10 @@ describe("planAction", () => {
     expect(planAction({ t: "accept" }, ctx(item({})))).toBeNull();
     expect(planAction({ t: "accept" }, ctx(item({ recommend: rec, agentId: "fleet-master" })))).toBeNull();
     expect(planAction({ t: "accept" }, ctx(item({ kind: "pr", recommend: rec })))).toBeNull();
+  });
+  it("no key answers a service ticket: its own buttons do", () => {
+    const i = item({ kind: "service", choice: undefined, recommend: undefined });
+    for (const t of ["accept", "approve", "snooze", "reply", "open"] as const) expect(planAction({ t }, ctx(i)), t).toBeNull();
   });
   it("snooze carries the minutes", () => {
     const c = item({});

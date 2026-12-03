@@ -63,6 +63,8 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
   const [picked, setPicked] = useState<string | null>(null);
   const [clone, setClone] = useState<CloneState>({ state: "idle" });
   const [err, setErr] = useState("");
+  // The press waits for the server's answer (it can ask GitHub first).
+  const [using, setUsing] = useState(false);
   const [now] = useState(() => Date.now());
   const asked = useRef(0);
   const done = useRef(onDone);
@@ -139,9 +141,9 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
   }, [copying, take]);
 
   const use = async () => {
-    if (!picked) return;
-    setErr("");
-    try { take(await startClone(picked)); } catch (e) { setErr((e as Error).message); }
+    if (!picked || using) return;
+    setUsing(true); setErr("");
+    try { take(await startClone(picked)); } catch (e) { setErr((e as Error).message); } finally { setUsing(false); }
   };
 
   if (clone.state === "copying") {
@@ -204,7 +206,7 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
         )}
       </div>
       <div className={c.acts}>
-        <button type="button" className={`${k.btn} ${k.primary}`} disabled={!pick} onClick={() => void use()}>{pick ? `Use ${pick.slug}` : "Use this repo"}</button>
+        <button type="button" className={`${k.btn} ${k.primary}`} disabled={!pick || using} onClick={() => void use()}>{pick ? `Use ${pick.slug}` : "Use this repo"}</button>
         {pick?.here && <span className={c.quiet}>It is on your server already.</span>}
       </div>
       {list?.last.capped && <p className={c.quiet}>The list holds the 500 repos you pushed to last.</p>}

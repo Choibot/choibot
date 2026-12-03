@@ -235,6 +235,19 @@ describe("relaunchForChief", () => {
     expect(log).toContain("kill:w1:true");
   });
 
+  it("waits while background work runs; force relaunches; a command past 60 minutes or no bg relaunches", async () => {
+    const { ctx, log } = await setup([
+      worker({ bg: [{ id: "s", kind: "sub", at: Date.now() }] }),
+      worker({ id: "w2", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] }),
+      worker({ id: "w3", bg: [] }),
+    ]);
+    expect(await relaunchForChief("w1", ctx)).toEqual({ outcome: "retry-on-idle" });
+    expect(log).toEqual([]);
+    expect(await relaunchForChief("w2", ctx)).toEqual({ outcome: "relaunched" });
+    expect(await relaunchForChief("w3", ctx)).toEqual({ outcome: "relaunched" });
+    expect(await relaunchForChief("w1", ctx, { force: true })).toEqual({ outcome: "relaunched" });
+  });
+
   it("waits on input in the last 5 s, also with force", async () => {
     const { ctx, terms, log } = await setup();
     terms.inAt.set("w1", NOW - 4000);
@@ -309,6 +322,17 @@ describe("relaunchForChief", () => {
     expect(await relaunchForChief("w2", ctx)).toEqual({ outcome: "cannot-resume" });
     expect(log).toEqual([]);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("an agent that waits for a new model is started again by force, also when its session is current", async () => {
+    const cur = { chiefRev: CHIEF_PROMPT_REV, chiefAs: "console" as const };
+    const { store } = await setup([fleet(cur), worker({ ...cur, modelWaits: true })]);
+    const calls: unknown[][] = [];
+    const armed: unknown[][] = [];
+    const ids = await bootRelaunch([FLEET_MASTER_ID, "w1"], {
+      store, relaunch: async (...a) => { calls.push(a); return { outcome: "retry-on-idle" }; }, retry: { arm: (...a) => { armed.push(a); } },
+    });
+    expect([ids, calls, armed]).toEqual([["w1"], [["w1", { force: true }]], [["w1", { force: true }]]]);
   });
 
   it("the first boot with strong protection on: a worker of main (a chiefRev, no chiefAs) that ran as the console's account and cannot resume starts cold, with the real busy check", async () => {

@@ -24,22 +24,31 @@ import { PromptCard } from "./PromptCard";
 import { WidgetStrip, widgetsKnown } from "./WidgetStrip";
 import { PhoneHeader, PhoneIconButton, PhonePillButton } from "./PhoneHeader";
 import { WorkList, type WorkActions } from "./WorkList";
+import { waitCount } from "../lib/workRow";
 import { useWork } from "../lib/useWork";
 import { WorkQuick, type QuickClose } from "./WorkQuick";
-import { quickControl, quickMode, quickPanel, readQuickOpen, writeQuickOpen } from "../lib/workQuick";
+import { SubAgentsIcon, SubAgentsPanel } from "./SubAgents";
+import { useSubPanel } from "../lib/useSubAgents";
+import { hasOpenWork, quickControl, quickMode, quickOpen, quickPanel, readQuickChoice, seenWork, writeQuickOpen, type SeenWork } from "../lib/workQuick";
 import { LoginLimitLine } from "./LoginLimitLine";
 import { LoginList, LoginPick, loginButtonText, useAgentLogin } from "./LoginPick";
+import { usePaneModel } from "./ModelPick";
 import { CheckIcon, FileIcon, MoreIcon } from "./SideIcons";
 import { threadKnown, useThread } from "../lib/useThread";
 import { usePrompt } from "../lib/usePrompt";
-import { agentChangedFiles, agentModel, changedFilesMemory, fetchAgent, interruptAgent, modelTag, renameAgent, stopFromPane } from "../lib/agents";
+import { agentChangedFiles, changedFilesMemory, interruptAgent, renameAgent, stopFromPane } from "../lib/agents";
 import { TITLE_MAX } from "../../server/agents/title";
 import { sendKeys } from "../lib/prompt";
 import { hasFiles } from "../lib/upload";
 import { answerImages, hasImage, ticketAt } from "../lib/answerImages";
-import { PANE_MODE_KEY, quietLabel, quietMs, readPaneMode, shownMode, subsChip, type PaneMode } from "../lib/thread";
+import { agentTickets } from "../lib/threadTickets";
+import { ticketPress } from "../lib/ticketLine";
+import type { TicketAsk } from "../lib/useTicketLine";
+import { PANE_MODE_KEY, quietLabel, quietMs, readPaneMode, runningSubIds, shownMode, subsChip, type PaneMode } from "../lib/thread";
 import { heldReason, leadActions, moveLead, moveLine, type PaneAction } from "../lib/leadHost";
 import { readLeadsNow } from "../lib/useLiveLead";
+import { useBgClock } from "../lib/useBgClock";
+import { bgHasSub, bgWord } from "../lib/bgWork";
 import { LeadLog } from "./LeadLog";
 import type { UseQueue } from "../lib/useQueue";
 import s from "./AgentPane.module.css";
@@ -110,7 +119,7 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // the thread and the terminal stay mounted, so Chat comes back at once. The tab is not stored.
 // `idleText`: what an idle agent waits for when it is not the user (the Coordinator: the next event).
 // `model`: the model the agent runs on (lib/agents agentModel), a quiet word on the status line.
-// Not given (undefined) for an agent that is not a worker: the pane reads its record once.
+// The pane reads the agent's record too (usePaneModel): its word, and whether its model can change.
 // `account`: the Claude login it runs under, after the model ("opus · @choibot"); absent = the default.
 // `onRenamed`: a worker's new title (its Rename here, or a rename from elsewhere), for the page.
 // `headless`: a worker with no terminal (its record's host): the thread only. null: its record is
@@ -119,15 +128,13 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // `leadHost`: a lead's pane (with `headless` from its row's host): the ⋯ items of lib/leadHost.ts;
 // `noTerminal` is its row's item for the move to no terminal. A lead with no terminal also gets the
 // line under the user's last message (sending…, then sent).
-export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, aboveComposer, work, leadHost }: {
+export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, work, leadHost }: {
   // `stateWord`: a limit is in the way of the agent ("stopped at a limit", "waits for a login").
   agentId: string; label?: string; branch?: string | null; status?: string; stateWord?: string | null; canStop?: boolean; queue?: UseQueue; activity?: { shown: boolean; toggle: () => void }; idleText?: string;
   filesOpen?: boolean; onToggleFiles?: () => void; onBack?: () => void; headExtra?: ReactNode; metaExtra?: string; avatar?: ReactNode;
   model?: string | null; account?: string | null; onRenamed?: (title: string) => void; headless?: boolean | null; hostOff?: boolean;
   // The message box's own line (Composer `hint`).
   composerHint?: string;
-  // A card above the message box (the lead's first task in the tour).
-  aboveComposer?: ReactNode;
   work?: WorkActions;
   leadHost?: { noTerminal?: { why?: string } };
 }) {
@@ -137,11 +144,13 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const [tab, setTab] = useState<"chat" | "work">("chat");
   const workList = useWork(work?.area ?? null);
   const onWork = work !== undefined && tab === "work";
-  const workCount = workList.view?.count ?? 0;
-  // The quick view of the work list (a lead on a wide screen): the stored choice, the width of the
-  // body for side or sheet, and the focus rules.
+  // Tickets that wait for the person: a blue dot on the Work tab and on the button of the closed panel.
+  const waiting = waitCount(workList.view);
+  // The quick view of the work list (a lead on a wide screen): the person's choice, the open work that
+  // this pane saw, the width of the body for side or sheet, and the focus rules.
   const quickCtl = quickControl({ work: work !== undefined, phone: onBack !== undefined });
-  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickChoice, setQuickChoice] = useState<boolean | null>(null);
+  const [seen, setSeen] = useState<SeenWork>(null);
   const [quickAnimate, setQuickAnimate] = useState(false);
   const [splitWidth, setSplitWidth] = useState<number | null>(null);
   const splitRef = useRef<HTMLDivElement>(null);
@@ -151,8 +160,20 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const quickStore = (): Storage | null => { try { return window.localStorage; } catch { return null; } };
   useLayoutEffect(() => {
     setQuickAnimate(false);
-    setQuickOpen(readQuickOpen(quickStore(), agentId));
+    setQuickChoice(readQuickChoice(quickStore(), agentId));
+    setSeen(null);
   }, [agentId]);
+  // Work that is there on the first frame opens the panel in that frame; work that comes later opens
+  // it with its motion.
+  const openWork = hasOpenWork(workList.view);
+  const drawn = useRef(false);
+  useLayoutEffect(() => {
+    const next = seenWork(seen, { work: openWork, remembered: workList.remembered });
+    if (next === seen) return;
+    if (drawn.current) setQuickAnimate(true);
+    setSeen(next);
+  }, [seen, openWork, workList.remembered]);
+  useEffect(() => { drawn.current = true; return () => { drawn.current = false; }; }, [agentId]);
   useLayoutEffect(() => {
     const el = splitRef.current;
     if (!el) return;
@@ -162,17 +183,18 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     ro.observe(el);
     return () => ro.disconnect();
   }, [quickCtl]);
-  const quickShown = quickPanel({ work: work !== undefined, phone: onBack !== undefined, tab, open: quickOpen });
+  const quickIsOpen = quickOpen({ choice: quickChoice, work: seen !== null, width: splitWidth });
+  const quickShown = quickPanel({ work: work !== undefined, phone: onBack !== undefined, tab, open: quickIsOpen });
   const toggleQuick = () => {
-    const next = !quickOpen;
+    const next = !quickIsOpen;
     setQuickAnimate(true);
-    setQuickOpen(next);
+    setQuickChoice(next);
     writeQuickOpen(quickStore(), agentId, next);
     if (next) focusPanel.current = true;
   };
   const closeQuick = (how: QuickClose) => {
     setQuickAnimate(true);
-    setQuickOpen(false);
+    setQuickChoice(false);
     writeQuickOpen(quickStore(), agentId, false);
     quickBtnRef.current?.focus({ preventScroll: true });
     void how;
@@ -186,7 +208,10 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const tabSwitch = work && (
     <div className={s.switch} role="group" aria-label="Pane tab" data-full={onBack ? "" : undefined}>
       <button type="button" className={s.seg} aria-pressed={!onWork} onClick={() => setTab("chat")}>Chat</button>
-      <button type="button" className={s.seg} aria-pressed={onWork} onClick={() => setTab("work")}>Work{workCount > 0 && <span className={s.segN}>{workCount}</span>}</button>
+      <button
+        type="button" className={s.seg} aria-pressed={onWork} onClick={() => setTab("work")}
+        aria-label={waiting > 0 ? "Work: a ticket waits for you" : undefined} data-items={workList.view ? workList.view.count : undefined}
+      ><span className={s.segWord}>Work{waiting > 0 && <span className={s.waitDot} data-wait-dot="" aria-hidden />}</span></button>
     </div>
   );
   const [pref, setPref] = useState<PaneMode>(() => {
@@ -231,30 +256,40 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const now = useNow(running && thread.quietSince !== null, QUIET_TICK_MS);
   const quiet = card ? null : quietMs(status, thread.quietSince, now + thread.skew);
 
-  // Between turns with subagents at work it is not the user's turn: the agent
-  // goes on by itself when they end.
-  const subsWork = subsChip(status, thread.state);
+  // Between turns with background work (sub-agents, a workflow, a command) it is not the user's
+  // turn: the agent goes on by itself when it ends. `bg` absent = not known: the loaded thread's
+  // sub-agents say it (the old way).
+  useBgClock([{ status, bg: thread.bg }]);
+  const subsWork = thread.bg ? bgWord({ status, bg: thread.bg }) : subsChip(status, thread.state);
   // A limit in the way of the agent (its turn was cut, or it waits for a login): said in plain
   // words. Such an agent is not "Waiting for you".
-  const st = stateWord && !card && status !== "running"
+  // `subs`: the word opens the sub-agents panel (it names sub-agents at work).
+  const subsRun = running && runningSubIds(thread.state?.subs).length > 0;
+  const st: { text: string; tone: string; subs?: boolean } = stateWord && !card && status !== "running"
     ? { text: cap(stateWord), tone: "warn" }
     : card
     ? { text: "Waiting for you", tone: "turn" }
     : quiet !== null
       ? { text: cap(quietLabel(quiet)), tone: "warn" }
       : subsWork !== null
-        ? { text: cap(subsWork), tone: "run" }
+        ? { text: cap(subsWork), tone: "run", subs: !thread.bg || bgHasSub({ status, bg: thread.bg }) }
+        : subsRun
+        ? { text: "Working", tone: "run", subs: true }
         : status === "idle" && idleText
           ? { text: idleText, tone: "done" }
           : STATUS[status] ?? { text: cap(status), tone: "run" };
   const chipTitle = card
     ? "The agent waits on a prompt. Answer it below."
     : quiet !== null
-      ? "The session got no new entry for this long. A long tool run or a subagent can be the cause."
+      ? "The session got no new entry for this long. A long tool run or a sub-agent can be the cause."
       : subsWork !== null
-        ? "The agent is between turns. Its subagents still work, and it goes on when they end."
+        ? "The agent is between turns. Its background work still runs, and it goes on when that ends."
         : undefined;
 
+  // The sub-agents panel: one panel at a time, so it hides the Work panel while it is open.
+  const subs = useSubPanel(agentId);
+  const subsCount = Math.max(thread.subsTotal, Object.keys(thread.state?.subs ?? {}).length);
+  const subsOn = subsCount > 0 || subs.open;
   // Interrupt sends Esc, with no question first. With a dialog on screen Esc
   // would answer the dialog (in the trust dialog it exits): the card has the keys.
   // `why`: the server's line for a refused Stop (it shows longer: it is a sentence to read).
@@ -329,17 +364,12 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     <TitleInput value={title ?? ""} onSave={rename} onLeave={() => setNaming(false)} />
   );
 
-  // The model and the login: the page's words for a worker or a lead; else (the fleet master, the
-  // Coordinator) the agent's own record, read once. Unknown: no word.
-  const [own, setOwn] = useState<{ model?: string; account?: string }>({});
-  useEffect(() => {
-    if (model !== undefined || worker) return;
-    let live = true;
-    void fetchAgent(agentId).then((a) => { if (live) setOwn({ model: agentModel(a), account: a.account }); }, () => {});
-    return () => { live = false; };
-  }, [agentId, model, worker]);
-  const tag = modelTag(model ?? own.model, account ?? own.account);
-  const modelPart = tag && <><span className={s.sep} aria-hidden>·</span><span className={s.model} data-model-tag="" title={tag.title}>{tag.text}</span></>;
+  // The model and the login: the page's words, then the agent's own record (ModelPick). Unknown: no
+  // word. Its control is in the message box.
+  const modelPick = usePaneModel({
+    agentId, name: title, model: model ?? undefined, account: account ?? undefined, status, worker, headless, phone: onBack !== undefined, plain: s.model,
+  });
+  const modelPart = modelPick.part && <><span className={s.sep} aria-hidden>·</span>{modelPick.part}</>;
 
   // The phone menu closes on a press: the result shows on the header's status line.
   const flashText = !onBack ? null
@@ -347,6 +377,9 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     : !flash ? null
     : flash.what === "interrupt" ? (flash.ok ? "Interrupt sent" : "Interrupt not sent")
     : flash.ok ? setLine : stopWhy ?? "Not stopped";
+  // The state word opens the sub-agents panel while it names them.
+  const StateWord = st.subs && !flashText ? "button" : "span";
+  const wordProps = st.subs && !flashText ? { type: "button" as const, onClick: subs.toggle, "aria-pressed": subs.open } : {};
 
   // Under the raw terminal (no session file yet) a known dialog still gets its
   // buttons. An unknown one would only repeat the terminal and its key bar.
@@ -377,7 +410,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const filesShown = files === null ? <span style={{ visibility: "hidden" }}>0 files</span> : filesText;
 
   // In the thread view a file dropped anywhere on the pane goes to the
-  // composer, which uploads it and shows its path. (The terminal takes its own
+  // composer, which uploads it and shows it above the text. (The terminal takes its own
   // drops.) While a file is over the pane a cover shows the target: the cover
   // takes the drag events, so leaving it is leaving the pane.
   // Over a ticket card that takes images (ThreadTicket), an image goes with that ticket's reply.
@@ -393,6 +426,20 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     if (ticket && hasImage(files)) answerImages.add(ticket, files);
     else composerRef.current?.attach(files);
   };
+  // The Work list: an open ticket of this agent opens here, above the message box. A worker's
+  // ticket, a closed one, and each one while the terminal shows, open in the Queue.
+  const [ask, setAsk] = useState<TicketAsk | null>(null);
+  const listActions: WorkActions | undefined = work && {
+    ...work,
+    openTicket: (id) => {
+      const tickets = queue?.view === "on" ? agentTickets(queue.state.items, agentId) : [];
+      if (ticketPress({ id, tickets, now: queue?.now() ?? 0, thread: mode !== "terminal" }) === "queue") return work.openTicket(id);
+      setTab("chat");
+      // A quick view that lies over the chat would cover the ticket.
+      if (quickCtl && quickIsOpen && quickMode(splitWidth ?? Infinity) === "sheet") closeQuick("dim");
+      setAsk((a) => ({ id, n: (a?.n ?? 0) + 1 }));
+    },
+  };
   // The thread or the terminal, the prompt card and the composer (hidden, not unmounted, on Work).
   const chatBody = (
     <>
@@ -404,7 +451,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           loadingOlder={thread.loadingOlder} onLoadOlder={thread.loadOlder}
           quiet={quiet}
           agentId={agentId} queue={queue} hideActivity={activity ? !activity.shown : false} outbox={outbox}
-          ack={leadHost && headless === true ? outbox.ack : null}
+          ack={leadHost && headless === true ? outbox.ack : null} ask={ask}
         />
       )}
       {card && showCard && (
@@ -412,9 +459,13 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           <PromptCard prompt={card} who={label} busy={prompt.busy} note={prompt.note} onPress={(keys, rev) => void prompt.press(keys, rev)} />
         </div>
       )}
-      {aboveComposer && <div className={s.prompt}>{aboveComposer}</div>}
       {logOpen && headless === true && <div className={s.prompt}><LeadLog agentId={agentId} onClose={() => setLogOpen(false)} /></div>}
-      <div className={s.composer}><AgentComposer ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint} /></div>
+      <div className={s.composer}>
+        <AgentComposer
+          ref={composerRef} agentId={agentId} attachButton={dropZone} queueList={mode !== "thread" || !stripKnown} hint={composerHint}
+          tool={modelPick.button} toolError={modelPick.refused} commands={modelPick.claude}
+        />
+      </div>
     </>
   );
   return (
@@ -439,7 +490,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           ) : (
             <div className={s.dropBox}>
               <b>Drop to attach</b>
-              <span>The file goes to the agent. Its path shows in the message box.</span>
+              <span>The file goes to the agent.</span>
             </div>
           )}
         </div>
@@ -449,7 +500,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           onBack={onBack} icon={avatar} title={nameInput || (title ?? "Agent")}
           sub={<>
             <span className={s.dot} data-tone={flashText && (nameErr || !flash?.ok) ? "err" : st.tone} aria-hidden />
-            <span className={s.state} data-tone={st.tone} data-why={stopWhy && !nameErr ? "" : undefined} title={nameErr ?? (stopWhy || chipTitle)} role={st.tone === "warn" || flashText ? "status" : undefined}>{flashText ?? (st.text || "\u00A0")}</span>
+            <StateWord className={s.state} data-tone={st.tone} data-why={stopWhy && !nameErr ? "" : undefined} title={nameErr ?? (stopWhy || chipTitle)} role={st.tone === "warn" || flashText ? "status" : undefined} {...wordProps}>{flashText ?? (st.text || "\u00A0")}</StateWord>
             {modelPart}
             {branch && <><span className={s.sep} aria-hidden>·</span><span className={s.branch} title={branch}>{branch}</span></>}
             {metaExtra && <><span className={s.sep} aria-hidden>·</span><span className={s.extra}>{metaExtra}</span></>}
@@ -461,6 +512,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 { key: "terminal", label: "Terminal", checked: mode === "terminal", onSelect: () => choose("terminal") },
               ]),
               ...(activity && !onWork ? [{ key: "activity", label: "Show activity", sep: true, checked: activity.shown, disabled: mode === "terminal", onSelect: activity.toggle }] : []),
+              ...(subsOn ? [{ key: "subs", label: "Sub-agents", sep: true, onSelect: subs.toggle }] : []),
               ...(phoneLogin ? [{ key: "login", label: `Claude login: ${loginButtonText(phoneLogin, 14)}`, sep: true, onSelect: () => { void phoneLogin.load(); setLoginOpen(true); } }] : []),
               ...(worker ? [{ key: "rename", label: "Rename", sep: true, onSelect: () => setNaming(true) }] : []),
               ...(showInterrupt ? [{ key: "interrupt", label: "Interrupt", sep: true, disabled: acting !== null || card !== null, onSelect: interrupt }] : []),
@@ -496,7 +548,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
                 {nameErr ? <span className={s.state} data-tone="err" title={nameErr} role="status">Not renamed</span>
                   : stopWhy ? <span className={s.state} data-tone="err" data-why="" title={stopWhy} role="status">{stopWhy}</span>
                   : setLine ? <span className={s.state} data-why="" title={setLine} role="status">{setLine}</span>
-                  : st.text && <span className={s.state} data-tone={st.tone} title={chipTitle} role={st.tone === "warn" ? "status" : undefined}>{st.text}</span>}
+                  : st.text && <StateWord className={s.state} data-tone={st.tone} title={chipTitle} role={st.tone === "warn" ? "status" : undefined} {...wordProps}>{st.text}</StateWord>}
                 {modelPart}
                 {branch && <><span className={s.sep} aria-hidden>·</span><span className={s.branch} title={branch}>{branch}</span></>}
                 {metaExtra && <><span className={s.sep} aria-hidden>·</span><span className={s.extra} title={metaExtra}>{metaExtra}</span></>}
@@ -539,10 +591,16 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
             )}
             {tabSwitch}
             {hostItems.length > 0 && <PaneMenu items={hostItems} compact />}
+            {subsOn && (
+              <button type="button" className={s.files} aria-pressed={subs.open} aria-label="Sub-agents" title="Sub-agents" onClick={subs.toggle}>
+                <SubAgentsIcon className={s.icon} />{subsCount || ""}
+              </button>
+            )}
             {quickCtl && !onWork && (
               <button
-                type="button" ref={quickBtnRef} className={s.files} aria-pressed={quickOpen} aria-label="Quick view of the work list"
-                onClick={toggleQuick} title={quickOpen ? "Hide the quick view of the work list" : "Show the quick view of the work list"}
+                type="button" ref={quickBtnRef} className={s.files} aria-pressed={quickIsOpen}
+                aria-label={waiting > 0 && !quickIsOpen ? "Quick view of the work list: a ticket waits for you" : "Quick view of the work list"}
+                onClick={toggleQuick} title={quickIsOpen ? "Hide the quick view of the work list" : waiting > 0 ? "Show the quick view of the work list. A ticket waits for you." : "Show the quick view of the work list"}
               ><FilesIcon /></button>
             )}
             {showFiles && (onToggleFiles ? (
@@ -558,22 +616,21 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
       )}
       {/* The Claude login of this agent is at its limit: one line and the button that moves it. */}
       <LoginLimitLine agentId={agentId} />
-      {worker && <WidgetStrip agentId={agentId} onKnown={onStripKnown} />}
+      {worker && <WidgetStrip agentId={agentId} agentName={title} onKnown={onStripKnown} />}
       <div className={`${s.body} composerCol`}>
-        {work ? (
-          <div className={s.split} ref={splitRef}>
-            <div className={s.chat} hidden={onWork}>{chatBody}</div>
-            {onWork && <div className={s.workBody}><WorkList view={workList.view} refusal={workList.refusal} actions={work} /></div>}
-            {quickCtl && (
+        <div className={s.split} ref={splitRef}>
+          <div className={s.chat} hidden={onWork}>{chatBody}</div>
+          {listActions && onWork && <div className={s.workBody}><WorkList view={workList.view} refusal={workList.refusal} actions={listActions} /></div>}
+          {listActions && quickCtl && (
               <WorkQuick
-                open={quickShown} mode={quickMode(splitWidth ?? Infinity)} count={workCount} animate={quickAnimate}
+                open={quickShown && !subs.open} mode={quickMode(splitWidth ?? Infinity)} animate={quickAnimate}
                 onClose={closeQuick} panelRef={panelRef}
               >
-                <WorkList view={workList.view} refusal={workList.refusal} actions={work} quick={{ onOpenFull: () => setTab("work") }} />
+                <WorkList view={workList.view} refusal={workList.refusal} actions={listActions} quick={{ onOpenFull: () => setTab("work") }} />
               </WorkQuick>
             )}
-          </div>
-        ) : chatBody}
+          {subsOn && <SubAgentsPanel agentId={agentId} panel={subs} mode={quickMode(splitWidth ?? Infinity)} skew={thread.skew} threadSubs={thread.state?.subs} />}
+        </div>
       </div>
     </div>
   );

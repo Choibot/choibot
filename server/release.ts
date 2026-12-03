@@ -102,10 +102,17 @@ export function registerVersionApi(app: FastifyInstance, info: VersionInfo): voi
 export const VERSION_HEADER = "x-choibot-version";
 export const versionHeaderValue = (info: Pick<VersionInfo, "version" | "commit">): string => `${info.version ?? 0} ${info.commit ?? "-"}`;
 
-export function registerVersionHeader(app: FastifyInstance, info: Pick<VersionInfo, "version" | "commit">): void {
+// Beside it, for the door too: does a security update wait or not go in (server/update/service.ts
+// doorWord, the word of its last check)? No header: not known.
+export const UPDATE_HEADER = "x-choibot-update";
+
+export function registerVersionHeader(app: FastifyInstance, info: Pick<VersionInfo, "version" | "commit">, update: () => string | null = () => null): void {
   const value = versionHeaderValue(info);
   app.addHook("onSend", async (req, reply, payload) => {
-    if (listenerKind(req) === "proxy") reply.header(VERSION_HEADER, value);
+    if (listenerKind(req) !== "proxy") return payload;
+    reply.header(VERSION_HEADER, value);
+    const word = update();
+    if (word !== null) reply.header(UPDATE_HEADER, word);
     return payload;
   });
 }

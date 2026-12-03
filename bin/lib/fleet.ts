@@ -7,6 +7,7 @@ import { createConsoleClient, msg, defaultIo, readStdinJson, type CliEnv } from 
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import type { WorkView } from "../../server/chief/work/types.js";
+import { bgWord, bgWorks, type BgTask } from "../../src/lib/bgWork.js";
 
 const HELP = `${CLI_NAME} fleet — the state of the fleet, short (read-only)
 
@@ -41,8 +42,8 @@ export type FleetTicket = {
   id: string; kind: string; agentId: string; repo: string; title: string; createdAt: number;
   blocking?: boolean; status?: string; recommend?: { value: string };
 };
-export type FleetAgent = { id: string; label?: string; repo?: string; status: string; kind?: string; prNumber?: number; closedAt?: number; spawnedBy?: string };
-export type FleetLead = { area: string; repos?: string[]; leadId: string | null; status: string | null; reportAt: number | null };
+export type FleetAgent = { id: string; label?: string; repo?: string; status: string; kind?: string; prNumber?: number; closedAt?: number; spawnedBy?: string; bg?: BgTask[] };
+export type FleetLead = { area: string; repos?: string[]; leadId: string | null; status: string | null; reportAt: number | null; bg?: BgTask[] };
 // lastRun.state: what the console says of the run (server/cron/result.ts); an older console sends none.
 export type FleetJob = { name: string; enabled?: boolean; nextRun: string | null; lastRun: { finishedAt: number; ok: boolean; state?: string } | null };
 export type FleetCoordinator = { state: string; lastActivityAt: number | null; queuedEvents: number; model: string };
@@ -76,22 +77,29 @@ export function queueLines(items: FleetTicket[], now: number, cap: number | null
 }
 
 const STATE: Record<string, string> = { running: "working", idle: "waiting", error: "failed", done: "done" };
+// An idle agent with background work at work is working: "working (2 sub-agents work)".
+const stateOf = (status: string | null, bg: BgTask[] | undefined, now: number): string => {
+  const a = { status: status ?? "", bg };
+  const word = bgWord(a, now);
+  return word ? `working (${word.charAt(0).toLowerCase()}${word.slice(1)})` : STATE[a.status] ?? status ?? "not started";
+};
 // The summary names only the failed agents; the section lists every agent that is not closed.
-export function agentLines(agents: FleetAgent[], cap: number | null): string[] {
+export function agentLines(agents: FleetAgent[], cap: number | null, now: number = Date.now()): string[] {
   const live = agents.filter((a) => a.closedAt === undefined);
-  const n = (s: string): number => live.filter((a) => a.status === s).length;
-  const counts = [[n("running"), "working"], [n("idle"), "waiting"], [n("error"), "failed"], [n("done"), "done"]]
+  const busy = (a: FleetAgent): boolean => bgWorks(a, now);
+  const n = (s: string): number => live.filter((a) => a.status === s && !busy(a)).length;
+  const counts = [[n("running") + live.filter(busy).length, "working"], [n("idle"), "waiting"], [n("error"), "failed"], [n("done"), "done"]]
     .filter(([c]) => c).map(([c, w]) => `${c} ${w}`).join(", ");
   const head = `Agents: ${live.length}${counts ? ` (${counts})` : ""}`;
   const line = (a: FleetAgent): string =>
-    `  ${a.id} ${STATE[a.status] ?? a.status} · ${base(a.repo) || "-"}${a.prNumber ? ` · PR #${a.prNumber}` : ""}${a.spawnedBy ? ` · of ${a.spawnedBy}` : ""}${a.label ? ` · ${clip(flat(a.label), 50)}` : ""}`;
+    `  ${a.id} ${stateOf(a.status, a.bg, now)} · ${base(a.repo) || "-"}${a.prNumber ? ` · PR #${a.prNumber}` : ""}${a.spawnedBy ? ` · of ${a.spawnedBy}` : ""}${a.label ? ` · ${clip(flat(a.label), 50)}` : ""}`;
   if (cap === null) return [head, ...live.map(line)];
   return [head, ...capped(live.filter((a) => a.status === "error").map(line), cap, `${CLI_NAME} fleet agents`)];
 }
 
 export function leadLines(leads: FleetLead[], now: number): string[] {
   return [`Leads: ${leads.length}`, ...leads.map((l) =>
-    `  ${l.area} ${l.leadId === null ? "no lead" : STATE[l.status ?? ""] ?? l.status ?? "not started"} · ${l.reportAt ? `report ${ago(now - l.reportAt)} ago` : "no report"}${l.repos?.length ? ` · ${l.repos.join(", ")}` : ""}`)];
+    `  ${l.area} ${l.leadId === null ? "no lead" : stateOf(l.status, l.bg, now)} · ${l.reportAt ? `report ${ago(now - l.reportAt)} ago` : "no report"}${l.repos?.length ? ` · ${l.repos.join(", ")}` : ""}`)];
 }
 
 // The state of a last run in the words of a digest line (ok: finished with no result line).
@@ -153,7 +161,7 @@ export async function runFleet(sub: string | undefined, _rest: string[], overrid
       const r = (await client.call("GET", "/api/queue?status=open")) as { items?: FleetTicket[]; serverNow?: number };
       return queueLines(r.items ?? [], r.serverNow ?? now, cap);
     }),
-    part("Agents", want("agents"), async () => agentLines(((await client.call("GET", "/api/agents")) as { sessions?: FleetAgent[] }).sessions ?? [], cap)),
+    part("Agents", want("agents"), async () => agentLines(((await client.call("GET", "/api/agents")) as { sessions?: FleetAgent[] }).sessions ?? [], cap, now)),
     part("Leads", want("leads"), async () => leadLines((await client.call("GET", "/api/leads")) as FleetLead[], now)),
     part("Cron", want("cron"), async () => cronLines(((await client.call("GET", "/api/cron/jobs")) as { jobs?: FleetJob[] }).jobs ?? [], now)),
     part("Work", want("work"), async () => {

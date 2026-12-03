@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { isAgentModel, settingModel, startModel } from "./model.js";
+import { isAgentModel, modelWord, settingModel, startModel } from "./model.js";
 
 describe("the model of an agent's start", () => {
   it("the allow list: the four aliases only", () => {
     for (const m of ["fable", "opus", "sonnet", "haiku"]) expect(isAgentModel(m)).toBe(true);
     for (const m of ["", "Opus", "opusplan", "claude-opus-5-5", 1, null]) expect(isAgentModel(m)).toBe(false);
+  });
+  it("the word of a model's full name, as the program gives it; none for another name", () => {
+    expect(["claude-sonnet-5-5", "claude-opus-5-5[1m]", "claude-haiku-5-5-20251001", "us.anthropic.claude-fable-5-v1:0", "opus"].map(modelWord))
+      .toEqual(["sonnet", "opus", "haiku", "fable", "opus"]);
+    expect(["claude-next-6", "opusplan", "<synthetic>", ""].map(modelWord)).toEqual([null, null, null, null]);
   });
   it("the setting: opus when not set or not a model; else its value", () => {
     expect(settingModel({})).toEqual({ model: "opus", wrong: null });

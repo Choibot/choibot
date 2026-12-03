@@ -20,9 +20,10 @@ describe("the page and the closed rooms of the tour", () => {
     expect(page).toMatch(/useQueueKeys\(\{\s*active: queueShown && rooms\.open\("queue"\),/);
   });
 
-  it("F5: one \"Open all rooms\" per screen: the desktop's Set-up page has none (the list foot has it); the phone's Set-up screen has it", () => {
+  it("F5: one \"Open all rooms\" per screen: the desktop's Set-up page has none (the list foot has it), only the tour's Skip; the phone's Set-up screen has it", () => {
     expect(page).not.toMatch(/const setupNav: SetupNav = \{[^}]*onOpenAll/);
-    expect(page).toContain(`<SetupPage setup={setup} nav={setupNav} />`);
+    expect(page).toContain(`const sideNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll, skipOnly: true } : setupNav;`);
+    expect(page).toContain(`<SetupPage setup={setup} nav={sideNav} />`);
     expect(page).toContain(`<SetupPage setup={setup} nav={soloNav} onBack=`);
     // The desktop's whole-page stage (T4) has no list: its stage line has it.
     expect(page).toMatch(/<SetupPage setup=\{setup\} nav=\{soloNav\} brand=/);
@@ -77,7 +78,7 @@ describe("T4: the whole-page stage on a desktop (design C7)", () => {
   it("G2: the lead's message box says the next act while the tour's helper step is open (not the Coordinator's)", () => {
     const coord = page.slice(page.indexOf("leadSel.id === COORDINATOR_ID"), page.indexOf(": leadSel.waits"));
     expect(coord).not.toContain("composerHint");
-    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id, leadSel.host === "headless")}`);
+    expect(page).toContain(`composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)}`);
   });
 
   it("wave 2: the whole-page stage has the next-step context (the lead card reads the repo, the example task shows) and no second line", () => {

@@ -9,7 +9,23 @@
 #     pr     the commit, the push, the pull request and its ticket
 #     local  a repo with no remote: the commit, then the branch ticket with the command of the
 #            instructions (`<cli> agents pr --ticket | <cli> queue add`); no push and no gh
-#     stop   it stops and opens no pull request
+#     stop   it stops with no ticket: no pull request, and for the page mission no page
+#   pin      not a file value: the mode of a helper whose prompt is the tour's page mission
+#            (server/setup/missionRecipe.ts; it names `last-changes` and a "pin" ticket), when the
+#            file is not `stop`. It writes <its widget folder>/last-changes/{meta.json,parts.json,
+#            refresh,data.json} (the files of the prompt's fences), runs `widget check`, and adds
+#            the pin ticket of the prompt with `queue add`. No commit, no branch, no pull request.
+#            A broken recipe is a failure, never a default: no fence of the three files, no ticket
+#            line, no `widget check` (in the prompt or the instructions), no `queue add` in the
+#            instructions, or a widget folder outside the test root: one line on stderr and in
+#            agent.log, and exit 1.
+# The lead: each message of the user is a task for ONE helper. The mission ("Spawn ONE worker …")
+# gives the helper the text after its line "… Do not make the page yourself." with no change,
+# with the title "Last changes page". A paste in the terminal (ESC[200~ … ESC[201~) is one message.
+# Holds (the test sets and removes the files; at most 120 s each). After a hold, a state folder
+# that is gone (the root of a failed run was removed) ends the fake: it makes nothing again.
+#   <root>/state/lead-hold    the lead waits in its turn before the mission's spawn ("sent")
+#   <root>/state/pin-hold     the pin helper waits in its turn before it writes ("helper")
 # Two modes, as the session of the call:
 #   - in a terminal: it runs next to the fake TUI (scripts/chief-fake-claude.sh) and reads the
 #     user's messages from the input file of that fake; its stdout is <root>/state/agent.log.
@@ -35,10 +51,15 @@ say() { printf '[%s] %s\n' "$who" "$*"; }
 settings= instructions= prev= print=0 informat= resume=
 for a in "$@"; do
   [ "$prev" = --settings ] && settings=$a
-  [ "$prev" = --append-system-prompt ] && instructions=$a
   [ "$prev" = --input-format ] && informat=$a
-  [ "$prev" = --resume ] && resume=$a
-  case $a in -p | --print) print=1 ;; esac
+  # The forms of the console's builder (server/agents/runtimes/claude.ts): one word each. The
+  # prompt comes last, after "--".
+  case $a in
+    -p | --print) print=1 ;;
+    --append-system-prompt=*) instructions=${a#--append-system-prompt=} ;;
+    --resume=*) resume=${a#--resume=} ;;
+    --) break ;;
+  esac
   prev=$a
 done
 streamed=0
@@ -55,17 +76,95 @@ cli=$(printf '%s' "$instructions" | grep -oE 'Run `[^`]+ agents spawn\|' | head 
 repo=$(printf '%s' "$instructions" | grep -oE 'Spawn only in: [^ ,.]+' | head -n 1 | sed 's/^Spawn only in: //')
 said=
 # $1: the task (on stdin of python3: an argument has a limit of 128 KiB). $2: a tag after the
-# verb (" (stream)" in the stream mode; none in a terminal).
+# verb (" (stream)" in the stream mode; none in a terminal). $3: the title (default "First task").
 helper() {
   local spec out
-  spec=$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"repo": sys.argv[1], "title": "First task", "prompt": sys.stdin.read()}))' "$repo")
+  spec=$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"repo": sys.argv[1], "title": sys.argv[2], "prompt": sys.stdin.read()}))' "$repo" "${3:-First task}")
   # shellcheck disable=SC2086
   if out=$(printf '%s' "$spec" | $cli agents spawn 2>&1); then
-    said="helper started${2:-}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+    said="helper started${2:-}: ${3:-First task} · $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
   else
     said="spawn failed${2:-}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
   fi
   say "$said"
+}
+
+# Waits while <root>/state/$1 is there (at most 120 s). The state folder gone: the run ended and
+# its root was removed, so the fake ends here (no folder or file of the root is made again).
+hold() {
+  local i=0
+  while [ -e "$STATE/$1" ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
+  [ -d "$STATE" ] || { printf 'fake agent: %s is gone after the hold %s\n' "$STATE" "$1" >&2; exit 1; }
+  [ "$i" = 0 ] || say "$1: waited ${i}s"
+}
+
+# The lead's turn for one message ($1, its whole text; $2: the tag of helper()). The page mission:
+# ONE helper with the recipe (the text after the line "… Do not make the page yourself.").
+# Another text: a helper for it, in one line. Only lines of the console's event feed ("[events]
+# …"): news for the lead, not a task; no helper.
+take() {
+  local task
+  case $1 in
+    *'Spawn ONE worker'*'Do not make the page yourself.'*)
+      hold lead-hold
+      task=$(printf '%s' "$1" | python3 -c 'import sys; t = sys.stdin.read(); k = t.index("Do not make the page yourself."); n = t.find("\n", k); sys.stdout.write(t[n + 1:].lstrip("\n") if n >= 0 else "")')
+      helper "$task" "${2:-}" "Last changes page" ;;
+    *)
+      task=$(printf '%s\n' "$1" | grep -v '^\[events\] ' | tr -s '\n' ' ')
+      if [ -n "${task//[[:space:]]/}" ]; then helper "$task" "${2:-}"; else said="an event of the console: no helper"; say "$said"; fi ;;
+  esac
+}
+
+# The mode of a helper for its prompt $1 (see the head of this file).
+pick() {
+  local m
+  m=$(cat "$STATE/agent-mode" 2>/dev/null || echo pr)
+  if [ "$m" != stop ]; then case $1 in *last-changes*'"pin":'*) m=pin ;; esac; fi
+  printf '%s' "$m"
+}
+
+# A broken page recipe: one line on stderr and in agent.log, the session's Stop, and exit 1.
+broken() {
+  said="the page was not made: $*"
+  say "$said"
+  printf 'fake agent: %s\n' "$said" >&2
+  hook Stop
+  exit 1
+}
+
+# The page mission's helper: the files, `widget check`, the pin ticket. `said` is its end. Each
+# part comes from the prompt or the instructions; a part that is not there ends it (broken).
+pin_job() {
+  local out dir ticket wcli add check
+  hold pin-hold
+  # The commands of the console's own instructions: "Run `<cli> widget parts` … `<cli> widget
+  # check <id>`" and "run `<cli> queue add` (JSON on stdin)".
+  wcli=$(printf '%s' "$instructions" | grep -oE 'Run `[^`]+ widget parts`' | head -n 1 | sed 's/^Run `//; s/ widget parts`$//')
+  [ -n "$wcli" ] && printf '%s' "$instructions" | grep -qF "\`$wcli widget check <id>\`" || broken "the instructions name no \`widget check\` command"
+  case $1 in *'`widget check last-changes`'*) ;; *) broken "the prompt has no step \`widget check last-changes\`" ;; esac
+  add=$(printf '%s' "$instructions" | grep -oE 'run `[^`|]+ queue add`' | head -n 1 | sed 's/^run `//; s/`$//')
+  [ -n "$add" ] || broken "the instructions name no \`queue add\` command"
+  out=$(printf '%s' "$1" | js pin "$instructions" "$ROOT" 2>&1) || broken "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+  dir=$(printf '%s\n' "$out" | sed -n 1p) ticket=$(printf '%s\n' "$out" | sed -n 2p)
+  say "page files in $dir"
+  # shellcheck disable=SC2086
+  check=$($wcli widget check last-changes 2>&1) || true
+  say "widget check: $(printf '%s' "$check" | tr '\n' ' ' | cut -c1-200)"
+  [ "$check" = ok ] || broken "the widget check did not say ok"
+  # shellcheck disable=SC2086
+  printf '%s' "$ticket" | $add || broken "the pin ticket was not added"
+  say "the pin ticket was added"
+  said="page ready"
+}
+
+# A helper's task for its prompt $1: the page mission, or job(). Mode stop with the page mission:
+# it ends with no page and no ticket.
+work() {
+  case $(pick "$1") in
+    pin) pin_job "$1" ;;
+    stop) case $1 in *last-changes*'"pin":'*) said="stopped with no page" ;; *) job ;; esac ;;
+    *) job ;;
+  esac
 }
 
 # The helper's task: the commit, the push, the pull request and its ticket (mode local: the
@@ -108,15 +207,25 @@ job() {
 
 # The lines of Claude Code's message stream (2.1.332), made by python3. The input line comes on
 # stdin (a frame can be about 1 MiB; one argument has a limit of 128 KiB):
-#   read                         → 4 lines: user | interrupt | other, the uuid, the request id, the
-#                                  text in one line. Exit 1 for a line that is not JSON.
+#   read                         → 6 lines: user | interrupt | other, the uuid, the request id, the
+#                                  text in one line, the task (no "[events] " line) in one line,
+#                                  the whole text in base64 ("-": none). Exit 1 for a line that is
+#                                  not JSON.
 #   begin <sid> [local]          → queued, started, init, the replay with the line's uuid (a local
 #                                  command: the replay of its command form)
 #   end <sid> <uuid> <text> <turns> → the assistant text (turns > 0), the result, completed
 #   interrupt <request id>       → control_response success
 #   settings <file>              → the /work-context SessionStart commands, base64, one per line
+#   msgs <file> <offset>         → the new offset, then each whole message after <offset> in base64,
+#                                  one per line: a paste (ESC[200~ … ESC[201~, its lines joined),
+#                                  or a plain line. An open paste waits for the next call. No
+#                                  escape codes; no "[events] " line; a blank message is left out.
+#   pin <instructions> <root>    → the page mission's files (the prompt on stdin): the widget
+#                                  folder, then the ticket JSON of the prompt. A broken recipe (a
+#                                  fence or the ticket line not there, a folder outside <root>):
+#                                  exit 1, one line on stderr, no file written
 PY='
-import base64, datetime, json, os, sys, uuid
+import base64, datetime, json, os, re, sys, time, uuid
 cmd, a = sys.argv[1], sys.argv[2:]
 new = lambda: str(uuid.uuid4())
 def out(v): sys.stdout.write(json.dumps(v, separators=(",", ":")) + "\n")
@@ -139,6 +248,7 @@ if cmd == "read":
     print(kind); print(m.get("uuid") or new()); print(m.get("request_id") or "-"); print(" ".join(t.split()) or "-")
     # The task: the text with no line of the event feed of the console ("[events] …"), as lead() reads it.
     print(" ".join(" ".join(l for l in t.splitlines() if not l.startswith("[events] ")).split()) or "-")
+    print(base64.b64encode(t.encode()).decode() or "-")
 elif cmd == "begin":
     sid, m = a[0], json.loads(sys.stdin.read()); u = m.get("uuid") or new()
     life(sid, u, "queued"); life(sid, u, "started")
@@ -165,15 +275,71 @@ elif cmd == "settings":
         for h in g.get("hooks") or []:
             c = h.get("command")
             if isinstance(c, str) and "/work-context" in c and "127.0.0.1:3100/" not in c: print(base64.b64encode(c.encode()).decode())
+elif cmd == "msgs":
+    off = int(a[1])
+    try:
+        with open(a[0], "rb") as f: f.seek(off); data = f.read()
+    except OSError: data = b""
+    got, buf, start, pos = [], None, off, off
+    def keep(t):
+        t = re.sub(r"\x1b\[[0-9;?]*[A-Za-z~]", "", t)
+        lines = [l for l in t.split("\n") if l.strip()]
+        # only lines of the event feed: one "[events] …" line, so the lead sees an event
+        if lines and all(l.startswith("[events] ") for l in lines): got.append(lines[0])
+        elif lines: got.append("\n".join(l for l in t.split("\n") if not l.startswith("[events] ")))
+    for raw in data.split(b"\n")[:-1]:
+        line, pos = raw.decode("utf-8", "replace"), pos + len(raw) + 1
+        if buf is None:
+            if "\x1b[200~" not in line:
+                keep(line); start = pos; continue
+            buf, line = [], line.split("\x1b[200~", 1)[1]
+        if "\x1b[201~" in line:
+            buf.append(line.split("\x1b[201~", 1)[0]); keep("\n".join(buf)); buf = None; start = pos
+        else: buf.append(line)
+    print(start)
+    for t in got: print(base64.b64encode(t.encode()).decode())
+elif cmd == "pin":
+    # Every check before the first write: a broken recipe makes no folder.
+    def fail(t): sys.stderr.write(t + "\n"); sys.exit(1)
+    prompt = sys.stdin.read()
+    m = re.search(r"Your widget folder is (\S+)/ \u2014", a[0])
+    if not m: fail("the instructions name no widget folder")
+    root = os.path.realpath(a[1])
+    d = os.path.join(os.path.realpath(m.group(1)), "last-changes")
+    if not root.startswith("/tmp/choibot-it-") or not d.startswith(root + "/"): fail("the widget folder %s is not in the test root %s" % (d, root))
+    files = {k: v for k, _, v in re.findall(r"^(meta\.json|parts\.json|refresh):\n(`{3,})\n(.*?)\n\2$", prompt, re.M | re.S)}
+    gone = [k for k in ("meta.json", "parts.json", "refresh") if k not in files]
+    if gone: fail("the prompt has no fenced " + ", ".join(gone))
+    t = re.search(r"on stdin: (\{.*\})[ \t]*$", prompt, re.M)
+    if not t: fail("the prompt has no ticket line (\"... on stdin: {...}\")")
+    try: ticket = json.loads(t.group(1))
+    except Exception as e: fail("the ticket line of the prompt is not JSON: %s" % e)
+    if (ticket.get("pin") or {}).get("widget") != "last-changes": fail("the ticket of the prompt does not pin last-changes")
+    os.makedirs(d, exist_ok=True)
+    for name in ("meta.json", "parts.json", "refresh"):
+        with open(os.path.join(d, name), "w") as f: f.write(files[name] + ("\n" if name == "refresh" else ""))
+    os.chmod(os.path.join(d, "refresh"), 0o755)
+    # data.json: the values of the page (its rows), written by the fake (it runs no refresh).
+    now = int(time.time() * 1000)
+    rows = [{"what": "Add a Run it locally section", "who": "Path Test", "at": now - 3600000}, {"what": "First commit", "who": "Path Test", "at": now - 86400000}]
+    with open(os.path.join(d, "data.json"), "w") as f: json.dump({"week": 2, "rows": rows}, f)
+    print(d)
+    print(t.group(1))
 '
 js() { python3 -c "$PY" "$@"; }
 
 stream() {
-  local line parsed kind uuid rid text task b n=0
+  local line parsed kind uuid rid text task raw b n=0
   # fd 3: the stream (the holder's out.jsonl); fd 4: Claude's own stderr (the holder's err.log).
   exec 3>&1 4>&2 >>"$STATE/agent.log" 2>&1
   mkdir -p "$STATE/claude-log"
   python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@" >>"$STATE/claude-log/$who.stream-argv"
+  # The systemd unit that this session really runs in (its cgroup): the test checks its name.
+  b=$(grep -o '[^/]*\.scope' /proc/self/cgroup 2>/dev/null | tail -n 1)
+  printf '%s\n' "${b:-(no scope)}" >>"$STATE/claude-log/$who.stream-scope"
+  # Its CHOIBOT_* and CHOIBOT_* env lines, as the fake TUI writes <who>.env.<n>, each value in single
+  # quotes (the test sends a command as this agent with `set -a; . <file>`).
+  env | grep -E '^(CHOIBOT|CHOIBOT)_[A-Za-z0-9_]*=' | sed "s/'/'\\\\''/g; s/=/='/; s/\$/'/" >"$STATE/claude-log/$who.stream-env" || true
   # claudeTranscriptPath: ~/.claude/projects/<cwd, every / and . -> ->/<sid>.jsonl
   mkdir -p "$HOME/.claude/projects/$(pwd | tr '/.' '--')"
   printf '{"type":"fake-claude","sessionId":"%s","stream":true}\n' "$sid" >>"$HOME/.claude/projects/$(pwd | tr '/.' '--')/$sid.jsonl"
@@ -193,7 +359,8 @@ stream() {
       say "not a stream line: ${#line} bytes; the session ends"
       exit 1
     fi
-    { IFS= read -r kind; IFS= read -r uuid; IFS= read -r rid; IFS= read -r text; IFS= read -r task; } <<<"$parsed"
+    { IFS= read -r kind; IFS= read -r uuid; IFS= read -r rid; IFS= read -r text; IFS= read -r task; IFS= read -r raw; } <<<"$parsed"
+    [ "$raw" = - ] && raw= || raw=$(printf '%s' "$raw" | base64 -d)
     case $kind in
       interrupt) js interrupt "$rid" >&3; continue ;;
       user) ;;
@@ -211,9 +378,11 @@ stream() {
     hook UserPromptSubmit
     say "message $n: $(printf '%s' "$text" | cut -c1-120)"
     case $who in
-      # The event lines are news for the lead, not a task: a message of only such lines starts no helper.
-      lead-*) if [ "$task" = - ] && [ "$text" != - ]; then said="an event of the console: no helper"; else helper "$task" " (stream)"; fi ;;
-      *) job; say "$said" ;;
+      lead-*) take "$raw" " (stream)" ;;
+      # A line of the console ("[queue …] choice: A", "[queue …] pr: merged …", "[msg …", "[reminder …")
+      # is news, not a new task: no second commit and no second ticket (a worker in a terminal has
+      # stopped by then and does nothing either).
+      *) case $text in '['*) said="noted: $(printf '%s' "$text" | cut -c1-80)" ;; *) work "$raw" ;; esac; say "$said" ;;
     esac
     js end "$sid" "$uuid" "$said" 1 >&3
     hook Stop
@@ -228,37 +397,39 @@ stream() {
 # The agent stops: the session waits for the user.
 stop() { say "$*"; hook Stop; exit 0; }
 
-# A lead (the tour's step "Give your lead a first task"): it waits for the next message. The
-# messages come from the input file of the fake claude (scripts/chief-fake-claude.sh). It ends
-# with its session.
+# A lead (the tour's steps): it waits for the next message. The messages come from the input
+# file of the fake claude (scripts/chief-fake-claude.sh), each line as the TUI read it: a paste is
+# ESC[200~ … ESC[201~ over its lines (js msgs). Only what comes after its start counts. It ends with
+# its session.
 lead() {
-  local input seen=0 now task
+  local input off got m out
   input=$STATE/claude-log/$who.input
+  off=$(stat -c %s "$input" 2>/dev/null || echo 0)
   say "lead started in $PWD (repo ${repo:-none})"
   [ -n "$cli" ] && [ -n "$repo" ] || stop "the instructions name no spawn command or no repo"
   hook Stop
   while kill -0 "${FAKE_SESSION_PID:-0}" 2>/dev/null; do
     sleep 1
-    now=$(cat "$input" 2>/dev/null | wc -l)
-    [ "$now" -gt "$seen" ] || continue
-    sleep 1   # a long message comes in more than one line
-    now=$(cat "$input" | wc -l)
-    # A line of the console's event feed ("[events] queue <id> …") is news for the lead, not a
-    # task of the user: it starts no helper.
-    task=$(tail -n "+$((seen + 1))" "$input" | head -n "$((now - seen))" | sed 's/\x1b\[[0-9;?]*[A-Za-z~]//g' | grep -v '^\[events\] ' | tr -s '\n' ' ')
-    seen=$now
-    hook UserPromptSubmit
-    if [ -n "${task//[[:space:]]/}" ]; then helper "$task"; else say "an event of the console: no helper"; fi
-    hook Stop
+    [ "$(stat -c %s "$input" 2>/dev/null || echo 0)" -gt "$off" ] || continue
+    out=$(js msgs "$input" "$off") || continue
+    { IFS= read -r off; mapfile -t got; } <<<"$out"
+    for m in "${got[@]}"; do
+      [ -n "$m" ] || continue
+      hook UserPromptSubmit
+      take "$(printf '%s' "$m" | base64 -d)"
+      hook Stop
+    done
   done
   exit 0
 }
 case $who in lead-*) lead ;; esac
 
-mode=$(cat "$STATE/agent-mode" 2>/dev/null || echo pr)
-say "started in $PWD (mode $mode)"
+# A helper: its prompt is the last word of its argv.
+prompt=
+[ "$#" = 0 ] || prompt=${!#}
+say "started in $PWD (mode $(pick "$prompt"))"
 sleep 2
 hook UserPromptSubmit
 sleep 2
-job
+work "$prompt"
 stop "$said"

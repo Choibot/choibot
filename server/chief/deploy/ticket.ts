@@ -79,7 +79,8 @@ export type ReleaseOffer = {
 // The press of Update and what root's updater made of it (server/update/service.ts nextRun):
 //   asked, running        a press under way (no button);
 //   not-started           the ask file is still there after ASK_WAIT_MS: root did not take it;
-//   refused               root refused before any change: the same release can be asked again;
+//   refused               root refused before any change, or went back at the stop (agents did not
+//                         stop): the same release can be asked again;
 //   unreachable           root could not reach the release host: nothing changed;
 //   not-finished          root ended with no update (or the press is older than RUN_MAX_MS);
 //   updated, failed-back (the way back passed: nothing lost), failed-stuck (it failed): the end.
@@ -104,14 +105,19 @@ const STEP_WORDS: Record<string, string> = {
   arch: "the system check", hold: "a hold on the release", bad: "a release that failed here before", limit: "the press limit",
   version: "the version check", size: "the size check", disk: "the disk space check", hash: "the hash check",
   entries: "the file check", build: "the build check", "root-parts": "the root files check", layout: "the code folder check",
-  port: "the port check", stage: "the unpack", stop: "the stop", swap: "the swap", start: "the start",
+  port: "the port check", stage: "the unpack", stop: "the stop of your agents", swap: "the swap", start: "the start",
   health: "the health check", repair: "the repair", "clean-up": "the clean-up",
+  // The change of root's own files.
+  trust: "the signer list check", copy: "the root copy check", "root-check": "the root files check",
+  root: "the change of the root files", record: "the version record", "root-back": "the way back of the root files",
   // An older word of the same step.
   rootparts: "the root files check",
 };
 export const stepWords = (step: string | undefined): string => (step ? STEP_WORDS[step.toLowerCase()] ?? step : "a step");
 // The person's own case, not a check of the release: a fifth press in an hour (root counts them).
 export const pressLimit = (u: Pick<UpdateRun, "state" | "step"> | undefined): boolean => u?.state === "refused" && u.step?.toLowerCase() === "limit";
+// The person's own case too: an agent did not stop. The same release can be asked again.
+const agentsStayed = (u: Pick<UpdateRun, "state" | "step">): boolean => u.state === "refused" && u.step?.toLowerCase() === "stop";
 
 export const PR_LIST_MAX = 12;
 // Why a deploy ticket closed (QueueItem.lastError).
@@ -197,7 +203,10 @@ export function updateLine(u: UpdateRun | undefined): string {
     case "asked": return "Update asked";
     case "running": return "Updating";
     case "not-started": return "The server did not start the update.";
-    case "refused": return pressLimit(u) ? "Too many presses in an hour. Press again later." : `Update refused at ${stepWords(u.step)}. Nothing changed.`;
+    case "refused":
+      if (pressLimit(u)) return "Too many presses in an hour. Press again later.";
+      if (agentsStayed(u)) return "Your agents did not stop. Stop them, then press again.";
+      return `Update refused at ${stepWords(u.step)}. Nothing changed.`;
     case "unreachable": return "The release could not be downloaded. Nothing changed.";
     case "not-finished": return "The update did not finish.";
     case "updated": return `Updated to version ${u.to}`;

@@ -244,20 +244,23 @@ export class PairingCodes {
 // whatever else it carries; an agent header that does not authenticate gives
 // level none, so `x-choibot-agent: cron:<job>` (no record) is none too.
 export const USER_HEADER = "x-choibot-user", AGENT_HEADER = "x-choibot-agent", AGENT_TOKEN_HEADER = "x-choibot-agent-token";
-// The console's own account (strong protection only): the token of chief/console-token, a file
-// that only that account can read (server/chief/consoletoken.ts). Its tools (doctor, the set-up,
-// the install agent) send it.
+// The console's own account: the token of chief/console-token, a file that only that account can
+// read (server/chief/consoletoken.ts). Its tools (doctor, the set-up, the install agent, `queue
+// notice`) send it.
 export const CONSOLE_HEADER = "x-choibot";
 // `coordinator`: the console's background agent (server/coordinator). Its own level, so every
 // check that names master, lead or agent refuses it; only the routes that name it take it.
-// `console`: the console's own account, with a short list of routes (server/chief/access.ts);
-// never the user: every check that names "user" refuses it.
+// `console`: the console's own account, with a short list of routes (server/chief/access.ts), and
+// with no strong protection only POST /api/queue/notice; never the user: every check that names
+// "user" refuses it.
 export type CallerLevel = "user" | "master" | "lead" | "coordinator" | "agent" | "console" | "none";
 export type Caller = { level: CallerLevel; agentHeaders: boolean; agentId?: string; kind?: string; device?: string };
 export type CallerDeps = {
   devices: Pick<DeviceStore, "verify">;
   agents: Pick<SessionStore, "load">;
-  // Strong protection only: the check of the console token. Absent: no request is "console".
+  // The check of the console token. The gate has it with strong protection only; the notice route
+  // (queue/api.ts) always. Absent: no request is "console". consoletoken.list.test.ts lists who
+  // gives it and who takes the level.
   consoleToken?: { verify(token: string): boolean };
 };
 

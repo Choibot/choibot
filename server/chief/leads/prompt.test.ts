@@ -6,7 +6,7 @@ import { roleById } from "./roles.js";
 import { remindAgentPrompt } from "../remind/prompt.js";
 import { TOKEN_RULES } from "../../agents/argv.js";
 import { BUILD_METHOD_LEAD } from "../../agents/method.js";
-import { LEAD_MODEL_RULE, WORKER_TITLE_RULE, leadClosePrompt, leadSystemPrompt } from "./prompt.js";
+import { LEAD_MODEL_RULE, LEAD_PAGE_RULE, WORKER_TITLE_RULE, leadClosePrompt, leadSystemPrompt } from "./prompt.js";
 
 const base = { area: "app-shop", charter: "Own the app.", repos: ["app-shop", "ui-kit"], cli: "C", brain: "## Master only\n- m [r_1]", chiefDir: "/chief" };
 
@@ -220,3 +220,31 @@ describe("the Work list section", () => {
       'Each order is an item: `C work add` when you take it. Name the item in `queue add` ("item": "w3").'));
   });
 });
+
+describe("LEAD_PAGE_RULE", () => {
+  it("names a console page, not a page of a product or a site", () => {
+    expect(LEAD_PAGE_RULE).toBe(
+      "A console page is a live view that the user pins in this console's sidebar (not a page of a product or a site) and only a worker can make one (a lead cannot), so give an ask for a console page to one worker in a repo of your area, pass the ask and its recipe on with no change, and for this ask only, plan no spec, no branch and no pull request.");
+  });
+  it("is one sentence", () => {
+    expect(LEAD_PAGE_RULE.endsWith(".")).toBe(true);
+    expect(LEAD_PAGE_RULE.slice(0, -1)).not.toContain(".");
+    expect(LEAD_PAGE_RULE).not.toContain("\n");
+    expect(LEAD_PAGE_RULE).not.toContain(". ");
+  });
+  it("is in the code lead prompt one time and not in a role lead prompt", () => {
+    const code = leadSystemPrompt({ ...base, env: {} });
+    expect(code.split(LEAD_PAGE_RULE)).toHaveLength(2);
+    expect(sectionOf(code, "Agents")).toContain(LEAD_PAGE_RULE);
+    const role = roleById("research")!;
+    for (const workDir of ["/work/research", undefined]) {
+      expect(leadSystemPrompt({ ...base, repos: [], role, workDir, env: {} })).not.toContain(LEAD_PAGE_RULE);
+    }
+  });
+  it("is not in a code lead prompt with no repo (that lead spawns no worker)", () => {
+    expect(leadSystemPrompt({ ...base, repos: [], env: {} })).not.toContain(LEAD_PAGE_RULE);
+  });
+});
+function sectionOf(p: string, name: string): string {
+  return p.split("\n\n## ").find((s) => s.startsWith(`${name}\n`)) ?? "";
+}

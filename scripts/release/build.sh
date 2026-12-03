@@ -8,6 +8,7 @@
 #                            [--expires-days <n> --notes-file <file> --scan <export tool>]
 #                            [--updater-from <checkout> --updater-commit <40 hex>]
 #                            [--root-floor <n>] [--revoke <n[,n...]>] [--trust <signers file>]
+#                            [--security]
 #   scripts/release/build.sh --ref <commit> --print-version [--repo <checkout>] [--unmerged]
 #
 # It writes three files into --out: choibot-<version>-<commit12>-linux-x64.tar.gz, index.json (v1)
@@ -42,6 +43,8 @@
 #                 duplicate (default none).
 #   --trust       a signers file for the trust block of index-v2.json; it is checked at once
 #                 (release.mjs signers) before anything is downloaded or built.
+#   --security    a release that fixes a security problem: index-v2.json security is true (default
+#                 false). index.json always has false.
 #   --print-version  only the version that the commit gets, and its commit, on one line
 #                 ("842 <commit>"); nothing is built (git, and node for a public tree, only).
 #
@@ -69,7 +72,7 @@ step() { printf '\n→ %s (%ss)\n' "$*" "$((SECONDS - START))"; }
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REF= OUT= REPO= NOTES_FROM= UNMERGED=0 KEEP=0 PRINT=0 EXPIRES_DAYS= NOTES_FILE= SCAN=
-UPDATER_FROM= UPDATER_COMMIT= ROOT_FLOOR=0 REVOKE= REVOKE_GIVEN=0 TRUST=
+UPDATER_FROM= UPDATER_COMMIT= ROOT_FLOOR=0 REVOKE= REVOKE_GIVEN=0 TRUST= SECURITY=0
 while [ $# -gt 0 ]; do
   case $1 in
     --ref) REF=${2:?--ref <commit>}; shift 2 ;;
@@ -87,6 +90,7 @@ while [ $# -gt 0 ]; do
     --root-floor) ROOT_FLOOR=${2:?--root-floor <n>}; shift 2 ;;
     --revoke) [ $# -ge 2 ] || die "give --revoke <n[,n...]>"; REVOKE=$2; REVOKE_GIVEN=1; shift 2 ;;
     --trust) TRUST=${2:?--trust <signers file>}; shift 2 ;;
+    --security) SECURITY=1; shift ;;
     *) die "unknown argument: $1 (see the head of $0)" ;;
   esac
 done
@@ -169,7 +173,7 @@ if [ "$PRINT" = 0 ]; then
     # A later updater on main is named, not refused: the list of the later commits that change the
     # file, and a warning here and again as the last line of the build. --unmerged skips it too.
     if [ "$UNMERGED" = 0 ]; then
-      UPD_LATER=$(git -C "$UPDATER_FROM" log --oneline "$UPDATER_COMMIT"..refs/remotes/origin/main -- image/update/choibot-update) \
+      UPD_LATER=$(git -C "$UPDATER_FROM" log --oneline "$UPDATER_COMMIT..$UPD_MAIN" -- image/update/choibot-update) \
         || die "the later commits of image/update/choibot-update on origin/main of $UPDATER_FROM cannot be listed (git log failed)"
       if [ -n "$UPD_LATER" ]; then
         say "  later commits on origin/main that change image/update/choibot-update (after ${UPDATER_COMMIT:0:12}):"
@@ -414,6 +418,7 @@ V2=(--root-floor "$ROOT_FLOOR")
 [ -z "$REVOKE" ] || V2+=(--revoke "$REVOKE")
 [ -z "$UPDATER_COMMIT" ] || V2+=(--updater-commit "$UPDATER_COMMIT")
 [ -z "$TRUST" ] || V2+=(--trust "$TRUST")
+[ "$SECURITY" = 0 ] || V2+=(--security)
 "$STAGE/node/bin/node" "$HERE/release.mjs" index-v2 "$REL" "$FACTS" "$STAGE" "${V2[@]}"
 
 # No half release: the three files go into the output folder together, or none of them goes. First

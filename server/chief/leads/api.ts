@@ -37,6 +37,9 @@ export type LeadsApiDeps = {
   events: Pick<EventQueue, "addLead">;
   runtimes: Pick<LeadRuntimes, "ensure">;
   ensureLead: (area: string) => Promise<string>;
+  // A make of a lead ended (also one that failed part way): the kept answer of the set-up list is
+  // old. Called before the answer of the route, as the page reads that list right after it.
+  changed?: () => void;
   log?: (s: string) => void;
   // True while that lead waits for the second sign-in (chief/chiefwait.ts): its row says so.
   waits?: (leadId: string) => boolean;
@@ -121,7 +124,7 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
     }
     // The runtime first, so the lead's inbox exists before its first event.
     d.runtimes.ensure(leadId(area), { starting: true, recordExists: true });
-    return { id: await d.ensureLead(area) };
+    try { return { id: await d.ensureLead(area) }; } finally { d.changed?.(); }
   }));
 
   // Only how the lead looks in the console: no lead is started and no repo changes.
@@ -243,6 +246,8 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
         reportAt: await reportAt(area), sessionId: rec?.sessionId ?? null, cwd: rec?.cwd ?? null,
         ...(model ? { model } : {}),
         ...(account ? { account } : {}),
+        // The background work of the lead, for its word on the row (the page reads src/lib/bgWork.ts).
+        ...(rec?.bg ? { bg: rec.bg } : {}),
         ...(role ? { role: { id: role.id, name: role.name } } : {}),
         ...(e.leadId && d.waits?.(e.leadId) ? { waits: true, ...(d.waitsLogin?.(e.leadId) ? { waitsLogin: true } : {}) } : {}),
         // host: the lead runs with no terminal; terminal: the user's choice of a terminal.

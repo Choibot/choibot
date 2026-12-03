@@ -168,6 +168,17 @@ describe("a lead closes a worker it spawned (chief on)", () => {
     expect(t.killed).toEqual([]);
   });
 
+  it("a worker with a sub-agent at work -> 409; one with an old command or no bg closes", async () => {
+    const t = await setup();
+    await t.store.patch("wa", { status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] });
+    const res = await t.close("wa", agent("lead-a"));
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "refused: wa has sub-agents at work; close it when its task is done" });
+    expect((await t.store.load("wa"))?.closedAt).toBeUndefined();
+    await t.store.patch("wa", { bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] });
+    expect((await t.close("wa", agent("lead-a"))).statusCode).toBe(202);
+  });
+
   it("a worker with an open or snoozed queue item -> 409 with the item id; allowed once the item is settled", async () => {
     const t = await setup();
     const { id: q } = await t.queue.add(choice("wa"));

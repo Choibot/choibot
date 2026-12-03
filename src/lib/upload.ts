@@ -1,7 +1,8 @@
 // src/lib/upload.ts — one upload helper for the terminal view and the thread
 // view. A file goes to POST /api/agents/:id/upload, which writes it into the
 // agent's worktree and returns the worktree-relative path. The terminal types
-// that path at its cursor; the composer puts it in its text.
+// that path at its cursor; the message box puts it after the user's text at the
+// send (lib/composerFiles.ts).
 import { chiefFetch } from "./chief";
 
 // Mirror server/agents/upload.ts (upload.test.ts compares them).
@@ -15,6 +16,12 @@ export type UploadResult = { path: string } | { error: string };
 
 export function uploadPath(agentId: string): string {
   return `/api/agents/${encodeURIComponent(agentId)}/upload`;
+}
+
+// The address of one picture that went to an agent (`name`: the last part of its path). Pictures
+// only, for the paired user: read it with chiefFetch.
+export function uploadSrc(agentId: string, name: string): string {
+  return `${uploadPath(agentId)}/${encodeURIComponent(name)}`;
 }
 
 // Upload one file. Never throws: the server's reason comes back as `error`.

@@ -101,6 +101,9 @@ describe("view", () => {
     const state = async () => (await first.view()).agent?.state;
     expect(await state()).toBe("working");
     records.set("a1", rec("a1", { status: "idle" })); expect(await state()).toBe("waiting");
+    // A sub-agent at work is "working"; an old command is "waiting" again.
+    records.set("a1", rec("a1", { status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] })); expect(await state()).toBe("working");
+    records.set("a1", rec("a1", { status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] })); expect(await state()).toBe("waiting");
     records.set("a1", rec("a1", { status: "done" })); expect(await state()).toBe("ended");
     records.set("a1", rec("a1", { status: "error" })); expect(await state()).toBe("error");
     records.set("a1", rec("a1", { status: "idle", closedAt: 5 })); expect(await state()).toBe("closed");

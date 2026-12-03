@@ -7,8 +7,8 @@
 // these paths ask it, for an agent that it owns, in the place of the terminal:
 //   the send of a line (issues/reply.ts typeIntoAgentWhy), the composer's gate (composer.ts),
 //   the sweep (sweep.ts), resume and the login switch (recovery.ts), stop, resume, the go-on
-//   after a move, the sign-out stop, merge, discard, delete and close (api.ts), and the live
-//   checks of a closed agent's resume, of the reminders and of the boot (index.ts).
+//   after a move, the model change, the sign-out stop, merge, discard, delete and close (api.ts),
+//   and the live checks of a closed agent's resume, of the reminders and of the boot (index.ts).
 // With no host registered, hostOf() answers null, and each path calls the terminal as before.
 import type { TypeResult } from "../issues/reply.js";
 
@@ -24,6 +24,10 @@ export interface AgentHost {
   // The end of the current turn, in the place of the terminal's Esc (the pane's Interrupt). True
   // when it was written to a live program. Never rejects.
   interrupt?(id: string): Promise<boolean>;
+  // Tells the running program its model (POST /api/agents/:id/model): no restart, and a turn that
+  // runs goes on. Only { ok: true } says that it has the new model. Never rejects. The caller
+  // writes the record: the next start takes the model from there.
+  setModel?(id: string, model: string): Promise<SetModelResult>;
   kill(id: string): void;                    // end the program; no-op when it is not live
   // One line as a message of the user, in the place of the terminal's paste and Enter. The
   // caller holds withTypingLock(id, …), as for the terminal. Never rejects. msgId: the page's id
@@ -32,6 +36,10 @@ export interface AgentHost {
   // The host's log has this line of the page (msgId) already: send() would add nothing.
   hasLine?(id: string, msgId: string): boolean;
 }
+
+// not-live: no program runs, nothing was asked. no-answer: the program ended first, or it did not
+// answer in time. refused: it said no; text: its reason as one clean line, when it gave one.
+export type SetModelResult = { ok: true } | { ok: false; why: "not-live" | "no-answer" | "refused"; text?: string };
 
 // A message above the host's limit (bytes as the host sends it): nothing was logged or written.
 // The terminal has no such limit; each caller of a host's send() must handle it.

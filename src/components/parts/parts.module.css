@@ -1,0 +1,259 @@
+/* src/components/parts/parts.module.css — widget parts in the console look (look B).
+   On a page each part is a card in a grid of the file's columns. In the strip box (.bare) a part has no
+   card: space divides the parts. Under 560 px of its own width the grid folds to two halves.
+   Tokens only (globals.css). Colour only at dot size (the tones). No text under 13 px. */
+
+.root {
+  container: parts / inline-size;
+  color: var(--ink-0);
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+/* --part-bg: what is behind a part (the first column of a scrolled table needs it). */
+.cards { --part-bg: var(--bg-1); }
+.bare { --part-bg: var(--bg-0); padding: 12px; }
+
+/* Parts go in order: left to right, then down. Nothing is moved. */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
+  align-items: stretch;
+  gap: 12px;
+  max-width: 1200px;
+}
+.bare .grid { row-gap: 16px; column-gap: 20px; }
+
+/* As tall as its row; the content stays at the top. */
+.cell {
+  grid-column: span var(--span);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.card {
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+
+/* ---- the first line of a card: its label, or the state line ---- */
+.label { color: var(--ink-1); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.state { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--ink-0); font-size: 14px; line-height: 20px; }
+.stateText { min-width: 0; overflow-wrap: anywhere; }
+
+/* ---- tone dots ---- */
+.dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
+/* (20 - 8) / 2: the dot is in the middle of the first line. */
+.stateDot { margin: 6px 0; }
+.inlineDot { margin-right: 8px; vertical-align: 1px; }
+.t_ok { background: var(--ok); }
+.t_warn { background: var(--warn); }
+.t_err { background: var(--err); }
+.t_idle { background: var(--idle); }
+.t_run { background: var(--run); animation: partsPulse 1.6s ease-in-out infinite; }
+@keyframes partsPulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .t_run { animation: none; } }
+
+/* ---- links: the text is the link; the address and a drawn mark follow ---- */
+.link { color: var(--ink-0); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; overflow-wrap: anywhere; }
+@media (hover: hover) { .link:hover { text-decoration-color: currentColor; } }
+.link:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: 2px; border-radius: 3px; }
+.addr { color: var(--ink-2); font-size: 13px; line-height: 20px; font-weight: 400; overflow-wrap: anywhere; }
+.inlineAddr { margin-left: 8px; }
+.arrow { width: 12px; height: 12px; margin-left: 4px; vertical-align: -1px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+
+/* ---- stats: one card, equal columns, no box per item ---- */
+/* min(112px, 100%): in a card under 112 px a column is as wide as the card, so no number runs out of it. */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr)); gap: 12px; min-width: 0; }
+/* The size of the number: one item, one item with a spark, 2 to 4 items. */
+.single { --size: 28px; }
+.sparked { --size: 32px; }
+.multi { --size: 24px; }
+/* Each stat measures itself: the number shrinks to the stat's width (--n = its characters), then wraps. */
+.stat { container-type: inline-size; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.numline { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 4px; min-width: 0; }
+.num {
+  min-width: 0;
+  color: var(--ink-0);
+  font-size: clamp(13px, calc(100cqi / (var(--n) * 0.62)), var(--size));
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.unit { min-width: 0; color: var(--ink-1); font-size: 15px; overflow-wrap: anywhere; }
+
+/* ---- the line of a spark and of a chart ---- */
+/* The scale takes its own width, half of the part at most: in a narrow card it wraps and the line stays. */
+.line { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(50%); column-gap: 10px; min-width: 0; }
+.plot { position: relative; min-width: 0; }
+.spark .plot { height: 48px; }
+.chart .plot { height: 140px; }
+.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot path { fill: none; stroke: var(--ink-0); stroke-width: 1.5px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+/* The dot on the last value: 3 px around its point. */
+.end { position: absolute; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--ink-0); transform: translateY(-50%); }
+/* High over low, at the right end. */
+.scale { display: flex; flex-direction: column; justify-content: space-between; row-gap: 4px; min-width: 0; color: var(--ink-2); font-size: 13px; line-height: 18px; text-align: right; overflow-wrap: anywhere; }
+.line.spark { padding: 4px 0; } /* holds the overflow of the scale */
+.spark .scale { margin: -4px 0; }
+.line.chart { padding: 9px 0; }
+.chart .scale { margin: -9px 0; }
+.flat .scale { justify-content: center; }
+.times { grid-column: 1; display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; min-width: 0; margin-top: 6px; color: var(--ink-2); font-size: 13px; line-height: 20px; }
+
+/* ---- table ---- */
+/* A too-wide table scrolls in its part, never out of the card. */
+.tableWrap { min-width: 0; overflow-x: auto; }
+.table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.table th { height: 32px; padding: 0 0 0 16px; border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: 13px; font-weight: 400; text-align: left; }
+.table td { height: 38px; padding: 0 0 0 16px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.table th:first-child, .table td:first-child { padding-left: 0; }
+/* A right column fits its values, so the extra width goes to the text columns and the right columns sit at the right edge. */
+.table .right { width: 1%; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+/* A short text column (lib/parts keptColumns) keeps its line; the longer text column takes the wrap. */
+.table .keep { white-space: nowrap; }
+.table .age { color: var(--ink-1); }
+
+/* ---- kv ---- */
+.kv { display: flex; flex-direction: column; gap: 8px; margin: 0; }
+.kvRow { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+.kvRow dt { min-width: 0; color: var(--ink-1); overflow-wrap: anywhere; }
+.kvRow dd { min-width: 0; margin: 0; color: var(--ink-0); text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* ---- text ---- */
+.textTitle { margin: 0; font-size: 16px; font-weight: 500; line-height: 24px; overflow-wrap: anywhere; }
+.textBody { margin: 0; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+
+/* ---- the fixed lines: a wrong file, a wrong part, an empty state, "+N more" ---- */
+.note, .empty, .more { margin: 0; color: var(--ink-2); font-size: 13px; line-height: 20px; }
+
+/* ---- actions: buttons, the acts of a state part, a form; the confirm and the result line ---- */
+/* A row of controls on the left edge of its part. It wraps; nothing in it grows. */
+.ctlRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+/* The console's secondary button (never the inverted primary). */
+.btn {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--ink-0);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+@media (hover: hover) { .btn:hover:not(:disabled) { background: var(--bg-3); } }
+.btn:disabled { color: var(--ink-2); cursor: default; }
+/* Quiet links: the acts under a state line, and Run · Cancel of the confirm. */
+.acts { align-items: baseline; column-gap: 6px; row-gap: 4px; font-size: 13px; line-height: 20px; }
+.act {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-1);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+@media (hover: hover) { .act:hover:not(:disabled) { text-decoration-color: currentColor; } }
+.go { color: var(--ink-0); font-weight: 500; }
+.act:disabled { color: var(--ink-2); cursor: default; }
+.btn:focus-visible, .act:focus-visible, .check input:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: 2px; }
+.act:focus-visible { border-radius: 3px; }
+.sep { color: var(--ink-2); }
+/* The question of the confirm. It takes the focus when it opens (a screen reader reads it). It is its own
+   line (the full width of the row) and can wrap. */
+.ask { flex: 0 0 100%; min-width: 0; color: var(--ink-0); overflow-wrap: anywhere; outline: none; }
+/* Run · Cancel of the confirm: one unit that never breaks inside, always the line under the question, on
+   the left edge. */
+.runCancel { display: flex; flex: none; align-items: baseline; column-gap: 6px; white-space: nowrap; }
+/* The control row (or the form) of a part and its result line. No gap: the status element of the result
+   line is always there, and an empty one takes no space. */
+.ctlBox { display: flex; flex-direction: column; min-width: 0; }
+/* The result of the last press of a part: a tone dot and the text. */
+.result { margin: 0; color: var(--ink-1); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.result:not(:empty) { margin-top: 8px; }
+.resultDot { margin-right: 8px; vertical-align: 1px; }
+
+/* A form: its fields one under the other, then the submit row. */
+.form { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: 0; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fieldLabel { color: var(--ink-1); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+/* background-color only: a select keeps the console's drawn chevron (globals.css). */
+.input {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 320px;
+  min-width: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--part-bg);
+  color: var(--ink-0);
+  font-size: 14px;
+  line-height: 20px;
+}
+.input:focus { outline: none; border-color: var(--ink-2); }
+.input:disabled { color: var(--ink-2); }
+.check { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--ink-0); font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+/* A switch field: a real checkbox in the console look, not the browser's. A hairline box on the second
+   step; on, the ink fill and a check mark made of two borders (no image). Off: the console's 0.45, as on
+   the switch of Settings. (20 - 16) / 2: the box is in the middle of the first line. Radius 4 px: the
+   7 px of --radius-sm makes a 16 px box round, and a round box looks like a radio button. */
+.check input {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  display: grid;
+  place-content: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  background: var(--bg-2);
+  cursor: pointer;
+}
+.check input:checked { border-color: var(--ink-0); background: var(--ink-0); }
+.check input:checked::after {
+  content: "";
+  box-sizing: border-box;
+  width: 5px;
+  height: 9px;
+  border: solid var(--bg-1);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.check input:disabled { opacity: 0.45; cursor: default; }
+
+/* ---- narrow: a container under 560 px (a phone, most strip boxes) ---- */
+@container parts (max-width: 559px) {
+  /* Two halves: a part takes both, a single stat one (lib/parts narrowSpans). */
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cell { grid-column: span var(--nspan); }
+  .single { --size: 24px; }
+  .sparked { --size: 28px; }
+  .unit { font-size: 14px; }
+  .spark .plot { height: 40px; }
+  .chart .plot { height: 110px; }
+  /* A table with more than 3 columns scrolls sideways in its part; the first column stays. */
+  .wide { overflow-x: auto; }
+  .wide .table { width: max-content; min-width: 100%; }
+  .wide th, .wide td { white-space: nowrap; }
+  .wide th:first-child, .wide td:first-child { position: sticky; left: 0; background: var(--part-bg); }
+}

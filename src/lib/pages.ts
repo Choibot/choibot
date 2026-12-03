@@ -1,8 +1,10 @@
 // src/lib/pages.ts — the pinned pages in the browser (spec item 2): the four person-only routes of
-// server/pages/api.ts, and the words of a page's header. A page is a widget that the person keeps in
-// the sidebar; its content, refresh and actions use the widget routes (src/lib/widgets.ts).
+// server/pages/api.ts, and the words of a page's header (the same words as a widget box's head). A page
+// is a widget that the person keeps in the sidebar; its content, refresh and actions use the widget
+// routes (src/lib/widgets.ts).
 import type { PageRecord } from "../../server/pages/store"; // type-only: store.ts has node imports
 import { chiefFetch, refusalSentence } from "./chief";
+import { ageText } from "./parts";
 import type { WidgetInfo } from "./widgets";
 
 // = server/pages/store.ts (a node module; pages.test.ts checks that they agree).
@@ -154,14 +156,36 @@ export function shownOf(sel: PageSel, list: PageView[], others: OtherPage[]): Pa
   return other ? { kind: "widget", other } : null;
 }
 
-// The line under a page's title: `by agent "Shop numbers" · updated 2 min ago`, or
-// `by agent "Shop numbers" (deleted)` when the agent is deleted.
-// A page of a deleted agent still runs its scripts (spec question 2, way a): its line says so,
-// while its widget is there.
-export function byLine(p: Pick<PageView, "agentTitle" | "agentGone" | "widget">, updated: string | null): string {
-  const by = `by agent "${p.agentTitle}"`;
-  if (p.agentGone) return p.widget ? `${by} (deleted) · still updates` : `${by} (deleted)`;
-  return updated ? `${by} · updated ${updated}` : by;
+// The age of a widget's last update, in the age format of the parts (lib/parts ageText): "12 s ago",
+// "6 min ago". "" for no update yet.
+export function updatedAgo(lastAt: number | null | undefined, now: number): string {
+  return typeof lastAt === "number" && Number.isFinite(lastAt) ? `${ageText(now - lastAt)} ago` : "";
+}
+
+// The line after a widget's title, one wording for the box head (WidgetFrame) and the page head
+// (byLine): "x · updated 12 s ago", "x · asked agent…", "x (deleted) · still updates". x is the
+// console's title of the agent; with no name the line has no name part. `updated`: updatedAgo ("" for
+// no update yet). A deleted agent's widget still runs its scripts (spec question 2, way a): its line
+// says so, with no age and no "asked".
+// headParts gives the line in three parts for the box head's drawing: the name, the mark " (deleted)"
+// (its own span, which never gives way) and the rest. name + mark + rest = headLine.
+export type HeadParts = { name: string; mark: string; rest: string };
+export function headParts(agentName: string | undefined, updated: string, asked: boolean, agentGone = false): HeadParts {
+  const name = agentName || "";
+  const mark = name && agentGone ? " (deleted)" : "";
+  const when = agentGone ? "still updates" : asked ? "asked agent…" : updated ? `updated ${updated}` : "";
+  return { name, mark, rest: when && name ? ` · ${when}` : when };
+}
+export function headLine(agentName: string | undefined, updated: string, asked: boolean, agentGone = false): string {
+  const p = headParts(agentName, updated, asked, agentGone);
+  return p.name + p.mark + p.rest;
+}
+
+// The line under a page's title: headLine's words; "x (deleted)" when the agent is deleted and its
+// widget is gone. `updated`: updatedAgo (null or "": no update yet).
+export function byLine(p: Pick<PageView, "agentTitle" | "agentGone" | "widget">, updated: string | null, asked = false): string {
+  if (p.agentGone && !p.widget) return `${p.agentTitle} (deleted)`;
+  return headLine(p.agentTitle, updated ?? "", asked, p.agentGone);
 }
 
 // The line at the agent's Delete while it asks "Sure?": its pinned pages stay. Null: no page.
@@ -169,15 +193,6 @@ export function keepLine(list: PageView[], agentId: string): string | null {
   const n = list.filter((p) => p.agentId === agentId).length;
   if (n === 0) return null;
   return n === 1 ? "Its 1 page stays and keeps its updates." : `Its ${n} pages stay and keep their updates.`;
-}
-
-// "just now", "2 min ago", "3 h ago", "2 d ago".
-export function agoText(ms: number, now: number): string {
-  const min = Math.floor(Math.max(0, now - ms) / 60_000);
-  if (min < 1) return "just now";
-  if (min < 60) return `${min} min ago`;
-  if (min < 24 * 60) return `${Math.floor(min / 60)} h ago`;
-  return `${Math.floor(min / (24 * 60))} d ago`;
 }
 
 // The red dot: the last update of the page's widget failed.

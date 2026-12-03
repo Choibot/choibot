@@ -73,7 +73,7 @@ describe("queueCardText", () => {
   });
 
   it("uses the shared glyph table", () => {
-    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷" });
+    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆" });
   });
 
   it("drops the rule text when it is unknown, and the star line without a recommendation", () => {
@@ -233,6 +233,18 @@ describe("answeredCardText", () => {
 describe("queueCardKeyboard", () => {
   const URL = "https://console.test";
 
+  it("service: Snooze only; no button starts, stops or answers a service", () => {
+    const service = (info: QueueItem["service"]) => item({
+      kind: "service", agentId: "console", createdBy: { agentId: "console", kind: "console" }, repo: "services", area: "services",
+      title: "Start the service web?", body: "", blocking: false, choice: undefined, recommend: undefined, service: info,
+    });
+    const start = service({ what: "start", name: "web", proposalId: "1700000000000-0123456789ab", sha256: "a".repeat(64), update: false, argv: ["python3", "bot.py"] });
+    const failed = service({ what: "failed", name: "web", reason: "it ended 5 times in a row" });
+    for (const i of [start, failed]) {
+      expect(queueCardKeyboard(i, URL).inline_keyboard).toEqual([[{ text: "Snooze 1h", callback_data: `q:s:${ID}` }]]);
+    }
+  });
+
   it("pr: no Approve (decision 60); Changes…, Open PR as a url button, and a Snooze row", () => {
     const kb = queueCardKeyboard(pr(), URL);
     expect(find(kb, "Approve")).toBeUndefined();
@@ -371,5 +383,39 @@ describe("a pin ticket on a card", () => {
     expect(answeredCardText(pin({ status: "answered", answer: { value: "pin", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ pinned · you · 14:02$/);
     expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ no · you · 14:02$/);
     expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).not.toContain(PIN_NOTE);
+  });
+});
+
+// A notice (notice.ts): a plain ticket of a script. The card names its source in one short line, and
+// its title and its text stay the signs that the script gave.
+describe("a notice on a card", () => {
+  const SIGNS = "*b* _i_ [x](http://y) <b>x</b> `c`";
+  const LONG = "w".repeat(200);
+  const notice = (over: Partial<QueueItem> = {}) => item({
+    kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice",
+    title: "Backup is done", body: "2 files\n0 errors", blocking: false, choice: undefined, recommend: undefined, ...over,
+  });
+  it("names its source in place of a repo, an area or an agent", () => {
+    expect(queueCardText(notice(), { now: NOW })).toBe("? notice · from a script of this console · 12 min\nBackup is done\n2 files\n0 errors");
+    // Another question of the console keeps its head.
+    expect(queueCardText(notice({ createdBy: { agentId: "console", kind: "console" }, repo: "rules" }), { now: NOW }).split("\n")[0]).toBe("? question · rules · 12 min");
+  });
+  it("the signs of a format, a link form and a long word stay as they are", () => {
+    expect(queueCardText(notice({ title: SIGNS, body: `${SIGNS}\n${LONG}` }), { now: NOW }).split("\n").slice(1)).toEqual([SIGNS, SIGNS, LONG]);
+  });
+  it("a title or a line cannot look like the card's own mark", () => {
+    expect(queueCardText(notice({ title: "✓ done · you", body: "★ Master suggests" }), { now: NOW })).toContain("\n· ✓ done · you\n· ★ Master suggests");
+  });
+  it("has Done first, then Reply and Snooze", () => {
+    const kb = queueCardKeyboard(notice(), "https://console.example");
+    expect(kb.inline_keyboard.map((r) => r.map((b) => b.text))).toEqual([["Done"], ["Reply…"], ["Snooze 1h"]]);
+    expect(find(kb, "Done")).toEqual({ text: "Done", callback_data: `q:a:${ID}` });
+    expect(parseItemCallback(`q:a:${ID}`)).toEqual({ action: "a", itemId: ID });
+  });
+  it("the answered card says done or replied, the withdrawn card says withdrawn", () => {
+    const end = (over: Partial<QueueItem>) => answeredCardText(notice(over), { now: NOW, tz: "UTC" }).split("\n").at(-1);
+    expect(end({ status: "answered", answer: { value: "approve", by: "user", via: "telegram", at: NOW } })).toBe("✓ done · you · 14:02");
+    expect(end({ status: "answered", answer: { value: "reply", text: "ok", by: "user", via: "tab", at: NOW } })).toBe("✓ replied · you · 14:02");
+    expect(end({ status: "withdrawn" })).toBe("withdrawn");
   });
 });

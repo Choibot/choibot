@@ -30,6 +30,23 @@ describe("eventHub", () => {
     expect(b).toEqual([{ type: "work", area: "console" }]);
   });
 
+  it("say: an event of this page goes to each listener, with no stream open too", () => {
+    const f = fakeOpen();
+    const hub = eventHub(f.open);
+    const a: ConsoleEvent[] = [], b: ConsoleEvent[] = [];
+    hub.say({ type: "agent-model", agentId: "a1", model: "haiku" });
+    hub.add({ event: () => { throw new Error("x"); }, open: () => {} });
+    hub.add({ event: (e) => a.push(e), open: () => {} });
+    const off = hub.add({ event: (e) => b.push(e), open: () => {} });
+    off();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    hub.say({ type: "agent-model", agentId: "a1", model: "opus" });
+    expect(err).toHaveBeenCalledTimes(1);
+    err.mockRestore();
+    expect(a).toEqual([{ type: "agent-model", agentId: "a1", model: "opus" }]);
+    expect(b).toEqual([]);
+  });
+
   it("calls open for each listener at each open of the stream", () => {
     const f = fakeOpen();
     const hub = eventHub(f.open);

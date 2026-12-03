@@ -1,0 +1,5 @@
+[Unit]
+Description=Parent of choibot-services.slice
+
+[Slice]
+CPUWeight=20

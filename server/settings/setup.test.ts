@@ -45,7 +45,7 @@ function fakeBot(o: { refuse?: boolean; down?: boolean } = {}) {
   return { calls, fetch: f as unknown as typeof fetch };
 }
 
-function app(o: { env?: Record<string, string>; chief?: boolean; misconfigured?: string | null; bot?: ReturnType<typeof fakeBot>; armed?: boolean; log?: (s: string) => void; schedule?: () => Promise<void> } = {}) {
+function app(o: { env?: Record<string, string>; chief?: boolean; misconfigured?: string | null; bot?: ReturnType<typeof fakeBot>; armed?: boolean; log?: (s: string) => void; schedule?: () => Promise<void>; pending?: () => boolean } = {}) {
   const a = Fastify();
   const agents = { load: async (id: string) => (["w1", "lead-app", "fleet-master"].includes(id)
     ? { id, hookToken: HOOK, kind: id === "lead-app" ? "lead" : id === "fleet-master" ? "fleet-master" : undefined } as never : null) };
@@ -62,7 +62,7 @@ function app(o: { env?: Record<string, string>; chief?: boolean; misconfigured?:
     telegram: { fetch: bot.fetch, apiBase: "http://tg.test" },
     gh: async () => "{}", ghRepos: async () => [],
     envFile,
-    restarter: { armed: async () => (o.armed === false ? { ok: false, why: "this console is a dev server, not a production build" } : { ok: true }), schedule },
+    restarter: { armed: async () => (o.armed === false ? { ok: false, why: "this console is a dev server, not a production build" } : { ok: true }), schedule, ...(o.pending ? { pending: o.pending } : {}) },
     bootAt: 1,
     log: o.log ?? ((s) => lines.push(s)),
   });
@@ -222,6 +222,19 @@ describe("POST /api/settings/telegram/setup: the write and the restart", () => {
   });
 });
 
+describe("the one restarter of the Settings saves", () => {
+  it("a restart that another Settings save started: the form says restarting and refuses a save", async () => {
+    const { a, schedule } = app({ pending: () => true });
+    const res = await save(a, { account: "4242", masterGroup: "-1001234567890", masterTopic: "3" });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe("The console restarts now. Try again after it is back.");
+    expect(schedule).not.toHaveBeenCalled();
+    await unchanged();
+    const j = (await a.inject({ method: "GET", url: "/api/settings/telegram" })).json();
+    expect(j.setup.restarting).toBe(true);
+  });
+});
+
 describe("GET /api/settings/telegram: the form's state", () => {
   it("the ids, whether the token is set (never its value), and whether a save restarts the console", async () => {
     const res = await app().a.inject({ method: "GET", url: "/api/settings/telegram" });
@@ -247,5 +260,17 @@ describe("the test-only .env path", () => {
     expect(env).toMatchObject({ TELEGRAM_BOT_TOKEN: OLD, TELEGRAM_MASTER_THREAD_ID: "2", PORT: "1" });
     expect(env.TELEGRAM_CRON_CHAT_ID).toBeUndefined();
     expect(env.CONSOLE_COOKIE_SECRET).toBeUndefined();
+  });
+  it("loadTestEnvFile keeps the switches of the agents with no terminal that the file does not hold", async () => {
+    // envFile holds none of the three; a second file holds one of them.
+    const env: Record<string, string | undefined> = { CHIEF_TEST: "1", CHIEF_TEST_ENV_FILE: envFile, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" };
+    await loadTestEnvFile(env);
+    expect(env).toMatchObject({ AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" });
+    expect(env.CLAUDE_ONE_SIGN_IN).toBeUndefined();
+    const one = join(dir, "one.env");
+    await writeFile(one, "CLAUDE_ONE_SIGN_IN=1\n", { mode: 0o600 });
+    const env2: Record<string, string | undefined> = { CHIEF_TEST: "1", CHIEF_TEST_ENV_FILE: one, AGENT_HEADLESS: "1" };
+    await loadTestEnvFile(env2);
+    expect(env2).toMatchObject({ CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1" });
   });
 });

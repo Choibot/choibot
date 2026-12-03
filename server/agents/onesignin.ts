@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { STRONG_DEFAULTS } from "../../bin/lib/strong-root.js";
 import { atomicWrite, onChain, updateJson, readJson } from "../chief/files.js";
 import { resolveAppDataDir } from "../defaults.js";
+import { oneSignInOn } from "./switches.mjs";
 import { execHelper, helperArgv, type AgentExec, type HelperRun } from "./terminal.js";
 
 export const ONE_SIGN_IN_MIN_CLAUDE = "2.1.332";
@@ -15,9 +16,10 @@ export type TokenAccount = "agent" | "chief";
 export type MintRecord = { mintedAt: number; setOn: { chief: boolean; agent: boolean }; off?: string };
 type Env = Record<string, string | undefined>;
 
-// On only for the value "1". No place flag: hosted and self-hosted follow the same rule.
+// The switch CLAUDE_ONE_SIGN_IN: the one rule of switches.mjs (the value, trimmed, is "1"). No place
+// flag: hosted and self-hosted follow the same rule.
 export function oneSignInSwitch(env: Env): boolean {
-  return env.CLAUDE_ONE_SIGN_IN === "1";
+  return oneSignInOn(env);
 }
 
 export type GateDeps = {
@@ -44,11 +46,13 @@ const VERSION_MS = 5_000;
 const HELPER_MS = 10_000;
 const rootClaudePath = (): string => `${STRONG_DEFAULTS.toolsDir}/bin/claude`;
 
-// The root copy's `--version`: the first x.y.z, null when it cannot run or says none.
-function rootClaudeVersionDefault(): Promise<string | null> {
+// The `--version` of the Claude binary at `bin`: the first x.y.z, null when it cannot run, does not
+// answer in VERSION_MS or says none. Only PATH goes to it. The one reader of a Claude version: the
+// root copy here, the binary of a launch in launch.ts (streamClaudeVersion).
+export function claudeVersionOf(bin: string): Promise<string | null> {
   return new Promise((done) => {
     try {
-      execFile(rootClaudePath(), ["--version"], { env: { PATH: process.env.PATH ?? "" } as unknown as NodeJS.ProcessEnv, timeout: VERSION_MS, encoding: "utf8" }, (err, stdout) => {
+      execFile(bin, ["--version"], { env: { PATH: process.env.PATH ?? "" } as unknown as NodeJS.ProcessEnv, timeout: VERSION_MS, encoding: "utf8" }, (err, stdout) => {
         if (err) return done(null);
         done(/\d+\.\d+\.\d+/.exec(stdout)?.[0] ?? null);
       });
@@ -58,7 +62,10 @@ function rootClaudeVersionDefault(): Promise<string | null> {
   });
 }
 
-function atLeast(v: string, min: string): boolean {
+const rootClaudeVersionDefault = (): Promise<string | null> => claudeVersionOf(rootClaudePath());
+
+// v (x.y.z) is min or later.
+export function atLeast(v: string, min: string): boolean {
   const a = v.split(".").map(Number);
   const b = min.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];

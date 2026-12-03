@@ -4,6 +4,7 @@ import type { CheckRollup, PrStatus } from "../../gh/status.js";
 import { CONSOLE_AGENT_ID, type DeployInfo } from "../deploy/ticket.js";
 import { isAgentKind, type ItemKind, type QueueKind } from "../kinds.js";
 import type { LimitInfo } from "../limit/ticket.js";
+import type { ServiceTicketInfo } from "../../svc/ticket.js";
 
 export type { ItemKind, QueueKind } from "../kinds.js";
 
@@ -22,7 +23,7 @@ export type QueueItem = {
   id: string;
   kind: ItemKind;
   agentId: string;
-  createdBy: { agentId: string; kind: "worker" | "issue" | "lead" | "fleet-master" | "coordinator" | "relay" | "console" };
+  createdBy: { agentId: string; kind: "worker" | "issue" | "lead" | "fleet-master" | "coordinator" | "relay" | "console" | "script" };
   repo: string; area: string;
   title: string; body: string;
   createdAt: number; updatedAt: number; closedAt?: number;
@@ -47,6 +48,8 @@ export type QueueItem = {
   deploy?: DeployInfo;
   /** A `limit` item only: the agents that a usage limit blocks now, and the login to move them to (chief/limit). */
   limit?: LimitInfo;
+  /** A `service` item only: a proposal of a service that waits for the person, or a service that failed (server/svc). */
+  service?: ServiceTicketInfo;
   /** A rule suggestion only ("Make this a rule?", brain/suggest.ts): the candidate rule it asks about. */
   rule?: { id: string };
   /** A pin ticket only (a question): the agent asks the person to keep this widget of its own as a

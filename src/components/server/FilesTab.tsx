@@ -245,7 +245,7 @@ export function FilesTab({ phone, onOpenExplorer }: { phone: boolean; onOpenExpl
         {rows.length === 0 && <p className={s.lone}>{filter ? "No name in this folder has this text." : "This folder is empty."}</p>}
         <p className={s.foot}>
           {list.truncated ? `This folder has ${list.total} entries. The first ${list.items.length} by name are shown. ` : ""}
-          Read only: nothing on your server can be changed from this page.
+          Read only: you cannot change a file here.
         </p>
       </div>
     </div>

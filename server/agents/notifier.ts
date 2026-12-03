@@ -1,9 +1,15 @@
 import { isPersistentKind } from "./store.js";
 import type { EventHub, ConsoleEvent, AgentEvent, CronRunEvent } from "../events.js";
 import { STATE_WORDS, runMessageHtml, taskPageUrl } from "../../bin/lib/cron-result.mjs";
+import { bgWorks, bgNext, type BgTask } from "../../src/lib/bgWork.js";
 
 export type TelegramSender = (text: string) => Promise<void>;
-export type RecLookup = (agentId: string) => Promise<{ kind?: string; label?: string } | null>;
+export type RecLookup = (agentId: string) => Promise<{ kind?: string; label?: string; status?: string; bg?: BgTask[]; closedAt?: number } | null>;
+
+// An agent with a sub-agent, a workflow or a command at work is not "waiting on you" yet: the
+// notice waits for the end of that work (or a command's limit).
+const BG_RECHECK_MS = 30_000;
+const holder = (r: { status?: string; bg?: BgTask[] }) => ({ status: r.status ?? "", bg: r.bg });
 
 // A cron summary is TLDR-first: the text before the first blank line is the
 // headline; everything after is detail. Jobs are prompted to end with
@@ -88,6 +94,41 @@ export class Notifier {
     // consoleUrl: the console's address, for the link to a recurring task's page.
     private opts: { agentTelegram?: boolean; cronTelegram?: TelegramSender; consoleUrl?: string } = {},
   ) {}
+  // One timer for each agent whose notice is held; a later status event of the agent drops it.
+  private timers = new Map<string, NodeJS.Timeout>();
+  private hold(agentId: string, ms: number): void {
+    this.drop(agentId);
+    const t = setTimeout(() => {
+      this.timers.delete(agentId);
+      void this.recheck(agentId);
+    }, Math.max(0, ms));
+    t.unref();
+    this.timers.set(agentId, t);
+  }
+  private drop(agentId: string): void {
+    const t = this.timers.get(agentId);
+    if (t) clearTimeout(t);
+    this.timers.delete(agentId);
+  }
+  // The held time is over: still waiting, not closed and no work left → the normal notice.
+  private async recheck(agentId: string): Promise<void> {
+    const rec = this.lookup ? await this.lookup(agentId).catch(() => null) : null;
+    if (!rec || rec.status !== "idle" || rec.closedAt !== undefined) return;
+    const next = bgNext(holder(rec));
+    if (next !== null) { this.hold(agentId, next - Date.now()); return; }
+    this.send({ type: "agent-status", agentId, status: "idle" }, rec);
+  }
+  private send(e: AgentEvent, rec: Awaited<ReturnType<RecLookup>>): void {
+    const n = notificationFor(e, rec);
+    if (!n) return;
+    this.hub.emitEvent({ type: "agent-notify", agentId: e.agentId, level: n.level, text: n.text });
+    // Issue agents talk to the phone through the issue relay (their own
+    // Telegram thread); a second status ping per turn would be noise.
+    if (this.sendTelegram && this.opts.agentTelegram !== false && rec?.kind !== "issue") {
+      const html = telegramHtmlFor(e, rec);
+      if (html) void this.sendTelegram(html).catch((err) => console.warn(`[telegram] ${err}`));
+    }
+  }
   start(): void {
     this.hub.subscribe((e: ConsoleEvent) => {
       if (e.type === "agent-notify") return; // don't recurse on our own emissions
@@ -98,20 +139,37 @@ export class Notifier {
         if (html && send) void send(html).catch((err) => console.warn(`[telegram] cron ${e.name}: ${err}`));
         return; // no agent behind it — nothing to re-emit as agent-notify
       }
+      if (e.type === "agent-bg") {
+        // The last entry went and the agent did not wake: it waits, so the notice comes (a wake
+        // takes about 0.1 s; the 30 s are for the next turn to start).
+        void (async () => {
+          // Only a held notice is waiting for this; one already sent is not sent again.
+          if (!this.timers.has(e.agentId)) return;
+          const rec = this.lookup ? await this.lookup(e.agentId).catch(() => null) : null;
+          // A status event while the record was read dropped the hold: it wins.
+          if (!this.timers.has(e.agentId)) return;
+          if (!rec || rec.status !== "idle") return;
+          if (bgWorks(holder(rec))) {
+            const next = bgNext(holder(rec));
+            if (next !== null) this.hold(e.agentId, next - Date.now());
+            return;
+          }
+          this.hold(e.agentId, BG_RECHECK_MS);
+        })();
+        return;
+      }
       if (e.type !== "agent-status" && e.type !== "agent-error") return;
+      if (e.type === "agent-status") this.drop(e.agentId);
       // An agent that the console ended on purpose (a sign-out): the result line says it.
       if (e.type === "agent-status" && e.quiet) return;
       void (async () => {
         const rec = this.lookup ? await this.lookup(e.agentId).catch(() => null) : null;
-        const n = notificationFor(e, rec);
-        if (!n) return;
-        this.hub.emitEvent({ type: "agent-notify", agentId: e.agentId, level: n.level, text: n.text });
-        // Issue agents talk to the phone through the issue relay (their own
-        // Telegram thread); a second status ping per turn would be noise.
-        if (this.sendTelegram && this.opts.agentTelegram !== false && rec?.kind !== "issue") {
-          const html = telegramHtmlFor(e, rec);
-          if (html) void this.sendTelegram(html).catch((err) => console.warn(`[telegram] ${err}`));
+        if (e.type === "agent-status" && e.status === "idle" && rec && bgWorks(holder(rec))) {
+          const next = bgNext(holder(rec));
+          if (next !== null) this.hold(e.agentId, next - Date.now());
+          return;
         }
+        this.send(e, rec);
       })();
     });
   }

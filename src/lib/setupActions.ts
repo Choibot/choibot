@@ -5,6 +5,7 @@ import type { LoginView, SetupLoginReason } from "../../server/setup/actions";
 import type { QueueItem } from "../../server/chief/queue/types";
 import type { CommitNameView } from "../../server/setup/commitname";
 import type { FirstView } from "../../server/setup/firstagent";
+import type { MissionView } from "../../server/setup/mission"; // type-only: mission.ts has node imports
 import type { CloneReason, CloneState, RepoPage } from "../../server/setup/repopick";
 import { chiefFetch } from "./chief";
 import type { RepoWait } from "./githubTrip";
@@ -52,6 +53,9 @@ export const startFirst = (o: { again?: boolean; repo?: string } = {}, f: Fetch 
   ask(f, "/api/setup/first", { ...(o.again ? { again: true } : {}), ...(o.repo ? { repo: o.repo } : {}) });
 // One ticket of the Queue, as the Queue view gets it.
 export const fetchTicket = (id: string, f: Fetch = chiefFetch): Promise<QueueItem> => ask(f, `/api/queue/${encodeURIComponent(id)}`);
+// The tour's first mission: the server sends the ask to the lead of `area` (server/setup/mission.ts)
+// and answers with the mission's view.
+export const sendMission = (area: string, f: Fetch = chiefFetch): Promise<MissionView> => ask(f, "/api/setup/mission", { area });
 
 // The GitHub step is open only because git has no name for commits (the text of its check).
 export const needsCommitName = (row: Pick<SetupRow, "text">): boolean => /for commits/.test(row.text);

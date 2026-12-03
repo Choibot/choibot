@@ -3,12 +3,14 @@
 // the reading pane's head. No React, no fetch. All item text is untrusted: callers render it as
 // plain text.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
+import { isNotice, NOTICE_FROM, NOTICE_WORD } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
 import { isGone, isUndelivered } from "../../server/chief/queue/sections";
 import { fmtClock, fmtDay } from "./thread";
-import { closedAt } from "./threadTickets";
+import { closedAt, closedMark, closedText } from "./threadTickets";
 import { isReview } from "./queueDetail";
 import { pressLimit, stepWords } from "../../server/chief/deploy/ticket";
+import { cleanText } from "../../server/svc/rules.mjs";
 
 // The row word of a press that ended with no update (server/update).
 const UPDATE_ROW_WORD = { "not-started": "not started", unreachable: "release not reachable", "not-finished": "not finished" } as const;
@@ -96,10 +98,11 @@ export function whereParts(i: Pick<QueueItem, "repo" | "area">, hasLead: boolean
 
 // The second line of a row: kind · (area) · repo · facts · age. `warn` parts show in amber.
 // The shown kind of a pr ticket: "branch" for a branch ticket (a repo on the server, no GitHub).
-const prWord = (i: QueueItem): string => (i.kind === "pr" && !!i.pr && "local" in i.pr ? "branch" : i.kind);
+// A question that a script made is a notice: it is of no repo and no area, and its row says what made it.
+const prWord = (i: QueueItem): string => (i.kind === "pr" && !!i.pr && "local" in i.pr ? "branch" : isNotice(i) ? NOTICE_WORD : i.kind);
 
 export function rowMeta(i: QueueItem, now: number, hasLead = false): MetaPart[] {
-  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : prWord(i) }, ...(i.kind === "limit" ? [] : whereParts(i, hasLead))];
+  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : prWord(i) }, ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "limit" || i.kind === "service" ? [] : whereParts(i, hasLead))];
   if (notMerged(i)) out.push({ text: "not merged", warn: true });
   // The console's own deploy ticket: where its run is.
   const run = i.kind === "deploy" ? i.deploy?.run : undefined;
@@ -123,11 +126,14 @@ export function kindChip(i: QueueItem, now: number): { text: string; block: bool
   if (!isOpen) {
     const state = i.status === "snoozed" ? "snoozed" : i.status !== "withdrawn" ? "answered"
       : i.kind === "deploy" && (i.lastError === "deployed" || i.lastError === "updated") ? i.lastError
-      : i.kind === "deploy" && i.lastError === "update-failed" ? "update failed" : "closed";
+      : i.kind === "deploy" && i.lastError === "update-failed" ? "update failed"
+      : i.kind === "service" && closedMark(i) === "✓" ? closedText(i).toLowerCase() : "closed";
     return { text: `${prWord(i)} · ${state}`, block: false };
   }
   if (i.kind === "deploy") return { text: `${i.deploy?.release ? "update" : "deploy"} · from the console`, block: false };
   if (i.kind === "limit") return { text: "usage limit · the agents wait", block: true };
+  if (i.kind === "service") return { text: "service · waits for you", block: false };
+  if (isNotice(i)) return { text: NOTICE_WORD, block: false };
   if (i.blocking) return { text: `${prWord(i)} · blocks the agent`, block: true };
   return { text: `${prWord(i)} · ${isReview(i) ? "for review" : "not blocking"}`, block: false };
 }
@@ -142,6 +148,9 @@ export function agentWord(agentId: string): string {
   const bare = agentId.startsWith("agent-") ? agentId.slice(6) : agentId;
   return `agent ${bare.slice(0, 8)}`;
 }
+
+// The agent that proposed a service, for the head of its ticket: plain text, and nothing to press.
+export const serviceFrom = (i: QueueItem): string[] => (i.service?.agent ? [`agent ${cleanText(i.service.agent)}`] : []);
 
 // The PR facts the item holds, in the words of the reading pane. `tone` colours the word.
 export type FactWord = { text: string; tone?: "good" | "bad" | "warn" };

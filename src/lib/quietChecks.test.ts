@@ -10,7 +10,7 @@ const at = () => T0 + (n++) * 1000;
 const user = (text: string, via?: "events" | "queue" | "reminder"): Shown => ({ kind: "user", id: `u${n}`, ts: at(), text, ...(via ? { via } : {}) });
 const agent = (text: string): Shown => ({ kind: "assistant", id: `a${n}`, ts: at(), text });
 const step = (label: string): Shown => { const ts = at(); return { kind: "step", id: `s${n}`, ts, tool: "Bash", label, end: ts + 500 }; };
-const rowsOf = (items: Shown[], tickets: QueueItem[] = []): Row[] => threadRows(items, tickets, T0 + 3_600_000, 0, () => "d");
+const rowsOf = (items: Shown[], tickets: QueueItem[] = []): Row[] => threadRows(items, tickets, T0 + 3_600_000, () => "d");
 const types = (rows: { type: string }[]): string[] => rows.map((r) => r.type);
 
 const texts = (rows: Row[]): string[] => rows.map((r) => (r.type === "msg" ? `${r.item.kind}:${"text" in r.item ? r.item.text : ""}` : r.type));

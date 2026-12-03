@@ -94,13 +94,14 @@ function prMark(url: string, facts: Facts): PrMark {
 // The strip of ticket t: open or a due snooze (sortOpen's rule) is the user's turn; a snooze that
 // is not due yet; an answer of the last 24 h in the queue's words. Any other ticket has none.
 function stripOf(t: QueueItem, now: number): Strip | null {
-  const turn: Strip = { id: t.id, title: t.title, kind: "turn" };
+  const base = { id: t.id, title: t.title, at: t.createdAt, ...(t.kind === "pr" ? { prNumber: prNumberOf(prUrlOf(t)) } : {}) };
+  const turn: Strip = { ...base, kind: "turn" };
   if (t.status === "open") return turn;
   if (t.status === "snoozed") {
     const until = t.snoozedUntil ?? 0;
-    return until <= now ? turn : { id: t.id, title: t.title, kind: "snoozed", until };
+    return until <= now ? turn : { ...base, kind: "snoozed", until };
   }
-  if (t.status === "answered" && t.answer && now - t.answer.at < DAY_MS) return { id: t.id, title: t.title, kind: "answered", word: closedText(t) };
+  if (t.status === "answered" && t.answer && now - t.answer.at < DAY_MS) return { ...base, kind: "answered", word: closedText(t) };
   return null;
 }
 

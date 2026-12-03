@@ -26,10 +26,18 @@ import {
   BOOT_ID, CONSOLE_STOPS, SAFE_ID, atomicWrite, codeOf, processLives, sleep, warn,
   type Alive, type HolderTransport, type LaunchResult, type LaunchSpec, type Peeked,
 } from "./transport.js";
+import { testUnitTag } from "../../testseams.js";
 
 const run = promisify(execFile);
 export const HOLDER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "holder.sh");
 export const DEFAULT_UNIT_PREFIX = "agent-headless-";
+// The prefix of this console's local scopes: DEFAULT_UNIT_PREFIX; on a test instance with a unit
+// tag (testseams.ts testUnitTag), agent-headless-<tag>-. Every local transport of the console takes
+// it (headless/wiring.ts), so its launch, its stop of a stale unit and its kill name the same unit.
+export function localUnitPrefix(env: Record<string, string | undefined> = process.env): string {
+  const tag = testUnitTag(env);
+  return tag === null ? DEFAULT_UNIT_PREFIX : `${DEFAULT_UNIT_PREFIX}${tag}-`;
+}
 // fallocate --punch-hole is fast; one that hangs (a stuck filesystem) is killed after this long.
 const TRIM_TIMEOUT_MS = 2000;
 const ERR_TAIL_BYTES = 64 << 10;
@@ -144,7 +152,7 @@ export class LocalTransport implements HolderTransport {
         child.unref();
       } finally { closeSync(errFd); }
 
-      const deadline = Date.now() + (this.opts.startTimeoutMs ?? 10_000);
+      const deadline = Date.now() + (this.opts.startTimeoutMs ?? LAUNCH_START_MS);
       for (;;) {
         const saved = this.savedPid(id);
         if (saved) { this.procs.set(id, { pid: saved.pid, start: saved.start }); return { ok: true }; }
@@ -353,6 +361,49 @@ async function makeFifo(file: string): Promise<void> {
 export function sysBin(name: string): string {
   for (const d of ["/usr/bin", "/bin"]) if (existsSync(`${d}/${name}`)) return `${d}/${name}`;
   throw new Error(`no ${name} in /usr/bin or /bin`);
+}
+
+// The probe of basic protection: can this console start a systemd user scope? setupHeadless runs it
+// at boot (with a switch on) before it makes the local transport; Settings runs it before it turns
+// the switches on (settings/noterminal.ts). One real no-op scope with the same binaries and env as
+// a launch: `systemd-run --user --scope --quiet --collect -- /usr/bin/true`. No shell, no input.
+// The time limit and the env are for tests; a launch's env (systemEnv) is the default. The time
+// limit is a launch's (LAUNCH_START_MS), and a "no" is tried once more (a user manager that is slow
+// at boot): the answer is the second try's.
+export type ScopeProbe = { ok: true } | { ok: false; why: string };
+export const LAUNCH_START_MS = 10_000;
+const SCOPE_PROBE_MS = LAUNCH_START_MS;
+
+export async function probeUserScope(o: { timeoutMs?: number; env?: Record<string, string> } = {}): Promise<ScopeProbe> {
+  const timeoutMs = o.timeoutMs ?? SCOPE_PROBE_MS;
+  const once = async (): Promise<ScopeProbe> => {
+    try {
+      await run(sysBin("systemd-run"), ["--user", "--scope", "--quiet", "--collect", "--", sysBin("true")], {
+        env: (o.env as NodeJS.ProcessEnv | undefined) ?? systemEnv(), timeout: timeoutMs, killSignal: "SIGKILL",
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, why: probeWhy(err, timeoutMs) };
+    }
+  };
+  return oneRetry(once, (p) => !p.ok);
+}
+
+// A first answer that `again` marks (a "no" of the probe, a caps with no answer) is tried once
+// more; the answer is the second try's.
+export async function oneRetry<T>(once: () => Promise<T>, again: (first: T) => boolean): Promise<T> {
+  const first = await once();
+  return again(first) ? once() : first;
+}
+
+// One short line for the console's log (never for the page): the time limit, else the first line of
+// systemd-run's stderr, else the error's message.
+function probeWhy(err: unknown, timeoutMs: number): string {
+  const e = err as { killed?: boolean; signal?: string | null; stderr?: unknown; message?: unknown };
+  if (e?.killed || e?.signal === "SIGKILL") return `no answer in ${timeoutMs % 1000 === 0 ? `${timeoutMs / 1000} s` : `${timeoutMs} ms`}`;
+  const text = typeof e?.stderr === "string" && e.stderr.trim() ? e.stderr : typeof e?.message === "string" ? e.message : String(err);
+  const line = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  return (line || "systemd-run failed").slice(0, 200);
 }
 
 // The environment of systemd-run, systemctl and mkfifo: fixed. systemd-run --user finds the user

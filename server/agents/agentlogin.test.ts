@@ -384,9 +384,10 @@ describe("a guide answer through the real helper (no sudo) and a fake claude", (
       `AGENT_HOME_ROOT=${join(root, "homes")}`, `AGENT_PATH=${bin}:/usr/bin:/bin`, "",
     ].join("\n"));
     // As `claude -p --output-format json`: one JSON envelope with the answer; it echoes what it got.
+    // The helper gives the system prompt in the word of the option (--system-prompt=<text>).
     writeFileSync(join(bin, "claude"), `#!/usr/bin/env bash
 input=$(cat)
-sys=""; while [ $# -gt 0 ]; do [ "$1" = --system-prompt ] && sys=$2; shift; done
+sys=""; while [ $# -gt 0 ]; do case $1 in --system-prompt=*) sys=\${1#--system-prompt=} ;; esac; shift; done
 python3 -c 'import json,sys; print(json.dumps({"type":"result","is_error":False,"result":"answer to "+sys.argv[1]+" / "+sys.argv[2]+" / "+sys.argv[3]}))' "$sys" "$input" "$CLAUDE_CONFIG_DIR"
 `);
     chmodSync(join(bin, "claude"), 0o755);

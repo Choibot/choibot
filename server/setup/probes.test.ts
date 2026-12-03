@@ -21,6 +21,7 @@ import { gh, GhError } from "../gh/exec.js";
 import { listRepos } from "../gh/repos.js";
 import type { AppTokenState } from "../gh/applogin.js";
 import { consoleStepProbes } from "./api.js";
+import type { MissionView } from "./mission.js";
 import { boxProbes, consoleProbes, firstTaskRepos, isHosted, pushRepos, type ConsoleDeps } from "./probes.js";
 import type { BoxFacts } from "./steps.js";
 
@@ -252,7 +253,8 @@ describe("the probes of the running console", () => {
     ({ id, kind: "pr", status: "open", ...over }) as QueueItem;
 
   function deps(o: { records?: AgentRecord[]; items?: QueueItem[]; devices?: number; problem?: string | null; chief?: boolean;
-    areas?: Record<string, { repos: string[]; leadId?: string }> | null; env?: Record<string, string>; botOk?: boolean; link?: ConsoleDeps["link"]; leadWaits?: ConsoleDeps["leadWaits"] } = {}) {
+    areas?: Record<string, { repos: string[]; leadId?: string; removedAt?: number }> | null; env?: Record<string, string>; botOk?: boolean; link?: ConsoleDeps["link"]; leadWaits?: ConsoleDeps["leadWaits"];
+    mission?: ConsoleDeps["mission"] } = {}) {
     const records = o.records ?? [];
     const list = vi.fn(async () => o.items ?? []);
     const bot = vi.fn(async () => (o.botOk === false ? { ok: false as const, error: "Unauthorized" } : { ok: true as const, username: "b", name: "B" }));
@@ -268,6 +270,7 @@ describe("the probes of the running console", () => {
       bot,
       ...(o.link ? { link: o.link } : {}),
       ...(o.leadWaits ? { leadWaits: o.leadWaits } : {}),
+      ...(o.mission ? { mission: o.mission } : {}),
     };
     return { probes: consoleProbes(d), list, bot };
   }
@@ -289,8 +292,27 @@ describe("the probes of the running console", () => {
     expect(await probes.agents()).toEqual({ started: 3, running: 1, pullRequests: 2, tickets: true });
   });
 
-  it("counts the helpers that a lead started, and the pull requests of those helpers or of a lead", async () => {
+  // The tour's lead: the lead of the first area with a repo and a lead record (missionFacts.ts).
+  const SHOP = { shop: { repos: ["shop"], leadId: "lead-shop" } };
+
+  it("an idle agent with a sub-agent at work counts as running; an old command does not", async () => {
+    const bg = { id: "s", kind: "sub" as const, at: Date.now() };
+    const old = { id: "c", kind: "cmd" as const, at: Date.now() - 61 * 60_000 };
+    const { probes } = deps({
+      areas: SHOP,
+      records: [
+        rec("lead-shop", { kind: "lead" }),
+        rec("w1", { status: "idle", bg: [bg] }), rec("w2", { status: "idle", bg: [old] }),
+        rec("h1", { status: "idle", spawnedBy: "lead-shop", bg: [bg] }), rec("h2", { status: "idle", spawnedBy: "lead-shop", bg: [old] }),
+      ],
+    });
+    expect(await probes.agents()).toMatchObject({ started: 4, running: 2 });
+    expect(await probes.leadAgents()).toMatchObject({ started: 2, running: 1 });
+  });
+
+  it("counts the helpers that the tour's lead started, and the pull requests of those helpers (not of the lead; review B)", async () => {
     const { probes, list } = deps({
+      areas: SHOP,
       records: [
         rec("h1", { status: "running", spawnedBy: "lead-shop" }), rec("h2", { spawnedBy: "lead-shop", closedAt: 5, status: "running" }),
         rec("mine", { status: "running" }), rec("by-agent", { status: "running", spawnedBy: "w9" }),
@@ -302,22 +324,43 @@ describe("the probes of the running console", () => {
         item("q4", { agentId: "h1", kind: "choice" }), item("q5", { agentId: "gone-helper" }),
       ],
     });
-    expect(await probes.leadAgents()).toEqual({ started: 2, running: 1, waiting: 0, pullRequests: 2 });
+    // q1 only: q2 is the lead's own, q5 is of an agent with no record and no mission record.
+    expect(await probes.leadAgents()).toEqual({ started: 2, running: 1, waiting: 0, pullRequests: 1, tickets: 1, pins: 0 });
     await probes.agents();
     expect(list).toHaveBeenCalledTimes(1);
-    expect(await deps({ records: [rec("mine", { status: "running" })] }).probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 0 });
+    expect(await deps({ records: [rec("mine", { status: "running" })] }).probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 });
     // A helper that waits for a login (no session yet) is waiting, never running; a closed one is neither.
     const w = { until: null, prompt: "x", signin: true as const };
-    expect(await deps({ records: [rec("h3", { status: "running", spawnedBy: "lead-shop", waitsLogin: w }), rec("h4", { status: "idle", spawnedBy: "lead-shop", waitsLogin: w, closedAt: 5 })] }).probes.leadAgents())
-      .toEqual({ started: 2, running: 0, waiting: 1, pullRequests: 0 });
+    expect(await deps({ areas: SHOP, records: [rec("lead-shop", { kind: "lead" }), rec("h3", { status: "running", spawnedBy: "lead-shop", waitsLogin: w }), rec("h4", { status: "idle", spawnedBy: "lead-shop", waitsLogin: w, closedAt: 5 })] }).probes.leadAgents())
+      .toEqual({ started: 2, running: 0, waiting: 1, pullRequests: 0, tickets: 0, pins: 0 });
   });
 
-  it("a lead that opens the pull request itself, with no helper: its ticket counts (the ticket's agentId is the lead's id, queue/add.ts createdByOf)", async () => {
+  it("a lead that opens the pull request itself, with no helper: its ticket does not count (review B: the lead's own ticket never counts)", async () => {
     const { probes } = deps({
+      areas: SHOP,
       records: [rec("lead-shop", { kind: "lead", status: "running" })],
-      items: [item("q1", { agentId: "lead-shop" })],
+      items: [item("q1", { agentId: "lead-shop" }), item("q2", { agentId: "lead-shop", kind: "question", pin: { widget: "w" } })],
     });
-    expect(await probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 1 });
+    expect(await probes.leadAgents()).toEqual({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 });
+    expect(await probes.answered()).toEqual({ count: 0 });
+  });
+
+  it("tickets: the pin and pull request tickets of a helper of the tour's lead; a withdrawn one is no ticket, a merged pull request stays", async () => {
+    const pin = (id: string, over: Partial<QueueItem> = {}) => item(id, { kind: "question", pin: { widget: "w" }, ...over });
+    const records = [rec("lead-shop", { kind: "lead" }), rec("h1", { spawnedBy: "lead-shop", status: "running" }), rec("mine", { status: "running" })];
+    const count = async (items: QueueItem[]) => { const a = await deps({ areas: SHOP, records, items }).probes.leadAgents(); return { tickets: a.tickets, pins: a.pins }; };
+    // A pin ticket ends S8; so does a pull request ticket.
+    expect(await count([pin("p1", { agentId: "h1" })])).toEqual({ tickets: 1, pins: 1 });
+    expect(await count([item("r1", { agentId: "h1" })])).toEqual({ tickets: 1, pins: 0 });
+    // A withdrawn pin ticket does not; a pull request closed with no merge does not; a merged one does.
+    expect(await count([pin("p2", { agentId: "h1", status: "withdrawn", lastError: "agent-gone" })])).toEqual({ tickets: 0, pins: 0 });
+    expect(await count([item("r2", { agentId: "h1", status: "withdrawn", lastError: "closed" })])).toEqual({ tickets: 0, pins: 0 });
+    expect(await count([item("r3", { agentId: "h1", status: "withdrawn", lastError: "merged" })])).toEqual({ tickets: 1, pins: 0 });
+    // An answered pin ticket ("pin" or "no") stays a ticket.
+    const answered = (value: string) => pin(`a-${value}`, { agentId: "h1", status: "answered", answer: { value, by: "user", via: "tab", at: 2 } as QueueItem["answer"] });
+    expect(await count([answered("pin"), answered("no")])).toEqual({ tickets: 2, pins: 2 });
+    // Not the person's own agent, not another question.
+    expect(await count([pin("p3", { agentId: "mine" }), item("c1", { agentId: "h1", kind: "choice" })])).toEqual({ tickets: 0, pins: 0 });
   });
 
   it("counts only a pull request ticket that closed as merged", async () => {
@@ -331,8 +374,8 @@ describe("the probes of the running console", () => {
     expect(await deps({ chief: false }).probes.merged()).toEqual({ count: 0 });
   });
 
-  it("answered counts the tickets of a lead or a lead's helper that have an answer, status answered, or merged; not a worker ticket", async () => {
-    const records = [rec("h1", { spawnedBy: "lead-shop" }), rec("mine", { status: "running" })];
+  it("answered counts the tickets of a helper of the tour's lead that have an answer, status answered, or merged; not the lead's own, not a worker ticket", async () => {
+    const records = [rec("lead-shop", { kind: "lead" }), rec("h1", { spawnedBy: "lead-shop" }), rec("mine", { status: "running" })];
     const items = [
       item("a1", { agentId: "h1", answer: { value: "merge" } as QueueItem["answer"] }),
       item("a2", { agentId: "lead-shop", status: "answered" }),
@@ -341,14 +384,21 @@ describe("the probes of the running console", () => {
       item("a5", { agentId: "h1", status: "withdrawn", lastError: "closed" }),
       item("a6", { agentId: "mine", status: "answered" }),
       item("a7", { agentId: "h1", kind: "choice", status: "answered" }),
+      // A pin ticket: "pin" and "no" are both an answer; open or withdrawn is none.
+      item("a8", { agentId: "h1", kind: "question", pin: { widget: "w" }, status: "answered", answer: { value: "pin" } as QueueItem["answer"] }),
+      item("a9", { agentId: "h1", kind: "question", pin: { widget: "w" }, status: "answered", answer: { value: "no" } as QueueItem["answer"] }),
+      item("a10", { agentId: "h1", kind: "question", pin: { widget: "w" } }),
+      item("a11", { agentId: "h1", kind: "question", pin: { widget: "w" }, status: "withdrawn", lastError: "agent-gone" }),
+      item("a12", { agentId: "mine", kind: "question", pin: { widget: "w" }, status: "answered", answer: { value: "pin" } as QueueItem["answer"] }),
     ];
-    expect(await deps({ records, items }).probes.answered()).toEqual({ count: 3 });
+    // a1, a3, a8, a9 (a2 is the lead's own: review B).
+    expect(await deps({ areas: SHOP, records, items }).probes.answered()).toEqual({ count: 4 });
+    // "No" alone ends S9 as "Pin" does.
+    expect(await deps({ areas: SHOP, records, items: [items[8]] }).probes.answered()).toEqual({ count: 1 });
     expect(await deps({ chief: false }).probes.answered()).toEqual({ count: 0 });
   });
 
-  it("tourFacts reads the repo, the lead and its wait, the newest running helper, the first open ticket and the readme", async () => {
-    mkdirSync(join(dir, "shop"));
-    writeFileSync(join(dir, "shop", "README.md"), "x");
+  it("tourFacts reads the repo, the lead and its wait, the newest running helper and the first ticket with no answer, with its kind", async () => {
     vi.mocked(listRepos).mockResolvedValue([{ name: "shop", slug: "me/shop", path: join(dir, "shop") }]);
     vi.mocked(gh).mockResolvedValue("true");
     const records = [
@@ -361,21 +411,39 @@ describe("the probes of the running console", () => {
     const items = [item("t0", { agentId: "mine" }), item("t1", { agentId: "h1", status: "answered" }), item("t2", { agentId: "h2" })];
     const { probes } = deps({ records, items, env: { WORKSPACE_DIR: dir }, areas: { shop: { repos: ["shop"], leadId: "lead-shop" } }, leadWaits: (id) => id === "lead-shop" });
     expect(await probes.tourFacts()).toEqual({
-      repo: "shop", lead: { area: "shop", waits: true }, helper: { id: "h2", title: "New one" }, ticket: { id: "t2" }, readme: true,
+      repo: "shop", lead: { area: "shop", waits: true }, helper: { id: "h2", title: "New one" }, ticket: { id: "t2", kind: "pr" },
     });
+    // An open pin ticket of a helper is a ticket too, with its kind.
+    const pinned = deps({ records, items: [item("t3", { agentId: "h2", kind: "question", pin: { widget: "w" } })], env: { WORKSPACE_DIR: dir }, areas: { shop: { repos: ["shop"], leadId: "lead-shop" } } });
+    expect((await pinned.probes.tourFacts()).ticket).toEqual({ id: "t3", kind: "pin" });
   });
 
   it("tourFacts: a lead that waits on the second sign-in (leadWaits true, the record has no login hold) gives waits true", async () => {
-    const { probes } = deps({ records: [rec("lead-shop", { kind: "lead" })], areas: { shop: { repos: [] } }, leadWaits: () => true });
+    const { probes } = deps({ records: [rec("lead-shop", { kind: "lead" })], areas: { shop: { repos: ["shop"] } }, leadWaits: () => true });
     expect((await probes.tourFacts()).lead).toEqual({ area: "shop", waits: true });
   });
 
-  it("tourFacts gives null and false for every part that fails or is missing, and never throws", async () => {
+  it("tourFacts takes its lead from the one rule of the mission (missionFacts.ts tourLead), not from its own copy", async () => {
+    const records = [rec("lead-docs", { kind: "lead" }), rec("lead-old", { kind: "lead" }), rec("lead-shop", { kind: "lead" }), rec("lead-app", { kind: "lead" })];
+    // An area with no repo and a removed area come first: neither has the tour's lead.
+    const areas = { docs: { repos: [], leadId: "lead-docs" }, old: { repos: ["old"], leadId: "lead-old", removedAt: 5 }, shop: { repos: ["shop"], leadId: "lead-shop" }, app: { repos: ["app"], leadId: "lead-app" } };
+    const waits = vi.fn((id: string) => id === "lead-app");
+    expect((await deps({ records, areas, leadWaits: waits }).probes.tourFacts()).lead).toEqual({ area: "shop", waits: false });
+    expect(waits).toHaveBeenCalledWith("lead-shop");
+    // A mission record names its lead: that one, also when another area comes first.
+    const view: MissionView = { state: "sent", area: "app", repo: "app", ask: null, tries: 1, ticket: null };
+    const mission = { current: async () => ({ v: 1 as const, area: "app", leadId: "lead-app", text: "x", sentAt: 1, tries: 1 }), view: async () => view };
+    expect((await deps({ records, areas, mission, leadWaits: waits }).probes.tourFacts()).lead).toEqual({ area: "app", waits: true });
+    // No area with a repo and a lead record: no lead.
+    expect((await deps({ records, areas: { docs: areas.docs, old: areas.old } }).probes.tourFacts()).lead).toBeNull();
+  });
+
+  it("tourFacts gives null for every part that fails or is missing, and never throws", async () => {
     vi.mocked(listRepos).mockRejectedValue(new Error("no folder"));
     const bad = deps({ chief: false, areas: null, env: { WORKSPACE_DIR: dir } });
-    expect(await bad.probes.tourFacts()).toEqual({ repo: null, lead: null, helper: null, ticket: null, readme: false });
+    expect(await bad.probes.tourFacts()).toEqual({ repo: null, lead: null, helper: null, ticket: null });
     const broken = deps({ areas: { shop: { repos: ["shop"], leadId: "lead-shop" } }, records: [rec("lead-shop", { kind: "lead" })], env: { WORKSPACE_DIR: dir }, leadWaits: () => { throw new Error("x"); } });
-    expect(await broken.probes.tourFacts()).toEqual({ repo: null, lead: { area: "shop", waits: false }, helper: null, ticket: null, readme: false });
+    expect(await broken.probes.tourFacts()).toEqual({ repo: null, lead: { area: "shop", waits: false }, helper: null, ticket: null });
   });
 
   it("says Telegram is not set up without a bot, and asks nobody", async () => {

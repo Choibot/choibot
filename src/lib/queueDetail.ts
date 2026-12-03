@@ -3,6 +3,7 @@
 // All item text is untrusted: callers render it as plain text.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
+import { isNotice, NOTICE_DONE } from "../../server/chief/queue/notice";
 
 export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "no" | "snooze" | "withdraw"; label: string; key?: string };
 
@@ -31,6 +32,9 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
   // The usage-limit ticket: its rows' buttons are its own (LimitPanel); it has no snooze (the
   // agents wait now). Withdraw dismisses it until a new block comes.
   if (i.kind === "limit") return [{ id: "withdraw", label: "Withdraw" }];
+  // The service ticket: Start and Not now are in its block (ServicePanel). A start ticket has no
+  // Withdraw: Not now also ends the proposal. A failed one has no button of its own.
+  if (i.kind === "service") return i.service?.what === "failed" ? [{ id: "withdraw", label: "Withdraw" }] : [];
   if (isPin(i)) {
     out.push({ id: "pin", label: PIN_LABEL, key: "p" }, { id: "no", label: NO_LABEL, key: "n" });
   } else if (isReview(i)) {
@@ -38,11 +42,13 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
     out.push({ id: "changes", label: "Request changes", key: "c" });
   } else {
     if (canAccept(i)) out.push({ id: "accept", label: "Accept suggestion", key: "Enter" });
+    // A notice waits for no answer: Done closes it, so it has no Withdraw.
+    if (isNotice(i)) out.push({ id: "approve", label: NOTICE_DONE.label, key: "a" });
     // A "Make this a rule?" item (the console's own): its reply is the new rule text.
     out.push({ id: "reply", label: i.rule ? "Edit" : "Reply", key: "r" });
   }
   out.push({ id: "snooze", label: "Snooze 1 h", key: "s" });
-  out.push({ id: "withdraw", label: "Withdraw" });
+  if (!isNotice(i)) out.push({ id: "withdraw", label: "Withdraw" });
   return out;
 }
 

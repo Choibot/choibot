@@ -34,7 +34,7 @@ describe("pick", () => {
   it("builds claude argv through the adapter", () => {
     const args = pick(rec()).buildArgs({ systemPrompt: "S" }, { prompt: "P", settingsPath: "/s.json" });
     expect(args).toEqual([
-      "--append-system-prompt", "S", "--dangerously-skip-permissions", "--settings", "/s.json", "P",
+      "--append-system-prompt=S", "--dangerously-skip-permissions", "--settings", "/s.json", "--", "P",
     ]);
   });
 });

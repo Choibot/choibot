@@ -32,6 +32,11 @@ AGENT_HOME_ROOT=/srv/choibot-agent-homes
 # (default /usr/local/bin:/usr/bin:/bin).
 #AGENT_PATH=/usr/local/bin:/usr/bin:/bin
 
+# Services (strong-setup writes it): the folder of the approved programs that
+# the console starts as services. Of the console's account; the agents' account
+# reads it and cannot change it. Without it the helper starts no service.
+#SERVICES_DIR=/srv/choibot/services
+
 # The second account of strong protection (strong-setup writes these; the
 # fleet master, the leads and the Coordinator run as it). CHIEF_UID and
 # CHIEF_DTACH_DIR: both or none. AGENT_UID: the workers' uid.
@@ -44,3 +49,10 @@ AGENT_HOME_ROOT=/srv/choibot-agent-homes
 # and cannot change). Without them the helper starts nothing as that account.
 #CHIEF_TMP_DIR=<home of the second account>/.tmp
 #CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json
+# Optional. The folders of the headless sessions (caps, hspawn and the other
+# h-verbs): HEADLESS_DIR of the workers' account, CHIEF_HEADLESS_DIR of the
+# second account. Each: a real folder of that account, mode 0700, no ACL, no
+# link on its path. Without it the h-verbs of that account refuse, and caps
+# prints hverbs=0.
+#HEADLESS_DIR=/srv/choibot/agent-homes/.headless
+#CHIEF_HEADLESS_DIR=/srv/choibot/agent-homes/chief/.headless

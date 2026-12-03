@@ -22,7 +22,7 @@ import { BoxCodes, DOOR_OP_HEADER, DOOR_PROOF_HEADER, RELINK_PROOF, RELINK_ROUTE
 import { gateMerge, gateUser, makeGate } from "./chief/gate.js";
 import { ADD_DEVICE_ROUTE, registerAddDevice } from "./chief/adddevice.js";
 import { registerStrongAccess } from "./chief/access.js";
-import { VERSION_HEADER, registerVersionHeader } from "./release.js";
+import { UPDATE_HEADER, VERSION_HEADER, registerVersionHeader } from "./release.js";
 import {
   PROXY_ENV, PROXY_TOKEN_HEADER, allowedWithoutDevice, behindChoiBotDoor, doorProof, hostInRange, inRange, installProxyGate, isTrustedProxyRequest, listenProxy, localAddressIn,
   parseProxySettings, privateRange, readProxySettings, registerDeviceGate, registerProxyHeaderStrip, devListenerRefusal, stripProxyHeader, type ProxyListener,
@@ -54,12 +54,12 @@ type World = { app: FastifyInstance; proxy: ProxyListener; devices: DeviceStore;
 // A console with the walls of the real one: the proxy gate on the HTTP server, the origin guard,
 // the first-run lock (optional), the outer gate, and routes guarded as Deploy/Settings (gateUser)
 // and Merge (gateMerge) are.
-async function world(o: { lock?: boolean; strong?: boolean; token?: string; account?: string | null } = {}): Promise<World> {
+async function world(o: { lock?: boolean; strong?: boolean; token?: string; account?: string | null; update?: () => string | null } = {}): Promise<World> {
   const d = mkdtempSync(join(dir, "w-"));
   const app = Fastify();
   installProxyGate(app.server, o.token === undefined ? HASH : createHash("sha256").update(o.token, "utf8").digest("hex"));
   registerProxyHeaderStrip(app);
-  registerVersionHeader(app, { version: 849, commit: "b".repeat(40) });
+  registerVersionHeader(app, { version: 849, commit: "b".repeat(40) }, o.update);
   await app.register(websocket);
   registerOriginGuard(app);
   const devices = new DeviceStore(join(d, "devices.json"));
@@ -263,6 +263,23 @@ describe("the private listener", () => {
     expect(local.headers.get(VERSION_HEADER)).toBeNull();
     const injected = await w.app.inject({ method: "GET", url: "/" });
     expect(injected.headers[VERSION_HEADER]).toBeUndefined();
+  });
+
+  it("gives the door the word of root's updater in the same way, as it is now; no header when there is no word", async () => {
+    let word: string | null = "security-blocked";
+    const w = await world({ update: () => word });
+    const page = ok(await call(w, { path: "/", method: "HEAD" }));
+    expect([page.status, page.headers[UPDATE_HEADER], page.headers[VERSION_HEADER]]).toEqual([200, "security-blocked", `849 ${"b".repeat(40)}`]);
+    word = "none";
+    const refused = ok(await call(w, { path: "/api/events" }));
+    expect([refused.status, refused.headers[UPDATE_HEADER]]).toEqual([401, "none"]);
+    expect((await fetch(`http://127.0.0.1:${w.loopbackPort}/`)).headers.get(UPDATE_HEADER)).toBeNull();
+    expect((await w.app.inject({ method: "GET", url: "/" })).headers[UPDATE_HEADER]).toBeUndefined();
+    word = null;
+    const none = ok(await call(w, { path: "/", method: "HEAD" }));
+    expect([none.status, UPDATE_HEADER in none.headers, VERSION_HEADER in none.headers]).toEqual([200, false, true]);
+    // A console with no updater at all.
+    expect(UPDATE_HEADER in ok(await call(await world(), { path: "/", method: "HEAD" })).headers).toBe(false);
   });
 
   it("removes the token header of a request that did not come through the server's events (an inject, a second server)", async () => {

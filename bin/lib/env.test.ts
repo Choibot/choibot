@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
+import { NO_TERMINAL_KEYS } from "../../server/agents/switches.mjs";
 import { ENV_SCHEMA, parseEnv, isMissing, generateSecret, serializeEnv, renderEnvExample } from "./env.js"; // writeEnvFile imported inside its test
 
 const byKey = (k: string) => ENV_SCHEMA.find((e) => e.key === k)!;
@@ -48,6 +49,15 @@ describe("env schema", () => {
     writeEnvFile(join(dir, ".env"), new Map([["A", "1"]]));
     expect(statSync(join(dir, ".env")).mode & 0o777).toBe(0o600);
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("carries the three switches of the agents with no terminal as commented core keys, example 1", () => {
+    for (const k of NO_TERMINAL_KEYS) {
+      expect(byKey(k), k).toMatchObject({ group: "core", commentedInExample: true, example: "1" });
+      expect(byKey(k).comment, k).toMatch(/new install/);
+    }
+    // A lead of strong protection moves only after the one sign-in.
+    expect(byKey("AGENT_HEADLESS_LEADS").comment).toMatch(/one Claude sign-in/);
   });
 
   it("carries the issues keys as commented examples in the right groups", () => {

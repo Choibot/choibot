@@ -4,6 +4,8 @@
 # its pid in <root>/state. It never talks to a real service manager.
 #   <root>/state/service-env   more env lines (KEY=value) for the unit, for a test that needs a
 #                              test knob of the console (the path test: its fake Telegram).
+#   <root>/state/drop-env      keys that the next start that succeeds removes from the settings
+#                              file (below).
 . "$(dirname "$(readlink -f "$0")")/_lib.sh"
 [ "${1:-}" = --user ] || { echo "fake systemctl: only --user" >&2; exit 1; }
 shift
@@ -31,6 +33,26 @@ start() {
   wd=$(sed -n 's/^WorkingDirectory=//p' "$f")
   envfile=$(sed -n 's/^EnvironmentFile=//p' "$f")
   exec_line=$(sed -n 's/^ExecStart=//p' "$f")
+  # <root>/state/drop-env (key names, one per line; used once): the first start that gets here
+  # (after the check of state/service above) removes the KEY=… lines of those keys from the
+  # unit's settings file, in place. The path test's --terminal: set-up wrote the keys; this makes
+  # the state of an install from before.
+  if [ -f "$STATE/drop-env" ] && [ -n "$envfile" ] && [ -f "$envfile" ]; then
+    local keys rc=0
+    keys=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*$' "$STATE/drop-env" | paste -sd'|' -)
+    if [ -n "$keys" ]; then
+      # grep: 0 = lines kept, 1 = no line kept (an empty file is right), above 1 = an error.
+      grep -vE "^($keys)=" "$envfile" >"$envfile.drop" || rc=$?
+      if [ "$rc" -gt 1 ]; then
+        rm -f "$envfile.drop"
+        echo "fake systemctl: drop-env: grep failed (exit $rc); the settings file stays as it is." >&2
+        return 1
+      fi
+      cat "$envfile.drop" >"$envfile" # the same file: its mode and owner stay
+      rm -f "$envfile.drop"
+    fi
+    rm -f "$STATE/drop-env"
+  fi
   local envs=()
   while IFS= read -r line; do envs+=("${line#Environment=}"); done < <(grep '^Environment=' "$f" | grep -v '^Environment=PATH=')
   if [ -n "$envfile" ] && [ -f "$envfile" ]; then

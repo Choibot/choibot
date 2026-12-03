@@ -102,7 +102,7 @@ export function stepLabel(tool: string, input: unknown): string {
   switch (tool) {
     case "Bash": return oneLine(desc || str(i.command).split("\n")[0] || "Run a command");
     case "Agent":
-    case "Task": return oneLine(`${desc || "Run a subagent"} (subagent)`);
+    case "Task": return oneLine(`${desc || "Run a sub-agent"} (sub-agent)`);
     case "Read": return oneLine(`Read ${shortPath(str(i.file_path))}`);
     case "Edit":
     case "MultiEdit": return oneLine(`Edit ${shortPath(str(i.file_path))}`);

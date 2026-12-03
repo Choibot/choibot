@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { FIRST_TASK_DIRECT, specFirst } from "../agents/method.js";
 import type { PromptKind } from "../agents/prompt.js";
 import type { AgentRecord } from "../agents/store.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
 import type { QueueItem } from "../chief/queue/types.js";
 
 export const FIRST_TASK_TITLE = "Add a “Run it locally” section to the README";
@@ -123,7 +124,7 @@ export type FirstAgentDeps = {
 const agentState = (r: AgentRecord | null): FirstAgentState => {
   if (!r) return "gone";
   if (r.closedAt !== undefined) return "closed";
-  return r.status === "running" ? "working" : r.status === "idle" ? "waiting" : r.status === "error" ? "error" : "ended";
+  return r.status === "running" || bgWorks(r) ? "working" : r.status === "idle" ? "waiting" : r.status === "error" ? "error" : "ended";
 };
 
 // The id of a ticket for the view, with `branch` for a ticket of a branch of a repo on the server.

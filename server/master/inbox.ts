@@ -142,7 +142,8 @@ export class MasterInbox {
   }
 
   onHook(event: string, source?: string): void {
-    if (event === "Notification") return;
+    // A hook of a sub-agent says nothing about the turn: it must not move the busy limit.
+    if (event === "Notification" || event === "SubagentStart" || event === "SubagentStop") return;
     this.lastSignalAt = this.now();
     this.timeoutArmed = true; // a real master hook event re-arms the busy timeout
     this.turnState = turnAfterHook(this.turnState, event, source);

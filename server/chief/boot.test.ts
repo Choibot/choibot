@@ -4,7 +4,7 @@
 // boot callbacks are fakes.
 import Fastify, { type FastifyInstance } from "fastify";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,7 +13,7 @@ import { ComposerGate, registerComposerApi } from "../agents/composer.js";
 import type { AgentRecord } from "../agents/store.js";
 import { AGENT_DTACH_DIR_RESOLVED } from "../agents/terminal.js";
 import { registerChiefApi } from "./api.js";
-import { PAIR_TTL_MS, USER_HEADER } from "./auth.js";
+import { CONSOLE_HEADER, PAIR_TTL_MS, USER_HEADER } from "./auth.js";
 import {
   agentRoots, captureDeps, chiefAuthMode, coalesce, deleteExpiredPairMessage, gitIsAncestor, loadCardIndex, makeAutoAnswer, makeChiefCore,
   makeDistillRunner, queueAddDeps, relayQueueAdd, runAgentBoot, runChiefBoot, runChiefPreReconcile, startCardPoster, weekCounts,
@@ -94,6 +94,63 @@ describe("makeChiefCore", () => {
   it("consoleUrl drops a trailing slash, so a link is <origin>/#pair=<code>", async () => {
     const core = makeChiefCore({ ...LOG, CHIEF_CONSOLE_URL: "https://console.example.ts.net/", CHIEF_DATA_DIR: await dataDir() }, { agents });
     expect(core.consoleUrl).toBe("https://console.example.ts.net");
+  });
+
+  // The token of the console's own account (consoletoken.ts): each active core makes it. The gate,
+  // which every route asks, gets it only with strong protection.
+  const tokenIn = (root: string) => readFile(join(root, "console-token"), "utf8").then((t) => t.trim());
+  const callerWith = (core: ChiefCore, token: string) =>
+    core.gate.caller({ headers: { [CONSOLE_HEADER]: token } } as unknown as Parameters<typeof core.gate.caller>[0]);
+
+  it("a plain install: a 0600 token file, the notice route's token, and a gate that knows no level \"console\"", async () => {
+    const root = await dataDir();
+    const log = vi.fn();
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root }, { agents, log });
+    expect(existsSync(join(root, "console-token"))).toBe(false); // not before the console has its port
+    core.writeConsoleToken();
+    expect(lstatSync(join(root, "console-token")).mode & 0o777).toBe(0o600);
+    const token = await tokenIn(root);
+    expect(core.noticeToken?.verify(token)).toBe(true);
+    expect((await callerWith(core, token)).level).toBe("none");
+    expect(log).not.toHaveBeenCalled();
+    expect(JSON.stringify(core)).not.toContain(token);
+  });
+
+  it("strong protection: the gate and the notice route take the same token", async () => {
+    const root = await dataDir();
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root, CHIEF_AGENT_UID: "1001" }, { agents, log: vi.fn() });
+    core.writeConsoleToken();
+    const token = await tokenIn(root);
+    expect(core.noticeToken?.verify(token)).toBe(true);
+    expect((await callerWith(core, token)).level).toBe("console");
+  });
+
+  it("a misconfigured core makes no token", async () => {
+    const root = await dataDir();
+    const core = makeChiefCore({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_DATA_DIR: root }, { agents, log: vi.fn() });
+    core.writeConsoleToken();
+    expect(core.noticeToken).toBeUndefined();
+    expect(existsSync(join(root, "console-token"))).toBe(false);
+  });
+
+  it("a token that cannot be written: a plain install starts with one log line and no token; strong protection does not start", async () => {
+    const root = await dataDir();
+    await mkdir(join(root, "console-token", "x"), { recursive: true });
+    const log = vi.fn();
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root }, { agents, log });
+    core.writeConsoleToken();
+    expect(core.active).toBe(true);
+    expect(core.noticeToken).toBeUndefined();
+    expect(log.mock.calls).toEqual([[expect.stringMatching(/^\[chief\] the token for scripts was not written \((EISDIR|ENOTEMPTY|EEXIST)\): `queue notice` is off until the next start$/)]]);
+    const strong = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: root, CHIEF_AGENT_UID: "1001" }, { agents, log });
+    expect(() => strong.writeConsoleToken()).toThrow();
+  });
+
+  it("index.ts writes the token after the console has its port: a second start leaves the first one's token", async () => {
+    const index = await readFile(new URL("../index.ts", import.meta.url), "utf8");
+    const [listen, write] = [index.indexOf("await app.listen("), index.indexOf("chief?.writeConsoleToken()")];
+    expect(listen).toBeGreaterThan(0);
+    expect(write).toBeGreaterThan(listen);
   });
 
   it("exposes the rule store and the classified log at the chief paths, and the tunables", async () => {

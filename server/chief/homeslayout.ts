@@ -25,14 +25,19 @@ export const homesRootWant = (twoAccount: boolean): string => (twoAccount ? "275
 export type LayoutStat = { uid: number; gid: number; mode: number; link: boolean; dir: boolean };
 export type HomesProblem = { path: string; why: string };
 
-// The entries of AGENT_HOME_ROOT with two accounts, and who owns each ("root" or the console):
-// the set-up makes them (bin/lib/strong-root.ts). Also allowed: cron-master (the console's: the
-// home of the retired cron master on an older install) and lost+found (root's: a homes folder
-// that is a file system of its own). Any other entry is a problem.
-export const HOMES_ENTRIES: Readonly<Record<string, "root" | "console">> = {
+// The entries of AGENT_HOME_ROOT with two accounts, and who owns each (root, the console, or the
+// workers' account): the set-up makes them (bin/lib/strong-root.ts). .headless is the workers'
+// folder of the agents with no terminal (the helper's HEADLESS_DIR). Also allowed: cron-master
+// (the console's: the home of the retired cron master on an older install) and lost+found (root's:
+// a homes folder that is a file system of its own). Any other entry is a problem.
+export type HomesOwner = "root" | "console" | "agent";
+export const HOMES_ENTRIES: Readonly<Record<string, HomesOwner>> = {
   clones: "root", chief: "root", uploads: "console", settings: "console", "cron-spool": "console",
-  "cron-master": "console", "lost+found": "root",
+  ".headless": "agent", "cron-master": "console", "lost+found": "root",
 };
+// The uid that must own an entry of `owner`: null when that account is not known.
+export const ownerUid = (owner: HomesOwner, ids: { consoleUid: number; agentUid: number | null }): number | null =>
+  owner === "root" ? 0 : owner === "console" ? ids.consoleUid : ids.agentUid;
 
 // The local accounts (/etc/passwd, /etc/group: the set-up makes local accounts).
 export type AccountFiles = { passwd: string; group: string };
@@ -81,11 +86,12 @@ function chain(dir: string): string[] {
 // - `real` not in its rule (homesRootMode), and group write on any folder above it;
 // - `chiefDir` with the group of `real`, or (with `accounts`) a group that chiefGroupProblem refuses;
 // - (with `entries`) an entry of `real` that is not in HOMES_ENTRIES, or not a real folder of its
-//   owner (`consoleUid` for the console's entries).
+//   owner (`consoleUid` for the console's entries, `agentUid` for the workers' entry; with no
+//   `agentUid` that entry is a problem).
 // A `chiefDir` that does not exist yet is no problem: nothing lives there.
 export function homesLayoutProblem(o: {
   root: string; real: string; chiefDir: string; lstat: (p: string) => LayoutStat;
-  entries?: { readdir: (p: string) => string[]; consoleUid: number };
+  entries?: { readdir: (p: string) => string[]; consoleUid: number; agentUid: number | null };
   accounts?: { files: AccountFiles; chiefUid: number | null; workerUid: number | null };
 }): HomesProblem | null {
   const read = (p: string): LayoutStat | HomesProblem => {
@@ -132,8 +138,9 @@ export function homesLayoutProblem(o: {
       const s = read(`${o.real}/${name}`);
       if (isProblem(s)) return { path, why: s.why };
       if (s.link || !s.dir) return { path, why: s.link ? "a link" : "not a folder" };
-      const want = owner === "root" ? 0 : o.entries.consoleUid;
-      if (s.uid !== want) return { path, why: `owner uid ${s.uid}, want ${owner === "root" ? "root" : `the console (uid ${want})`}` };
+      const want = ownerUid(owner, o.entries);
+      const who = owner === "root" ? "root" : owner === "console" ? `the console (uid ${want})` : want === null ? "the workers' account (no uid known)" : `the workers' account (uid ${want})`;
+      if (s.uid !== want) return { path, why: `owner uid ${s.uid}, want ${who}` };
     }
   }
   if (root !== o.real) {

@@ -3,9 +3,11 @@
 // the agent said (markdown), and the tool steps between, folded into one line.
 // While the agent runs, one live line shows the current step and its time.
 // The agent's queue tickets show in the conversation, at the place where it
-// asked: an open one as a card with the Queue view's actions, a closed one as
-// a small card with the answer. The speaker's name shows once per group of
-// rows from the same speaker (lib/threadWho).
+// asked: the newest open one as a card with the Queue view's actions, the other
+// open ones as one line each, a closed one as a small card with the answer.
+// The line above the message box (TicketBar) holds the open tickets that are no
+// card, so the end of the thread is only the conversation. The speaker's name
+// shows once per group of rows from the same speaker (lib/threadWho).
 "use client";
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { viewMemory } from "../lib/viewCache";
@@ -19,10 +21,14 @@ import { threadRows, type Row } from "../lib/threadTickets";
 import { hideActivity as withoutActivity } from "../lib/quietChecks";
 import { speakerHeads, speakerOf, type SpeakerHead } from "../lib/threadWho";
 import { ACK_TEXT, outLabel, type OutRow } from "../lib/outbox";
+import { splitSent } from "../lib/sentFiles";
 import type { Outbox } from "../lib/useOutbox";
 import type { UseQueue } from "../lib/useQueue";
 import { NO_QUEUE, useThreadTickets } from "../lib/useThreadTickets";
-import { TicketCard, TicketLine, TicketsAbove, TicketZoom, useTicketCards } from "./ThreadTicket";
+import { cardHasFocus, useTicketLine, type TicketAsk } from "../lib/useTicketLine";
+import { TicketCard, TicketLine, TicketSmall, TicketZoom, useTicketCards } from "./ThreadTicket";
+import { SentFiles } from "./SentFiles";
+import { TicketBar } from "./TicketBar";
 import { useSubThread } from "../lib/useSubThread";
 import { ArrowDownIcon, ChevronIcon } from "./SideIcons";
 import s from "./ThreadView.module.css";
@@ -86,17 +92,21 @@ function WhoLine({ head }: { head: SpeakerHead }) {
 
 const VIA_TAG: Record<string, string> = { queue: "queue answer", command: "command", shell: "shell" };
 
-const UserText = memo(function UserText({ text, onToggle }: { text: string; onToggle: () => void }) {
+// `filesOf`: the agent that got the upload paths at the end of the text. They show as files below the
+// text. With no agent the text stays as it is.
+const UserText = memo(function UserText({ text: whole, filesOf, onToggle }: { text: string; filesOf?: string; onToggle: () => void }) {
+  const { text, files } = useMemo(() => (filesOf ? splitSent(whole, filesOf) : { text: whole, files: [] }), [whole, filesOf]);
   const long = text.length > LONG_PROMPT_CHARS || text.split("\n").length > LONG_PROMPT_LINES;
   const [open, setOpen] = useState(false);
   return (
     <>
-      <div className={`${s.plain} ${long && !open ? s.clamped : ""}`}>{text}</div>
+      {(text !== "" || files.length === 0) && <div className={`${s.plain} ${long && !open ? s.clamped : ""}`}>{text}</div>}
       {long && (
         <button type="button" className={s.more} onClick={() => { onToggle(); setOpen((v) => !v); }}>
           {open ? "Show less" : "Show all"}
         </button>
       )}
+      {filesOf && files.length > 0 && <SentFiles agentId={filesOf} files={files} />}
     </>
   );
 });
@@ -115,8 +125,8 @@ const UNREAD: Record<string, string> = {
 // that was not sent has a line with room: it has the Retry and Remove buttons.
 // `ack`: the user's last message in the pane of a lead with no terminal (lib/outbox.ts ackLine);
 // it takes the place of the outbox's line while that is "sending" or none.
-const MessageRow = memo(function MessageRow({ m, onToggle, out, onRetry, onRemove, ack }: {
-  m: Message; onToggle: () => void; out?: OutRow; onRetry?: (id: string) => void; onRemove?: (id: string) => void;
+export const MessageRow = memo(function MessageRow({ m, agentId, onToggle, out, onRetry, onRemove, ack }: {
+  m: Message; agentId?: string; onToggle: () => void; out?: OutRow; onRetry?: (id: string) => void; onRemove?: (id: string) => void;
   ack?: "sending" | "sent" | null;
 }) {
   const mine = speakerOf(m).mine;
@@ -145,7 +155,7 @@ const MessageRow = memo(function MessageRow({ m, onToggle, out, onRetry, onRemov
       <>
         <div className={s.bubble} data-kind={m.kind} data-mine={mine ? "" : undefined} data-out={out?.state} data-off={off ? "" : undefined}>
           {tag && <span className={s.via}>{tag}{m.via === "queue" && m.ref ? ` · ${m.ref}` : ""}</span>}
-          <UserText text={m.text} onToggle={onToggle} />
+          <UserText text={m.text} filesOf={m.via && m.via !== "command" ? undefined : agentId} onToggle={onToggle} />
           {state}
         </div>
         {line}
@@ -260,7 +270,7 @@ const SubRow = memo(function SubRow({ agentId, blockKey, step, sub, status, skew
             ? <svg viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7" /></svg>
             : v.state === "failed" ? <svg viewBox="0 0 16 16"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7" /></svg> : <Chev open={open} />}
         </span>
-        <span className={s.subKind}>{v.agentType ? `${v.agentType} subagent` : "Subagent"}</span>
+        <span className={s.subKind}>{v.agentType ? `${v.agentType} sub-agent` : "Sub-agent"}</span>
         <span className={s.subTitle}>{v.title}</span>
         <span className={s.subMeta}>
           {SUB_STATE[v.state] && <span className={s.subState}>{SUB_STATE[v.state]}</span>}
@@ -284,7 +294,7 @@ function SubBrief({ m, first, onRead }: { m: Message; first: boolean; onRead: ()
     <div className={s.steps}>
       <button type="button" className={s.fold} aria-expanded={open} onClick={() => { onRead(); setOpen((x) => !x); }}>
         <Chev open={open} />
-        <span className={s.count}>{first ? "Brief" : "Message to the subagent"}</span>
+        <span className={s.count}>{first ? "Brief" : "Message to the sub-agent"}</span>
         {!open && <span className={s.last}>{m.text.slice(0, 200)}</span>}
       </button>
       {open && <div className={s.subBrief}><Md text={m.text} /></div>}
@@ -294,7 +304,7 @@ function SubBrief({ m, first, onRead }: { m: Message; first: boolean; onRead: ()
 
 // The subagent's own thread: its steps, what it wrote between them, the
 // subagents it started, and its final message. Read when the line opens.
-function SubBody({ agentId, subId, running, skew, depth, onRead }: {
+export function SubBody({ agentId, subId, running, skew, depth, onRead }: {
   agentId: string; subId: string; running: boolean; skew: number; depth: number; onRead: () => void;
 }) {
   const t = useSubThread(agentId, subId, running);
@@ -330,7 +340,7 @@ function SubBody({ agentId, subId, running, skew, depth, onRead }: {
           if (b.item.kind !== "assistant") return <SubBrief key={b.key} m={b.item} first={b.item.id === firstId} onRead={onRead} />;
           return (
             <div key={b.key} className={s.subMsg} data-kind="subagent">
-              <div className={s.subWho}>Subagent<time>{fmtClock(b.item.ts)}</time>{b.item.final && <span>final message</span>}</div>
+              <div className={s.subWho}>Sub-agent<time>{fmtClock(b.item.ts)}</time>{b.item.final && <span>final message</span>}</div>
               <Md text={b.item.text} />
             </div>
           );
@@ -372,11 +382,13 @@ function SubsLine({ text, since, skew }: { text: string; since: number; skew: nu
 // `outbox`: what was sent and is not an entry of the agent's yet (lib/useOutbox):
 // its rows come after the last row of the thread, before the live line.
 const NO_OUT: OutRow[] = [];
-export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null }: {
+export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null, ask = null }: {
   state: ThreadState | null; status: string | null; skew: number; loadingOlder: boolean; onLoadOlder: () => void;
   quiet?: number | null; agentId?: string; queue?: UseQueue; hideActivity?: boolean; outbox?: Outbox;
   // The line under the user's last message (a lead with no terminal only; lib/outbox.ts ackLine).
   ack?: "sending" | "sent" | null;
+  // A press on one of this agent's open tickets in another place (the Work list): it opens here.
+  ask?: TicketAsk | null;
 }) {
   const items = state?.items;
   const [fresh, setFresh] = useState(NO_FRESH);
@@ -384,13 +396,15 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   const subFresh = useMemo(() => ({ fresh, report }), [fresh, report]);
   const subs = useMemo(() => newerSubs(state?.subs, fresh), [state?.subs, fresh]);
   const tix = useThreadTickets(queue ?? NO_QUEUE, agentId);
-  const { tickets, clock, now: queueNow, undoMs } = tix;
+  const { tickets, clock, now: queueNow } = tix;
+  const bar = useTicketLine({ tix, items, sent: outbox?.lastLocal ?? null, ask });
+  const { full, fold, open: openTicket } = bar;
   // `clock` moves every 30 s: times, the undo window, a snooze that ends.
   const { rows, nowTs } = useMemo(() => {
     const t = queueNow();
-    const all = items ? threadRows(items, tickets, t, undoMs) : [];
+    const all = items ? threadRows(items, tickets, t) : [];
     return { rows: hideActivity ? withoutActivity(all).rows : all, nowTs: t };
-  }, [items, tickets, clock, queueNow, undoMs, hideActivity]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [items, tickets, clock, queueNow, hideActivity]); // eslint-disable-line react-hooks/exhaustive-deps
   // A digest of the console that waits is activity too.
   const outRows = useMemo(() => {
     const all = state && outbox ? outbox.rows : NO_OUT;
@@ -403,19 +417,27 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const [unseen, setUnseen] = useState(false);
 
+  const root = useRef<HTMLDivElement | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
   const content = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
   // Taken just before an older page goes in front: the first row on screen and
-  // where it was (an open ticket can leave the bottom for its own place then,
-  // so the height alone does not say how far the rows moved), and the scroll
-  // height and position for a view with no such row.
+  // where it was (new output can come at the bottom meanwhile, so the height
+  // alone does not say how far the rows moved), and the scroll height and
+  // position for a view with no such row.
   const anchor = useRef<{ height: number; top: number; node: HTMLElement | null; nodeTop: number } | null>(null);
   const lastId = useRef<string | null>(null);
   const sentSeen = useRef<Set<string>>(new Set());
-  // Where the ticket cards are on the screen (the shift guard, the pill for
-  // open tickets above the visible part) and the preview image overlay.
-  const cards = useTicketCards(scroller, content, stick, tickets);
+  // Where the ticket cards are on the screen (the shift guard; a card that the
+  // thread wrote past goes to the line) and the preview image overlay.
+  // Only the focus holds a card that the chat wrote past. A half answer goes with the ticket to the line.
+  const onPassed = useCallback((ids: string[]) => fold(ids.filter((id) => !cardHasFocus(id))), [fold]);
+  const cards = useTicketCards(scroller, root, stick, tickets, onPassed);
+  const { measure: measureCards } = cards;
+  // The focus left a card: it can be above the visible part already.
+  const onCardBlur = useCallback((e: React.FocusEvent) => {
+    if ((e.target as HTMLElement).closest("[data-ticket-card]")) requestAnimationFrame(() => measureCards(false));
+  }, [measureCards]);
   const { measure } = cards;
 
   const toBottom = useCallback(() => {
@@ -460,7 +482,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     }
     lastId.current = newest;
     measure(false);
-  }, [rows, outRows, toBottom, measure]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [rows, outRows, full, toBottom, measure]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Anything else that changes the height (the live line, a wrapped table, the
   // composer growing, the phone keyboard) keeps the bottom in view too.
@@ -491,7 +513,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
       const edge = el.getBoundingClientRect().top;
       const rowsOnScreen = Array.from(content.current?.children ?? []) as HTMLElement[];
       const node = rowsOnScreen.find((c) =>
-        c.dataset.earlier === undefined && c.dataset.ticketMoved === undefined && c.getBoundingClientRect().bottom > edge) ?? null;
+        c.dataset.earlier === undefined && c.getBoundingClientRect().bottom > edge) ?? null;
       anchor.current = { height: el.scrollHeight, top: el.scrollTop, node, nodeTop: node ? node.getBoundingClientRect().top : 0 };
     }
     onLoadOlder();
@@ -526,9 +548,10 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   };
   const renderRow = (b: Row): React.ReactNode => {
     if (b.type === "ticket") {
+      if (b.phase === "open" && !full.has(b.item.id)) return <TicketSmall key={b.key} item={b.item} onOpen={openTicket} />;
       return b.phase === "open" ? (
         <TicketCard
-          key={b.key} row={b} nowTs={nowTs} readOnly={tix.readOnly} draft={tix.draft(b.item.id)}
+          key={b.key} item={b.item} nowTs={nowTs} readOnly={tix.readOnly} draft={tix.draft(b.item.id)}
           error={tix.error?.id === b.item.id ? tix.error.text : null}
           act={tix.act} setDraft={tix.setDraft} dismissError={tix.dismissError}
           movedAt={cards.movedAt} onZoom={cards.onZoom} onToggle={release}
@@ -541,8 +564,8 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
       const out = outByKey.get(b.key);
       const a = b.key === ackKey ? ack : null;
       return out
-        ? <MessageRow key={b.key} m={b.item} onToggle={release} out={out} onRetry={outbox?.retry} onRemove={outbox?.remove} ack={a} />
-        : <MessageRow key={b.key} m={b.item} onToggle={release} ack={a} />;
+        ? <MessageRow key={b.key} m={b.item} agentId={agentId} onToggle={release} out={out} onRetry={outbox?.retry} onRemove={outbox?.remove} ack={a} />
+        : <MessageRow key={b.key} m={b.item} agentId={agentId} onToggle={release} ack={a} />;
     }
     if (b.type === "note") return <div key={b.key} className={s.note}>{b.item.text}<i>{fmtClock(b.item.ts)}</i></div>;
     if (b.type === "day") return <div key={b.key} className={s.day}>{fmtDay(b.ts)}</div>;
@@ -557,32 +580,34 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     return <StepsRow key={b.key} b={b} open={open.has(b.key)} running={!!live && b === lastSteps} onToggle={toggle} />;
   };
   return (
-    <div className={s.root}>
-      <div className={s.scroller} ref={scroller} onScroll={onScroll}>
-        <SubFresh.Provider value={subFresh}>
-        <div className={s.content} ref={content}>
-          {state && state.start !== null && (
-            <button type="button" className={s.earlier} data-earlier="" onClick={loadOlder} disabled={loadingOlder}>
-              {loadingOlder ? "Loading…" : <><ChevronIcon dir="up" size={10} />Earlier messages</>}
-            </button>
-          )}
-          {state && state.start === null && rows.length > 0 && <div className={s.begin} data-earlier="">Start of the session</div>}
-          {state && rows.length === 0 && tail.length === 0 && !live && !subsLine && <div className={s.empty}>No messages yet.</div>}
-          {!state && <div className={`${s.empty} late`}>Loading the thread…</div>}
-          {rows.map((b) => withWho(b, heads))}
-          {tail.map((b) => withWho(b, heads))}
-          {subsLine && <SubsLine text={subsLine.text} since={subsLine.since} skew={skew} />}
-          {live && <LiveLine label={live.label} since={live.since} skew={skew} quiet={quiet} />}
+    <div className={s.root} ref={root}>
+      <div className={s.view}>
+        <div className={s.scroller} ref={scroller} onScroll={onScroll}>
+          <SubFresh.Provider value={subFresh}>
+          <div className={s.content} ref={content} onBlur={onCardBlur}>
+            {state && state.start !== null && (
+              <button type="button" className={s.earlier} data-earlier="" onClick={loadOlder} disabled={loadingOlder}>
+                {loadingOlder ? "Loading…" : <><ChevronIcon dir="up" size={10} />Earlier messages</>}
+              </button>
+            )}
+            {state && state.start === null && rows.length > 0 && <div className={s.begin} data-earlier="">Start of the session</div>}
+            {state && rows.length === 0 && tail.length === 0 && !live && !subsLine && <div className={s.empty}>No messages yet.</div>}
+            {!state && <div className={`${s.empty} late`}>Loading the thread…</div>}
+            {rows.map((b) => withWho(b, heads))}
+            {tail.map((b) => withWho(b, heads))}
+            {subsLine && <SubsLine text={subsLine.text} since={subsLine.since} skew={skew} />}
+            {live && <LiveLine label={live.label} since={live.since} skew={skew} quiet={quiet} />}
+          </div>
+          </SubFresh.Provider>
         </div>
-        </SubFresh.Provider>
+        {unseen && (
+          <button type="button" className={s.unseen} onClick={() => { stick.current = true; setUnseen(false); toBottom(); }}>
+            <ArrowDownIcon />New messages
+          </button>
+        )}
       </div>
-      {unseen && (
-        <button type="button" className={s.unseen} onClick={() => { stick.current = true; setUnseen(false); toBottom(); }}>
-          <ArrowDownIcon />New messages
-        </button>
-      )}
-      <TicketsAbove count={cards.above} onJump={cards.toAbove} />
       <TicketZoom cards={cards} />
+      <TicketBar bar={bar} tix={tix} cards={cards} nowTs={nowTs} />
     </div>
   );
 }

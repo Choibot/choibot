@@ -1,4 +1,5 @@
 import { chiefFetch } from "./chief";
+import { boxReady, composerFiles, sendText, type ComposerFiles } from "./composerFiles";
 // src/lib/composer.ts — the queue behind the composer under each agent
 // terminal.
 //
@@ -31,6 +32,8 @@ export type ComposerEnv = {
   newId: () => string;
   setTimer: (fn: () => void, ms: number) => unknown;
   clearTimer: (t: unknown) => void;
+  // The files of the agent's next message (lib/composerFiles) go with its draft.
+  forgetFiles?: (agentId: string) => void;
 };
 
 export const QUEUE_PREFIX = "choibot.composer.q.";
@@ -199,7 +202,7 @@ export class Composer {
     this.kick(agentId);
   }
 
-  // The agent is gone: drop its draft and queue.
+  // The agent is gone: drop its draft, its files and its queue.
   forget(agentId: string): void {
     const f = this.flushers.get(agentId);
     if (f) { this.env.clearTimer(f.timer); this.flushers.delete(agentId); }
@@ -207,6 +210,7 @@ export class Composer {
     this.sentItems.delete(agentId);
     this.claimedIds.delete(agentId);
     this.setDraft(agentId, "");
+    this.env.forgetFiles?.(agentId);
     this.emit(agentId);
   }
 
@@ -355,6 +359,17 @@ export class Composer {
   }
 }
 
+// The text and the files of the box go as one message. `error`: the line above the box; the text and
+// the files stay. Neither: there is nothing to send, or a file is still on its way.
+export function sendMessage(c: Pick<Composer, "add">, files: ComposerFiles, agentId: string, text: string): { sent: boolean; error?: string } {
+  if (!boxReady(text, files.get(agentId))) return { sent: false };
+  const all = sendText(text, files.paths(agentId));
+  if (all.length > MAX_TEXT) return { sent: false, error: `Too long: ${all.length} / ${MAX_TEXT} chars` };
+  if (!c.add(agentId, all)) return { sent: false, error: "Could not queue: browser storage is blocked" };
+  files.take(agentId);
+  return { sent: true };
+}
+
 // ---- browser singleton ----
 
 function newId(): string {
@@ -387,6 +402,7 @@ export function composer(): Composer {
     newId,
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    forgetFiles: composerFiles.forget,
   });
   instance = c;
   window.addEventListener("storage", (e) => c.onStorage(e.key));

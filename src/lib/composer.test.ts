@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { Composer, QUEUE_PREFIX, DRAFT_PREFIX, RETRY_STARTING_MS, RETRY_NOT_LIVE_MS, BACKOFF_MIN_MS, SENT_KEEP, type ComposerEnv } from "./composer";
+import { Composer, QUEUE_PREFIX, DRAFT_PREFIX, MAX_TEXT, RETRY_STARTING_MS, RETRY_NOT_LIVE_MS, BACKOFF_MIN_MS, SENT_KEEP, sendMessage, type ComposerEnv } from "./composer";
+import { makeComposerFiles } from "./composerFiles";
 import { newlySent } from "./outbox";
 
 class MemStorage {
@@ -22,7 +23,9 @@ function harness(replies: Reply[] = []) {
   let n = 0;
   let tid = 0;
   const queue = [...replies];
+  const noFiles: string[] = [];
   const env: ComposerEnv = {
+    forgetFiles: (agentId) => { noFiles.push(agentId); },
     storage: () => storage,
     post: async (agentId, msgId, text) => {
       posts.push({ agentId, msgId, text });
@@ -36,7 +39,7 @@ function harness(replies: Reply[] = []) {
   const c = new Composer(env);
   const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
   const fire = async () => { const tm = timers.shift(); tm?.fn(); await flush(); return tm?.ms; };
-  return { c, storage, posts, timers, queue, flush, fire, tick: (ms: number) => { t += ms; } };
+  return { c, storage, posts, timers, queue, noFiles, flush, fire, tick: (ms: number) => { t += ms; } };
 }
 
 describe("Composer queue", () => {
@@ -139,6 +142,8 @@ describe("Composer queue", () => {
     expect(g.c.items("a1")).toEqual([]);
     expect(g.c.draft("a1")).toBe("");
     expect(g.storage.m.size).toBe(0);
+    expect(g.noFiles).toEqual(["a1"]); // the files of its message too
+    expect(h.noFiles).toEqual([]);
   });
 
   it("kick cancels the wait and tries now", async () => {
@@ -288,5 +293,56 @@ describe("Composer sent", () => {
     h.c.forget("a1");
     expect(h.c.sent("a1")).toEqual([]);
     expect(h.c.claimed("a1")).toEqual([]);
+  });
+});
+
+describe("sendMessage: the text and the files of the box go as one message", () => {
+  async function box(names: string[] = []) {
+    const h = harness();
+    const files = makeComposerFiles({
+      storage: () => h.storage, read: async () => new Response(null, { status: 404 }),
+      upload: async (_, f) => (f.name.startsWith("slow") ? new Promise(() => {}) : { path: `.choibot/uploads/${f.name}` }),
+      createObjectURL: () => "blob:x", revokeObjectURL: () => {},
+    });
+    files.add("a1", names.map((n) => new File(["x"], n, { type: "image/png" })));
+    await h.flush();
+    return { h, files, send: (text: string) => sendMessage(h.c, files, "a1", text) };
+  }
+  it("the paths go to the end of the text, and the row of that agent is empty after it", async () => {
+    const { h, files, send } = await box(["1.png", "2.png"]);
+    expect(send("see these")).toEqual({ sent: true });
+    await h.flush();
+    expect(h.posts.map((p) => p.text)).toEqual(["see these .choibot/uploads/1.png .choibot/uploads/2.png "]);
+    expect(files.get("a1")).toEqual([]);
+    expect(h.storage.m.size).toBe(0);
+  });
+  it("a picture can go with no text, and a text with no file goes as it is", async () => {
+    const one = await box(["1.png"]), two = await box();
+    expect(one.send("")).toEqual({ sent: true });
+    expect(two.send("/clear")).toEqual({ sent: true });
+    await one.h.flush(); await two.h.flush();
+    expect(one.h.posts.map((p) => p.text)).toEqual([".choibot/uploads/1.png "]);
+    expect(two.h.posts.map((p) => p.text)).toEqual(["/clear"]);
+  });
+  it("nothing to send, or a file that still goes up: nothing happens", async () => {
+    const none = await box(), slow = await box(["1.png", "slow.png"]);
+    expect(none.send(" \n")).toEqual({ sent: false });
+    expect(slow.send("text")).toEqual({ sent: false });
+    expect(slow.files.get("a1")).toHaveLength(2);
+    expect([...none.h.posts, ...slow.h.posts]).toEqual([]);
+  });
+  it("the limit counts the text with its paths; text and files stay", async () => {
+    const { h, files, send } = await box(["1.png"]);
+    const path = " .choibot/uploads/1.png ".length;
+    expect(send("x".repeat(MAX_TEXT - path + 1))).toEqual({ sent: false, error: `Too long: ${MAX_TEXT + 1} / ${MAX_TEXT} chars` });
+    expect(files.get("a1")).toHaveLength(1);
+    expect(h.posts).toEqual([]);
+    expect(send("x".repeat(MAX_TEXT - path))).toEqual({ sent: true });
+  });
+  it("a blocked storage: the files stay, as the text does", async () => {
+    const { h, files, send } = await box(["1.png"]);
+    h.storage.throwOn = "all";
+    expect(send("text")).toEqual({ sent: false, error: "Could not queue: browser storage is blocked" });
+    expect(files.paths("a1")).toEqual([".choibot/uploads/1.png"]);
   });
 });

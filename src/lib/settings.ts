@@ -6,6 +6,7 @@ import { chiefFetch, refusalSentence } from "./chief";
 import type { LeadRow, RemovedLeadRow } from "./leads";
 import type { AccountInfo } from "./accounts";
 import type { RepoInfo } from "./agents";
+import { bgWorks, type BgTask } from "./bgWork";
 // Types only from the server modules (no node import reaches the browser).
 import type { BotInfo, Target, TargetId } from "../../server/settings/telegram";
 import type { GitHubStatus } from "../../server/settings/github";
@@ -47,9 +48,11 @@ export function leadsStatus(r: Read<LeadRow>): SectionStatus {
 }
 
 // The word for a lead's own state (its record's status; null = no record yet).
-export function leadWord(status: string | null | undefined, waits = false, one = false): string {
+export function leadWord(status: string | null | undefined, waits = false, one = false, bg?: BgTask[], now?: number): string {
   // It waits for the second sign-in (the one sign-in: for that one): not stopped, not an error.
   if (waits) return one ? "Waits for your Claude sign-in" : "Waits for its sign-in";
+  // An idle lead with background work at work still works.
+  if (bgWorks({ status: status ?? "", bg }, now)) return "Working";
   switch (status) {
     case "running": return "Working";
     case "idle": return "Waiting";
@@ -328,6 +331,33 @@ async function readJson<T>(url: string): Promise<T> {
   return (await res.json()) as T;
 }
 export const fetchTelegram = (fresh = false) => readJson<TelegramView>(`/api/settings/telegram${fresh ? "?fresh=1" : ""}`);
+
+// The wait after a Settings save that restarts the console (the Telegram form, Agents with no
+// terminal). The server's start time (`bootAt` of GET /api/settings/telegram) gets a new value
+// when the console is back.
+const RESTART_WAIT_MS = 90_000;
+const RESTART_POLL_MS = 2000;
+// The page's line when the wait ends with no new start time.
+export const RESTART_NOT_BACK = "The console is not back yet. Reload the page in a moment.";
+// Asks every 2 s until the start time is not `bootAt` (the start time of the console that took
+// the save). true: the console is back. false: not back after 90 s, `live()` is false (the page
+// went away), or no base (null): with no base, the first answer would end the wait too early.
+export async function waitForRestart(
+  bootAt: number | null, live: () => boolean,
+  deps: { read?: () => Promise<{ bootAt?: number | null }>; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<boolean> {
+  if (typeof bootAt !== "number") return false;
+  const read = deps.read ?? (() => fetchTelegram());
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const until = now() + RESTART_WAIT_MS;
+  while (live() && now() < until) {
+    await sleep(RESTART_POLL_MS);
+    const v = await read().catch(() => null);
+    if (v && v.bootAt && v.bootAt !== bootAt) return true;
+  }
+  return false;
+}
 export const fetchGitHub = (fresh = false) => readJson<GitHubStatus>(`/api/settings/github${fresh ? "?fresh=1" : ""}`);
 // The ChoiBot app's two lists (GET /api/github/app/repos: USER only).
 export const fetchAppRepos = (fresh = false) => readJson<AppReposView>(`/api/github/app/repos${fresh ? "?fresh=1" : ""}`);

@@ -41,6 +41,13 @@ export type HookPayload = {
   transcript_path?: string;
   // Claude's Stop payload: the final assistant text of the turn (see hooks.ts).
   last_assistant_message?: string;
+  // Claude's Stop payload: the background work still running (agents/bghook.ts). Not checked here.
+  background_tasks?: unknown;
+  // SubagentStart / SubagentStop payload.
+  agent_id?: string;
+  agent_type?: string;
+  // Notification payload: what it is for (absent on the headless host's synthetic one).
+  notification_type?: string;
 };
 
 export type HookStatus = {

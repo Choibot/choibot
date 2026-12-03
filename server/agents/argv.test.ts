@@ -6,6 +6,7 @@ import { roleById } from "../chief/leads/roles.js";
 import { DOC_ITEM_RULE, queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { msgPrompt } from "../chief/messages/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
+import { chiefCli } from "../chief/paths.js";
 import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, cloneLocalPrompt, localRepoPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
 
@@ -13,7 +14,7 @@ describe("SHARED_DOCS_PROMPT", () => {
   it("names the manifest and the self-contained artifact rule", () => {
     expect(SHARED_DOCS_PROMPT).toContain(".choibot/docs.json");
     expect(SHARED_DOCS_PROMPT).toContain("self-contained");
-    expect(buildClaudeArgs({ systemPrompt: SHARED_DOCS_PROMPT }, {})).toContain("--append-system-prompt");
+    expect(buildClaudeArgs({ systemPrompt: SHARED_DOCS_PROMPT }, {})).toContain(`--append-system-prompt=${SHARED_DOCS_PROMPT}`);
   });
 });
 
@@ -27,7 +28,7 @@ describe("buildClaudeArgs", () => {
     expect(a).toEqual(expect.arrayContaining([
       "--model", "claude-opus-4-8",
       "--effort", "high",
-      "--append-system-prompt", "Be terse.",
+      "--append-system-prompt=Be terse.",
       "--dangerously-skip-permissions",
     ]));
   });
@@ -36,16 +37,16 @@ describe("buildClaudeArgs", () => {
     const a = buildClaudeArgs({});
     expect(a).not.toContain("--model");
     expect(a).not.toContain("--effort");
-    expect(a).not.toContain("--append-system-prompt");
+    expect(a.some((w) => w.startsWith("--append-system-prompt"))).toBe(false);
   });
 
   it("projectSourcesOff pushes --setting-sources user before --settings; without it the argv is as before", () => {
     const opts = { promptSnapshotOff: true, settingsPath: "/tmp/h.json", resume: "s1" };
     const before = buildClaudeArgs({ model: "m" }, opts);
-    expect(before).toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--settings", "/tmp/h.json", "--resume", "s1"]);
+    expect(before).toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--settings", "/tmp/h.json", "--resume=s1"]);
     expect(buildClaudeArgs({ model: "m" }, { ...opts, projectSourcesOff: false })).toEqual(before);
     expect(buildClaudeArgs({ model: "m" }, { ...opts, projectSourcesOff: true }))
-      .toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--setting-sources", "user", "--settings", "/tmp/h.json", "--resume", "s1"]);
+      .toEqual(["--model", "m", "--dangerously-skip-permissions", "--system-prompt-snapshot", "off", "--setting-sources", "user", "--settings", "/tmp/h.json", "--resume=s1"]);
   });
 
   it("promptSnapshotOff pushes --system-prompt-snapshot off right after the autonomy flag", () => {
@@ -65,15 +66,15 @@ describe("buildClaudeArgs", () => {
     expect(a[i + 1]).toBe("/tmp/h.json");
   });
 
-  it("adds --resume <id> when resuming", () => {
+  it("adds --resume=<id> (one word) when resuming", () => {
     const a = buildClaudeArgs({}, { resume: "sess-1" });
-    const i = a.indexOf("--resume");
-    expect(a[i + 1]).toBe("sess-1");
+    expect(a).toContain("--resume=sess-1");
+    expect(a).not.toContain("--resume");
   });
 
-  it("puts the initial prompt LAST as a positional arg", () => {
+  it("puts the initial prompt LAST as a positional arg, just after \"--\"", () => {
     const a = buildClaudeArgs({ model: "opus" }, { prompt: "do the thing" });
-    expect(a[a.length - 1]).toBe("do the thing");
+    expect(a.slice(-2)).toEqual(["--", "do the thing"]);
   });
 
   it("omits the positional prompt when empty", () => {
@@ -93,15 +94,23 @@ describe("repoAgentPrompt", () => {
 });
 
 describe("widgetsPrompt", () => {
-  it("names the folder, the files, the script contract, the API and the MCP rule", () => {
-    const p = widgetsPrompt("/data/widgets/a1");
+  const BLOCK = "Widgets: prefer parts. Write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `CLI widget parts` one time for the list, and `CLI widget check <id>` before you tell the user. Write widget.html only for a drawing that parts cannot make.";
+  it("names the folder, the files, the script contract and the MCP rule", () => {
+    const p = widgetsPrompt("/data/widgets/a1", { cli: "CLI" });
     for (const part of [
-      "Console widgets:", "/data/widgets/a1/", "widget.html", "meta.json", "refresh", "actions/<name>",
-      "data.json", "stdin", "30 s", "CHOIBOT_WIDGET_DIR", "choibot.refresh", "choibot.ask", "choibot.setState",
-      "choibot.setAutoRefresh", "choibot:data", "MCP", "[widget <id>] Refresh", "watch or track",
-      "starting with a letter or digit", "red dot", "min 30", "choibot.history", '{mode:"agent"}', "cancelled", "⟳",
-      "The frame is sandboxed: localStorage and popups do not work; use choibot.setState for state.",
+      "Console widgets:", "/data/widgets/a1/", "meta.json", "refresh",
+      "data.json", "stdin", "30 s", "CHOIBOT_WIDGET_DIR", "MCP", "[widget <id>] Refresh", "watch or track",
+      "starting with a letter or digit", "red dot", "min 30",
     ]) expect(p).toContain(part);
+  });
+  it("names parts first and points to the html rules", () => {
+    const p = widgetsPrompt("/data/widgets/a1", { cli: "CLI" });
+    expect(p).toContain(BLOCK);
+    expect(p).toContain("Make a widget when the user asks for a page to pin in the sidebar, or asks to watch or track a number or a state over time.");
+    expect(p).not.toContain("Make a widget when the user asks to watch");
+    expect(BLOCK.split(/\s+/)).toHaveLength(47);
+    expect(p).toContain("Before you write a widget.html, run `CLI widget html` for its rules and the frame API.");
+    for (const gone of ["choibot.setState", "choibot:data", "sandboxed iframe", '"chrome"', "actions/<name>"]) expect(p).not.toContain(gone);
   });
 });
 
@@ -110,7 +119,7 @@ describe("widgetsPrompt", () => {
 describe("the pin ticket sentence", () => {
   const PIN = 'To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.';
   it("the chief prompt names the pin ticket", () => {
-    expect(widgetsPrompt("/w/a1", { pin: true })).toBe(`${widgetsPrompt("/w/a1")}\n${PIN}`);
+    expect(widgetsPrompt("/w/a1", { cli: "C", pin: true })).toBe(`${widgetsPrompt("/w/a1", { cli: "C" })}\n${PIN}`);
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "w1", repo: "" }, { id: "i1", repo: "/r", kind: "issue" }]) {
       const p = agentPrompt(rec, "/w", { brain: "", cli: "C" });
       expect(p.split("\n").filter((l) => l === PIN)).toHaveLength(1);
@@ -119,8 +128,8 @@ describe("the pin ticket sentence", () => {
     expect(agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, roleById("research")!)).toContain(PIN);
   });
   it("the prompt with no chief has no pin sentence", () => {
-    expect(widgetsPrompt("/w/a1")).not.toContain("pin ticket");
-    expect(widgetsPrompt("/w/a1", { pin: false })).toBe(widgetsPrompt("/w/a1"));
+    expect(widgetsPrompt("/w/a1", { cli: "C" })).not.toContain("pin ticket");
+    expect(widgetsPrompt("/w/a1", { cli: "C", pin: false })).toBe(widgetsPrompt("/w/a1", { cli: "C" }));
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "w1", repo: "" }, { id: "i1", repo: "/r", kind: "issue" }]) {
       expect(agentPrompt(rec, "/w")).not.toContain("pin ticket");
       expect(agentPrompt(rec, "/w", undefined, undefined, true)).not.toContain("pin ticket");
@@ -130,9 +139,9 @@ describe("the pin ticket sentence", () => {
 
 describe("agentPrompt", () => {
   const root = "/data/widgets";
-  const tail = (id: string) => widgetsPrompt(`/data/widgets/${id}`);
+  const tail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: chiefCli(process.cwd()) });
   // With the chief the widgets text ends with the pin ticket sentence.
-  const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { pin: true });
+  const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: "C", pin: true });
   it("repo agent: docs prompt, then the widgets prompt for its own folder", () => {
     expect(agentPrompt({ id: "a1", repo: "/r" }, root)).toBe(`${SHARED_DOCS_PROMPT}\n\n${tail("a1")}`);
   });
@@ -186,7 +195,7 @@ describe("agentPrompt of an agent with its own copy (strong protection, part 3)"
 // The prompt of every agent that is not a role worker, byte-equal to main before leads with a
 // role (testdata/golden/worker-prompt-*.txt, made from main at cfccbce).
 describe("agentPrompt: byte-equal to the goldens of main", () => {
-  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8");
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8").replaceAll("<CLI>", chiefCli(process.cwd()));
   const chief = { brain: "## Workers\n- w [r_1]", cli: "C" };
   const research = roleById("research")!;
   const cases: Record<string, [Parameters<typeof agentPrompt>[0], Parameters<typeof agentPrompt>[2]]> = {
@@ -214,7 +223,7 @@ describe("agentPrompt: byte-equal to the goldens of main", () => {
 // The build method (method.ts): a code worker's section, after the reminders and before the
 // brain with the chief, at the end without it. Made from the code and read by eye.
 describe("agentPrompt with the build method", () => {
-  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8");
+  const golden = (name: string) => readFileSync(join(__dirname, "..", "chief", "testdata", "golden", name), "utf8").replaceAll("<CLI>", chiefCli(process.cwd()));
   const chief = { brain: "## Workers\n- w [r_1]", cli: "C" };
   const brain = brainPrompt(chief.brain);
   const research = roleById("research")!;
@@ -266,7 +275,7 @@ describe("agentPrompt of a role lead's worker", () => {
 
   it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, messages, the brain", () => {
     expect(p).toBe([
-      widgetsPrompt("/w/a1", { pin: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
+      widgetsPrompt("/w/a1", { cli: "pnpm choibot", pin: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
       queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), `## Messages\n${msgPrompt("pnpm choibot")}`, brainPrompt(chief.brain),
     ].join("\n\n"));
   });
@@ -298,7 +307,7 @@ describe("agentPrompt, a repo with no remote", () => {
   it("worktree with the chief, no remote: localRepoPrompt after the base text", () => {
     const plain = agentPrompt(tree, "/widgets", chief);
     const p = agentPrompt(tree, "/widgets", chief, undefined, undefined, { noRemote: true });
-    const base = widgetsPrompt("/widgets/agent-1", { pin: true });
+    const base = widgetsPrompt("/widgets/agent-1", { cli: "C", pin: true });
     expect(p.startsWith(`${base}\n\n${localRepoPrompt("C", "dev")}\n\n`)).toBe(true);
     expect(p).toBe(plain.replace(base, `${base}\n\n${localRepoPrompt("C", "dev")}`));
   });

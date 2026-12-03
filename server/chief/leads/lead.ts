@@ -10,6 +10,7 @@ import { preferredAccountIfExists } from "../../agents/accounts.js";
 import { runGit } from "../../agents/git.js";
 import { moveLeadHost, refuseRoleAgent, resumeAgent, wantedHost, type RecoveryCtx } from "../../agents/recovery.js";
 import { hostOf } from "../../agents/host.js";
+import { WHY_TERMINAL, headless } from "../../agents/headless/wiring.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../../agents/store.js";
 import type { TerminalManager } from "../../agents/terminal.js";
 import type { EventHub } from "../../events.js";
@@ -52,13 +53,28 @@ type Outcome = Awaited<ReturnType<typeof resumeAgent>>;
 // The run holds the area's lock (arealock.ts): a removal, a restore or a purge of the area runs
 // before it or after it, never between its steps.
 const inflight = new Map<string, Promise<Outcome>>();
+// The making state of the Set-up page (leadMaking), per area: the areas whose last ensure ended
+// with an error. A new run of the area clears it when it starts, and a run that ends well too.
+// One run per area at a time (inflight), so the last run of an area is the one that ends last.
+const failedAreas = new Set<string>();
 
 function runEnsure(d: LeadDeps, area: string): Promise<Outcome> {
   const cur = inflight.get(area);
   if (cur) return cur;
-  const p: Promise<Outcome> = withAreaLock(area, () => doEnsure(d, area)).finally(() => { if (inflight.get(area) === p) inflight.delete(area); });
+  failedAreas.delete(area);
+  const p: Promise<Outcome> = withAreaLock(area, () => doEnsure(d, area))
+    .then((v) => { failedAreas.delete(area); return v; }, (e: unknown) => { failedAreas.add(area); throw e; })
+    .finally(() => { if (inflight.get(area) === p) inflight.delete(area); });
   inflight.set(area, p);
   return p;
+}
+
+// What the Set-up page shows on the step "Make your lead" (api.ts StepsAnswer.making) for the
+// tour's area, the same after a reload: busy = an ensure of this area runs now (a press, the boot
+// or a restore); failed = the last ensure of this area ended with an error and no ensure of it
+// started after it. A run of another area changes nothing here.
+export function leadMaking(area: string): { busy: boolean; failed: boolean } {
+  return { busy: inflight.has(area), failed: failedAreas.has(area) };
 }
 
 export async function ensureLead(d: LeadDeps, area: string): Promise<string> {
@@ -96,12 +112,18 @@ export async function ensureLeadsAtBoot(d: LeadDeps): Promise<string[]> {
 }
 
 // A live idle lead whose host is not the wanted one (AGENT_HEADLESS_LEADS changed, or the user's
-// choice) moves now; a running one moves at its next start (resumeAgent decides its host).
+// choice) moves now; a running one moves at its next start (resumeAgent decides its host). A live
+// lead with no terminal stays when only the boot's hold keeps new starts in a terminal (no systemd
+// user scope, a Claude below the floor of the stream path, or a helper that did not answer:
+// headless/wiring.ts hold): a hold never stops a live scope.
 async function moveAtBoot(d: LeadDeps, id: string): Promise<void> {
   const rec = await d.store.load(id);
   if (!rec || rec.status !== "idle") return;
   const want = wantedHost(rec);
   if ((hostOf(id) ? "headless" : "terminal") === want) return;
+  const why = headless()?.whyTerminal(rec);
+  const held = why === WHY_TERMINAL.noScope || why === WHY_TERMINAL.oldClaude || why === WHY_TERMINAL.noAnswer || why === WHY_TERMINAL.otherForm;
+  if (want === "terminal" && held) return;
   const r = await moveLeadHost(rec, want, d.recoveryCtx, { boot: true });
   if (!r.ok) console.warn(`[chief] ${id}: not moved to ${want === "headless" ? "no terminal" : "its terminal"} at boot: ${r.why}`);
 }

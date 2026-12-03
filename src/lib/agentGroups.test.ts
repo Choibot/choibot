@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { agentsWord, closedDot, groupAgents, leadCount, leadOpenKey, leadsOf, leadSummary, markClosed, moveWithinSection, readLeadOpen, sectionOf, statusDot, ticketsWord, writeLeadOpen } from "./agentGroups";
+import { agentsWord, closedDot, groupAgents, leadCount, leadOpenKey, leadsOf, leadSummary, markClosed, moveWithinSection, readLeadOpen, sectionOf, statusDot, agentDot, ticketsWord, writeLeadOpen } from "./agentGroups";
 
 type A = { id: string; kind?: string; area?: string; spawnedBy?: string; closedAt?: number };
 const a = (id: string, o: Partial<A> = {}): A => ({ id, ...o });
@@ -185,6 +185,28 @@ describe("statusDot", () => {
   it("draws an unknown status as the empty ring and keeps its word", () => {
     expect(statusDot("starting")).toEqual({ dot: "idle", word: "starting" });
     expect(statusDot("")).toEqual({ dot: "idle", word: "unknown" });
+  });
+});
+
+describe("statusDot and agentDot with background work", () => {
+  const T0 = 1_800_000_000_000;
+  const sub = (n = 1) => Array.from({ length: n }, (_, i) => ({ id: `s${i}`, kind: "sub" as const, at: T0 }));
+  it("an idle agent with sub-agents at work has the running dot and the word", () => {
+    expect(statusDot("idle", { bg: sub(2) }, T0 + 1000)).toEqual({ dot: "run", word: "2 sub-agents work" });
+    expect(agentDot({ status: "idle", bg: sub() }, T0 + 1000)).toEqual({ dot: "run", word: "1 sub-agent works" });
+  });
+  it("a limit word comes before the background word", () => {
+    expect(agentDot({ status: "idle", stop: { why: "limit", text: "x" }, bg: sub() }, T0).dot).toBe("err");
+  });
+  it("an old command (past its 60 minutes), no list, or an empty list: your turn", () => {
+    const cmd = [{ id: "c", kind: "cmd" as const, at: T0 }];
+    expect(agentDot({ status: "idle", bg: cmd }, T0 + 61 * 60_000)).toEqual({ dot: "turn", word: "your turn" });
+    expect(agentDot({ status: "idle" }, T0)).toEqual({ dot: "turn", word: "your turn" });
+    expect(statusDot("idle", { bg: [] }, T0)).toEqual({ dot: "turn", word: "your turn" });
+  });
+  it("a running agent keeps its own word; the lead row keeps bg", () => {
+    expect(statusDot("running", { bg: sub() }, T0)).toEqual({ dot: "run", word: "running" });
+    expect(leadsOf([{ area: "a", repos: [], leadId: "l1", status: "idle", bg: sub() }])[0].bg).toEqual(sub());
   });
 });
 

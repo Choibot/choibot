@@ -16,7 +16,7 @@ import type { EventQueue } from "../master/events.js";
 import { masterPaths, resolveMasterDataDir } from "../master/paths.js";
 import type { CardChat } from "../master/telegram.js";
 import { DeviceStore, PairingCodes, type PendingPair } from "./auth.js";
-import { makeConsoleToken } from "./consoletoken.js";
+import { makeConsoleToken, type ConsoleToken } from "./consoletoken.js";
 import { hardenedDeployment } from "./hardened.js";
 import { captureUserLine, composerLineOf, type CaptureLine } from "./brain/capture.js";
 import { DistillRunner } from "./brain/distill.js";
@@ -55,6 +55,14 @@ export type ChiefCore = {
   reminders: ReminderStore;
   // The messages between agents (piece 2); the folder is made on the first use.
   messages: MessageStore;
+  // The token of the console's own account, for ONE route only: POST /api/queue/notice
+  // (registerQueueApi `notice`). No other route takes it from here: with no strong protection the
+  // gate has no token. Absent: not active, or the file was not written.
+  noticeToken?: ConsoleToken;
+  // Puts the token in its file. index.ts calls it when the console has its port (consoletoken.ts).
+  // Strong protection needs the file, so a failed write stops the start. Else only the notice route
+  // takes the token: the console goes on without it, and the log line has the error's code only.
+  writeConsoleToken(): void;
   // Set by index.ts when it creates the HardenedMonitor (runChiefBoot's startMonitor).
   monitor?: Pick<HardenedMonitor, "strong">;
   // False until the monitor exists, then monitor.strong().
@@ -77,8 +85,10 @@ export function makeChiefCore(env: Env, deps: {
   const userAuth = chiefUserAuth(env);
   const paths = chiefPaths(resolveChiefDataDir(env));
   const devices = new DeviceStore(paths.devices);
-  // Strong protection: a new token of the console's own account at each start (consoletoken.ts).
-  const consoleToken = hardenedDeployment(env) ? makeConsoleToken(paths.consoleToken) : undefined;
+  // A new token of the console's own account at each start (consoletoken.ts). Only strong protection
+  // gives it to the gate (the level "console").
+  const strong = hardenedDeployment(env);
+  const token = strong || chiefActive(env) ? makeConsoleToken(paths.consoleToken) : undefined;
   const core: ChiefCore = {
     active: chiefActive(env),
     misconfigured,
@@ -99,7 +109,17 @@ export function makeChiefCore(env: Env, deps: {
     // The Agents list re-fetches GET /api/reminders on it (no payload: the list is small).
     reminders: new ReminderStore(paths.reminders, { onChange: () => deps.hub?.emitEvent({ type: "reminders" }) }),
     messages: new MessageStore(paths.messagesDir),
-    gate: makeGate({ misconfigured, userAuth, strong: hardenedDeployment(env), deps: { devices, agents: deps.agents, ...(consoleToken ? { consoleToken } : {}) } }),
+    ...(token ? { noticeToken: token } : {}),
+    writeConsoleToken: () => {
+      try {
+        token?.write();
+      } catch (e) {
+        if (strong) throw e;
+        delete core.noticeToken;
+        log(`[chief] the token for scripts was not written (${(e as NodeJS.ErrnoException).code ?? "error"}): \`queue notice\` is off until the next start`);
+      }
+    },
+    gate: makeGate({ misconfigured, userAuth, strong, deps: { devices, agents: deps.agents, ...(strong && token ? { consoleToken: token } : {}) } }),
     hardened: () => core.monitor?.strong() === true,
   };
   return core;

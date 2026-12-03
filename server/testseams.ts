@@ -13,6 +13,13 @@
 //     (server/update/status.ts) are <dir>/status.json and <dir>/ask, so a test instance shows the
 //     Update ticket from fake status files. Honoured on a git checkout only (updatePaths): a
 //     release or an archive install, so every hosted console, reads the two constants always.
+// One more, read where it is used (testUnitTag), never a refusal: with no CHIEF_TEST=1 or a bad
+// value it changes nothing.
+//   CHIEF_TEST_UNIT_TAG=<tag>, [a-z0-9]{1,16}: the systemd user scopes of the local transport
+//     (basic protection, agents/headless/local.ts localUnitPrefix) are
+//     agent-headless-<tag>-<id>.scope. Two test consoles of one user, or a test console next to
+//     a real one, then never stop each other's agents. The helper's scopes (strong protection)
+//     stay as they are.
 import { closeSync, constants, fchmodSync, openSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -39,6 +46,12 @@ export function readTestSeams(env: Record<string, string | undefined>): TestSeam
     proxyTest = { address: parts[0], from: parts[1] };
   }
   return { routeDump: dump ?? null, proxyTest, updateDir: update ?? null };
+}
+
+// The tag of the local scope names of a test instance, or null (no CHIEF_TEST=1, no tag, a bad tag).
+export function testUnitTag(env: Record<string, string | undefined>): string | null {
+  const v = env.CHIEF_TEST_UNIT_TAG;
+  return env.CHIEF_TEST === "1" && v !== undefined && /^[a-z0-9]{1,16}$/.test(v) ? v : null;
 }
 
 // Collects every route from now on (call it before the first route, on the root instance: its

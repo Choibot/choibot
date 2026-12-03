@@ -1,0 +1,80 @@
+/* src/components/ModelPick.module.css — the model of an agent: its button in the message box, and the
+   menu of the four models (in <body>, its place is set in ModelPick.tsx). */
+.btn {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  /* The room of the surface goes into the gaps of the box. */
+  margin: 0 -4px 0 -6px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--text-sm) var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.btn[aria-expanded="true"] { background: var(--bg-3); color: var(--ink-0); }
+@media (hover: hover) { .btn:hover { background: var(--bg-3); color: var(--ink-0); } }
+.btn:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+.btn svg { flex: none; }
+
+/* The phone: 32 px to see, 44 px to press. */
+.btn[data-phone] { height: 32px; border-radius: 16px; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.btn[data-phone]::after { content: ""; position: absolute; inset: -6px 0; }
+.btn[data-phone]:active { background: var(--bg-3); color: var(--ink-0); }
+
+.menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 60;
+  width: 204px;
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow), var(--shadow-pop);
+  font-family: var(--font-sans);
+  transform-origin: bottom right;
+  animation: pickIn 0.12s ease-out both;
+}
+.head { padding: 6px 8px 5px; font-size: var(--text-xs); color: var(--ink-2); white-space: nowrap; }
+.item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px 0 6px;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--ink-1);
+  font: var(--weight-regular) var(--text-sm) var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.item[aria-checked="true"] { color: var(--ink-0); font-weight: var(--weight-medium); }
+@media (hover: hover) { .item:hover { background: var(--bg-2); color: var(--ink-0); } }
+.item:active { background: var(--bg-2); color: var(--ink-0); }
+.item:focus { outline: none; }
+.item:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+.check { flex: none; width: 16px; display: grid; place-items: center; color: var(--ink-0); }
+
+.menu[data-phone] { width: 220px; }
+.menu[data-phone] .head { padding: 10px 10px 6px; font-size: var(--text-sm); }
+.menu[data-phone] .item { gap: 10px; min-height: 44px; padding-left: 10px; font-size: var(--text-phone); touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+
+@keyframes pickIn {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) { .menu { animation: none; } .btn { transition: none; } }

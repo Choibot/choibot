@@ -142,6 +142,26 @@ describe("waiting: an alert only when the agent is blocked and the user is away"
     expect(await digest()).toBeNull();
     expect(q.heldCount()).toBe(0);
   });
+  it("a sub-agent at work: the due waiting stays held; the line comes when the work is gone", async () => {
+    const { q, clock, status, digest, recs } = setup();
+    recs[A] = { ...recs[A], status: "idle", bg: [{ id: "s1", kind: "sub", at: Date.now() }] };
+    await q.start();
+    await status(A, "idle");
+    clock.add(BLOCKED_ALERT_MS);
+    expect(await digest()).toBeNull();
+    expect(q.heldCount()).toBe(1);
+    await flush(); // the read of the second tick ends: still held
+    recs[A] = { ...recs[A], bg: [] };
+    expect(await digest()).toBe("[events] agent-1a2b3c4d app-shop waiting");
+  });
+  it("a command past its 60 minutes, or no bg: the line comes as before", async () => {
+    const { q, clock, status, digest, recs } = setup();
+    recs[A] = { ...recs[A], status: "idle", bg: [{ id: "c1", kind: "cmd", at: Date.now() - 61 * MIN }] };
+    await q.start();
+    await status(A, "idle");
+    clock.add(BLOCKED_ALERT_MS);
+    expect(await digest()).toBe("[events] agent-1a2b3c4d app-shop waiting");
+  });
   it("an agent deleted while its waiting is held (no status event: it had no live PTY) adds no line", async () => {
     const { q, clock, status, digest, recs } = setup();
     await q.start();

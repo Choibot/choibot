@@ -2,7 +2,7 @@
 // this console runs (GET /api/version), how it was installed, and how new code comes. Read only.
 "use client";
 import { useEffect, useState } from "react";
-import { INSTALL_WORDS, NEW_CODE_WORDS, builtWords, fetchUpdateView, fetchVersion, shortCommit, updateWords, versionStatus, type UpdateView, type VersionRead } from "../../lib/version";
+import { INSTALL_WORDS, NEW_CODE_WORDS, attentionWords, builtWords, fetchUpdateView, fetchVersion, shortCommit, updateWords, versionStatus, type UpdateView, type VersionRead } from "../../lib/version";
 import { useUpdateProgress } from "../../lib/useUpdateProgress";
 import { UpdateProgress } from "../UpdateProgress";
 import { Block, cx as s, Note, Row, StatusLine, type SectionProps } from "./kit";
@@ -15,6 +15,7 @@ export function VersionSettings(_: SectionProps) {
   const built = builtWords(v?.builtAt ?? null);
   // Root's updater (a hosted console): one line, in place of "how new code comes".
   const updates = updateWords(update, Date.now());
+  const attention = attentionWords(update);
   // A press under way (from any device), or one this page followed to its end: the same block as
   // on the update ticket, in place of that line.
   const { p, live } = useUpdateProgress({ item: null, run: null, pollOnMount: true });
@@ -47,6 +48,7 @@ export function VersionSettings(_: SectionProps) {
               </Row>
             )}
           </Block>
+          {!pressShown && attention && <Note>{attention}</Note>}
           {pressShown ? <div className={s.update}><UpdateProgress p={p} live={live} /></div>
             : updates ? <Note>{updates}</Note> : <Note>{NEW_CODE_WORDS[v.kind]}</Note>}
         </>

@@ -54,7 +54,7 @@ export function firstPrWords(shown: Shown): { reading: string; merged: string; a
   };
 }
 
-const closedMerged = (i: QueueItem): boolean => i.status === "withdrawn" && i.lastError === "merged";
+export const closedMerged = (i: QueueItem): boolean => i.status === "withdrawn" && i.lastError === "merged";
 
 // The card of the pull request. `merged`: GitHub says merged (the card stays until the stage
 // moves on). `stage`: on the stage, the agent's own words are in a closed More.

@@ -93,6 +93,14 @@ describe("readDraft", () => {
   it("the system prompt tells the model to propose haiku for a simple check", () => {
     expect(DRAFT_SYSTEM).toContain('"model": "haiku"');
   });
+  it("the form refuses each control character that validateSpec refuses (CR too), and takes LF and TAB", () => {
+    const read = (what: string) => readForm({ name: "digest", what, when: { kind: "hours", every: 6, minute: 0 }, tell: "needs" }, "new");
+    for (const what of ["a\rb", "a\r\nb", "x\x1b[0m", "x\x7f", "x\x00", "x\x0by", "x\x0cy"]) {
+      expect(read(what), JSON.stringify(what)).toEqual({ ok: false, field: "what", error: "The text has a character that a task cannot have." });
+      expect(validateSpec({ name: "digest", schedule: "*-*-* 08:00:00", prompt: what }, { workdirExists: () => true, now: 1 }).ok, JSON.stringify(what)).toBe(false);
+    }
+    expect(read("line one\n\tline two").ok).toBe(true);
+  });
   it("an instruction text cannot start with a dash; a title has a length limit", () => {
     const d = readDraft(`{"title":"${"T".repeat(200)}","what":"--model x do it"}`, [])!;
     expect(d.what).toBe("model x do it");

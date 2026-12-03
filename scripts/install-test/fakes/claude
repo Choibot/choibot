@@ -9,12 +9,15 @@ SELF=$(readlink -f "$0")
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd -P)
 STATE=$ROOT/state
 case $ROOT in /tmp/choibot-it-*) ;; *) echo "fake claude: not inside a test root" >&2; exit 97 ;; esac
+# `--version` before the HOME check: the console reads it with PATH only (onesignin.ts
+# claudeVersionOf). At least the floor of agents with no terminal (launch.ts STREAM_MIN_CLAUDE):
+# below it, the console starts each new agent in a terminal and Settings refuses the switches.
+case ${1:-} in --version | -v) echo "2.1.332 (Claude Code)"; exit 0 ;; esac
 case ${HOME:-} in "$ROOT"/*) ;; *) echo "fake claude: HOME is not the test's home" >&2; exit 97 ;; esac
 printf 'claude %s\n' "$*" >>"$STATE/calls.log"
 mode() { if [ -f "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s' "$2"; fi; }
 creds=$HOME/.claude/.credentials.json
 case "${1:-} ${2:-}" in
-  "--version "*) echo "0.0.0 (fake Claude Code)"; exit 0 ;;
   "--help "*) echo "  --restricted   Restricted mode (fake)"; exit 0 ;;
   "auth status")
     if [ -f "$creds" ]; then

@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import * as store from "../../server/pages/store";
 import * as widgetsApi from "../../server/widgets/api";
-import { AGENT_GONE, UNPIN_FIRST, FULL_ERR, MAX_PAGES, NAME_ERR, PAGE_ID_RE, PagesOff, TITLE_MAX, agoText, allCount, byLine, keepLine, othersOf, shownOf, updatedAt, type OtherPage, dragLeaveRow, dragOverRow, dropOnRow, dropSide, listPages, moveTo, pageFailed, pageName, pageOf, patchPage, pinPage, type PageDrag, type PageView } from "./pages";
+import { AGENT_GONE, UNPIN_FIRST, FULL_ERR, MAX_PAGES, NAME_ERR, PAGE_ID_RE, PagesOff, TITLE_MAX, allCount, byLine, headLine, headParts, keepLine, othersOf, shownOf, updatedAt, type OtherPage, dragLeaveRow, dragOverRow, dropOnRow, dropSide, listPages, moveTo, pageFailed, pageName, pageOf, patchPage, pinPage, updatedAgo, type PageDrag, type PageView } from "./pages";
 import type { WidgetInfo } from "./widgets";
 
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
-  id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+  id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
   hasRefresh: true, htmlMtime: 1, dataMtime: 2, status: null, ...over,
 });
 const page = (over: Partial<PageView> = {}): PageView => ({
@@ -35,19 +35,90 @@ describe("pageName", () => {
   });
 });
 
-describe("byLine", () => {
-  it("a live agent: its name and the time of the last update", () => {
-    expect(byLine(page(), "2 min ago")).toBe('by agent "Shop numbers" · updated 2 min ago');
+describe("byLine: the line under a page's title", () => {
+  it("a live agent: the console's name of the agent, then the age of the last update", () => {
+    expect(byLine(page(), "12 s ago")).toBe("Shop numbers · updated 12 s ago");
+    expect(byLine(page(), "2 min ago")).toBe("Shop numbers · updated 2 min ago");
+  });
+  it("a live agent that was asked for new data: asked agent…", () => {
+    expect(byLine(page(), "12 s ago", true)).toBe("Shop numbers · asked agent…");
   });
   it("a live agent with no update yet: its name only", () => {
-    expect(byLine(page(), null)).toBe('by agent "Shop numbers"');
+    expect(byLine(page(), null)).toBe("Shop numbers");
+    expect(byLine(page(), "")).toBe("Shop numbers");
   });
-  it("a deleted agent: its last name, (deleted), and that the page still updates", () => {
-    expect(byLine(page({ agentGone: true }), "2 min ago")).toBe('by agent "Shop numbers" (deleted) · still updates');
-    expect(byLine(page({ agentGone: true }), null)).toBe('by agent "Shop numbers" (deleted) · still updates');
+  it("a deleted agent: its last name, (deleted), and that the page still updates; never asked", () => {
+    expect(byLine(page({ agentGone: true }), "12 s ago")).toBe("Shop numbers (deleted) · still updates");
+    expect(byLine(page({ agentGone: true }), null)).toBe("Shop numbers (deleted) · still updates");
+    expect(byLine(page({ agentGone: true }), "12 s ago", true)).toBe("Shop numbers (deleted) · still updates");
   });
-  it("a deleted agent whose widget is gone: no update line", () => {
-    expect(byLine(page({ agentGone: true, widget: null }), null)).toBe('by agent "Shop numbers" (deleted)');
+  it("a deleted agent whose widget is gone: no update part", () => {
+    expect(byLine(page({ agentGone: true, widget: null }), null)).toBe("Shop numbers (deleted)");
+    expect(byLine(page({ agentGone: true, widget: null }), "12 s ago", true)).toBe("Shop numbers (deleted)");
+  });
+  it("the old words are gone", () => {
+    expect(byLine(page(), "12 s ago")).not.toContain("by agent");
+    expect(byLine(page({ agentGone: true }), null)).not.toContain('"');
+  });
+});
+
+describe("headLine: the line of the box head after the title (the words of byLine)", () => {
+  it("the agent's name first, then the update", () => {
+    expect(headLine("sync-watch", "12 s ago", false)).toBe("sync-watch · updated 12 s ago");
+    expect(headLine("sync-watch", "6 min ago", false)).toBe("sync-watch · updated 6 min ago");
+  });
+  it("asked agent…, no update yet, no name", () => {
+    expect(headLine("sync-watch", "6 min ago", true)).toBe("sync-watch · asked agent…");
+    expect(headLine("sync-watch", "", false)).toBe("sync-watch");
+    expect(headLine(undefined, "6 min ago", false)).toBe("updated 6 min ago");
+    expect(headLine("", "6 min ago", false)).toBe("updated 6 min ago");
+    expect(headLine(undefined, "", false)).toBe("");
+  });
+  it("a deleted agent: (deleted) · still updates, with no age and never asked", () => {
+    expect(headLine("sync-watch", "6 min ago", false, true)).toBe("sync-watch (deleted) · still updates");
+    expect(headLine("sync-watch", "", true, true)).toBe("sync-watch (deleted) · still updates");
+  });
+  it("the same words as the page head for the same agent and age", () => {
+    for (const [gone, asked, updated] of [[false, false, "12 s ago"], [false, true, "12 s ago"], [false, false, ""], [true, false, "12 s ago"], [true, true, ""]] as const) {
+      expect(headLine("Shop numbers", updated, asked, gone)).toBe(byLine(page({ agentGone: gone }), updated, asked));
+    }
+  });
+});
+
+describe("headParts: the head line in three parts for the drawing (name, the deleted mark, the rest)", () => {
+  it("the mark is (deleted) only with a name and a deleted agent", () => {
+    expect(headParts("sync-watch", "12 s ago", false, true)).toEqual({ name: "sync-watch", mark: " (deleted)", rest: " · still updates" });
+    expect(headParts("sync-watch", "12 s ago", false)).toEqual({ name: "sync-watch", mark: "", rest: " · updated 12 s ago" });
+    expect(headParts("sync-watch", "", true)).toEqual({ name: "sync-watch", mark: "", rest: " · asked agent…" });
+    expect(headParts("sync-watch", "", false)).toEqual({ name: "sync-watch", mark: "", rest: "" });
+    expect(headParts(undefined, "12 s ago", false)).toEqual({ name: "", mark: "", rest: "updated 12 s ago" });
+    expect(headParts(undefined, "", false, true)).toEqual({ name: "", mark: "", rest: "still updates" });
+    expect(headParts("sync-watch", "", false, true).mark.trim()).toBe("(deleted)");
+  });
+  it("the three parts read headLine's words exactly (one wording)", () => {
+    for (const name of ["sync-watch", "", undefined]) {
+      for (const [gone, asked, updated] of [[false, false, "12 s ago"], [false, true, "12 s ago"], [false, false, ""], [true, false, "12 s ago"], [true, true, ""]] as const) {
+        const p = headParts(name, updated, asked, gone);
+        expect(p.name + p.mark + p.rest).toBe(headLine(name, updated, asked, gone));
+      }
+    }
+  });
+});
+
+describe("updatedAgo: the age of the last update, in the age format of the parts", () => {
+  const at = 1_000_000_000_000;
+  it("the age (lib/parts ageText) and \"ago\"", () => {
+    expect(updatedAgo(at, at)).toBe("0 s ago");
+    expect(updatedAgo(at, at + 12_000)).toBe("12 s ago");
+    expect(updatedAgo(at, at + 6 * 60_000 + 5_000)).toBe("6 min ago");
+    expect(updatedAgo(at, at + 3 * 3_600_000)).toBe("3 h ago");
+    expect(updatedAgo(at, at + 2 * 86_400_000)).toBe("2 d ago");
+  });
+  it("a time in the future is 0 s; no time gives nothing", () => {
+    expect(updatedAgo(at + 60_000, at)).toBe("0 s ago");
+    expect(updatedAgo(null, at)).toBe("");
+    expect(updatedAgo(undefined, at)).toBe("");
+    expect(updatedAgo(Number.NaN, at)).toBe("");
   });
 });
 
@@ -83,20 +154,6 @@ describe("keepLine", () => {
     expect(keepLine(list, "a2")).toBe("Its 1 page stays and keeps its updates.");
     expect(keepLine(list, "a3")).toBeNull();
     expect(keepLine([], "a1")).toBeNull();
-  });
-});
-
-describe("agoText", () => {
-  const now = 1_000_000_000_000;
-  it("gives the age in plain words", () => {
-    expect(agoText(now, now)).toBe("just now");
-    expect(agoText(now - 59_000, now)).toBe("just now");
-    expect(agoText(now - 2 * 60_000, now)).toBe("2 min ago");
-    expect(agoText(now - 3 * 3_600_000, now)).toBe("3 h ago");
-    expect(agoText(now - 2 * 86_400_000, now)).toBe("2 d ago");
-  });
-  it("a time in the future is now", () => {
-    expect(agoText(now + 60_000, now)).toBe("just now");
   });
 });
 

@@ -203,3 +203,60 @@ describe("isPersistentKind", () => {
     expect(isPersistentKind(undefined)).toBe(false);
   });
 });
+
+describe("SessionStore.update and bg", () => {
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "store-")); });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+  const bg = [{ id: "a", kind: "sub" as const, at: 1 }];
+
+  it("update gives fn the fresh record and returns the saved one", async () => {
+    const s = new SessionStore(dir);
+    await s.save(rec("a"));
+    const saved = await s.update("a", (r) => ({ label: `${r.label}!` }));
+    expect(saved?.label).toBe("General!");
+    expect((await s.load("a"))?.label).toBe("General!");
+    expect(await s.update("nope0000", () => ({ label: "x" }))).toBeNull();
+  });
+
+  it("two updates at one time both stay", async () => {
+    const s = new SessionStore(dir);
+    await s.save({ ...rec("a"), bg: [] });
+    await Promise.all([
+      s.update("a", (r) => ({ bg: [...(r.bg ?? []), { id: "x", kind: "cmd", at: 1 }] })),
+      s.update("a", (r) => ({ bg: [...(r.bg ?? []), { id: "y", kind: "cmd", at: 2 }] })),
+      s.patch("a", { label: "L" }),
+    ]);
+    const r = await s.load("a");
+    expect(r?.bg?.map((t) => t.id)).toEqual(["x", "y"]);
+    expect(r?.label).toBe("L");
+  });
+
+  it("no fields: nothing is written", async () => {
+    const s = new SessionStore(dir);
+    await s.save(rec("a"));
+    const before = await readFile(join(dir, "a.json"), "utf8");
+    expect((await s.update("a", () => ({})))?.id).toBe("a");
+    expect(await readFile(join(dir, "a.json"), "utf8")).toBe(before);
+  });
+
+  it("status done or error sets bg to []; running keeps it", async () => {
+    const s = new SessionStore(dir);
+    await s.save({ ...rec("a"), bg });
+    await s.patch("a", { status: "running" });
+    expect((await s.load("a"))?.bg).toEqual(bg);
+    await s.patch("a", { status: "done" });
+    expect((await s.load("a"))?.bg).toEqual([]);
+    await s.save({ ...rec("b"), bg });
+    const saved = await s.update("b", () => ({ status: "error" }));
+    expect(saved?.bg).toEqual([]);
+    expect((await s.load("b"))?.bg).toEqual([]);
+  });
+
+  it("an old record with no bg stays with no bg", async () => {
+    const s = new SessionStore(dir);
+    await s.save(rec("a"));
+    await s.patch("a", { status: "done" });
+    expect(await readFile(join(dir, "a.json"), "utf8")).not.toContain('"bg"');
+  });
+});

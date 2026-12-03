@@ -21,6 +21,9 @@ describe("the Update ticket's words", () => {
     expect(updateLine(run("failed-stuck"))).not.toMatch(/lost/i);
     // The press limit is the person's own case: no "refused at", and what to do.
     expect(updateLine(run("refused", "limit"))).toBe("Too many presses in an hour. Press again later.");
+    // Agents that did not stop too: what to do, then the same button.
+    expect(updateLine(run("refused", "stop"))).toBe("Your agents did not stop. Stop them, then press again.");
+    expect(updateLine(run("failed-stuck", "stop"))).toBe("Update failed. The console needs help.");
     expect(updateLine(run("refused", "layout"))).toBe("Update refused at the code folder check. Nothing changed.");
     expect(updateLine(run("refused", "replay"))).toBe("Update refused at the check against an older release list. Nothing changed.");
     expect(updateLine(undefined)).toBe("");
@@ -56,7 +59,12 @@ describe("root's step words in a sentence", () => {
     const list = ["download", "inputs", "signature", "index", "channel", "expired", "replay", "arch", "hold", "bad", "limit", "version", "size", "disk", "hash", "entries", "build", "root-parts", "layout", "port", "stage", "stop", "swap", "start", "health", "repair", "clean-up", "rootParts"];
     for (const w of list) expect([w, stepWords(w) !== w && /^(the|a) /.test(stepWords(w))]).toEqual([w, true]);
     expect(stepWords("signature")).toBe("the signature check");
+    expect(stepWords("stop")).toBe("the stop of your agents");
     expect(stepWords("rootParts")).toBe("the root files check");
+    // The steps of the change of root's files.
+    expect(["trust", "copy", "root-check", "root", "record", "root-back"].map(stepWords)).toEqual([
+      "the signer list check", "the root copy check", "the root files check", "the change of the root files", "the version record", "the way back of the root files",
+    ]);
     expect(stepWords("newstep")).toBe("newstep");
     expect(stepWords(undefined)).toBe("a step");
   });

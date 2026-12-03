@@ -184,13 +184,16 @@ export const chiefTmpDir = (o: StrongOpts): string => `/home/${o.chiefUser}/.tmp
 // One thing root does. run: a command (argv, no shell), as root or as `as`; `unless`: a command
 // whose success means the state is there already; `fail`: the plain words when it fails. write:
 // a file of root with its owner and mode. dir: a folder in a folder that the agents can write
-// (ensureSharedDir). env: keys of the console's settings file (read and written as `as`).
-export type DirAction = { dir: string; owner: string; group: string; mode: number };
+// (ensureSharedDir); exact: the folder must then be exactly that, with no access list entry
+// beyond the base ones, or the plan stops; writes: its rows of the write list, when they are not
+// the one row of a folder that root makes (dirWrites). env: keys of the console's settings file
+// (read and written as `as`).
+export type DirAction = { dir: string; owner: string; group: string; mode: number; exact?: true; writes?: readonly Write[] };
 // strays: each entry of that folder that the set-up does not make, or that is not a real folder of
-// its owner (HOMES_ENTRIES; `owner` is the console user), moves into a new folder of root
-// (moveStrays). layout: the layout check of the homes folder (homesLayoutProblem), as the console
-// runs it.
-export type StraysAction = { strays: string; owner: string };
+// its owner (HOMES_ENTRIES; `owner` is the console user, `agent` the workers' account), moves into
+// a new folder of root (moveStrays). layout: the layout check of the homes folder
+// (homesLayoutProblem), as the console runs it.
+export type StraysAction = { strays: string; owner: string; agent: string };
 export type LayoutAction = { layout: string; consoleUser: string; chiefUser: string; agentUser: string };
 // changes: when it runs (not skipped by `unless`), the console's process must start again (a new
 // group of the console user). say: its output is printed. sessions: when it runs (a write: when its
@@ -217,7 +220,9 @@ export type Step = { id: string; why: string; actions: Action[] };
 // old file, which stays; a later copy gets the next free number, `.1` to `.999`, and stays too),
 // temp (a name that an action makes next to its target and removes or renames before it ends: a
 // stop of the run can leave it there); account and package only in a first set-up. as: the account
-// that writes (root, or the account the action runs as). path: absolute, or `unit:<name>`,
+// that writes and that puts the path back (root, or the account the action runs as); root only
+// where no other account controls a part of the path: a folder that root makes in a folder that
+// another account may write names the owner of that folder (dirWrites). path: absolute, or `unit:<name>`,
 // `user:<name>`, `group:<name>`, `package:<name>`; a temp path is a pattern: its last part may hold
 // one `*` (any text with no "/": the random part of a mktemp name).
 export type WriteKind = "whole" | "folder" | "meta" | "keys" | "acl" | "tree" | "strays" | "effect" | "lines" | "backup" | "temp" | "account" | "package";
@@ -228,10 +233,11 @@ export type Write = { path: string; kind: WriteKind; as: string };
 export const READ_ONLY_RUNS: readonly string[] = ["test", "getent", "id", "stat"];
 type RunAction = Extract<Action, { run: string[] }>;
 const wr = (path: string, kind: WriteKind, as = "root"): Write => Object.freeze({ path, kind, as });
-// The writes of a run action. They are not an enumerable key: the other keys of the action (its
-// command, unless, fail, ...) stay as they are for each reader and each test of whole actions.
-// The list and each row are frozen: some actions share one list (the git file, the Node tree).
-function writes<A extends RunAction>(a: A, w: readonly Write[]): A {
+// The writes of a run action (or of a dir action: dirWrites). They are not an enumerable key: the
+// other keys of the action (its command, unless, fail, ...) stay as they are for each reader and
+// each test of whole actions. The list and each row are frozen: some actions share one list (the
+// git file, the Node tree).
+function writes<A extends RunAction | DirAction>(a: A, w: readonly Write[]): A {
   w.forEach((x) => Object.freeze(x));
   return Object.defineProperty(a, "writes", { value: Object.freeze(w), enumerable: false, writable: true, configurable: true });
 }
@@ -263,8 +269,41 @@ export const SESSIONS_MARK = "<helper changed in this run>";
 
 const SHARED_TOOLS_PATH = (o: StrongOpts) => [`${o.toolsDir}/bin`, `${o.toolsDir}/node/bin`, "/usr/local/bin", "/usr/bin", "/bin"].join(":");
 
+// The core limit of the helper. The kernel gives the memory of a program that crashes to a crash
+// reporter (a pipe in kernel.core_pattern) even when its core limit is 0, the limit that sudo gives
+// to each command; only a limit of exactly 1 byte stops that, and a core file too. The option is of
+// the helper: the crash reporter of the server works as before for every other program.
+export const CORE_COMMENT = "# A core limit of 1 byte: the memory of an agent that crashes goes to no program and no file.";
+export const coreLine = (o: Pick<StrongOpts, "helper">): string => `Defaults!${o.helper} rlimit_core=1`;
+// Does sudo here know that option? Its NEWS names 1.9.9 as the first version (the manual says 1.8.7);
+// the real visudo decides: it reads the text ($1) on its stdin and writes nothing.
+export const CORE_KNOWN_SH = 'printf "%s\\n" "$1" | visudo -cf - >/dev/null 2>&1';
+const visudoReads = (text: string): string[] => ["sh", "-c", CORE_KNOWN_SH, "sh", text];
+const coreKnown = (o: StrongOpts): string[] => visudoReads(coreLine(o));
+// No limit stops a socket ("@" in kernel.core_pattern): the new helper then refuses each start of
+// Claude, so the set-up stops before it changes anything. The shell reads that one file only.
+export const CORE_SOCKET_SH = 'if IFS= read -r p < /proc/sys/kernel/core_pattern; then case "$p" in "@"*) exit 1 ;; esac; fi';
+const noCoreSocket: string[] = ["sh", "-c", CORE_SOCKET_SH];
+const CORE_SOCKET = "kernel.core_pattern starts with \"@\": an agent that crashes would give its memory to a socket, and no limit stops that. Change kernel.core_pattern first.";
+const CORE_NOT_KNOWN = "visudo did not take the option rlimit_core: sudo is older than 1.9.9, or visudo is not on the PATH of root (look in /usr/sbin). Without it, an agent that crashes could give its memory to another program.";
+// The text of a sudoers file with the core line: the two lines at its end when the line is not
+// there, every other byte as it was. The comment goes between a last line of the owner and the
+// core line, so a "\\" at the end of that line joins the comment, not the option.
+export function sudoersWithCore(text: string, o: Pick<StrongOpts, "helper">): string {
+  if (text.split("\n").includes(coreLine(o))) return text;
+  return `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${CORE_COMMENT}\n${coreLine(o)}\n`;
+}
+// The proof by the helper itself, as the console starts it: `core-check` lets a small test program
+// crash and looks where its memory went. A failure shows the helper's line below these words. It
+// makes one empty folder of that account in /tmp and removes it: a check, with no row in the write list.
+const coreChecks = (o: StrongOpts, u: string): Action[] => [o.agentUser, o.chiefUser].map((account) => check({
+  run: ["sudo", "-n", "-u", account, o.helper, "core-check"], as: u, fail: `A crash of a program of ${account} could give its memory to another program or to a file.`,
+}));
+const CORE_WHY = "a crash of a program of either account gives its memory to no program and no file";
+
 // The helper's sudoers lines: the console user runs the helper as the agent user, and only the
 // env keys of SUDO_KEEP reach it (both spellings, as deploy/choibot-agent-exec.sudoers.example).
+// No input or output log for the helper: `claude-token set` reads the token on stdin.
 export function sudoersText(user: string, o: StrongOpts): string {
   const keep = SUDO_KEEP;
   return [
@@ -274,9 +313,16 @@ export function sudoersText(user: string, o: StrongOpts): string {
     "# The second account: the fleet master, the leads and the Coordinator.",
     `${user} ALL=(${o.chiefUser}) NOPASSWD: ${o.helper}`,
     `Defaults!${o.helper} env_keep += "${keep.join(" ")}"`,
+    `Defaults!${o.helper} !log_input, !log_output`,
+    CORE_COMMENT,
+    coreLine(o),
     "",
   ].join("\n");
 }
+
+// The folder of the services' programs (the helper's SERVICES_DIR and the console's): next to the
+// homes folder, in the folder of root.
+export const servicesDirOf = (o: StrongOpts): string => `${dirname(o.homesRoot)}/services`;
 
 export function helperConfText(f: StrongFacts, o: StrongOpts): string {
   return [
@@ -286,12 +332,15 @@ export function helperConfText(f: StrongFacts, o: StrongOpts): string {
     `WORKTREE_ROOT=${f.worktreeRoot ?? f.workspace}`,
     `WORKSPACE_DIR=${f.workspace}`,
     `AGENT_HOME_ROOT=${o.homesRoot}`,
+    `SERVICES_DIR=${servicesDirOf(o)}`,
     `AGENT_PATH=${SHARED_TOOLS_PATH(o)}`,
     `AGENT_UID=${AGENT_UID_MARK}`,
     `CHIEF_UID=${CHIEF_UID_MARK}`,
     `CHIEF_DTACH_DIR=${o.chiefDtachDir}`,
     `CHIEF_TMP_DIR=${chiefTmpDir(o)}`,
     `CHIEF_TSCONFIG=${f.app}/tsconfig.json`,
+    `HEADLESS_DIR=${headlessDirOf(o)}`,
+    `CHIEF_HEADLESS_DIR=${chiefHeadlessDirOf(o)}`,
     "",
   ].join("\n");
 }
@@ -580,7 +629,8 @@ const jobsStep = (o: StrongOpts): Step => ({
 //   another text gets a copy in the backup file (root, 0600; an existing copy is never overwritten:
 //   the next free number, `.1`, `.2`, ...; a copy with the same text is used again), and one line
 //   names it. It is also kept under a second name, `.strong-old-XXXXXX` in the same folder (the
-//   include of `*.conf` does not read it), until the end.
+//   include of `*.conf` does not read it), until the end. That name is a plain link to a free name:
+//   `ln -f` makes a temp name of its own (`Cu*`), which a kill leaves in the folder and no run names.
 // - After the write: `sshd -t`. Then, in each run (also when the file was there already): `sshd -T`
 //   for each account as a login from localhost (a list without that account means that the file
 //   has no effect: its folder is not included, or only inside a Match block), the same Match test
@@ -691,7 +741,8 @@ export const SSH_DENY = [
   '  if [ -f "$f" ]; then',
   '    keep || exit 1',
   '    k=$(mktemp -- "$d/.strong-old-XXXXXX") || { echo "No second name for $f can be made in $d (mktemp). $f is as it was."; exit 1; }',
-  '    ln -f -T -- "$f" "$k" || { rm -f -- "$k"; echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }',
+  '    rm -f -- "$k" || { echo "No second name for $f can be made in $d (rm). $f is as it was."; exit 1; }',
+  '    ln -T -- "$f" "$k" || { echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }',
   '    kept=$k',
   '  fi',
   '  echo "A change to a system file outside the console\'s folders: $f gets only the line $want"',
@@ -755,13 +806,43 @@ const chiefTmpActions = (o: StrongOpts): Action[] => {
 };
 
 // The folders of the homes folder (root makes each one: the homes folder is root's, 2750), in the
-// order of the full plan. The second account's homes come after its socket folder there.
+// order of the full plan. The second account's homes come after its socket folder there. Each
+// one's rows: the folder and its meta (ensureSharedDir sets the owner and the mode), as root, since
+// only root adds, removes or renames an entry of the homes folder.
 const homesDirs = (o: StrongOpts, u: string): DirAction[] => [
-  { dir: `${o.homesRoot}/clones`, owner: "root", group: o.group, mode: 0o3770 },
-  { dir: `${o.homesRoot}/uploads`, owner: u, group: o.group, mode: 0o2750 },
-  { dir: `${o.homesRoot}/settings`, owner: u, group: o.group, mode: 0o2750 },
-  { dir: `${o.homesRoot}/cron-spool`, owner: u, group: o.group, mode: 0o2770 },
+  // clones: root:group 3770; its meta is root's to put back.
+  dirWrites({ dir: `${o.homesRoot}/clones`, owner: "root", group: o.group, mode: 0o3770 }, "root"),
+  // uploads: of the console user, 2750; only root can give an old owner back: root.
+  dirWrites({ dir: `${o.homesRoot}/uploads`, owner: u, group: o.group, mode: 0o2750 }, "root"),
+  // settings: of the console user, 2750: root (as uploads).
+  dirWrites({ dir: `${o.homesRoot}/settings`, owner: u, group: o.group, mode: 0o2750 }, "root"),
+  // cron-spool: of the console user, 2770: root (as uploads).
+  dirWrites({ dir: `${o.homesRoot}/cron-spool`, owner: u, group: o.group, mode: 0o2770 }, "root"),
+  headlessDir(o),
 ];
+// The second account's homes: root:chief 3770, an entry of the homes folder; its meta is root's.
+const chiefHomesDir = (o: StrongOpts): DirAction =>
+  dirWrites({ dir: chiefHomes(o), owner: "root", group: o.chiefUser, mode: 0o3770 }, "root");
+
+// The folders of the agents with no terminal (the helper's HEADLESS_DIR and CHIEF_HEADLESS_DIR):
+// each of its account and that account's group, 0700 (no set-group-id bit), so no other account
+// reads a session's input or output. Root makes both (ensureSharedDir: never through a link). The
+// helper uses such a folder only when it is exactly that (own_folder: no ACL); an entry that is
+// there with an access list stops the plan (exact), since root removes no ACL by a path.
+export const headlessDirOf = (o: StrongOpts): string => `${o.homesRoot}/.headless`;
+export const chiefHeadlessDirOf = (o: StrongOpts): string => `${chiefHomes(o)}/.headless`;
+// Their rows (dirWrites): the folder, and its owner and mode (ensureSharedDir sets both on a folder
+// that is there). The workers' one is in the homes folder, where only root adds an entry: root. The
+// second account's one is in its homes (3770), where that account (and the console user, its
+// group) add entries: that account, the owner of the folder.
+const headlessDir = (o: StrongOpts): DirAction =>
+  dirWrites({ dir: headlessDirOf(o), owner: o.agentUser, group: o.agentUser, mode: 0o700, exact: true }, "root");
+const chiefHeadlessDir = (o: StrongOpts): DirAction =>
+  dirWrites({ dir: chiefHeadlessDirOf(o), owner: o.chiefUser, group: o.chiefUser, mode: 0o700, exact: true }, o.chiefUser);
+// The rows of a dir action that root makes and sets: the folder and its meta, as `as`.
+function dirWrites(a: DirAction, as: string): DirAction {
+  return writes(a, [wr(a.dir, "folder", as), wr(a.dir, "meta", as)]);
+}
 
 // The layout check of the homes folder, as the console runs it.
 const layoutAction = (o: StrongOpts, u: string): LayoutAction => ({ layout: o.homesRoot, consoleUser: u, chiefUser: o.chiefUser, agentUser: o.agentUser });
@@ -827,7 +908,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     ...apart,
   ];
   const settingsEnv: Record<string, string> = {
-    CHIEF_AGENT_UID: AGENT_UID_MARK, AGENT_HOME_ROOT: o.homesRoot, AGENT_CLAUDE_CONFIG_DIR: agentClaude,
+    CHIEF_AGENT_UID: AGENT_UID_MARK, AGENT_HOME_ROOT: o.homesRoot, SERVICES_DIR: servicesDirOf(o), AGENT_CLAUDE_CONFIG_DIR: agentClaude,
     AGENT_DTACH_DIR: o.dtachDir, AGENT_DTACH_BIN: `${bin}/dtach`, CLAUDE_CODE_EXECUTABLE: `${bin}/claude`,
     AGENT_EXEC_HELPER: o.helper,
     CHIEF_PERSISTENT_UID: CHIEF_UID_MARK, AGENT_CHIEF_CLAUDE_CONFIG_DIR: chiefClaude, AGENT_CHIEF_DTACH_DIR: o.chiefDtachDir,
@@ -860,12 +941,14 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
   steps.push(
     {
       id: "packages",
-      why: "Hard links are protected (no account can link a file it does not own), and the tools of this set-up: access lists (acl) and sudo.",
+      why: "Hard links are protected (no account can link a file it does not own), and the tools of this set-up: access lists (acl) and sudo, which must know the option rlimit_core.",
       actions: [
         check({ run: ["sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"], fail: "fs.protected_hardlinks is not 1: an account could hard-link a file that it does not own." }),
+        check({ run: noCoreSocket, fail: CORE_SOCKET }),
         copy
           ? check({ run: ["sh", "-c", "command -v setfacl && command -v visudo"], fail: "acl or sudo is not installed. The first set-up installs them; an update installs no package." })
           : writes({ run: ["apt-get", "install", "-y", "--no-install-recommends", ...PACKAGES], unless: ["sh", "-c", "command -v setfacl && command -v visudo"] }, PACKAGES.map((n) => wr(`package:${n}`, "package"))),
+        check({ run: coreKnown(o), fail: CORE_NOT_KNOWN }),
       ],
     },
     {
@@ -949,7 +1032,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         writes({ run: ["install", "-d", "-o", "root", "-g", o.group, "-m", "2750", o.homesRoot] }, [wr(o.homesRoot, "folder")]),
         writes({ run: ["chown", `root:${o.group}`, o.homesRoot] }, [wr(o.homesRoot, "meta")]),
         writes({ run: ["chmod", "2750", o.homesRoot] }, [wr(o.homesRoot, "meta")]),
-        { strays: o.homesRoot, owner: u },
+        { strays: o.homesRoot, owner: u, agent: o.agentUser },
         // Design B (server/agents/agentclone.ts): clones/, root's 3770, each agent makes its own clone
         // there; uploads/ and settings/, the console's, the agents may read; cron-spool/, the
         // console's, the agents write their cron requests there (server/cron/spool.ts). Never
@@ -959,11 +1042,15 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         // systemd makes the socket folder of the file now (and at each boot).
         writes({ run: ["systemd-tmpfiles", "--create", o.tmpfiles] }, [wr(o.dtachDir, "effect")]),
         // The second account's homes (root's, its group, 3770: the workers cannot enter it; the
-        // console never makes it) and its socket folder (the console's, its group, 3770), made
-        // now and at each boot (/run is new at each boot).
-        { dir: homes, owner: "root", group: o.chiefUser, mode: 0o3770 },
+        // console never makes it), its folder of the agents with no terminal, and its socket folder
+        // (the console's, its group, 3770), made now and at each boot (/run is new at each boot).
+        chiefHomesDir(o),
+        chiefHeadlessDir(o),
         { write: o.chiefTmpfiles, text: `d ${o.chiefDtachDir} 3770 ${u} ${o.chiefUser} -\n`, mode: 0o644, owner: "root", group: "root" },
         writes({ run: ["systemd-tmpfiles", "--create", o.chiefTmpfiles] }, [wr(o.chiefDtachDir, "effect")]),
+        // The services folder: the console's, the shared group, 2750, in the folder of root (the
+        // agents can read the copies, and cannot change them).
+        dirWrites({ dir: servicesDirOf(o), owner: u, group: o.group, mode: 0o2750 }, "root"),
         writes(asU(["install", "-d", "-m", "2770", f.widgetsDir]), [wr(f.widgetsDir, "folder", u)]),
         writes(asU(["chgrp", o.group, f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
         writes(asU(["chmod", "2770", f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
@@ -975,14 +1062,14 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     },
     {
       id: "helper",
-      why: `The exec helper (${o.helper}): the one way the console starts a process as ${o.agentUser}.${copy ? " It comes from the release: a call after this run starts the new one; an agent that runs keeps its process." : ""}`,
+      why: `The exec helper (${o.helper}): the one way the console starts a process as ${o.agentUser}.${copy ? " It comes from the release: a call after this run starts the new one; an agent that runs keeps its process." : ""} A crash of an agent gives its memory to no program and no file (a limit of the helper only; the crash reporter of this server stays as it is).`,
       // Its config and the second account's temp folder first: a helper that runs now ignores a key
       // it does not know, and the new helper finds both.
       actions: [
         { write: o.helperConf, text: helperConfText(f, o), mode: 0o644, owner: "root", group: "root", sessions: true },
         ...chiefTmpActions(o),
         ...writesAll(copy ? fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true) : copyAsUser(u, join(f.app, "deploy", "choibot-agent-exec"), o.helper, "0755", true), placed(o.helper, "whole")),
-        { write: o.sudoers, text: sudoersText(u, o), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"] },
+        { write: o.sudoers, text: sudoersText(u, o), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"], sessions: true },
       ],
     },
     {
@@ -1022,10 +1109,11 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
     },
     {
       id: "check",
-      why: `Check, after the start: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder; the console's process has the group.`,
+      why: `Check, after the start: ${u} can start the helper as both accounts; ${CORE_WHY}; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder; the console's process has the group.`,
       actions: [
         check(asU(["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], `${u} cannot start the helper as ${o.agentUser}.`)),
         check(asU(["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], `${u} cannot start the helper as ${o.chiefUser}.`)),
+        ...coreChecks(o, u),
         ...([[o.homesRoot, `root:${o.group} 2750`], [homes, `root:${o.chiefUser} 3770`], [o.chiefDtachDir, `${u}:${o.chiefUser} 3770`]] as const).map(([d, want]): Action => check({
           run: ["sh", "-c", 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"', "sh", d, want], fail: `${d} is not ${want} (or it is a link).`,
         })),
@@ -1045,7 +1133,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
   // From a root copy: no restart, and so no check of the console's process (the update does both).
   return steps.filter((s) => s.id !== "restart").map((s) => (s.id !== "check" ? s : {
     ...s,
-    why: `Check: ${u} can start the helper as both accounts; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder.`,
+    why: `Check: ${u} can start the helper as both accounts; ${CORE_WHY}; the folders of the second account; a file of ${u} in its homes is for it and not for ${o.agentUser}; the layout of the homes folder.`,
     actions: s.actions.filter((a) => !("run" in a && a.run[2] === CONSOLE_GROUP_CHECK)),
   }));
 }
@@ -1064,9 +1152,9 @@ export function planText(steps: Step[]): string {
     for (const a of s.actions) {
       if ("run" in a) out.push(`${a.unless ? `${line(a.unless)} >/dev/null 2>&1 || ` : ""}${a.as ? `runuser -u ${q(a.as)} -- ` : ""}${line(a.run)}`);
       else if ("write" in a) out.push(`write ${a.write} (${a.owner}:${a.group} ${a.mode.toString(8).padStart(4, "0")}${a.check ? `, checked by ${a.check.join(" ")}` : ""}):\n${a.text.replace(/^/gm, "    ").trimEnd()}`);
-      else if ("strays" in a) out.push(`move out of ${a.strays}: each entry that the set-up does not make, or that is not a real folder of its owner (root, or ${a.owner}), into a new folder of root (${a.strays}-moved-<UTC time>, 0700); nothing is removed`);
+      else if ("strays" in a) out.push(`move out of ${a.strays}: each entry that the set-up does not make, or that is not a real folder of its owner (root, ${a.owner}, or ${a.agent} for .headless), into a new folder of root (${a.strays}-moved-<UTC time>, 0700); nothing is removed`);
       else if ("layout" in a) out.push(`check the layout of ${a.layout}: owners, modes, groups, links and entries, as the console checks it`);
-      else if ("dir" in a) out.push(`folder ${a.dir} (${a.owner}:${a.group} ${a.mode.toString(8).padStart(4, "0")}): mkdir, or a real folder of root${a.owner === "root" ? "" : ` or ${a.owner}`} that is there; owner and mode set on the open folder`);
+      else if ("dir" in a) out.push(`folder ${a.dir} (${a.owner}:${a.group} ${a.mode.toString(8).padStart(4, "0")}): mkdir, or a real folder of root${a.owner === "root" ? "" : ` or ${a.owner}`} that is there; owner and mode set on the open folder${a.exact ? "; then it must be exactly that, with no access list (ACL), or the plan stops" : ""}`);
       else if ("settingsCheck" in a) out.push(`check the settings, as ${a.as}: systemd can read ${Object.keys(a.settingsCheck).join(" ")}`);
       else out.push(`settings, as ${a.as}: ${Object.entries(a.env).map(([k, v]) => `${k}=${v}`).join(" ")}`);
     }
@@ -1078,7 +1166,7 @@ export function planText(steps: Step[]): string {
 // What the plan writes (--write-list): each row once, in plan order. A run action has its own
 // declared writes; a run action with none stops the list, unless its command only reads
 // (READ_ONLY_RUNS). A write is a whole file and its temp name (applyPlan: <file>.tmp-strong), a dir
-// a folder and strays the strays of root; env: the keys of the settings file and its temp name
+// its declared rows or else a folder of root, and strays the strays of root; env: the keys of the settings file and its temp name
 // (<file>.strong-new), as its account. The layout check and the settings check: none.
 export function planWrites(steps: Step[], envFile: string): Write[] {
   const out: Write[] = [];
@@ -1100,7 +1188,11 @@ export function planWrites(steps: Step[], envFile: string): Write[] {
       } else if ("write" in a) {
         add(wr(a.write, "whole"));
         add(wr(`${a.write}.tmp-strong`, "temp"));
-      } else if ("dir" in a) add(wr(a.dir, "folder"));
+      } else if ("dir" in a) {
+        // ensureSharedDir makes the folder and sets its owner and mode: each folder names its rows.
+        if (a.writes === undefined) throw new Error(`The step ${s.id} has a folder that declares no writes: ${a.dir}`);
+        a.writes.forEach(add);
+      }
       else if ("strays" in a) add(wr(a.strays, "strays"));
       else if ("env" in a) {
         add(wr(envFile, "keys", a.as));
@@ -1129,14 +1221,39 @@ export const realExec: Exec = (argv, o = {}) => {
 // taken only when it is a real folder whose owner is root or the owner to be: in a sticky folder no
 // agent can then rename or replace it. The owner, the group and the mode are set on the folder
 // opened with O_NOFOLLOW (fchown, fchmod): no step follows a link. Null when done, else the reason.
+// acl: true when the open folder has an access list entry beyond the base ones (ls shows "+", as
+// the helper's own_folder reads it), null when that cannot be read.
 export type DirFs = {
   mkdir: (p: string, mode: number) => void; lstat: (p: string) => Stats; open: (p: string, flags: number) => number; fstat: (fd: number) => Stats;
   fchown: (fd: number, uid: number, gid: number) => void; fchmod: (fd: number, mode: number) => void; close: (fd: number) => void;
+  acl: (fd: number) => boolean | null;
 };
 const REAL_DIR_FS: DirFs = {
   mkdir: (p, mode) => { mkdirSync(p, { mode }); }, lstat: lstatSync, open: (p, flags) => openSync(p, flags), fstat: fstatSync,
-  fchown: fchownSync, fchmod: fchmodSync, close: closeSync,
+  fchown: fchownSync, fchmod: fchmodSync, close: closeSync, acl: openFolderAcl,
 };
+
+// The ls line of the open folder, through its fd (a link of this process that names that folder,
+// whatever its path now is): "+" after the mode means an access list beyond the base entries.
+export function openFolderAcl(fd: number): boolean | null {
+  const r = spawnSync("ls", ["-ldL", "--", `/proc/${process.pid}/fd/${fd}`], {
+    encoding: "utf8", cwd: "/", env: { ...ROOT_ENV, LC_ALL: "C" } as unknown as NodeJS.ProcessEnv, timeout: 10_000, maxBuffer: 64 * 1024,
+  });
+  if (r.status !== 0 || typeof r.stdout !== "string" || !r.stdout.startsWith("d") || r.stdout.length < 11) return null;
+  return r.stdout[10] === "+";
+}
+
+// An exact folder, read again on the open folder after its owner and mode are set: a real folder
+// of that owner and group, that mode, no access list. Null when it is, else the reason.
+function exactProblem(a: DirAction, ids: { uid: number; gid: number }, fd: number, fsx: DirFs): string | null {
+  const st = fsx.fstat(fd);
+  const mode = a.mode.toString(8).padStart(4, "0");
+  if (!st.isDirectory() || st.uid !== ids.uid || st.gid !== ids.gid || (st.mode & 0o7777) !== a.mode) return `${a.dir} is not ${a.owner}:${a.group} ${mode} after the set-up set it. Run it again.`;
+  const acl = fsx.acl(fd);
+  if (acl === null) return `${a.dir}: its access list cannot be read (ls). Run the set-up again.`;
+  if (acl) return `${a.dir} has an access list (ACL) beyond its owner, group and other entries, and the helper does not use such a folder. Look at it, remove it, and run the set-up again.`;
+  return null;
+}
 
 export function ensureSharedDir(a: DirAction, ids: { uid: number; gid: number }, fsx: DirFs = REAL_DIR_FS): string | null {
   const ok = (uid: number) => uid === 0 || uid === ids.uid;
@@ -1158,7 +1275,7 @@ export function ensureSharedDir(a: DirAction, ids: { uid: number; gid: number },
     if (!st.isDirectory() || !ok(st.uid)) return `${a.dir} changed while the set-up ran. Run it again.`;
     fsx.fchown(fd, ids.uid, ids.gid);
     fsx.fchmod(fd, a.mode);
-    return null;
+    return a.exact ? exactProblem(a, ids, fd, fsx) : null;
   } finally {
     fsx.close(fd);
   }
@@ -1170,16 +1287,16 @@ export function ensureSharedDir(a: DirAction, ids: { uid: number; gid: number },
 // of such a name was in the homes folder: a session may have read it.
 export const LOADED_NAMES: readonly string[] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude", ".mcp.json", "tsconfig.json", "jsconfig.json", "package.json"];
 export const RESTART_SESSIONS_LINE = "Start the fleet master, the leads and the Coordinator again as new sessions: a file that their sessions may have read was in the homes folder.";
-export const HELPER_SESSIONS_LINE = "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start.";
+export const HELPER_SESSIONS_LINE = "Start the fleet master, the leads and the Coordinator again: this run changed the helper, its config or its sudoers file, and a session that runs keeps the temp folder, the tsconfig and the core limit of its start. A worker that runs gets the core limit at its next start.";
 // The last step of the full plan and of `--homes`.
 function sessionsStep(o: StrongOpts, note: string): Step {
   return {
     id: "sessions",
-    why: `A session of ${o.chiefUser} that runs keeps the TMPDIR and TSX_TSCONFIG_PATH of its start: when this run changed the helper or its config, one line says to start the fleet master, the leads and the Coordinator again.${note}`,
+    why: `A session of ${o.chiefUser} that runs keeps the TMPDIR, the TSX_TSCONFIG_PATH and the core limit of its start: when this run changed the helper, its config or its sudoers file, one line says to start the fleet master, the leads and the Coordinator again.${note}`,
     actions: [check({ run: ["sh", "-c", HELPER_SESSIONS_SH, "sh", SESSIONS_MARK, HELPER_SESSIONS_LINE], say: true })],
   };
 }
-export const HELPER_SESSIONS_SH = 'if [ "$1" = 1 ]; then printf "%s\\n" "$2"; else echo "This run did not change the helper or its config."; fi';
+export const HELPER_SESSIONS_SH = 'if [ "$1" = 1 ]; then printf "%s\\n" "$2"; else echo "This run did not change the helper, its config or its sudoers file."; fi';
 // The new folder of the moved entries: next to the homes folder, so it is above no working folder.
 export const movedDir = (homes: string, at: Date): string => `${homes}-moved-${at.toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "")}`;
 
@@ -1197,15 +1314,19 @@ const shown = (name: Buffer): string => JSON.stringify(name.toString("utf8"));
 
 // The entries of the homes folder that move: a name that is not EXACTLY one of HOMES_ENTRIES (the
 // bytes: a name that is not UTF-8 moves too), or one of them that is not a real folder (lstat, no
-// follow) of its owner (root, or the console user's uid). Sorted by their bytes.
-export function findStrays(homes: string, consoleUid: number, fsx: Pick<StraysFs, "readdir" | "lstat"> = REAL_STRAYS_FS): Buffer[] {
+// follow) of its owner (root, the console user's uid, or the workers' uid: ownerUid). Sorted by
+// their bytes.
+export type StrayIds = { consoleUid: number; agentUid: number | null };
+export function findStrays(homes: string, ids: StrayIds, fsx: Pick<StraysFs, "readdir" | "lstat"> = REAL_STRAYS_FS): Buffer[] {
   return fsx.readdir(homes).filter((n) => {
     const key = n.toString("latin1");
     const owner = Object.hasOwn(HOMES_ENTRIES, key) ? HOMES_ENTRIES[key] : undefined;
     if (owner === undefined) return true;
+    const want = ownerUid(owner, ids);
+    if (want === null) return true;
     try {
       const st = fsx.lstat(entryPath(homes, n));
-      return st.isSymbolicLink() || !st.isDirectory() || st.uid !== (owner === "root" ? 0 : consoleUid);
+      return st.isSymbolicLink() || !st.isDirectory() || st.uid !== want;
     } catch {
       return true;
     }
@@ -1218,9 +1339,9 @@ export function findStrays(homes: string, consoleUid: number, fsx: Pick<StraysFs
 // ends with an error after its other steps. Nothing is removed and nothing is copied.
 // lines: what the log says; stuck: the entries that stay; why: nothing moved, and why.
 export type StraysResult = { lines: string[]; stuck: string[]; why: string | null };
-export function moveStrays(a: StraysAction, consoleUid: number, now: Date, fsx: StraysFs = REAL_STRAYS_FS): StraysResult {
+export function moveStrays(a: StraysAction, ids: StrayIds, now: Date, fsx: StraysFs = REAL_STRAYS_FS): StraysResult {
   let strays: Buffer[];
-  try { strays = findStrays(a.strays, consoleUid, fsx); } catch (e) { return { lines: [], stuck: [], why: `${a.strays} cannot be read (${codeOf(e)}).` }; }
+  try { strays = findStrays(a.strays, ids, fsx); } catch (e) { return { lines: [], stuck: [], why: `${a.strays} cannot be read (${codeOf(e)}).` }; }
   if (strays.length === 0) return { lines: [`${a.strays} holds only the folders of the set-up.`], stuck: [], why: null };
   const moved = movedDir(a.strays, now);
   try { fsx.mkdir(moved, 0o700); } catch (e) { return { lines: [], stuck: [], why: `${moved} cannot be made (${codeOf(e)}). Nothing was moved.` }; }
@@ -1259,7 +1380,7 @@ export function layoutNow(a: LayoutAction, ids: LayoutIds, fsx: LayoutFs = REAL_
   };
   const p = homesLayoutProblem({
     root, real, chiefDir: `${real}/chief`, lstat,
-    entries: { readdir: fsx.readdir, consoleUid: ids.consoleUid },
+    entries: { readdir: fsx.readdir, consoleUid: ids.consoleUid, agentUid: ids.workerUid },
     accounts: { files, chiefUid: ids.chiefUid, workerUid: ids.workerUid },
   });
   return p === null ? null : `${p.path}: ${p.why}`;
@@ -1285,14 +1406,19 @@ export const homesRootWant = (twoAccount: boolean): string => (twoAccount ? "275
 export type LayoutStat = { uid: number; gid: number; mode: number; link: boolean; dir: boolean };
 export type HomesProblem = { path: string; why: string };
 
-// The entries of AGENT_HOME_ROOT with two accounts, and who owns each ("root" or the console):
-// the set-up makes them (bin/lib/strong-root.ts). Also allowed: cron-master (the console's: the
-// home of the retired cron master on an older install) and lost+found (root's: a homes folder
-// that is a file system of its own). Any other entry is a problem.
-export const HOMES_ENTRIES: Readonly<Record<string, "root" | "console">> = {
+// The entries of AGENT_HOME_ROOT with two accounts, and who owns each (root, the console, or the
+// workers' account): the set-up makes them (bin/lib/strong-root.ts). .headless is the workers'
+// folder of the agents with no terminal (the helper's HEADLESS_DIR). Also allowed: cron-master
+// (the console's: the home of the retired cron master on an older install) and lost+found (root's:
+// a homes folder that is a file system of its own). Any other entry is a problem.
+export type HomesOwner = "root" | "console" | "agent";
+export const HOMES_ENTRIES: Readonly<Record<string, HomesOwner>> = {
   clones: "root", chief: "root", uploads: "console", settings: "console", "cron-spool": "console",
-  "cron-master": "console", "lost+found": "root",
+  ".headless": "agent", "cron-master": "console", "lost+found": "root",
 };
+// The uid that must own an entry of `owner`: null when that account is not known.
+export const ownerUid = (owner: HomesOwner, ids: { consoleUid: number; agentUid: number | null }): number | null =>
+  owner === "root" ? 0 : owner === "console" ? ids.consoleUid : ids.agentUid;
 
 // The local accounts (/etc/passwd, /etc/group: the set-up makes local accounts).
 export type AccountFiles = { passwd: string; group: string };
@@ -1341,11 +1467,12 @@ function chain(dir: string): string[] {
 // - `real` not in its rule (homesRootMode), and group write on any folder above it;
 // - `chiefDir` with the group of `real`, or (with `accounts`) a group that chiefGroupProblem refuses;
 // - (with `entries`) an entry of `real` that is not in HOMES_ENTRIES, or not a real folder of its
-//   owner (`consoleUid` for the console's entries).
+//   owner (`consoleUid` for the console's entries, `agentUid` for the workers' entry; with no
+//   `agentUid` that entry is a problem).
 // A `chiefDir` that does not exist yet is no problem: nothing lives there.
 export function homesLayoutProblem(o: {
   root: string; real: string; chiefDir: string; lstat: (p: string) => LayoutStat;
-  entries?: { readdir: (p: string) => string[]; consoleUid: number };
+  entries?: { readdir: (p: string) => string[]; consoleUid: number; agentUid: number | null };
   accounts?: { files: AccountFiles; chiefUid: number | null; workerUid: number | null };
 }): HomesProblem | null {
   const read = (p: string): LayoutStat | HomesProblem => {
@@ -1392,8 +1519,9 @@ export function homesLayoutProblem(o: {
       const s = read(`${o.real}/${name}`);
       if (isProblem(s)) return { path, why: s.why };
       if (s.link || !s.dir) return { path, why: s.link ? "a link" : "not a folder" };
-      const want = owner === "root" ? 0 : o.entries.consoleUid;
-      if (s.uid !== want) return { path, why: `owner uid ${s.uid}, want ${owner === "root" ? "root" : `the console (uid ${want})`}` };
+      const want = ownerUid(owner, o.entries);
+      const who = owner === "root" ? "root" : owner === "console" ? `the console (uid ${want})` : want === null ? "the workers' account (no uid known)" : `the workers' account (uid ${want})`;
+      if (s.uid !== want) return { path, why: `owner uid ${s.uid}, want ${who}` };
     }
   }
   if (root !== o.real) {
@@ -1493,8 +1621,10 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
         if (why !== null) return fail(s, `folder ${a.dir}`, why);
       } else if ("strays" in a) {
         const r = (d.strays ?? ((x: StraysAction): StraysResult => {
-          const uid = idOf(x.owner);
-          return uid === null ? { lines: [], stuck: [], why: `no account ${x.owner}` } : moveStrays(x, uid, new Date());
+          const [consoleUid, agentUid] = [idOf(x.owner), idOf(x.agent)];
+          if (consoleUid === null) return { lines: [], stuck: [], why: `no account ${x.owner}` };
+          if (agentUid === null) return { lines: [], stuck: [], why: `no account ${x.agent}` };
+          return moveStrays(x, { consoleUid, agentUid }, new Date());
         }))(a);
         if (r.why !== null) return fail(s, r.why, "");
         for (const l of r.lines) log(`    ${printable(l)}`);
@@ -1516,7 +1646,9 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
         const next = settingsText(read.text, set);
         if (typeof next !== "string") return fail(s, `${d.envFile}: ${next.refused}. Change that, then run the set-up again.`, "");
       } else if ("write" in a) {
-        // Root's own folders only (/etc): a new name, checked, its owner and mode, then its place.
+        // Root's own folders only (/etc): a new name, checked, its owner and mode, then its place. A
+        // failure leaves the file in place as it was and takes the new name away. sudo reads no file
+        // of sudoers.d with a "." in its name, so it never reads the new name.
         const tmp = `${a.write}.tmp-strong`;
         const text = fill(s, a.text);
         if (text === null) return 1;
@@ -1525,11 +1657,11 @@ export function applyPlan(steps: Step[], d: ApplyDeps): number {
           const r = exec([...a.check, tmp]);
           if (r.code !== 0) { exec(["rm", "-f", tmp]); return fail(s, `${a.check.join(" ")} ${tmp}`, r.out); }
         }
-        // A change of the helper's config only when its bytes differ from the file in place.
+        // A change of the helper's config or sudoers file only when its bytes differ from the file in place.
         const same = a.sessions === true && exec(["cmp", "-s", "--", tmp, a.write]).code === 0;
         for (const argv of [["chown", `${a.owner}:${a.group}`, tmp], ["chmod", a.mode.toString(8), tmp], ["mv", "-f", tmp, a.write]]) {
           const r = exec(argv);
-          if (r.code !== 0) return fail(s, line(argv), r.out);
+          if (r.code !== 0) { exec(["rm", "-f", tmp]); return fail(s, line(argv), r.out); }
         }
         if (a.sessions && !same) sessions = true;
       } else {
@@ -1974,46 +2106,57 @@ strong-root.ts --homes --user <console user> --app <its running code folder> [--
 
 // The set-up step of the homes folder on a server that strong protection already runs on with the
 // second account (deploy/RUNBOOK.md, "Close the agents' homes folder"). From a root copy, as the
-// full run; it reads no fact (every path is root's own: STRONG_DEFAULTS, the helper's config) and it
-// may run while the console runs. Its steps: first the agent accounts cannot add cron or at jobs
-// (a job that stops the run stops it before any other change); the helper's config gets the second
-// account's temp folder and the console's tsconfig; that folder; the helper of the copy; the homes
-// folder 2750, its strays out, its folders; the check; the line that asks for new starts of the
-// persistent sessions when the helper or its config changed (a later stop prints it too). The SSH
-// step comes second (sshd's drop-in file, then a reload of sshd). Nothing else: no package,
-// account, group, sudoers, settings file or restart of the console.
-export function homesPlan(o: StrongOpts, app: string, u: string, copy: string, conf: string): Step[] {
+// full run; it reads no fact (every path is root's own: STRONG_DEFAULTS, the helper's config, its
+// sudoers file) and it may run while the console runs. Its steps: first the agent accounts cannot
+// add cron or at jobs (a job that stops the run stops it before any other change); the helper's
+// config gets the second account's temp folder and the console's tsconfig; that folder; the helper's
+// sudoers file gets the core line (coreLine); the helper of the copy; the homes folder 2750, its
+// strays out, its folders; the check; the line that asks for new starts of the persistent sessions
+// when the helper or its config changed (a later stop prints it too). The SSH step comes second
+// (sshd's drop-in file, then a reload of sshd). Nothing else: no package, account, group, other line
+// of the sudoers file, settings file or restart of the console.
+// `conf` and `sudoers`: the texts of the helper's config and of its sudoers file.
+export function homesPlan(o: StrongOpts, app: string, u: string, copy: string, conf: string, sudoers: string): Step[] {
   const names = accountsRefusal(o);
   if (names) throw new Error(names);
   const homes = chiefHomes(o);
-  const nextConf = confWithKeys(conf, { CHIEF_TMP_DIR: chiefTmpDir(o), CHIEF_TSCONFIG: `${app}/tsconfig.json` });
+  const nextConf = confWithKeys(conf, {
+    CHIEF_TMP_DIR: chiefTmpDir(o), CHIEF_TSCONFIG: `${app}/tsconfig.json`, HEADLESS_DIR: headlessDirOf(o), CHIEF_HEADLESS_DIR: chiefHeadlessDirOf(o),
+  });
   return [
     jobsStep(o),
     sshStep(o),
     {
       id: "helper-config",
-      why: `${o.helperConf} gets CHIEF_TMP_DIR and CHIEF_TSCONFIG (the second account's temp folder, the console's tsconfig.json); its other lines stay. A helper that runs now ignores both keys.`,
+      why: `${o.helperConf} gets CHIEF_TMP_DIR and CHIEF_TSCONFIG (the second account's temp folder, the console's tsconfig.json), HEADLESS_DIR and CHIEF_HEADLESS_DIR (the folders of the agents with no terminal); its other lines stay. A helper that runs now ignores these keys.`,
       actions: [{ write: o.helperConf, text: nextConf, mode: 0o644, owner: "root", group: "root", sessions: true }],
     },
     { id: "chief-tmp", why: `The temp folder of ${o.chiefUser}: ${chiefTmpDir(o)}, its own, 0700.`, actions: chiefTmpActions(o) },
+    {
+      id: "sudoers",
+      why: `${o.sudoers} gets the core limit of the helper: a crash of an agent gives its memory to no program and no file (the crash reporter of this server stays as it is). Its other lines stay. Before the new helper, which starts no agent without that limit on a server with a crash reporter; a helper that runs now works with it. An agent that runs now, a worker too, gets the limit at its next start.`,
+      actions: [{ write: o.sudoers, text: sudoersWithCore(sudoers, o), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"], sessions: true }],
+    },
     { id: "helper", why: `The helper of the release: ${o.helper}.`, actions: writesAll(fromRootCopy(join(copy, "app", "deploy", "choibot-agent-exec"), o.helper, "0755", true), placed(o.helper, "whole")) },
     {
       id: "homes",
-      why: `The homes folder: root's, ${o.group}, 2750 (only root adds an entry); each entry that the set-up does not make moves out; its folders as the set-up makes them.`,
+      why: `The homes folder: root's, ${o.group}, 2750 (only root adds an entry); each entry that the set-up does not make moves out; its folders as the set-up makes them, with the folders of the agents with no terminal (${headlessDirOf(o)} of ${o.agentUser}, ${chiefHeadlessDirOf(o)} of ${o.chiefUser}, each 0700).`,
       actions: [
         check({ run: ["sh", "-c", 'test ! -L "$1" && test -d "$1" && test "$(stat -c "%U:%G" -- "$1")" = "$2"', "sh", o.homesRoot, `root:${o.group}`], fail: `${o.homesRoot} is not a real folder of root:${o.group}.` }),
         writes({ run: ["chmod", "2750", o.homesRoot] }, [wr(o.homesRoot, "meta")]),
-        { strays: o.homesRoot, owner: u },
+        { strays: o.homesRoot, owner: u, agent: o.agentUser },
         ...homesDirs(o, u),
-        { dir: homes, owner: "root", group: o.chiefUser, mode: 0o3770 },
+        chiefHomesDir(o),
+        chiefHeadlessDir(o),
       ],
     },
     {
       id: "check",
-      why: `Check: ${u} can start the helper as both accounts; the layout of the homes folder.`,
+      why: `Check: ${u} can start the helper as both accounts; ${CORE_WHY}; the layout of the homes folder.`,
       actions: [
         check({ run: ["sudo", "-n", "-u", o.agentUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.agentUser}.` }),
         check({ run: ["sudo", "-n", "-u", o.chiefUser, o.helper, "probe"], as: u, fail: `${u} cannot start the helper as ${o.chiefUser}.` }),
+        ...coreChecks(o, u),
         layoutAction(o, u),
       ],
     },
@@ -2051,11 +2194,25 @@ export function homesRefusal(o: StrongOpts, app: string, who: Who, exec: Exec, f
   if (c === null || c.isSymbolicLink() || !c.isFile() || c.uid !== 0 || (c.mode & 0o022) !== 0) {
     return `${o.helperConf} is not a file of root that only root can write: run the full set-up (strong-setup). Nothing was changed.`;
   }
+  const su = st(o.sudoers);
+  if (su === null || su.isSymbolicLink() || !su.isFile() || su.uid !== 0 || (su.mode & 0o022) !== 0) {
+    return `${o.sudoers} is not a file of root that only root can write: run the full set-up (strong-setup). Nothing was changed.`;
+  }
+  // The step writes this text again: bytes that are no UTF-8 would not come back as they were.
+  let sudoers: string | null;
+  try { sudoers = fsx.readFile(o.sudoers); } catch { sudoers = null; }
+  if (sudoers === null || sudoers.includes("\uFFFD")) {
+    return `${o.sudoers} cannot be read as UTF-8 text: run the full set-up (strong-setup). Nothing was changed.`;
+  }
   const t = `${app}/tsconfig.json`;
   let real: string | null;
   try { real = fsx.realpath(t); } catch { real = null; }
   const ts = st(t);
   if (real !== t || ts === null || !ts.isFile()) return `${t} is not a file at its own real path: is --app the running code folder of ${who.user}? Nothing was changed.`;
+  if (exec(noCoreSocket).code !== 0) return `${CORE_SOCKET} Nothing was changed.`;
+  if (exec(coreKnown(o)).code !== 0) return `${CORE_NOT_KNOWN} Nothing was changed.`;
+  // The whole new text too: a line of this file that visudo refuses stops the run here, not in its middle.
+  if (exec(visudoReads(sudoersWithCore(sudoers, o))).code !== 0) return `visudo does not accept ${o.sudoers} with the core limit of the helper: run visudo -cf ${o.sudoers} and repair that file first. Nothing was changed.`;
   return null;
 }
 
@@ -2093,12 +2250,12 @@ export async function runRootCopy(argv: string[], d: RootCopyDeps): Promise<numb
       const fsx = d.homesFs ?? REAL_HOMES_FS;
       const no = homesRefusal(o, app, who, exec, fsx, (d.findOldHomes ?? findOldHomes)(o, who.uid));
       if (no) { d.err(`✖ ${no}`); return 1; }
-      const steps = homesPlan(o, app, user, copy, fsx.readFile(o.helperConf));
+      const steps = homesPlan(o, app, user, copy, fsx.readFile(o.helperConf), fsx.readFile(o.sudoers));
       if (dryRun) {
-        const ids = idOrNull(exec, user);
+        const consoleUid = idOrNull(exec, user);
         let strays: string;
         try {
-          const found = ids === null ? [] : findStrays(o.homesRoot, ids);
+          const found = consoleUid === null ? [] : findStrays(o.homesRoot, { consoleUid, agentUid: idOrNull(exec, o.agentUser) });
           strays = found.length === 0 ? "Strays: none." : `Strays (they would move): ${found.map((n) => JSON.stringify(n.toString("utf8"))).join(", ")}`;
         } catch (e) {
           strays = `Strays: ${o.homesRoot} cannot be read (${codeOf(e)}).`;

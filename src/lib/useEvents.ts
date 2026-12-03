@@ -3,17 +3,21 @@
 import { useEffect, useRef } from "react";
 import type { QueueItem } from "../../server/chief/queue/types";
 import { openEventStream } from "./sse";
+import type { BgTask } from "./bgWork";
 
 export type ConsoleEvent =
   | { type: "service-status"; serviceId: string; status: "stopped" | "running" | "crashed"; restartCount?: number; lastExitCode?: number | null; autoRestartDisabled?: boolean }
   | { type: "cron-run"; name: string; ok: boolean; summary: string }
   // Mirror AgentEvent, AgentTurnEndEvent and AgentHookEvent in server/events.ts.
-  | { type: "agent-status"; agentId: string; status: "running" | "idle" | "done" | "error" }
+  | { type: "agent-status"; agentId: string; status: "running" | "idle" | "done" | "error"; bg?: BgTask[] }
+  | { type: "agent-bg"; agentId: string; bg: BgTask[] }
   | { type: "agent-error"; agentId: string; message: string }
   | { type: "agent-notify"; agentId: string; level: "info" | "attention" | "error"; text: string }
   | { type: "agent-reopened"; agentId: string }
   | { type: "agent-closed"; agentId: string }
   | { type: "agent-renamed"; agentId: string; label: string }
+  // The agent has another model: the word that the page shows.
+  | { type: "agent-model"; agentId: string; model: string }
   | { type: "agent-turn-end"; agentId: string; lastMessage: string }
   | { type: "agent-hook"; agentId: string; event: string; source?: string }
   // Mirrors AgentPromptEvent in server/events.ts. A terminal dialog appeared,
@@ -48,7 +52,10 @@ export function eventHub(open: typeof openEventStream = openEventStream) {
   const listeners = new Set<EventListener>();
   let stream: { close: () => void } | null = null;
   let live = false;
+  const say = (e: ConsoleEvent): void => { for (const x of [...listeners]) if (listeners.has(x)) safely(() => x.event(e)); };
   return {
+    // An event that this page knows first (the answer to its own request), for each listener.
+    say,
     add(l: EventListener): () => void {
       listeners.add(l);
       if (!stream) {
@@ -61,7 +68,7 @@ export function eventHub(open: typeof openEventStream = openEventStream) {
           event: (data) => {
             let e: ConsoleEvent;
             try { e = JSON.parse(data) as ConsoleEvent; } catch { return; }
-            for (const x of [...listeners]) if (listeners.has(x)) safely(() => x.event(e));
+            say(e);
           },
         });
       } else if (live) {
@@ -79,6 +86,7 @@ export function eventHub(open: typeof openEventStream = openEventStream) {
 }
 
 const hub = eventHub();
+export const sayEvent = hub.say;
 
 // `enabled` false adds no listener (a view that is off must not hold a stream).
 // `onOpen` fires when the stream opens, including each automatic reconnect.

@@ -1,14 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { AGENT_TOKEN_HEADER } from "../chief/auth.js";
 import { envKey } from "../names.mjs";
-import { buildHookSettings, hookToStatus } from "./hooks.js";
+import { buildHookSettings, hookToStatus, isSessionId } from "./hooks.js";
 
 const PASS = envKey("AGENT_PASS");
 
 describe("buildHookSettings", () => {
-  it("registers SessionStart/UserPromptSubmit/Stop/Notification hooks that POST to the token-gated endpoint", () => {
+  it("registers SessionStart/UserPromptSubmit/Stop/SubagentStart/SubagentStop/Notification hooks that POST to the token-gated endpoint", () => {
     const s = buildHookSettings({ agentId: "a1", token: "secret", port: 3000 });
-    expect(Object.keys(s.hooks).sort()).toEqual(["Notification", "SessionStart", "Stop", "UserPromptSubmit"]);
+    expect(Object.keys(s.hooks).sort()).toEqual(["Notification", "SessionStart", "Stop", "SubagentStart", "SubagentStop", "UserPromptSubmit"]);
     const cmd = s.hooks.Stop[0].hooks[0].command;
     expect(cmd).toContain("127.0.0.1:3000/api/agents/a1/hook");
     expect(cmd).toContain("token=secret");
@@ -21,7 +21,7 @@ describe("buildHookSettings for a lead", () => {
   const old = (agentId: string, token: string, port: number) => {
     const c = `curl -s -X POST "http://127.0.0.1:${port}/api/agents/${agentId}/hook?token=${token}" -H "content-type: application/json" --data-binary @- >/dev/null 2>&1 || true`;
     const entry = [{ hooks: [{ type: "command" as const, command: c }] }];
-    return { hooks: { SessionStart: entry, UserPromptSubmit: entry, Stop: entry, Notification: entry } };
+    return { hooks: { SessionStart: entry, UserPromptSubmit: entry, Stop: entry, SubagentStart: entry, SubagentStop: entry, Notification: entry } };
   };
   it("a non-lead gets the same JSON as before, byte for byte", () => {
     const o = { agentId: "a1", token: "secret", port: 3000 };
@@ -38,6 +38,8 @@ describe("buildHookSettings for a lead", () => {
     expect(w).toBe(`curl -sf --max-time 5 -X POST "http://127.0.0.1:3000/api/agents/a1/work-context" -H "content-type: application/json" -H "${AGENT_TOKEN_HEADER}: \${${PASS}}" --data-binary @- 2>/dev/null || true`);
     expect(w).not.toMatch(/(?<!2)>\s*\/dev\/null/); // stdout is not redirected
     expect(JSON.stringify(s.hooks.Stop)).toBe(JSON.stringify(o.hooks.Stop));
+    expect(JSON.stringify(s.hooks.SubagentStart)).toBe(JSON.stringify(o.hooks.Stop)); // the same entry as Stop
+    expect(JSON.stringify(s.hooks.SubagentStop)).toBe(JSON.stringify(o.hooks.Stop));
     expect(JSON.stringify(s.hooks.UserPromptSubmit)).toBe(JSON.stringify(o.hooks.UserPromptSubmit));
     expect(JSON.stringify(s.hooks.Notification)).toBe(JSON.stringify(o.hooks.Notification));
   });
@@ -86,6 +88,14 @@ describe("hookToStatus session-id validation", () => {
     expect(hookToStatus({ hook_event_name: "Stop", session_id: "" })).toEqual({ status: "idle" });
     expect(hookToStatus({ hook_event_name: "SessionStart", session_id: ".." })).toEqual({});
     expect(hookToStatus({ hook_event_name: "SessionStart", session_id: "." })).toEqual({});
+  });
+  it("drops a session id that starts with \"-\" (the id goes into an argv as --resume=<id>), also for a reader of a stored id", () => {
+    for (const id of ["-", "--handle-uri", "-a3d5edfd-3bcf-438f-acc7-15f4da72da81"]) {
+      expect(hookToStatus({ hook_event_name: "SessionStart", session_id: id })).toEqual({});
+      expect(hookToStatus({ hook_event_name: "Stop", session_id: id })).toEqual({ status: "idle" });
+      expect(isSessionId(id)).toBe(false);
+    }
+    expect(isSessionId("a-b")).toBe(true);
   });
   it("keeps normal uuid-shaped ids", () => {
     expect(hookToStatus({ hook_event_name: "SessionStart", session_id: "a3d5edfd-3bcf-438f-acc7-15f4da72da81" }))

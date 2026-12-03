@@ -18,6 +18,7 @@ import { pick, isRuntimeId } from "./runtimes/index.js";
 import type { Preset } from "./runtimes/types.js";
 import { isAgentModel, MODEL_REFUSAL, startModel, type AgentModel } from "./model.js";
 import { agentClaudeConfigDir, claudeHooksPath, noProjectSources } from "./runtimes/claude.js";
+import { claudeStartProblem } from "./runtimes/claude-commands.js";
 import { discard } from "./reconcile.js";
 import { listRepos, ensureBaseBranch, defaultBranch } from "./repos.js";
 import { accountExists, isAccountId, listAccounts, preferredAccount, DEFAULT_ACCOUNT, type AccountPaths } from "./accounts.js";
@@ -199,6 +200,16 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     ...(runModel && !waits ? { runModel } : {}),
   };
   const wantedLabel = (req.label ?? "").trim();
+  // A prompt that an interactive claude can take as something other than the first user turn, or
+  // that no Claude argv word can hold (a control character other than LF and TAB, more than 131071
+  // bytes: runtimes/claude-commands.ts claudeStartProblem): 400 with one line for the user, before
+  // any side effect (the clone or the worktree, the record). A headless worker (the same rule as
+  // below: the record's runtime, kind and clone) gets its prompt as the first message of its
+  // stream, not in its argv.
+  const ownClone = !(req.workDir || !repo || repo === WORKSPACE_REPO) && !!agentClones() && !!cloneFolders();
+  const headlessStart = headless()?.eligible({ runtime: runtimeId, kind: req.kind, ...(ownClone ? { clone: true } : {}) }) ?? false;
+  const earlyProblem = runtimeId === "claude" && !headlessStart ? claudeStartProblem(prompt ?? "") : null;
+  if (earlyProblem) return { ok: false, code: 400, error: earlyProblem.line };
 
   // A workspace agent (no repo, or the explicit sentinel) runs at the
   // workspace ROOT with no worktree, branch, or fork point. A worker of a lead with a role runs
@@ -271,6 +282,15 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   const hw = headless();
   // A headless worker keeps no first message (store.ts firstPrompt): undefined is not saved.
   if (hw?.eligible(record)) record = { ...record, host: "headless", firstPrompt: undefined, firstPromptAt: undefined };
+  // The same check again for the rare case that the stream check of the headless host failed
+  // while the clone or the worktree was made (the worker then starts in a terminal).
+  const promptProblem = runtimeId === "claude" && record.host !== "headless" ? claudeStartProblem(prompt ?? "") : null;
+  if (promptProblem) {
+    if (record.repo) {
+      try { await discard(record); } catch { /* best-effort cleanup */ }
+    }
+    return { ok: false, code: 400, error: promptProblem.line };
+  }
   try {
     await store.save(record);
     if (waits) {

@@ -133,6 +133,15 @@ describe("removalCounts", () => {
     items = [item("q1", "w-closed", "open"), item("q2", "lead-app", "snoozed"), item("q3", "lead-app", "answered"), item("q4", "w-other", "open")];
     expect(await removalCounts(deps(), "app")).toEqual({ idle: 2, running: 1, openItems: 2 });
   });
+  it("a worker with a sub-agent at work counts as running; an old command or no bg stays idle", async () => {
+    put(
+      rec("lead-app", { kind: "lead", area: "app", status: "running" }),
+      rec("w-sub", { spawnedBy: "lead-app", status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] }),
+      rec("w-cmd", { spawnedBy: "lead-app", status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] }),
+      rec("w-none", { spawnedBy: "lead-app", status: "idle" }),
+    );
+    expect(await removalCounts(deps(), "app")).toEqual({ idle: 2, running: 1, openItems: 0 });
+  });
   it("is null for an area that is not a live lead", async () => {
     expect(await removalCounts(deps(), "nope")).toBeNull();
     await areas.markRemoved("app", 10);

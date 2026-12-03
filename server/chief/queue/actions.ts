@@ -17,6 +17,7 @@ import { normalizeRuleText, RuleError, type DecisionLog, type Reason, type RuleS
 import type { AuditEntry, AuditLog } from "./auto.js";
 import type { Deliverer } from "./deliver.js";
 import { answerMsgId, closedMerged, isMergedNotice, nextAnswerSeq, withdrawalMsgId } from "./lines.js";
+import { isNotice } from "./notice.js";
 import { gateRefusal, type MergeState } from "./prgate.js";
 import { parseRecommend, validateUserAnswer } from "./schema.js";
 import { isAgentGone, isPinKept } from "./sections.js";
@@ -161,11 +162,15 @@ export class QueueActions {
       const gated = await this.mergeGate(id, body, via, body.value);
       if (gated) return gated;
     }
-    let rule = false;
+    let rule = false, notice = false;
     const r = await this.locked(id, async (item) => {
       if (isRuleSuggestion(item)) {
         rule = true;
         return this.answerRule(item, body, via);
+      }
+      if (isNotice(item)) {
+        notice = true;
+        return this.answerNotice(item, body, via);
       }
       // The console's own deploy ticket has no answer: only its Deploy route acts (spec §5.7).
       if (!isAgentItem(item)) return refuse(400, NO_ANSWER);
@@ -212,8 +217,9 @@ export class QueueActions {
       await this.learn(item, a, auto);
       return done(next);
     });
-    if (r.code === 200 && rule) this.afterRule();
-    else if (r.code === 200) this.d.deliverer.kick(id);
+    if (r.code !== 200 || notice) return r;
+    if (rule) this.afterRule();
+    else this.d.deliverer.kick(id);
     return r;
   }
 
@@ -230,6 +236,23 @@ export class QueueActions {
       const r = await saveDraft(this.mediaDir(id), buf, this.now());
       return r.ok ? { code: 200 as const, name: r.name } : { code: r.code, error: r.error };
     });
+  }
+
+  // A notice (notice.ts), under its item lock: Done or a text closes it at once. No agent waits for
+  // it, so nothing is delivered, nothing is learned from it and there is no undo.
+  private async answerNotice(item: QueueItem, body: unknown, via: Answer["via"]): Promise<ActionResult> {
+    if (!isOpen(item)) return alreadyAnswered(item);
+    const v = validateUserAnswer(item, body);
+    if (!v.ok) return refuse(400, v.error);
+    return this.closeAnswered(item, v, via);
+  }
+
+  // The answer of a ticket with no agent to deliver to: written as delivered, closed at once.
+  private async closeAnswered(item: QueueItem, v: { value: string; text?: string }, via: Answer["via"]): Promise<ActionResult> {
+    const a: Answer = { value: v.value, ...(v.text !== undefined ? { text: v.text } : {}), by: "user", via, at: this.now() };
+    const next: QueueItem = { ...withAnswer(item, a, { state: "delivered", attempts: 0 }), closedAt: a.at };
+    await this.d.store.write(next);
+    return done(next);
   }
 
   // A rule suggestion, under its item lock (lock order item → rule store). The answer acts on the
@@ -262,10 +285,7 @@ export class QueueActions {
       if (e instanceof RuleError) return changed(e.message);
       throw e;
     }
-    const a: Answer = { value: v.value, ...(v.text !== undefined ? { text: v.text } : {}), by: "user", via, at: this.now() };
-    const next: QueueItem = { ...withAnswer(item, a, { state: "delivered", attempts: 0 }), closedAt: a.at };
-    await this.d.store.write(next);
-    return done(next);
+    return this.closeAnswered(item, v, via);
   }
 
   private afterRule(): void {
@@ -454,6 +474,8 @@ export class QueueActions {
       const own = caller.level !== "none" && caller.agentId !== undefined && caller.agentId === item.agentId;
       if (caller.level !== "user" && !own) return refuse(403, "only the item's agent or the user can withdraw it");
       if (!isOpen(item)) return refuse(409, "item is not open", item);
+      // The start of a service: only its own buttons close it (svc/manager.ts), with its proposal.
+      if (item.kind === "service" && item.service?.what === "start") return refuse(409, "use Start or Not now on this ticket", item);
       const { snoozedUntil: _ended, ...rest } = item;
       const next: QueueItem = { ...rest, status: "withdrawn", closedAt: this.now() };
       await this.d.store.write(next);

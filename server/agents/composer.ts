@@ -8,6 +8,7 @@ import { pasteOf, typeIntoAgentWhy, withTypingLock, type ReplyTerminals } from "
 import type { CaptureLine } from "../chief/brain/capture.js";
 import { hostOf, TOO_LARGE_TEXT } from "./host.js";
 import type { AgentRecord } from "./store.js";
+import type { ResumeClosedResult } from "./closed.js";
 
 export const MAX_TEXT = 32_000;
 // The page's one line when a line is kept for the start of a worker that waits for a login.
@@ -27,7 +28,9 @@ export type ComposerDeps = {
   // A closed agent whose session is stopped: resume it with `text` as its
   // first turn, as a Telegram reply does (agents/closed.ts). True when it did.
   // "kept": a closed worker that waits for a login keeps the line for its start (closed.ts).
-  resumeClosed?: (agentId: string, text: string) => Promise<boolean | "kept">;
+  // "starting": it started with no prompt (closed.ts); the line goes in as into any agent that starts.
+  // { refused }: no Claude start can take the line (closed.ts): 400 with the user's line.
+  resumeClosed?: (agentId: string, text: string) => Promise<ResumeClosedResult>;
   // The fleet master's inbox tracker (server/master/draft.ts): fed with the
   // bytes we type, before the paste, as web input is.
   onTyped?: (agentId: string, data: string) => void;
@@ -91,6 +94,16 @@ export class ComposerGate {
     return { code: 409, body: { reason: comes ? "starting" : "not-live" } };
   }
 
+  // The agent cannot take a line now because it starts: the 409 "starting" of a line, asked with no
+  // line typed (a screen that is not ready, or no agent yet whose start comes). The first mission
+  // reads it (setup/mission.ts): a lead that starts has not lost the line.
+  async starting(id: string): Promise<boolean> {
+    const t = hostOf(id) ?? this.d.terminals;
+    if (t.has(id)) return !t.inputReady(id);
+    if (await t.hasSession(id)) return false;
+    return (await this.d.startComes?.(id).catch(() => false)) === true;
+  }
+
   async input(id: string, body: unknown): Promise<InputResult> {
     return this.deliver(id, body, {}, true);
   }
@@ -123,6 +136,10 @@ export class ComposerGate {
       const attached = t.has(id);
       if (!attached && !(await t.hasSession(id))) {
         const resumed = opts.noResume ? false : await this.d.resumeClosed?.(id, text);
+        // The page keeps the line and sends it again with the same msgId: it is typed in below
+        // when the screen is ready, one time.
+        if (resumed === "starting") return { code: 409, body: { reason: "starting" } };
+        if (typeof resumed === "object") return { code: 400, body: { error: resumed.refused } };
         if (resumed) {
           if (fromUser) this.d.onUserLine?.(id);
           this.remember(id, msgId);

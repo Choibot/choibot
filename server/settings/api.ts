@@ -65,8 +65,11 @@ export function registerSettingsApi(app: FastifyInstance, d: SettingsApiDeps): {
   const token = (): string => (d.env.TELEGRAM_BOT_TOKEN ?? "").trim();
   const lastTest = new Map<TargetId | "account", number>();
 
-  // The restart that applies a save: one for the form and the link codes.
-  let restarting = false;
+  // The restart that applies a save: one for the form and the link codes. With a restarter that
+  // tells (Restarter.pending), its answer is the one truth: a restart that another Settings route
+  // scheduled counts too, and one that did not come stops counting. Else: a restart from here.
+  let restartedHere = false;
+  const restarting = (): boolean => (d.restarter?.pending ? d.restarter.pending() : restartedHere);
   const noRestart = (why: string): Restart => ({ ok: false, why });
   const armedNow = async (): Promise<Restart> => (d.restarter
     ? d.restarter.armed().catch(() => noRestart("the restart check failed"))
@@ -76,7 +79,7 @@ export function registerSettingsApi(app: FastifyInstance, d: SettingsApiDeps): {
     if (!armed.ok) return armed;
     try {
       await d.restarter!.schedule();
-      restarting = true;
+      restartedHere = true;
       return { ok: true };
     } catch {
       return noRestart("the restart could not be started");
@@ -123,7 +126,7 @@ export function registerSettingsApi(app: FastifyInstance, d: SettingsApiDeps): {
       canSave: !!d.chief && d.chief.gate.misconfigured === null && file.ok,
       why: !d.chief ? "Saving needs a paired device: the chief of staff is off" : file.ok ? null : `Saving is off: ${file.why}`,
       restart: restart.ok ? { ok: true } : { ok: false, why: restart.why },
-      restarting,
+      restarting: restarting(),
     };
   };
 
@@ -133,7 +136,7 @@ export function registerSettingsApi(app: FastifyInstance, d: SettingsApiDeps): {
     const caller = await gateUser(d.chief.gate, req, reply);
     if (!caller) return reply;
     if (envWriteBusy()) return reply.code(409).send({ error: "Another save is running. Try again in a moment." });
-    if (restarting) return reply.code(409).send({ error: "The console restarts now. Try again after it is back." });
+    if (restarting()) return reply.code(409).send({ error: "The console restarts now. Try again after it is back." });
     const b = setupBody.safeParse(req.body ?? {});
     if (!b.success) return reply.code(400).send({ field: null, error: "The form was not understood." });
     const file = await envFileWritable(d.envFile);
@@ -170,7 +173,7 @@ export function registerSettingsApi(app: FastifyInstance, d: SettingsApiDeps): {
     if (!d.chief || !link) { reply.code(403).send(NEEDS_CHIEF); return null; }
     const caller = await gateUser(d.chief.gate, req, reply);
     if (!caller) return null;
-    if (restarting) { reply.code(409).send({ error: "The console restarts now. Try again after it is back." }); return null; }
+    if (restarting()) { reply.code(409).send({ error: "The console restarts now. Try again after it is back." }); return null; }
     const file = await envFileWritable(d.envFile);
     if (!file.ok) { reply.code(409).send({ error: `Saving is off: ${file.why}` }); return null; }
     return { device: caller.device ?? "?" };

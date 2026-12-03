@@ -1,5 +1,6 @@
 // src/lib/useLiveLead.test.ts — the open lead takes its wait facts from the live row, not from
-// the snapshot that opened it; and the lead view carries the first-task card once.
+// the snapshot that opened it; and the lead view has no example card above its box (the tour's
+// card S8 sends the first ask from the stage).
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Lead } from "./agentGroups";
@@ -62,10 +63,11 @@ describe("the lead view", () => {
   it("is one center at a time: the lead pane and the master view never share a screen", () => {
     expect(agentsCenter({ agentId: null, leadId: "lead-app", masterOpen: true, queueOpen: false, queueShown: true })).toBe("lead");
   });
-  it("leadPane passes the first-task card above the composer, one time in page.tsx", () => {
-    const src = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
-    expect(src.match(/<ExampleTask /g)).toHaveLength(1);
-    expect(src).toContain("aboveComposer={<ExampleTask area={leadSel.area} />}");
+  it("the lead's page has no example card above its box (page.tsx and MasterView), and the pane no slot for one", () => {
+    const page = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+    const master = readFileSync(new URL("../components/MasterView.tsx", import.meta.url), "utf8");
+    for (const src of [page, master]) expect(src).not.toContain("ExampleTask");
+    expect(readFileSync(new URL("../components/AgentPane.tsx", import.meta.url), "utf8")).not.toContain("aboveComposer");
   });
   it("the lead pane's host is not known until the live row: page.tsx passes leadHeadless, MasterView null for no row", () => {
     expect(readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8")).toContain("headless={leadHeadless(leadSel)}");

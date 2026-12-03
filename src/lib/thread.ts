@@ -3,7 +3,10 @@
 // of pages, fold of tool steps into groups, the live line, time formats).
 import type { ThreadItem } from "../../server/agents/thread"; // type-only
 import type { SubagentState } from "../../server/agents/subagents"; // type-only
+import { isAgentModel } from "../../server/agents/models";
+import { modelName } from "../../server/cron/form";
 import { chiefFetch } from "./chief";
+import type { BgTask } from "./bgWork";
 
 export type { ThreadItem, SubagentState };
 // What the state holds of a page: every item but the step results. `Shown` is
@@ -18,13 +21,17 @@ export type ThreadPageRes = {
   ok: true; sessionId: string; status: string; now: number;
   items: ThreadItem[]; start: number | null; end: number; reset?: boolean;
   lastEntryAt?: number;
+  // The background work of the agent (src/lib/bgWork.ts); absent = not known.
+  bg?: BgTask[];
+  // How many sub-agents the hooks named in this session (the panel's full list); absent = none.
+  subsTotal?: number;
   // The state of the subagents that the page's steps launched, and of the ones
   // named in `subs` of the request.
   subs?: Record<string, SubagentState>;
 };
 // No session file to read (Codex, no session yet, the file is gone): the view
 // falls back to the terminal.
-export type ThreadNoneRes = { ok: false; reason: "runtime" | "no-session" | "no-file"; status: string; now: number };
+export type ThreadNoneRes = { ok: false; reason: "runtime" | "no-session" | "no-file"; status: string; now: number; bg?: BgTask[] };
 export type ThreadRes = ThreadPageRes | ThreadNoneRes;
 
 // `sub`: the page of that subagent's own file, not of the session file.
@@ -279,6 +286,13 @@ const localDay = (ts: number): string => {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 };
 
+// A change of the model ("/model haiku", from the page or typed) is one quiet note, not a message:
+// "Model: Haiku". The item keeps its kind and its text, so the outbox still finds a typed command.
+function modelNote(it: Message): string | null {
+  const word = it.kind === "user" && it.via === "command" ? /^\/model (\S+)$/.exec(it.text)?.[1] : undefined;
+  return isAgentModel(word) ? `Model: ${modelName(word)}` : null;
+}
+
 // Items → what the view draws: messages, notes, one block per run of steps,
 // and a day line where the date changes. `dayOf` is a parameter for tests.
 export function toBlocks(items: Shown[], dayOf: (ts: number) => string = localDay): Block[] {
@@ -308,7 +322,10 @@ export function toBlocks(items: Shown[], dayOf: (ts: number) => string = localDa
       else run.push(it);
     }
     else if (it.kind === "note") out.push({ type: "note", key: `n:${it.id}`, item: it });
-    else out.push({ type: "msg", key: `m:${it.id}`, item: it });
+    else {
+      const text = modelNote(it);
+      out.push(text ? { type: "note", key: `n:${it.id}`, item: { kind: "note", id: it.id, ts: it.ts, text } } : { type: "msg", key: `m:${it.id}`, item: it });
+    }
   }
   flush(null);
   return out;
@@ -378,7 +395,7 @@ export type SubView = {
 };
 
 export function subView(step: Step, sub: SubagentState | undefined, status: string): SubView {
-  const title = sub?.description || step.label.replace(/ \(subagent\)$/, "");
+  const title = sub?.description || step.label.replace(/ \(sub-agent\)$/, "");
   const id = step.agent ?? null;
   if (sub) {
     return {
@@ -432,7 +449,7 @@ export function runningSubIds(subs: Record<string, SubagentState> | undefined): 
 }
 
 // The live line while the agent itself does not run and its subagents do:
-// "2 subagents working · Review the reminders feature" and the time of the one
+// "2 sub-agents work · Review the reminders feature" and the time of the one
 // that runs longest. Null when none of the loaded launch steps still runs.
 // `count`: how many run.
 export function subsLive(items: Shown[], subs: Record<string, SubagentState> | undefined): { text: string; since: number; count: number } | null {
@@ -450,17 +467,18 @@ export function subsLive(items: Shown[], subs: Record<string, SubagentState> | u
     if (!first || v.since < first.since) first = { title: v.title, since: v.since };
   }
   if (!first) return null;
-  return { text: `${n === 1 ? "Subagent" : `${n} subagents`} working · ${first.title}`, since: first.since, count: n };
+  return { text: `${n === 1 ? "1 sub-agent works" : `${n} sub-agents work`} · ${first.title}`, since: first.since, count: n };
 }
 
 // The header chip while the agent is between turns and subagents of it still
 // work. "Your turn" would be wrong then: the agent goes on by itself when they
 // end. Null in every other case (the agent runs, or no loaded subagent runs).
+// This is the fallback for an agent whose `bg` is not known (bgWord is the word otherwise).
 export function subsChip(status: string | null, state: Pick<ThreadState, "items" | "subs"> | null): string | null {
   if (status !== "idle" || !state) return null;
   const live = subsLive(state.items, state.subs);
   if (!live) return null;
-  return live.count === 1 ? "subagent working" : `${live.count} subagents working`;
+  return live.count === 1 ? "1 sub-agent works" : `${live.count} sub-agents work`;
 }
 
 // A length of time in one unit pair at most: "40 s", "7 min", "1 h 35 min".

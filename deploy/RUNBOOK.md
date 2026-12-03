@@ -205,6 +205,13 @@ The agents' keys (their id and pass) reach the helper through the sudoers file's
 never through a `--preserve-env` list on sudo's command line: sudo logs each value of such a list
 (`ENV=`, in the journal and in `auth.log`). At its start the console checks that the keys arrive
 (the helper's `env-check`); without that line, agent exec is unavailable and the log says why.
+The last line of the sudoers file, `Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1`, sends the
+memory of an agent that crashes to no program and no file. It is a limit of the helper only: the
+crash reporter of the server (`kernel.core_pattern`) stays as it is. With a sudo older than 1.9.9, or a
+`kernel.core_pattern` that starts with `@` (a socket: no limit stops it), the set-up stops before it
+makes an account. For a copy of the helper by hand: first this line (then
+`visudo -c`), then the helper. A new helper with no such line refuses each start of Claude, and each
+new sign-in, on a server whose `kernel.core_pattern` is a pipe (`|`).
 
 ```bash
 sudo /opt/choibot/bin/choibot strong-setup --user choibot --dry-run   # the plan; changes nothing
@@ -236,7 +243,8 @@ keys or gates, and the console treats each answer as text that it does not trust
 Recurring tasks are agent work (a repo, every tool): in strong protection their runner (a timer of
 `choibot`) starts each task as `choibot-agent` on the same login, through the helper
 (`claude-task <cwd> <minutes> -- -p <task> [flags]`). The helper takes only the flags the runner
-uses, checks the cwd against its roots, and ends the task at its own time + 60 seconds. A task's
+uses, refuses a task that starts with an address (`name://`) or with `-`, gives claude the task
+last after `--`, checks the cwd against its roots, and ends the task at its own time + 60 seconds. A task's
 named login (an old setting) is not used there. The runner still keeps the run and notifies the
 console as before. A task works in the console's own repo, not in a clone of its own, and reads it
 only: git as `choibot-agent` in a repo of `choibot` stops with "dubious ownership", so a task can
@@ -334,9 +342,15 @@ caller but the user:
 - the Coordinator: its own gate (all reads, its four writes);
 - the console's own account: the token in `~/.local/share/choibot/chief/console-token` (new at each
   start, 0600, in the 0700 data folder that the agents' account cannot read). It gets only what
-  `doctor`, `status`, `access`, the set-up and the install agent ask (`GET /api/setup/steps`), and
-  the pairing start of `brain pair`. It is not the user: for the user's rights in a shell of the
-  server, run `choibot brain pair <label>`, then `choibot brain claim <url>`;
+  `doctor`, `status`, `access`, the set-up and the install agent ask (`GET /api/setup/steps`), the
+  pairing start of `brain pair`, and `queue notice` (a script adds a plain ticket; a console with no
+  strong protection has the token too, for this alone). It is not the user: for the user's rights in a shell of the
+  server, run `choibot brain pair <label>`, then `choibot brain claim <url>`.
+  Know this of a notice: the head "from a script of this console" says that the sender holds the
+  console's account, and no more. With no strong protection the agents are that account too. The
+  text is plain, but a Telegram client can make a link of an address in it. A console with no paired
+  device refuses a notice. When the data folder has another place (`CHIEF_DATA_DIR`) and only the
+  settings file says so, a script needs `CHIEF_DATA_DIR` in its own environment too;
 - no credential: the pages of the app (they hold no data), `/_next/static`, the icons, the pairing
   routes, and the two routes with a token of their own (an agent's hook, the Recurring runner's
   notify). A browser over an SSH tunnel with no paired device sees the pairing screen and must pair.
@@ -394,8 +408,8 @@ workers' login) and `AGENT_CHIEF_DTACH_DIR` (its own session folder: the console
 group, 3770). Its homes are in `AGENT_HOME_ROOT/chief` (root's, that account's group, 3770; the
 console never makes that folder). The helper's config takes `CHIEF_UID` and `CHIEF_DTACH_DIR`: as
 that account, the helper takes sockets only in that folder, a start folder only in those homes,
-and only the verbs probe, env-check, spawn, attach, kill, kill-clients, pids, alive, claude-auth, read-thread,
-session-ensure, read-tasks and git-safe; the helper of another account never starts in those homes. Unset: one account for all agents, as before. Set but broken (or its
+and only the verbs probe, env-check, core-check, spawn, attach, kill, kill-clients, pids, alive, claude-auth, read-thread,
+session-ensure, read-tasks, git-safe and home-remove; the helper of another account never starts in those homes. Unset: one account for all agents, as before. Set but broken (or its
 helper probe fails): the persistent agents do not start, never as the workers' account, and the
 strong check (`doctor --details`) says why. The strong check wants each session of the uid of its
 kind, in the folder of its kind.
@@ -457,7 +471,7 @@ diff`): add `--accept-used-server`. Stop every agent first.
 **Check on a real test server** (the unit tests read only the plan):
 
 1. `id choibot-agent` shows the groups `choibot-agent` and `choibot-shared`, and no `sudo`. `sudo -l -U choibot-agent` says it may not run sudo.
-2. As `choibot`: `sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe` prints `ok`; `sudo -n true` is refused.
+2. As `choibot`: `sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe` prints `ok`, and so does the same line with `core-check`; `sudo -n true` is refused.
 3. `choibot doctor` ends with "Protection: Strong."; `choibot doctor --details` shows `mode: strong (gate assumed)` and no `repo …` line.
 4. `ls -ld` shows: the data folder `~choibot/.local/share/choibot` and its `chief` and `cron` 0700; `/opt/choibot/app/.env` 0600; `/srv/choibot/agent-homes` root `choibot-shared` 2750; its `clones` root `choibot-shared` 3770; its `uploads` and `settings` `choibot` `choibot-shared` 2750; its `cron-spool` `choibot` `choibot-shared` 2770; `/run/choibot-dtach` `choibot` `choibot-shared` 3770, also after a reboot.
 5. As `choibot-agent`: `cat /opt/choibot/app/.env`, `ls ~choibot`, `ls /opt/choibot/app/.agent-data` are refused; `/usr/local/lib/choibot/bin/claude --version` works; `touch /usr/local/lib/choibot/bin/x` is refused.
@@ -582,19 +596,31 @@ It reads no fact of the console user, and it may run while the console and its a
   line reads that file only (sshd -T needs root);
 - writes `CHIEF_TMP_DIR` (`~choibot-chief/.tmp`) and `CHIEF_TSCONFIG` (the console's
   `tsconfig.json`) into `/etc/choibot-agent-exec.conf` (its other lines stay), makes that folder
-  (`choibot-chief`, 0700) and installs the release's helper. The helper gives the second account's
-  processes these as `TMPDIR` and `TSX_TSCONFIG_PATH`, and starts nothing as that account without
-  them. The temp folder has no age rule: nothing removes its old files. `CHIEF_TSCONFIG` names the
-  code folder of `--app`: when the code goes to another folder, run the step again;
+  (`choibot-chief`, 0700). The helper gives the second account's processes these as `TMPDIR` and
+  `TSX_TSCONFIG_PATH`, and starts nothing as that account without them. The temp folder has no age
+  rule: nothing removes its old files. `CHIEF_TSCONFIG` names the code folder of `--app`: when the
+  code goes to another folder, run the step again;
+- adds `Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1` and its comment line to the end of
+  `/etc/sudoers.d/choibot-agent-exec` when the line is not there (every other byte stays, and `visudo`
+  checks the new text first): a crash of an agent gives its memory to no program and no file. An
+  agent that runs now, a worker too, gets that limit at its next start. The crash reporter of the
+  server stays as it is. With a sudo older than 1.9.9, a `kernel.core_pattern`
+  that starts with `@` (a socket: no limit stops it), or a sudoers file that is not a plain file of
+  root, `--homes` stops before any change;
+- then installs the release's helper. By hand, keep this order: first the sudoers line, then the
+  helper (a helper that runs now works with the line; a new helper with no line refuses each start of
+  Claude on a server whose `kernel.core_pattern` is a pipe);
 - sets the homes folder to 2750 and moves each entry that the set-up does not make, or that is not
   a real folder of its owner, into a new folder of root, `/srv/choibot/agent-homes-moved-<UTC
   time>` (0700). Nothing is removed: read that folder, then remove it;
 - makes the five folders with their owners and modes (as in check 4 above);
-- checks the helper as both accounts and the layout;
-- prints, when this run changed the helper or its config, "Start the fleet master, the leads and the
-  Coordinator again: ...", also when a later step stops. Then start them again as new sessions: a
-  session that runs keeps the temp folder and the tsconfig of its start. Otherwise it says "This
-  run did not change the helper or its config."
+- checks the helper as both accounts (`probe`, then `core-check`: a test crash gives its memory to
+  no program and no file) and the layout;
+- prints, when this run changed the helper, its config or its sudoers file, "Start the fleet master,
+  the leads and the Coordinator again: ...", also when a later step stops. Then start them again as
+  new sessions: a session that runs keeps the temp folder, the tsconfig and the core limit of its
+  start. A worker that runs gets the core limit at its next start. Otherwise it says "This run did
+  not change the helper, its config or its sudoers file."
 
 A self-hosted console with no release archive: `strong-setup` again (above) does the same step; on
 a used server it needs `--accept-used-server` (see "On a used server"). A hosted server: the

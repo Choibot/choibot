@@ -5,6 +5,8 @@
    --ink-0/1/2 are the three ink levels. */
 :root {
   --bg-0: #0a0a0a;
+  /* The canvas colour for a view inside the work area (there --bg-0 is the panel colour). */
+  --canvas: var(--bg-0);
   --bg-1: #111112;
   --bg-2: #1b1b1c;
   --bg-3: #1e1e1f;

@@ -14,7 +14,7 @@ const user = (id: string, ts: number): Shown => ({ kind: "user", id, ts, text: "
 const say = (id: string, ts: number): Shown => ({ kind: "assistant", id, ts, text: "answer" });
 const step = (id: string, ts: number, end?: number): Step => ({ kind: "step", id, ts, tool: "Bash", label: `do ${id}`, ...(end ? { end } : {}) });
 const launch = (id: string, ts: number, over: Partial<Step> = {}): Step =>
-  ({ kind: "step", id, ts, tool: "Agent", label: `Review ${id} (subagent)`, ...over });
+  ({ kind: "step", id, ts, tool: "Agent", label: `Review ${id} (sub-agent)`, ...over });
 const bg = (id: string, ts: number, agent: string): Step => launch(id, ts, { end: ts + 30, agent, bg: true });
 const sub = (id: string, over: Partial<SubagentState> = {}): SubagentState =>
   ({ id, description: `Review ${id}`, agentType: "general-purpose", state: "running", last: T0, steps: 3, step: "Read the spec", ...over });
@@ -168,8 +168,8 @@ describe("subsChip", () => {
   const st = (subs: Record<string, SubagentState> | undefined) => ({ items, ...(subs ? { subs } : {}) });
 
   it("replaces 'your turn' while the agent is between turns and subagents work", () => {
-    expect(subsChip("idle", st({ [A1]: sub(A1), [A2]: sub(A2) }))).toBe("2 subagents working");
-    expect(subsChip("idle", st({ [A1]: sub(A1), [A2]: sub(A2, { state: "done" }) }))).toBe("subagent working");
+    expect(subsChip("idle", st({ [A1]: sub(A1), [A2]: sub(A2) }))).toBe("2 sub-agents work");
+    expect(subsChip("idle", st({ [A1]: sub(A1), [A2]: sub(A2, { state: "done" }) }))).toBe("1 sub-agent works");
   });
 
   it("is null when no subagent runs: the chip says 'your turn' again", () => {
@@ -208,9 +208,9 @@ describe("subsLive", () => {
 
   it("says how many subagents work, with the one that runs longest", () => {
     expect(subsLive(items, { [A1]: sub(A1, { description: "Review the reminders feature" }), [A2]: sub(A2) }))
-      .toEqual({ text: "2 subagents working · Review the reminders feature", since: T0 + 1 * MIN, count: 2 });
+      .toEqual({ text: "2 sub-agents work · Review the reminders feature", since: T0 + 1 * MIN, count: 2 });
     expect(subsLive(items, { [A1]: sub(A1, { state: "done" }), [A2]: sub(A2, { description: "Build it" }) }))
-      .toEqual({ text: "Subagent working · Build it", since: T0 + 2 * MIN, count: 1 });
+      .toEqual({ text: "1 sub-agent works · Build it", since: T0 + 2 * MIN, count: 1 });
   });
 
   it("is null when none runs, and for a thread with no subagents", () => {
@@ -220,7 +220,7 @@ describe("subsLive", () => {
   });
 
   it("counts a subagent once when its step is held twice", () => {
-    expect(subsLive([...items, bg("t9", T0 + 4 * MIN, A1)], { [A1]: sub(A1), [A2]: sub(A2, { state: "done" }) })?.text).toMatch(/^Subagent working/);
+    expect(subsLive([...items, bg("t9", T0 + 4 * MIN, A1)], { [A1]: sub(A1), [A2]: sub(A2, { state: "done" }) })?.text).toMatch(/^1 sub-agent works/);
   });
 
   it("leaves the agent's own live line as it was: a background launch is not an open step", () => {

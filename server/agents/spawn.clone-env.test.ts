@@ -65,7 +65,7 @@ describe("spawn of an agent on a repo with strong protection: the env of repo-cl
     const agentDir = join(homes, "agent", ".claude");
     vi.stubEnv("AGENT_CLAUDE_CONFIG_DIR", agentDir);
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "claude" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "claude" });
     expect(r).toMatchObject({ ok: true });
     if (!r.ok) throw new Error("unreachable");
     const clone = calls.filter((c) => c.verb === "repo-clone");
@@ -79,7 +79,7 @@ describe("spawn of an agent on a repo with strong protection: the env of repo-cl
   it("no agent config dir: the spawn stops before any helper call, with the reason", async () => {
     vi.stubEnv("AGENT_CLAUDE_CONFIG_DIR", "");
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "claude" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "claude" });
     expect(r).toMatchObject({ ok: false });
     if (r.ok) throw new Error("unreachable");
     expect(r.error).toMatch(/AGENT_CLAUDE_CONFIG_DIR/);

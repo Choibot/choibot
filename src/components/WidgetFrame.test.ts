@@ -16,7 +16,7 @@ vi.mock("../lib/theme", () => ({ useTheme: () => ({ theme: "light", setTheme: ()
 // A frame seen before: the first render draws the frame itself (no "Loading…").
 vi.mock("../lib/viewCache", async (orig) => {
   const real = await orig<typeof import("../lib/viewCache")>();
-  const seen = { html: "<p>sales</p>", data: null, history: [], state: null };
+  const seen = { kind: "html", html: "<p>sales</p>", data: null, history: [], state: null };
   return { ...real, agentMemory: () => ({ get: () => seen, set: () => {}, has: () => true, delete: () => {}, deleteWhere: () => {} }) };
 });
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
@@ -84,7 +84,7 @@ describe("the notice of a deleted agent", () => {
 
 describe("the document of a frame", () => {
   const info: WidgetInfo = {
-    id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+    id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
     hasRefresh: true, htmlMtime: 1, dataMtime: 2, status: null,
   };
   const frame = (policy?: string) => renderToStaticMarkup(createElement(WidgetFrame, {

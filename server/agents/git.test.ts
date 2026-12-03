@@ -4,7 +4,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -855,6 +855,48 @@ describe("checkRepoProtection (checklist C1)", () => {
     expect(checkRepoProtection(repo, SELF)).toEqual([]);
   });
 
+  // A repo that only its owner can write needs no sticky bit: the clone the
+  // console makes (umask 022), with a worktree.
+  it("a git clone made with umask 022: no problem", async () => {
+    const clone = join(base, "clone");
+    await run("sh", ["-c", 'umask 022; git clone -q "$1" "$2" && git -C "$2" worktree add -q "$3" -b agent/w', "sh", repo, clone, join(base, "wt")], { env: { ...childEnv, GIT_CONFIG_NOSYSTEM: "1" } });
+    for (const d of [[], ["hooks"], ["worktrees"], ["logs", "refs"], ["logs", "refs", "heads"]]) {
+      expect((await stat(join(clone, ".git", ...d))).mode & 0o7777, d.join("/")).toBe(0o755);
+    }
+    expect(checkRepoProtection(clone, SELF)).toEqual([]);
+    // The owner rule does not depend on the modes.
+    expect(checkRepoProtection(clone, OTHER)).toEqual(
+      ["config", "", "hooks/", "worktrees/", "worktrees/wt/", "logs/", "logs/HEAD", "logs/refs/", "logs/refs/heads/", "objects/info/"]
+        .map((p) => `.git/${p} owner uid ${SELF}, want ${OTHER}`),
+    );
+  });
+
+  it("a folder with group or world write needs the sticky bit; one with neither does not", async () => {
+    await plain(["worktree", "add", "-q", join(base, "wt1"), "-b", "agent/w"]);
+    const worktrees = join(gitDir(), "worktrees");
+    // The folders whose own rule refuses group and world write also give that line, sticky or not.
+    const dirs: [label: string, dir: string, shared: boolean][] = [
+      [".git/", gitDir(), false],
+      [".git/hooks/", hooks(), false],
+      [".git/worktrees/", worktrees, true],
+      [".git/logs/refs/", logs("refs"), true],
+      [".git/logs/refs/heads/", logs("refs", "heads"), true],
+    ];
+    for (const [label, dir, shared] of dirs) {
+      for (const mode of [0o755, 0o1755, 0o775, 0o1775, 0o757, 0o1757]) {
+        await fixed();
+        await chmod(worktrees, 0o755);
+        await chmod(dir, mode);
+        const octal = mode.toString(8).padStart(4, "0");
+        const write = (mode & 0o022) !== 0;
+        expect(checkRepoProtection(repo, SELF), `${label} ${octal}`).toEqual([
+          ...(write && !shared ? [`${label} is group- or world-writable (mode ${octal})`] : []),
+          ...(write && (mode & 0o1000) === 0 ? [`${label} has no sticky bit`] : []),
+        ]);
+      }
+    }
+  });
+
   // Ruling F4: .git/ itself is not group-writable (console git follows a
   // planted MERGE_MSG, SQUASH_MSG or gc.log symlink there), and .git/info/
   // neither (info/exclude, info/attributes).
@@ -881,8 +923,6 @@ describe("checkRepoProtection (checklist C1)", () => {
       await fixed();
     };
     await one(join(repo, ".git", "config"), 0o664, ".git/config mode 0664, want 0644");
-    await one(gitDir(), 0o755, ".git/ has no sticky bit");
-    await one(hooks(), 0o755, ".git/hooks/ has no sticky bit");
     // Ruling 2c-6-c: an agent with write on .git/hooks/ adds a hook the
     // user's own git runs; with write on the top dir it renames .git itself.
     await one(hooks(), 0o1775, ".git/hooks/ is group- or world-writable (mode 1775)");
@@ -949,13 +989,13 @@ describe("checkRepoProtection (checklist C1)", () => {
     expect(checkRepoProtection(repo, SELF)[0]).toBe(".git/config unreadable (ENOENT)");
   });
 
-  it("ruling 2c-6-d: a .git/commondir in a main repo; .git/worktrees/ and each .git/worktrees/<x>/ console-owned, .git/worktrees/ sticky", async () => {
+  it("ruling 2c-6-d: a .git/commondir in a main repo; .git/worktrees/ and each .git/worktrees/<x>/ console-owned, a shared .git/worktrees/ sticky", async () => {
     await fixed();
     await writeFile(join(repo, ".git", "commondir"), "/elsewhere\n");
     expect(checkRepoProtection(repo, SELF)).toEqual([".git/commondir exists (a main repo has none)"]);
     await rm(join(repo, ".git", "commondir"));
     await plain(["worktree", "add", "-q", join(base, "wt1"), "-b", "agent/w"]);
-    await chmod(join(repo, ".git", "worktrees"), 0o755);
+    await chmod(join(repo, ".git", "worktrees"), 0o775);
     expect(checkRepoProtection(repo, SELF)).toEqual([".git/worktrees/ has no sticky bit"]);
     await chmod(join(repo, ".git", "worktrees"), 0o1775);
     expect(checkRepoProtection(repo, SELF)).toEqual([]); // .git/worktrees/wt1/ stays writable for the agent's own HEAD and index

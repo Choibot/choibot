@@ -33,14 +33,14 @@ export function buildHookSettings(opts: { agentId: string; token: string; port: 
   // SessionStart only captures the session id (the process launching is not
   // "running"). UserPromptSubmit is what flips us to running — the moment a
   // prompt is actually sent. Stop/Notification bring us back to idle.
-  return { hooks: { SessionStart: start, UserPromptSubmit: entry, Stop: entry, Notification: entry } };
+  return { hooks: { SessionStart: start, UserPromptSubmit: entry, Stop: entry, SubagentStart: entry, SubagentStop: entry, Notification: entry } };
 }
 
 // Session ids are used as path segments downstream (transcript lookup in
 // recovery.ts, the tasks dir in the /tasks route), so only a plain
 // filename-shaped id may be persisted — anything else is dropped here, at
-// the single write site.
-const SESSION_ID_RE = /^(?!\.+$)[\w.-]+$/; // filename-shaped, and never "." / ".."
+// the single write site. Never a leading "-" either: the id goes into an argv (--resume=<id>).
+const SESSION_ID_RE = /^(?!\.+$)(?!-)[\w.-]+$/; // filename-shaped, never "." / "..", never "-…"
 
 // The same check for a reader that builds a path from a stored id (the thread
 // reader): a record written before this guard may hold anything.

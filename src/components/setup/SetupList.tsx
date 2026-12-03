@@ -7,13 +7,14 @@
 // New agent dialog, the Queue). A step whose own form is not built yet says in one plain line
 // what to do today: there is no dead button.
 "use client";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { DEFAULT_ACCOUNT, fetchAccountsState, PERSISTENT_LOGIN, type AccountInfo } from "../../lib/accounts";
 import {
-  CLAUDE_UNCHECKED, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  CLAUDE_UNCHECKED, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
 } from "../../../server/setup/steps";
 import { fetchTelegram, type TelegramView } from "../../lib/settings";
 import { usePhoneBack } from "../../lib/phoneBack";
+import { doneMarks, rowHead } from "../../lib/mission";
 import { ACCESS_TODAY, firstTurn, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import { CheckIcon, ChevronIcon, RefreshIcon } from "../SideIcons";
@@ -27,8 +28,9 @@ import { DISPLAY_NAME, USER_CLI } from "../../../server/brand";
 import type { StepId } from "../../../server/setup/steps";
 import { areaFromRepo } from "../../lib/areaFromRepo";
 import { saveLead } from "../../lib/settings";
-import { ExampleTask } from "./ExampleTask";
+import { MissionStep } from "./MissionStep";
 import { useNextStep } from "./NextStepLine";
+import { PinStep } from "./PinStep";
 import { StepHeadProvider, type StepHeadView } from "./StepHead";
 import { FirstAgentStep } from "./FirstAgentStep";
 import { FirstPrStep } from "./FirstPrStep";
@@ -48,8 +50,15 @@ export type SetupNav = {
   onOpenTerminal?: (id: string) => void;
   // Leave the Set-up page for the console (the button of the "done" screen).
   onLeave?: () => void;
-  // The tour has closed rooms: "Open all rooms" in the line under the rail (design C3).
+  // The tour has closed rooms: "Open all rooms" in the line under the rail (design C3). The tour's
+  // cards of the lead and its page say "Skip" (lib/mission skipLabel): the same press.
   onOpenAll?: () => void;
+  // The stage in the sidebar, whose foot has "Open all rooms" (one per screen, lead review F5):
+  // its line has only "Skip" (lib/mission stageLink).
+  skipOnly?: boolean;
+  // Open a page of the sidebar: the pinned page of the tour ("Open my page"). The widget itself
+  // when the list of pages does not have it yet.
+  onOpenPage?: (agentId: string, widgetId: string) => void;
 };
 
 // Text with `commands` in backticks.
@@ -78,75 +87,71 @@ function Unchecked({ text, stage, onDone }: { text: string; stage: boolean; onDo
 // user goes into the room. No set-up card links to an agent's thread.
 export const LEAD_IN_LEADS = "Your lead is in Leads.";
 
-// The tour's card "Your lead starts a helper": the lead starts it, so the card has no start button
-// and no thread link. The lead gets no order to start one (chief/leads/lead.ts starts the lead with
-// no first message): the user tells it, in Leads (lead review F3 of #186). A helper that waits for
-// the Claude login gets that sign-in here. No timer: a helper's start, wait or stop reads the steps
-// on the server, and its "tour" event reads them again here (setup/tour.ts watchTour).
-// The list row says the state in its sub; the stage card says it in its one line.
-export const TELL_LEAD = "Tell your lead what to build. It is in Leads.";
-export const TELL_LEAD_AGAIN = "Your helper stopped. Tell your lead in Leads.";
-// A lead's helper shows under its lead (in Leads), not in Agents (lead review N1 of #186). Done with
-// a pull request and no helper at work (also a lead that did the task alone): the step's own line.
-export const HELPER_AT_WORK = "Your helper works. Watch it under your lead.";
-function TourHelperStep({ row, stage, onDone }: { row: SetupRow; stage: boolean; onDone: () => Promise<void> }) {
-  if (row.state === "done") return <Today>{row.text === HELPER_PR ? HELPER_PR : HELPER_AT_WORK}</Today>;
-  if (row.text === HELPER_WAITS) {
-    return (
-      <>
-        {stage && <Today>{row.text}</Today>}
-        <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
-      </>
-    );
-  }
-  return <TellLead stage={stage} stopped={row.text === HELPER_STOPPED} />;
-}
-
-// The lead is there and has no helper: on the stage, the example task to send (or to replace with
-// the user's own words, in the lead's view); else the line that says what to do.
-function TellLead({ stage, stopped }: { stage: boolean; stopped: boolean }) {
-  const { line, go } = useNextStep();
-  const toLead = () => { if (line) go(line.target); };
-  if (!stage || stopped || line?.phase !== "first-task") return <Today>{stage && stopped ? TELL_LEAD_AGAIN : TELL_LEAD}</Today>;
-  return <ExampleTask onWriteOwn={toLead} onSent={toLead} />;
-}
-
-// The lead card: one press makes the lead of the repo of the set-up, named after the repo (it can
-// change later in Settings). No trip to Settings, no form. An error: one line and "Try again".
-// The step text already says what a lead does: this line names only the repo.
-export const MAKE_LEAD_LINE = (repo: string) => `Its repo: ${repo}.`;
+// The lead card (S7): one press makes the lead of the repo of the set-up, named after the repo (it
+// can change later in Settings). No trip to Settings, no form. While it is made, the button cannot
+// be pressed and the state line says so. The server says it too (answer.making: an ensure of the
+// area runs), so a reload keeps it. A failed make on the server, or a refused press: one line and
+// "Try again". The card's one line names the repo (the tour's head has no line: lib/mission rowHead).
+export const MAKE_LEAD_LINE = (repo: string) => `It plans the work for ${repo} and starts helpers.`;
 export const NO_REPO_LINE = "Could not find your repo.";
 // The press: no repo found, no post (a lead with no repos is not the lead of the set-up).
 export async function makeLeadFor(repo: string | null, save: typeof saveLead): Promise<{ ok: boolean; error?: string } | null> {
   if (!repo) return null;
   return save(areaFromRepo(repo), [repo]);
 }
+export const MAKING_LEAD = "Making your lead…";
+export const LEAD_LATE = "Your lead does not show yet.";
+// One press: null when the save went through (or there was nothing to do), else the one line of
+// what went wrong. After the save, one read of the steps: from then on the server's making state
+// keeps the card busy until the lead is there (no clock in the browser).
+export async function runMakeLead(o: {
+  repo: string | null; save: typeof saveLead; reread: () => Promise<void>; gone: () => boolean;
+}): Promise<string | null> {
+  const r = await makeLeadFor(o.repo, o.save);
+  if (!r) return null;
+  if (!r.ok) return r.error ?? "Could not make your lead.";
+  // Not from a card that left: its read would also take the user off the step they opened since.
+  if (!o.gone()) await o.reread().catch(() => {});
+  return null;
+}
+// busy: the press is in flight, or the server makes the lead. error: a refused press, or the
+// server's make failed.
+export function leadCardState(o: { inFlight: boolean; saveError: string | null; making?: { busy: boolean; failed: boolean } }): { busy: boolean; error: string | null } {
+  const busy = o.inFlight || o.making?.busy === true;
+  return { busy, error: o.saveError ?? (o.making?.failed === true ? LEAD_LATE : null) };
+}
 export function MakeLeadView({ repo, busy, error, onMake, onRetry }: { repo: string | null; busy: boolean; error: string | null; onMake: () => void; onRetry: () => void }) {
   return (
     <>
       {repo && <Today>{MAKE_LEAD_LINE(repo)}</Today>}
       {!repo && <p className={c.why}>{NO_REPO_LINE}</p>}
-      {error && <p className={c.error} role="alert">{error}</p>}
       <div className={c.acts}>
         <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy || !repo} onClick={onMake}>
-          {busy ? "Making your lead…" : error ? "Try again" : "Make my lead"}
+          {error && !busy ? "Try again" : "Make my lead"}
         </button>
         {!repo && <button type="button" className={k.btn} onClick={onRetry}>Try again</button>}
       </div>
+      {busy ? <StateLine wait text={MAKING_LEAD} /> : error ? <StateLine tone="warn" text={error} /> : null}
     </>
   );
 }
-function MakeLead({ onDone }: { onDone: () => Promise<void> }) {
+function MakeLead({ row, onDone }: { row: SetupRow; onDone: () => Promise<void> }) {
   const next = useNextStep();
   const repo = next.line?.repo ?? null;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [inFlight, setBusy] = useState(false);
+  const [saveError, setError] = useState<string | null>(null);
+  const { busy, error } = leadCardState({ inFlight, saveError, making: row.making });
+  // The card left the page: the step is done, or it asks for something else now.
+  const gone = useRef(false);
+  useEffect(() => { gone.current = false; return () => { gone.current = true; }; }, []);
+  const running = useRef(false);
   const make = async () => {
+    if (running.current || busy) return;
+    running.current = true;
     setBusy(true); setError(null);
-    const r = await makeLeadFor(repo, saveLead);
-    if (r?.ok) await onDone().catch(() => {});
-    else if (r) setError(r.error ?? "Could not make your lead.");
-    setBusy(false);
+    const bad = await runMakeLead({ repo, save: saveLead, reread: onDone, gone: () => gone.current });
+    running.current = false;
+    setError(bad); setBusy(false);
   };
   return <MakeLeadView repo={repo} busy={busy} error={error} onMake={() => void make()} onRetry={next.refresh} />;
 }
@@ -232,8 +237,9 @@ function TelegramStep({ nav, onDone, stage = false }: { nav: SetupNav; onDone: (
 // done screen): a part that has one more button starts at once.
 // `stage`: the part is on the stage: one live part, and the other help in a closed "More".
 // `onCard`: the card of the phone step opened or closed (the step then drops or shows its line).
-export function StepAction({ row, nav, onDone, auto = false, stage = false, onCard }: {
-  row: SetupRow; nav: SetupNav; onDone: () => Promise<void>; auto?: boolean; stage?: boolean; onCard?: (open: boolean) => void;
+// `phone`: the part is on a phone (the tour's pin card sizes its page for it).
+export function StepAction({ row, nav, onDone, auto = false, stage = false, phone = false, onCard }: {
+  row: SetupRow; nav: SetupNav; onDone: () => Promise<void>; auto?: boolean; stage?: boolean; phone?: boolean; onCard?: (open: boolean) => void;
 }) {
   const settings = (id: string) => nav.go && (() => nav.go?.(id));
   switch (row.id) {
@@ -291,9 +297,13 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, onCa
       if (row.state === "done" && row.local) return null;
       return <RepoStep onDone={onDone} />;
     case "agent":
-      if (row.tour) return <TourHelperStep row={row} stage={stage} onDone={onDone} />;
+      // The tour (S8): the first mission. A done step with no page (a pull request ticket) says its
+      // line: the marks only for a page (lib/mission doneMarks).
+      if (row.tour) return row.state === "done" && !doneMarks(row) ? <Today>{row.text}</Today> : <MissionStep row={row} onDone={onDone} />;
       return <FirstAgentStep onDone={onDone} stage={stage} onOpenTerminal={nav.onOpenTerminal} />;
     case "merge":
+      // The tour (S9): the ticket of the first mission. Never the old first task.
+      if (row.tour) return <PinStep row={row} nav={nav} onDone={onDone} phone={phone} />;
       return <FirstPrStep onDone={onDone} stage={stage} />;
     case "phone":
       // The card of the phone, in the step: the picture shows with no tab (settings/AddDevice.tsx).
@@ -314,7 +324,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, onCa
       }
       if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
       if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
-      return <MakeLead onDone={onDone} />;
+      return <MakeLead row={row} onDone={onDone} />;
   }
 }
 
@@ -328,9 +338,11 @@ export const STRONG_WORDS = "Protection: Strong. Your agents run under their own
 // The body of an open step: its one line, then its action (`children`). `card`: the card of the
 // phone step is open. That card says the one line of the step, so the step does not say its own:
 // a step is a title, at most one short line and one action. `head`: a part of the step changed
-// its head in place (StepHead); its line replaces the line of the step, and the error goes.
+// its head in place (StepHead); its line replaces the line of the step, and the error goes. A
+// tour card's head from the row (lib/mission rowHead) is there in the first frame.
 export function StepBody({ row, card, head = null, children }: { row: SetupRow; card: boolean; head?: StepHeadView | null; children: ReactNode }) {
-  const why = head ? head.why : row.why;
+  const h = head ?? rowHead(row);
+  const why = h ? h.why : row.why;
   return (
     <>
       {!card && why && <p className={c.why}>{why}</p>}
@@ -340,7 +352,9 @@ export function StepBody({ row, card, head = null, children }: { row: SetupRow; 
   );
 }
 
-function StepRow({ row, open, onToggle, nav, onDone }: { row: SetupRow; open: boolean; onToggle: () => void; nav: SetupNav; onDone: () => Promise<void> }) {
+function StepRow({ row, open, onToggle, nav, phone, onDone }: {
+  row: SetupRow; open: boolean; onToggle: () => void; nav: SetupNav; phone: boolean; onDone: () => Promise<void>;
+}) {
   const [card, setCard] = useState(false);
   // A step opens when the user can act on it now. The phone step and the Telegram step also
   // open when they are done (STAYS): the phone that was added, and the second step of Telegram
@@ -353,7 +367,7 @@ function StepRow({ row, open, onToggle, nav, onDone }: { row: SetupRow; open: bo
     <>
       <span className={c.mark} data-state={row.state} aria-hidden>{row.state === "done" && <CheckIcon size={12} />}</span>
       <span className={c.tt}>
-        <span className={c.title}>{swap?.title ?? row.title}</span>
+        <span className={c.title}>{swap?.title ?? rowHead(row)?.title ?? row.title}</span>
         {sub && <span className={c.sub}>{sub}</span>}
       </span>
       <span className={c.word}>{stateWord(row)}</span>
@@ -368,7 +382,7 @@ function StepRow({ row, open, onToggle, nav, onDone }: { row: SetupRow; open: bo
       {/* The step that is done closes and the next opens in the same render: one motion each. */}
       <Fold open={canOpen && open} className={c.body}>
         <StepBody row={row} card={card} head={swap}>
-          <StepHeadProvider value={setSwap}><StepAction row={row} nav={nav} onDone={onDone} onCard={setCard} /></StepHeadProvider>
+          <StepHeadProvider value={setSwap}><StepAction row={row} nav={nav} onDone={onDone} phone={phone} onCard={setCard} /></StepHeadProvider>
         </StepBody>
       </Fold>
     </div>
@@ -450,7 +464,7 @@ export function SetupList({ setup, phone = false, nav, counted = false, closed =
   const list = (items: SetupRow[]) => (
     <div className={c.list} data-flat="">
       {items.map((r) => (
-        <StepRow key={r.id} row={r} open={openId === r.id} onToggle={() => setPicked(openId === r.id ? null : r.id)} nav={nav}
+        <StepRow key={r.id} row={r} open={openId === r.id} onToggle={() => setPicked(openId === r.id ? null : r.id)} nav={nav} phone={phone}
           // The phone step and the Telegram step stay open after their action (STAYS).
           onDone={async () => { setPicked(STAYS.includes(r.id) ? r.id : undefined); await setup.refresh(); }} />
       ))}

@@ -257,14 +257,14 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
                 <Row title={l.leadId ?? undefined} className={rv.action === "about" ? `${s.leadRow} ${s.roleRow}` : s.leadRow}>
                   <button type="button" className={s.avatarBtn} onClick={() => void nextAvatar(l)}
                     title="Change avatar" aria-label={`Change the avatar of ${l.area}`}>
-                    <LeadAvatar area={l.area} variant={avatarVariant(l.avatar)} size={24} status={{ ...statusDot(l.waits ? "" : l.status ?? ""), word: leadWord(l.status, l.waits, one) }} />
+                    <LeadAvatar area={l.area} variant={avatarVariant(l.avatar)} size={24} status={{ ...statusDot(l.waits ? "" : l.status ?? "", l), word: leadWord(l.status, l.waits, one, l.bg) }} />
                   </button>
                   <span className={s.rowName}>{l.area}</span>
                   <span className={s.rowMeta}>{rv.meta}</span>
                   {l.waits && !l.waitsLogin
                     ? <button type="button" className={`${s.tag} ${s.tagBtn}`} onClick={() => setApprove(approve === l.area ? null : l.area)}
-                        aria-expanded={approve === l.area} aria-label={one ? `Sign in for ${l.area}` : `Approve the sign-in of ${l.area}`}>{leadWord(l.status, l.waits, one)}</button>
-                    : <span className={s.tag}>{leadWord(l.status, l.waits, one)}</span>}
+                        aria-expanded={approve === l.area} aria-label={one ? `Sign in for ${l.area}` : `Approve the sign-in of ${l.area}`}>{leadWord(l.status, l.waits, one, l.bg)}</button>
+                    : <span className={s.tag}>{leadWord(l.status, l.waits, one, l.bg)}</span>}
                   {/* The actions: at the end of the row; on the phone a line of their own. */}
                   <span className={s.leadActs} data-part="acts">
                     {rv.action === "repos" && !editRow(l) && (

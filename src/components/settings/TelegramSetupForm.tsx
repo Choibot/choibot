@@ -9,11 +9,10 @@
 // then reads the status again.
 "use client";
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { fetchTelegram, saveTelegramSetup, type SetupField, type SetupView } from "../../lib/settings";
+import { RESTART_NOT_BACK as NOT_BACK, saveTelegramSetup, waitForRestart, type SetupField, type SetupView } from "../../lib/settings";
 import { Block, cx as s, ErrorLine, Field, Form, Note, Row } from "./kit";
 
 type Values = Record<Exclude<SetupField, "token">, string>;
-const RESTART_WAIT_MS = 90_000;
 
 const LABELS: Record<SetupField, { label: string; help: string; placeholder: string }> = {
   token: { label: "Bot token", help: "Make a bot with @BotFather in Telegram and paste the token it gives you.", placeholder: "123456789:AA…" },
@@ -68,19 +67,16 @@ export function TelegramSetupForm({ setup, bootAt, onDone, tokenOnly = false, bo
   const set = (f: keyof Values) => (v: string) => setVals((p) => ({ ...p, [f]: v }));
 
   // After a save that restarts the console: ask until the server's start time changes.
-  const waitForRestart = async () => {
+  const waitForBack = async () => {
     setWaiting(true);
-    const until = Date.now() + RESTART_WAIT_MS;
-    while (live.current && Date.now() < until) {
-      await new Promise((r) => setTimeout(r, 2000));
-      const v = await fetchTelegram().catch(() => null);
-      if (v && v.bootAt && v.bootAt !== bootAt) {
-        await onDone();
-        if (live.current) { setWaiting(false); setDone(tokenOnly ? "" : "Restarted with the new set-up. Send a test message to check it."); }
-        return;
-      }
+    // A form with no start time (null) keeps its wait of before: any start time ends it (0 is
+    // never one). The server gives one on each read (server/index.ts).
+    if (await waitForRestart(bootAt ?? 0, () => live.current)) {
+      await onDone();
+      if (live.current) { setWaiting(false); setDone(tokenOnly ? "" : "Restarted with the new set-up. Send a test message to check it."); }
+      return;
     }
-    if (live.current) { setWaiting(false); setDone("The console is not back yet. Reload the page in a moment."); }
+    if (live.current) { setWaiting(false); setDone(NOT_BACK); }
   };
 
   const submit = async () => {
@@ -96,7 +92,7 @@ export function TelegramSetupForm({ setup, bootAt, onDone, tokenOnly = false, bo
     setOpen(false);
     if (r.restart?.ok) {
       setDone("Saved. The console restarts now; agents keep running.");
-      void waitForRestart();
+      void waitForBack();
     } else {
       setDone(`Saved. Restart the console to use it (${r.restart?.why ?? "it cannot restart itself"}).`);
     }

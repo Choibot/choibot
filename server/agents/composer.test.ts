@@ -6,6 +6,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { ComposerGate, registerComposerApi, DEDUP_KEEP, KEPT_HINT, MAX_TEXT, leadStartComes, type ComposerCapture, type ComposerDeps } from "./composer.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import { addHost, type AgentHost } from "./host.js";
+import { CLAUDE_CNTRL_LINE } from "./runtimes/claude-commands.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, DeviceStore, USER_HEADER } from "../chief/auth.js";
 import { makeGate } from "../chief/gate.js";
 import { captureUserLine, composerLineOf, type CaptureDeps } from "../chief/brain/capture.js";
@@ -145,6 +146,42 @@ describe("ComposerGate.input", () => {
     expect(terms.writes).toEqual([]);
   });
 
+  // Second read N1: the session of a closed agent came up with no prompt (closed.ts "starting").
+  // The page keeps the line and sends it again with the same msgId: it is typed in one time, when
+  // the screen is ready. No 500, and the line is never lost.
+  it("a one-word line to a closed agent: 409 starting, then the same msgId is typed in one time", async () => {
+    const terms = fakeTerms({ ready: false });
+    const up = new Set<string>();
+    const t = { ...terms, has: (id: string) => up.has(id), hasSession: async (id: string) => up.has(id), inputReady: (id: string) => up.has(id) && terms.state.ready };
+    const calls: string[] = [];
+    const lines: string[] = [];
+    const { gate } = setup({ terms: t as never, onUserLine: (id) => lines.push(id), resumeClosed: async (id, text) => { calls.push(text); up.add(id); return "starting"; } });
+    expect(await gate.input("a1", msg("msg-00001", "ok"))).toEqual({ code: 409, body: { reason: "starting" } });
+    expect(await gate.input("a1", msg("msg-00001", "ok"))).toEqual({ code: 409, body: { reason: "starting" } });
+    expect(terms.writes).toEqual([]);
+    expect(lines).toEqual([]);
+    terms.state.ready = true;
+    expect(await gate.input("a1", msg("msg-00001", "ok"))).toEqual({ code: 200, body: { delivered: true } });
+    expect(await gate.input("a1", msg("msg-00001", "ok"))).toEqual({ code: 200, body: { delivered: true, duplicate: true } });
+    expect(terms.writes).toEqual(["\x1b[200~ok\x1b[201~", "\r"]);
+    expect(calls).toEqual(["ok"]);
+    expect(lines).toEqual(["a1"]);
+  });
+
+  // Review item 1b: a line that no Claude argv word can hold (closed.ts { refused }): 400 with the
+  // user's line (the page shows "failed: <line>"). Nothing is typed, the line is not counted as sent.
+  it("a line that a closed agent's start cannot take: 400 with the user's line, nothing typed", async () => {
+    const lines: string[] = [];
+    const calls: string[] = [];
+    const { gate, terms } = setup({ terms: fakeTerms(), onUserLine: (id) => lines.push(id), resumeClosed: async (_id, text) => { calls.push(text); return { refused: CLAUDE_CNTRL_LINE }; } });
+    expect(await gate.input("a1", msg("msg-00001", "fix \u001b[31mthe bug"))).toEqual({ code: 400, body: { error: CLAUDE_CNTRL_LINE } });
+    // Not remembered as sent: the same msgId gets the same answer, never "duplicate".
+    expect(await gate.input("a1", msg("msg-00001", "fix \u001b[31mthe bug"))).toEqual({ code: 400, body: { error: CLAUDE_CNTRL_LINE } });
+    expect(calls).toHaveLength(2);
+    expect(terms.writes).toEqual([]);
+    expect(lines).toEqual([]);
+  });
+
   it("not-live when the agent is stopped and not closed", async () => {
     const { gate } = setup({ terms: fakeTerms(), resumeClosed: async () => false });
     expect(await gate.input("a1", msg("msg-00001"))).toEqual({ code: 409, body: { reason: "not-live" } });
@@ -188,6 +225,28 @@ describe("ComposerGate.input", () => {
 });
 
 // The master's quiet policy (server/master/quiet.ts): only the user's own composer line is "the user typed to this agent".
+describe("ComposerGate.starting: the 409 starting of a line, asked with no line", () => {
+  it("a screen that is not ready, or no agent yet whose start comes: true; a ready screen, a session or no start: false", async () => {
+    const gate = (terms: ReturnType<typeof fakeTerms>, comes?: boolean) => new ComposerGate({
+      terminals: terms, agentExists: async () => true, sleep: async () => {},
+      ...(comes !== undefined ? { startComes: async () => comes } : {}),
+    });
+    const ready = fakeTerms({ live: true });
+    expect(await gate(ready).starting("a1")).toBe(false);
+    const notReady = fakeTerms({ live: true, ready: false });
+    expect(await gate(notReady).starting("a1")).toBe(true);
+    expect(await gate(fakeTerms({ session: true }), true).starting("a1")).toBe(false);
+    expect(await gate(fakeTerms(), true).starting("a1")).toBe(true);
+    expect(await gate(fakeTerms(), false).starting("a1")).toBe(false);
+    expect(await gate(fakeTerms()).starting("a1")).toBe(false);
+    // A failed check of the start: not starting.
+    const throws = new ComposerGate({ terminals: fakeTerms(), agentExists: async () => true, startComes: async () => { throw new Error("x"); } });
+    expect(await throws.starting("a1")).toBe(false);
+    // Nothing typed.
+    expect([...ready.writes, ...notReady.writes]).toEqual([]);
+  });
+});
+
 describe("ComposerGate onUserLine", () => {
   it("fires for a composer line, also one that resumes a closed agent", async () => {
     const users: string[] = [];

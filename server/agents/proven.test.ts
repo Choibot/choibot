@@ -109,6 +109,28 @@ describe("widgets with strong protection: no read, write or delete outside the w
     expect(readdirSync(join(dir, "console", "w-x")).sort()).toEqual(["data.json", "state.json", "widget.html"]);
   });
 
+  it("a parts.json that is a link to a console file, or a folder: kind parts, the not-readable problem, nothing read", async () => {
+    symlinkSync(join(dir, "console", ".env"), join(root, "a1", "w-ok", "parts.json"));
+    const s = new WidgetStore(root);
+    expect((await s.info("a1", "w-ok"))?.kind).toBe("parts");
+    const got = await s.get("a1", "w-ok");
+    expect(got?.parts).toEqual({ ok: false, problem: "parts.json: missing or not readable" });
+    expect(JSON.stringify(got)).not.toContain("SECRET");
+    expect(got && "html" in got).toBe(false);
+    rmSync(join(root, "a1", "w-ok", "parts.json"));
+    mkdirSync(join(root, "a1", "w-ok", "parts.json"));
+    expect((await s.get("a1", "w-ok"))?.parts).toEqual({ ok: false, problem: "parts.json: missing or not readable" });
+  });
+
+  it("a widget folder that is a link to a console folder with a parts.json: not a widget", async () => {
+    writeFileSync(join(dir, "console", "w-x", "parts.json"), '{"parts":[]}');
+    symlinkSync(join(dir, "console", "w-x"), join(root, "a1", "w-x"));
+    const s = new WidgetStore(root);
+    expect(await s.info("a1", "w-x")).toBeNull();
+    expect(await s.get("a1", "w-x")).toBeNull();
+    expect((await s.list("a1")).map((w) => w.id)).toEqual(["w-ok"]);
+  });
+
   it("a normal widget works as before", async () => {
     const s = new WidgetStore(root);
     expect((await s.list("a1")).map((w) => w.id)).toEqual(["w-ok"]);

@@ -7,6 +7,8 @@ import { mkdir, rename, writeFile, readFile, rmdir, stat } from "node:fs/promise
 import { resolveAppDataDir } from "../../server/defaults.js";
 import { names } from "../../server/names.mjs";
 import { ITEM_ID_RE } from "../../server/chief/queue/store.js";
+import { CLAUDE_URL_RE, claudeTextProblem } from "../../server/agents/runtimes/claude-commands.js";
+import { withResultInstruction } from "./cron-result.mjs";
 
 export type CronJobSpec = {
   name: string; schedule: string; prompt: string;
@@ -90,6 +92,13 @@ export function validateSpec(
   // The runner invokes `claude -p <prompt>`; a leading dash would bind as a
   // CLI flag instead of the prompt argument.
   if (prompt.startsWith("-")) return { ok: false, error: 'prompt must not start with "-"' };
+  // claude can take a word that starts with an address (scheme://) as a session to connect to,
+  // also in print mode (the helper's claude-task refuses it too: not_address).
+  if (CLAUDE_URL_RE.test(prompt)) return { ok: false, error: "prompt must not start with an address (scheme://)" };
+  // The runner gives claude the prompt with the result paragraph (cron-result.mjs) as one argv word:
+  // the helper's claude-task refuses a control character or more than 131071 bytes (text_ok).
+  const textProblem = claudeTextProblem(withResultInstruction(prompt));
+  if (textProblem) return { ok: false, error: `prompt: ${textProblem.line}` };
   let workdir: string | undefined;
   if (r.workdir != null && r.workdir !== "") {
     workdir = String(r.workdir);

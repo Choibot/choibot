@@ -30,6 +30,7 @@ import type { ChiefPaths } from "./paths.js";
 import { PIN_IN_CONSOLE, type ActionResult, type QueueActions } from "./queue/actions.js";
 import { parseItemCallback, QUEUE_GLYPH, type ItemCallback } from "./queue/cards.js";
 import { LIMIT_ALL } from "./limit/ticket.js";
+import { isNotice } from "./queue/notice.js";
 import { sortOpen } from "./queue/priority.js";
 import type { QueueStore } from "./queue/store.js";
 import type { QueueItem } from "./queue/types.js";
@@ -568,7 +569,8 @@ export class ChiefTelegram {
     const open = sortOpen(await queue.list(), now);
     const text = open.length === 0 ? "Nothing waits on you." : clip(open.map((i) =>
       clip(`${QUEUE_GLYPH[i.kind]} · ${oneLine(i.repo)} · ${i.id} · ${ageText(now - i.createdAt)} — ${oneLine(i.title)}`, QUEUE_LINE_MAX)).join("\n"));
-    await this.d.tg.sendMessage(this.d.cfg.chatId, text, { threadId: this.d.cfg.threadId });
+    // An address in the title of a notice opens no preview (its card has the same rule, poster.ts).
+    await this.d.tg.sendMessage(this.d.cfg.chatId, text, { threadId: this.d.cfg.threadId, ...(open.some(isNotice) ? { noPreview: true } : {}) });
   }
 
   private async unpair(m: TgMessage, label: string): Promise<void> {

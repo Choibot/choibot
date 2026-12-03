@@ -103,7 +103,8 @@ one-login console behaves exactly as before and never shows the account controls
 
 ## How to run
 
-Prerequisites: Node ≥ 22, [pnpm](https://pnpm.io) (`corepack enable`) and git.
+Prerequisites: Node ≥ 22, [pnpm](https://pnpm.io) (`corepack enable`) and git. `pnpm install`
+compiles `node-pty`, so a C toolchain and `python3` (`build-essential`) must be present.
 
 ```bash
 pnpm install
@@ -116,9 +117,13 @@ pnpm typecheck                                           # tsc --noEmit
 
 For production, `pnpm build && pnpm start`. The server does not read `.env` itself, so
 export the keys of [`.env.example`](.env.example) in your shell first. Besides
-`CONSOLE_COOKIE_SECRET`, the useful ones are `PORT`, `HOST` (`127.0.0.1` keeps it
-loopback-only) and `WORKSPACE_DIR` (the folder agents work in). For a full install with the
+`CONSOLE_COOKIE_SECRET`, the useful ones are `PORT`, `HOST` (default `0.0.0.0`; set
+`127.0.0.1` to keep it loopback-only) and `WORKSPACE_DIR` (the folder agents work in). For a full install with the
 systemd service, see [Install](#install).
+
+Once it is up, open `http://localhost:3000` (or your `PORT`). If the server exits with
+`Refusing to start: set CONSOLE_COOKIE_SECRET to a strong, non-default value.`, the variable is
+unset or still a placeholder (`change-me`, `dev-secret`): export a fresh one as above.
 
 ## Requirements
 

@@ -25,14 +25,14 @@ export class CliError extends Error {
 const httpError = (message: string, status: number, body: unknown): CliError => Object.assign(new CliError(message), { status, body });
 
 type Method = "GET" | "POST";
-// console: the console's own account (strong protection): its token, a short list of routes.
+// console: the console's own account: its token, a short list of routes.
 type Identity = "user" | "agent" | "console" | "none";
 type ReadFile = (p: string) => string | null;
 
 export const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // The folder of the install that this command belongs to (this file is <folder>/bin/lib/client.ts).
-const INSTALL_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+export const INSTALL_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // The port of THIS install. The shell of a person has no PORT, and the console of an install
 // can listen on another port than the default one (the set-up takes the next free port). So a
@@ -74,9 +74,10 @@ export async function readStdinJson(d: { stdinIsTTY: boolean; readStdin: () => P
 
 const IDENTITY_HEADERS: readonly string[] = [USER_HEADER, AGENT_HEADER, AGENT_TOKEN_HEADER, CONSOLE_HEADER];
 
-// The token of the console's own account (strong protection), when this process can read it: only
-// that account can (a 0600 file in its 0700 data folder; server/chief/consoletoken.ts). Never in an
-// agent: an agent marker in the env means another identity.
+// The token of the console's own account, when this process can read it: only that account can (a
+// 0600 file in its 0700 data folder; server/chief/consoletoken.ts). With no strong protection it
+// opens the notice of a script and nothing else. Never in an agent: an agent marker in the env
+// means another identity.
 export function consoleTokenOf(env: CliEnv, readToken: (file: string) => string | undefined = readConsoleToken): string | undefined {
   if (envRead(env, "AGENT_ID") !== undefined) return undefined;
   return readToken(chiefPaths(resolveChiefDataDir(env)).consoleToken);
@@ -245,10 +246,11 @@ export function createConsoleClient(d: { fetch: typeof fetch; env: CliEnv; flags
       if (!token) throw new CliError(`needs a user token: --user-token <t>, or run \`${CLI_NAME} brain claim <url>\` in a human shell`);
       return request(method, path, body, asUser(token), d.longFetch ?? nodeFetch(d.longTimeoutMs ?? LONG_TIMEOUT_MS));
     },
-    // No identity: the pairing paths (`brain claim`). `brain pair` mints a link, which is the
-    // console's own account's action in strong protection: it sends the console token when it has one.
+    // No identity: the pairing paths (`brain claim`). Two writes are the console's own account's
+    // action and send its token when there is one: `brain pair` mints a link (strong protection),
+    // `queue notice` adds a ticket of a script. A person's token never goes with them.
     async callBare(method, path, body) {
-      const own = path === "/api/chief/pair/start" ? (d.consoleToken ? d.consoleToken() : consoleTokenOf(d.env)) : undefined;
+      const own = path === "/api/chief/pair/start" || path === "/api/queue/notice" ? (d.consoleToken ? d.consoleToken() : consoleTokenOf(d.env)) : undefined;
       return request(method, path, body, own ? { [CONSOLE_HEADER]: own } : {});
     },
     async identity() {

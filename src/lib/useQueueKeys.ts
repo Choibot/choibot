@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
+import { isNotice } from "../../server/chief/queue/notice";
 import { canAccept, isPin, isReview } from "./queueDetail";
 
 export type QueueAction =
@@ -53,7 +54,7 @@ export function keyToAction(key: string, o: {
     case "v": return o.voiceEnabled ? { t: "voice", down: true } : null;
     case "?": return { t: "help" };
     case "s": return f ? { t: "snooze" } : null;
-    case "a": return f && isReview(f) ? { t: "approve" } : null;
+    case "a": return f && (isReview(f) || isNotice(f)) ? { t: "approve" } : null;
     case "c": return f && isReview(f) ? { t: "changes" } : null;
     case "r": return f && (f.kind === "choice" || f.kind === "question") && !isPin(f) ? { t: "reply" } : null;
     case "p": return f && isPin(f) ? { t: "pin" } : null;

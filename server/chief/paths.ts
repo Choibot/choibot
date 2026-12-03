@@ -8,7 +8,7 @@ import { envKey, names } from "../names.mjs";
 
 export type Env = Record<string, string | undefined>;
 
-export const CHIEF_PROMPT_REV = 20;
+export const CHIEF_PROMPT_REV = 21;
 
 export function resolveChiefDataDir(env: Env = process.env): string {
   if (env.CHIEF_DATA_DIR) return env.CHIEF_DATA_DIR;
@@ -35,7 +35,7 @@ export type ChiefPaths = {
   // keeps from it (claimlink.ts).
   firstStart: string;
   claimLink: string;
-  // The token of the console's own account (consoletoken.ts; strong protection only).
+  // The token of the console's own account (consoletoken.ts).
   consoleToken: string;
 };
 

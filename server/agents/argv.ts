@@ -9,6 +9,7 @@ import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { join } from "node:path";
 import { envKey, names } from "../names.mjs";
 import { buildMethodWorker } from "./method.js";
+import { chiefCli } from "../chief/paths.js";
 
 // Standing instruction appended to every worktree (repo) agent's system
 // prompt: how to surface docs/artifacts in the console's Docs view. Workspace
@@ -45,22 +46,20 @@ export function repoAgentPrompt(kind?: string): string {
 export const PIN_TICKET_LINE =
   'To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.';
 
-export function widgetsPrompt(dir: string, opts?: { pin?: boolean }): string {
+export function widgetsPrompt(dir: string, opts: { cli: string; pin?: boolean }): string {
+  const cli = opts.cli;
   return [
     "Console widgets: you can show the user small live UIs in a strip above your terminal. Your widget folder is " +
-      dir + "/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars; the same rule fits action names).",
+      dir + "/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars).",
     "Files in a widget folder:",
-    "- widget.html (required, max 1 MB): free HTML/CSS/JS; CDN scripts are fine. It runs in a sandboxed iframe with no access to the console. The frame is sandboxed: localStorage and popups do not work; use choibot.setState for state.",
-    '- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"chrome":true (false = no console header; draw your own),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.',
-    `- refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB for refresh, 1 MB for actions; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, ${envKey("WIDGET_DIR")}, ${envKey("AGENT_ID")}): read keys from files, not from env.`,
-    "- actions/<name> (optional, executable): same contract; its JSON goes back to the calling widget only.",
+    '- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.',
+    `- refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, ${envKey("WIDGET_DIR")}, ${envKey("AGENT_ID")}): read keys from files, not from env.`,
     "- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json or status.json: the console owns them.",
-    'In widget.html use the global `choibot`: choibot.data, choibot.history ([{at,data}]), choibot.state, choibot.theme ("light"|"dark"), choibot.size ("box"|"large"), choibot.widgetId; choibot.refresh(args?), choibot.action(name, args?), choibot.ask(text), choibot.setState(obj), choibot.resize({width, height}) and choibot.setAutoRefresh(seconds|null; min 30) return Promises. choibot.data is null until the first window event "choibot:data" (detail {data, history}): render on that event. "choibot:theme" fires when the theme changes.',
-    "choibot:data fires on every new data.json (script-written or agent-written), and the console appends each one to choibot.history as {at: epoch ms, data}. Draw time series from choibot.history; write only the current value to data.json.",
-    'choibot.refresh(args?) resolves {mode, data?}. With no refresh script it resolves {mode:"agent"} with no data; the fresh data arrives later as a choibot:data event. choibot.ask(text) and an agent-mode choibot.refresh() first show the user a confirm bar; on Cancel the promise rejects with "cancelled". For agent-mode widgets prefer the console\'s ⟳ button over an in-widget refresh button.',
     "Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.",
-    "Make a widget when the user asks to watch or track a number or a state over time.",
-    ...(opts?.pin ? [PIN_TICKET_LINE] : []),
+    "Make a widget when the user asks for a page to pin in the sidebar, or asks to watch or track a number or a state over time.",
+    `Widgets: prefer parts. Write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run \`${cli} widget parts\` one time for the list, and \`${cli} widget check <id>\` before you tell the user. Write widget.html only for a drawing that parts cannot make.`,
+    `Before you write a widget.html, run \`${cli} widget html\` for its rules and the frame API.`,
+    ...(opts.pin ? [PIN_TICKET_LINE] : []),
   ].join("\n");
 }
 
@@ -118,7 +117,7 @@ export function agentPrompt(
   repo?: { noRemote?: boolean },
 ): string {
   const noRemote = repo?.noRemote === true && !!rec.repo;
-  const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { pin: !!chief });
+  const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { cli: chief?.cli ?? chiefCli(process.cwd()), pin: !!chief });
   const withMethod = method === true && !!rec.repo;
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;

@@ -1,9 +1,16 @@
 // server/setup/tour-steps.test.ts — the first-run order of a console with a tour (design C1):
 // the lead before the first helper, the lead's own sign-in in its card, and the old list of
 // every other console, as it was. Also the three states of a Claude login read (design B5).
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentRecord } from "../agents/store.js";
+import type { QueueItem } from "../chief/queue/types.js";
+import { consoleProbes } from "./probes.js";
+import { ROOMS, TourStore } from "./tour.js";
 import {
-  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, NOT_CHECKED, ONE_SIGN_IN_NOTE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PAGE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, HELPER_WORKS, LEAD_NEEDS_CLAUDE, LEAD_NONE, MERGE_TITLE_PR, MERGE_WAITS, NOT_CHECKED, ONE_SIGN_IN_NOTE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
   STEPS, TOUR_STEPS, runSteps, stepOf, stepsFor,
   type BoxFacts, type OneSignInFacts, type Probes, type Step, type StepId, type StepStatus,
 } from "./steps.js";
@@ -23,12 +30,12 @@ function good(over: Partial<Probes> = {}): Probes {
     repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }),
     devices: async () => ({ pairing: true, count: 2 }),
     agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
-    leadAgents: async () => ({ started: 1, running: 1, waiting: 0, pullRequests: 0 }),
+    leadAgents: async () => ({ started: 1, running: 1, waiting: 0, pullRequests: 0, tickets: 1, pins: 1 }),
     merged: async () => ({ count: 1 }),
     answered: async () => ({ count: 1 }),
     telegram: async () => ({ bot: "ok", account: true, tested: true, name: null, tickets: true, master: true }),
     leads: async () => ({ on: true, live: 1 }),
-    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null, readme: false }),
+    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null }),
     persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: true, waits: [] }),
     ...over,
   };
@@ -46,7 +53,7 @@ describe("the tour order", () => {
     expect(TOUR_STEPS.filter((s) => s.optional).map((s) => s.id)).toEqual(["phone", "telegram"]);
     expect(tourOf("lead")).toMatchObject({ title: "Make your lead", needs: ["repo", "claude"] });
     expect(tourOf("lead").optional).toBeUndefined();
-    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", needs: ["lead"] });
+    expect(tourOf("agent")).toMatchObject({ title: "Ask your lead for a page", needs: ["lead"] });
   });
 
   it("needs only steps that come earlier, in both lists", () => {
@@ -84,11 +91,11 @@ describe("the tour order", () => {
 
   it("a step that waits names the step of the tour to do first, with its tour title", async () => {
     const steps = await runSteps(good({
-      leads: async () => ({ on: true, live: 0 }), leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }), merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }),
+      leads: async () => ({ on: true, live: 0 }), leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 }), merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }),
     }), { steps: TOUR_STEPS });
     expect(by(steps, "lead")).toMatchObject({ state: "todo", text: LEAD_NONE });
     expect(by(steps, "agent")).toMatchObject({ state: "blocked", text: "First: Make your lead.", blockedBy: "lead" });
-    expect(by(steps, "merge")).toMatchObject({ state: "blocked", text: "First: Give your lead a first task.", blockedBy: "agent" });
+    expect(by(steps, "merge")).toMatchObject({ state: "blocked", text: "First: Ask your lead for a page.", blockedBy: "agent" });
   });
 
   it("the lead waits for a repo and for Claude", async () => {
@@ -127,49 +134,167 @@ describe("the lead card (two sign-ins)", () => {
   });
 });
 
-describe("the helper that the lead starts", () => {
-  it("is done when it runs, or when its pull request is on record", async () => {
-    expect(await tour("agent", {})).toMatchObject({ state: "done", text: "1 helper at work" });
-    expect(await tour("agent", { leadAgents: async () => ({ started: 1, running: 0, waiting: 0, pullRequests: 1 }) })).toMatchObject({ state: "done", text: HELPER_PR });
+// The real probes of a console with one area "shop" and its lead (probes.ts consoleProbes).
+const LEAD_REC = { id: "lead-shop", kind: "lead", area: "shop", status: "idle", createdAt: 0 } as AgentRecord;
+const AREAS = { shop: { repos: ["shop"], leadId: "lead-shop" } };
+function realProbes(records: AgentRecord[], items: QueueItem[]) {
+  return consoleProbes({
+    env: {}, agents: { list: async () => records, exists: async (id) => records.some((r) => r.id === id) },
+    chief: { problem: null, devices: { list: async () => [] }, queue: { list: async () => items } },
+    areas: { read: async () => AREAS },
+    bot: async () => ({ ok: true as const, username: "b", name: "B" }),
+  });
+}
+
+// The lead's helpers, as the probe reads them (a ticket = a pin or pull request ticket on record).
+const la = (o: Partial<{ started: number; running: number; waiting: number; pullRequests: number; tickets: number; pins: number }> = {}) =>
+  ({ leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0, ...o }) });
+
+describe("the helper that the lead starts (S8: a ticket ends it)", () => {
+  it("a pin ticket ends it with the page text; a pull request ticket ends it with today's text", async () => {
+    expect(await tour("agent", la({ started: 1, running: 1, tickets: 1, pins: 1 }))).toMatchObject({ state: "done", text: HELPER_PAGE });
+    expect(await tour("agent", la({ started: 1, pullRequests: 1, tickets: 1 }))).toMatchObject({ state: "done", text: HELPER_PR });
   });
 
-  it("a lead that does the task alone and opens the pull request (no helper): the step is done and the merge is the turn (lead review N2 of #186)", async () => {
-    const steps = await runSteps(good({
-      leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 1 }),
-      merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }),
-    }), { steps: TOUR_STEPS });
-    expect(by(steps, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
-    expect(by(steps, "merge")).toMatchObject({ state: "todo" });
+  it("a running helper does not end it", async () => {
+    expect(await tour("agent", la({ started: 1, running: 1 }))).toMatchObject({ state: "todo", text: HELPER_WORKS });
+    expect(HELPER_WORKS).toBe("Your lead's helper is at work.");
+  });
+
+  it("a withdrawn pin ticket (its helper is gone, no answer) does not end it: the real probes count no ticket (review G)", async () => {
+    const real = realProbes([LEAD_REC, { id: "h1", kind: "worker", spawnedBy: "lead-shop", status: "idle", createdAt: 1 } as unknown as AgentRecord], [
+      { id: "t1", agentId: "h1", kind: "question", pin: { widget: "last-changes" }, status: "withdrawn", lastError: "agent-gone", createdAt: 2 } as QueueItem,
+    ]);
+    expect(await real.leadAgents()).toMatchObject({ started: 1, tickets: 0, pins: 0 });
+    expect(await tour("agent", { leadAgents: real.leadAgents })).toMatchObject({ state: "todo", text: HELPER_STOPPED });
+  });
+
+  it("a pull request ticket of the lead itself does not end it: only a helper's ticket counts (review B)", async () => {
+    const real = realProbes([LEAD_REC], [{ id: "t1", agentId: "lead-shop", kind: "pr", status: "open", createdAt: 2 } as QueueItem]);
+    expect(await real.leadAgents()).toMatchObject({ started: 0, pullRequests: 0, tickets: 0 });
+    const steps = await runSteps(good({ leadAgents: real.leadAgents, answered: real.answered, merged: async () => ({ count: 0 }) }), { steps: TOUR_STEPS });
+    expect(by(steps, "agent")).toMatchObject({ state: "todo", text: HELPER_NONE });
+    expect(by(steps, "merge")).toMatchObject({ state: "blocked", blockedBy: "agent" });
     // The old list keeps its own step "agent" and its words.
     expect(await old("agent", { agents: async () => ({ started: 0, running: 0, pullRequests: 1, tickets: true }) })).toMatchObject({ state: "done", text: "Started" });
   });
 
   it("counts only the helpers of a lead: an agent the user started is not the lead's helper", async () => {
-    const s = await tour("agent", {
-      agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }),
-      leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
-    });
+    const s = await tour("agent", { agents: async () => ({ started: 1, running: 1, pullRequests: 1, tickets: true }), ...la() });
     expect(s).toMatchObject({ state: "todo", text: HELPER_NONE });
   });
 
-  it("a helper that stopped with no pull request leaves the step open", async () => {
-    expect(await tour("agent", { leadAgents: async () => ({ started: 1, running: 0, waiting: 0, pullRequests: 0 }) })).toMatchObject({ state: "todo", text: HELPER_STOPPED });
-  });
-
   it("a helper that waits for a Claude login says so: not 'stopped'", async () => {
-    expect(await tour("agent", { leadAgents: async () => ({ started: 1, running: 0, waiting: 1, pullRequests: 0 }) })).toMatchObject({ state: "todo", text: HELPER_WAITS });
+    expect(await tour("agent", la({ started: 1, waiting: 1 }))).toMatchObject({ state: "todo", text: HELPER_WAITS });
   });
 
   it("goes in order: a step with an open need is never done in the tour, also when its check passes", async () => {
     const noLead = { leads: async () => ({ on: true, live: 0 }) };
-    expect(await tour("agent", { ...noLead, leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }) })).toMatchObject({ state: "blocked", blockedBy: "lead" });
-    // A helper runs, but the lead is not done: blocked, and so is each step after that needs it.
+    expect(await tour("agent", { ...noLead, ...la() })).toMatchObject({ state: "blocked", blockedBy: "lead" });
+    // A ticket is there, but the lead is not done: blocked, and so is each step after that needs it.
     const steps = await runSteps(good(noLead), { steps: TOUR_STEPS });
     expect(by(steps, "agent")).toMatchObject({ state: "blocked", blockedBy: "lead" });
     expect(by(steps, "merge")).toMatchObject({ state: "blocked", blockedBy: "agent" });
     // The list of every other console is as it was: a passing check is done.
     const noClaude = { claude: async () => ({ installed: true, loggedIn: false }) };
     expect(await old("agent", noClaude)).toMatchObject({ state: "done" });
+  });
+});
+
+describe("the old mission (a pull request ticket of a lead's helper, no mission record)", () => {
+  it("S8 is done on the pull request ticket; S9 waits for the answer, then is done on the merge", async () => {
+    const pr = la({ started: 1, pullRequests: 1, tickets: 1 });
+    const steps = await runSteps(good({ ...pr, merged: async () => ({ count: 0 }), answered: async () => ({ count: 0 }) }), { steps: TOUR_STEPS });
+    expect(by(steps, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(by(steps, "merge")).toMatchObject({ state: "todo", text: MERGE_WAITS });
+    expect(await tour("merge", { ...pr, merged: async () => ({ count: 1 }), answered: async () => ({ count: 1 }) })).toMatchObject({ state: "done", text: "Answered" });
+  });
+});
+
+// The tour's end on record (tour.json `ended`, tour.ts TourStore.ended): the facts of S8 and S9
+// expire (the ticket and the helper record are deleted, the lead is removed), the two rows do not.
+describe("the end of the tour on record: S8 and S9 stay done", () => {
+  const gone = { ...la(), answered: async () => ({ count: 0 }), merged: async () => ({ count: 0 }), leads: async () => ({ on: true, live: 0 }) };
+
+  it("with the ticket, the helper and the lead gone: S8 and S9 done with a neutral done text; the lead row follows its facts", async () => {
+    const steps = await runSteps(good(gone), { steps: TOUR_STEPS, ended: true });
+    expect(by(steps, "lead")).toMatchObject({ state: "todo", text: LEAD_NONE });
+    expect(by(steps, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(by(steps, "merge")).toMatchObject({ state: "done", text: "Answered" });
+  });
+
+  it("each row keeps its normal done text while its facts are there; a check that does not run is done too", async () => {
+    const steps = await runSteps(good(), { steps: TOUR_STEPS, ended: true });
+    expect(by(steps, "agent")).toMatchObject({ state: "done", text: HELPER_PAGE });
+    expect(by(steps, "merge")).toMatchObject({ state: "done", text: "Answered" });
+    const fail = async (): Promise<never> => { throw new Error("no queue"); };
+    const errors: string[] = [];
+    const broken = await runSteps(good({ leadAgents: fail, answered: fail }), { steps: TOUR_STEPS, ended: true, onError: (id) => errors.push(id) });
+    expect(by(broken, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(by(broken, "merge")).toMatchObject({ state: "done", text: "Answered" });
+    expect(errors).toEqual(["agent", "merge"]);
+  });
+
+  it("with no end on record the facts decide as before; the old list never keeps an end", async () => {
+    const steps = await runSteps(good(gone), { steps: TOUR_STEPS });
+    expect(by(steps, "agent")).toMatchObject({ state: "blocked", blockedBy: "lead" });
+    expect(by(steps, "merge")).toMatchObject({ state: "blocked", blockedBy: "agent" });
+    const oldList = await runSteps(good(gone), { ended: true });
+    expect(by(oldList, "merge").state).not.toBe("done");
+  });
+});
+
+// The chain of the console: the tickets in the Queue → the probes (probes.ts) → the checks of the
+// tour → the rooms of the tour store (tour.ts). Review focus 5 (a pin ticket answered "No") and 6
+// (a console in the old mission: a pull request ticket, no mission record).
+describe("the first mission from its ticket to the rooms", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "setup-mission-chain-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const helper = { id: "h1", spawnedBy: "lead-shop" } as AgentRecord;
+  const ticket = (o: Partial<QueueItem>): QueueItem => ({ id: "t1", agentId: "h1", kind: "question", status: "open", createdAt: 1, ...o }) as QueueItem;
+  const pin = (o: Partial<QueueItem> = {}): QueueItem => ticket({ pin: { widget: "last-changes" }, ...o } as Partial<QueueItem>);
+  const answer = (value: string) => ({ status: "answered", answer: { value } as QueueItem["answer"] }) as Partial<QueueItem>;
+  async function chain(items: QueueItem[]) {
+    const real = realProbes([LEAD_REC, helper], items);
+    const steps = await runSteps(good({ leadAgents: real.leadAgents, answered: real.answered, merged: async () => ({ count: 0 }) }), { steps: TOUR_STEPS });
+    const store = new TourStore({
+      file: join(dir, "tour.json"), eligible: true, existing: async () => false, now: () => 1, log: () => {},
+      ticketWaits: async () => items.some((i) => i.status === "open" && (i.kind === "pr" || i.pin !== undefined)),
+      helperExists: async () => true,
+    });
+    await store.observe(steps);
+    return { agent: by(steps, "agent"), merge: by(steps, "merge"), steps, view: await store.view() };
+  }
+
+  it("focus 5: the pin ticket waits, then \"No\" ends S9 as \"Pin\" does: every room opens and no text says pinned", async () => {
+    const waits = await chain([pin()]);
+    expect(waits.agent).toMatchObject({ state: "done", text: HELPER_PAGE });
+    expect(waits.merge).toMatchObject({ state: "todo", text: MERGE_WAITS });
+    expect(waits.view.rooms).toEqual(expect.arrayContaining(["agents", "queue"]));
+    expect(waits.view.rooms).not.toEqual([...ROOMS]);
+    rmSync(join(dir, "tour.json"), { force: true });
+    for (const value of ["no", "pin"]) {
+      const end = await chain([pin(answer(value))]);
+      expect(end.agent, value).toMatchObject({ state: "done", text: HELPER_PAGE });
+      expect(end.merge, value).toMatchObject({ state: "done", text: "Answered" });
+      expect(end.view.rooms, value).toEqual([...ROOMS]);
+      if (value === "no") for (const st of end.steps) expect(`${st.title} ${st.text}`, st.id).not.toMatch(/pinned/i);
+      rmSync(join(dir, "tour.json"), { force: true });
+    }
+  });
+
+  it("focus 6: the old mission works as before: S8 done on the pull request ticket, the Queue opens, S9 done on the merge, every room", async () => {
+    const waits = await chain([ticket({ kind: "pr" })]);
+    expect(waits.agent).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(waits.merge).toMatchObject({ state: "todo", text: MERGE_WAITS });
+    expect(waits.view.rooms).toEqual(expect.arrayContaining(["agents", "queue"]));
+    expect(waits.view.rooms).not.toEqual([...ROOMS]);
+    const merged = await chain([ticket({ kind: "pr", status: "withdrawn", lastError: "merged" } as Partial<QueueItem>)]);
+    expect(merged.agent).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(merged.merge).toMatchObject({ state: "done", text: "Answered" });
+    expect(merged.view.rooms).toEqual([...ROOMS]);
   });
 });
 
@@ -196,8 +321,10 @@ describe("a Claude login read that failed (three states)", () => {
 describe("tour copy and step 9 (round 3)", () => {
   it("the tour has its own claude and merge steps; the old list keeps its words", () => {
     expect(tourOf("claude").why).toBe("Your lead and your helpers work with your Claude plan.");
-    expect(tourOf("merge")).toMatchObject({ id: "merge", title: "Answer your first ticket", needs: ["agent"] });
-    expect(tourOf("agent")).toMatchObject({ title: "Give your lead a first task", why: "Your lead gives the task to a helper." });
+    expect(tourOf("merge")).toMatchObject({ id: "merge", title: "Pin your first page", why: "Pin the page to keep it in your sidebar.", needs: ["agent"] });
+    expect(tourOf("agent")).toMatchObject({ title: "Ask your lead for a page", why: "A helper of your lead makes the page." });
+    // The card of a pull request ticket (a task of the person's own, or the old mission) keeps today's title.
+    expect(MERGE_TITLE_PR).toBe("Answer your first ticket");
     expect(stepOf("claude")).toMatchObject({ title: "Log in to Claude", why: "Your agents work with your Claude plan." });
     expect(stepOf("merge")).toMatchObject({ title: "Merge the first PR", why: "Read what your agent did, then merge it here." });
     expect(stepOf("access").title).toMatch(/from your devices$/);
@@ -207,6 +334,10 @@ describe("tour copy and step 9 (round 3)", () => {
     expect(await tour("merge", { answered: async () => ({ count: 0 }), merged: async () => ({ count: 3 }) }))
       .toMatchObject({ state: "todo", text: "Your first ticket waits for your answer." });
     expect(await tour("merge", { answered: async () => ({ count: 1 }) })).toMatchObject({ state: "done", text: "Answered" });
+    // A pin ticket answered "No" ends it as "Pin" does (the probe counts both): no text says "pinned".
+    const no = await tour("merge", { ...la({ started: 1, tickets: 1, pins: 1 }), answered: async () => ({ count: 1 }) });
+    expect(no).toMatchObject({ state: "done", text: "Answered" });
+    expect(no.text).not.toMatch(/pinned/i);
   });
 
   it("the texts of the lead and helper steps", () => {

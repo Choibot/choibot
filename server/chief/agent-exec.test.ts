@@ -6,6 +6,7 @@
 // node-pty. Every process a test starts is killed by pid in afterEach.
 import * as pty from "node-pty";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
@@ -16,13 +17,15 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { helperEnv, persistCommand, sessionTreePids } from "../agents/terminal.js";
-import { onboardedLaunch } from "../agents/runtimes/claude-trust.js";
+import { ONBOARD_JS, onboardedLaunch } from "../agents/runtimes/claude-trust.js";
+import { CLAUDE_COMMANDS } from "../agents/runtimes/claude-commands.js";
 import type { HelperLaunch } from "../agents/launch.js";
 import { parseRead, setCloneExec, type Run as CloneRun } from "../agents/agentclone.js";
 import { spawnAgent } from "../agents/spawn.js";
 import { SessionStore } from "../agents/store.js";
 import { EventHub } from "../events.js";
 import { setAgentHelper } from "./hardened.js";
+import { heredocBlock, replaceBlock } from "../../scripts/embed-helper.js";
 
 const HELPER = fileURLToPath(new URL("../../deploy/choibot-agent-exec", import.meta.url));
 const DTACH_BIN = existsSync("/home/dev/.local/bin/dtach")
@@ -598,6 +601,120 @@ describe("choibot-agent-exec: alive", () => {
   }, 20_000);
 });
 
+// The core limit: the helper makes it exactly 1 byte (the kernel then gives the memory of a program
+// that crashes to no program and no file) and refuses a launch on the token when it cannot hold.
+// The lines of its refusals, and the hard limit of this test run (0 under an older sudo: then the
+// helper cannot make it 1 byte, and the tests that need that are skipped).
+const CORE_PROGRAM = "a crash of Claude would give its memory to another program of this server (kernel.core_pattern). Run strong-setup again, or its --homes step on a hosted server.";
+const CORE_SOCKET = "a crash of Claude would give its memory to a socket of this server (kernel.core_pattern): no limit stops that. Change kernel.core_pattern.";
+const CORE_UNKNOWN = "the crash setting of this server cannot be read (kernel.core_pattern)";
+const CORE_NO_LIMIT = "the core limit of this process cannot be set";
+const CORE_PATTERN = "/proc/sys/kernel/core_pattern";
+const coreLine = (limits: string): string => /^Max core file size +(\S+) +(\S+)/m.exec(limits)?.slice(1).join(" ") ?? "";
+const HARD_ZERO = coreLine(readFileSync("/proc/self/limits", "utf8")).endsWith(" 0");
+const OWN_PATTERN = readFileSync(CORE_PATTERN, "utf8");
+
+// A copy of the helper `from` in `to` with each [old, new] text replaced; an old text must be there once.
+function helperCopy(from: string, to: string, edits: [string, string][]): string {
+  let text = readFileSync(from, "utf8");
+  for (const [a, b] of edits) {
+    expect(text.split(a), a).toHaveLength(2);
+    text = text.replace(a, () => b);
+  }
+  writeFileSync(to, text, { mode: 0o755 });
+  return to;
+}
+// The helper started with a hard core limit of 0, as sudo starts it without the setting rlimit_core.
+const runHardZero = (helper: string, args: string[], o: { env?: Record<string, string>; input?: string } = {}): Promise<Run> =>
+  run(["--core=0:0", helper, ...args], { ...o, helper: "/usr/bin/prlimit" });
+
+// The test machine's own kernel.core_pattern can be a program that keeps a report. So a real crash
+// runs only with the helper's own text (the limit of 1 byte); each other case has a stand-in.
+describe("choibot-agent-exec: core-check", () => {
+  const CRASH = `/bin/sh -c "kill -SEGV \\$\\$"; exit $?`;
+  // A copy with its temp folder in the test's folder, `pattern` as the kernel's, and `crash` in place of the crash.
+  const copyOf = (pattern: string, crash: string, more: [string, string][] = []): string => {
+    writeFileSync(join(root, "pattern"), `${pattern}\n`);
+    return helperCopy(HELPER, join(root, "helper-core"), [[CORE_PATTERN, join(root, "pattern")], ["/tmp/choibot-core.", join(root, "choibot-core.")], [CRASH, crash], ...more]);
+  };
+  const left = (): string[] => readdirSync(root).filter((n) => n.startsWith("choibot-core."));
+
+  it.skipIf(HARD_ZERO || OWN_PATTERN.startsWith("@"))("a real crash on this machine's own pattern: ok in less than 5 s, and no folder stays", async () => {
+    const r = await run(["core-check"], { env: SECRETS });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "ok\n", ""]);
+    expect(r.ms).toBeLessThan(5000);
+    const copy = helperCopy(HELPER, join(root, "helper-core"), [["/tmp/choibot-core.", join(root, "choibot-core.")]]);
+    expect(await run(["core-check"], { helper: copy })).toMatchObject({ code: 0, stdout: "ok\n", stderr: "" });
+    expect(left()).toEqual([]);
+  }, 15_000);
+
+  it("an argument is refused", async () => {
+    expect(await run(["core-check", "x"])).toMatchObject({ code: 2, stdout: "", stderr: "choibot-agent-exec: usage: core-check\n" });
+  });
+
+  it("the crash shell runs in the new empty 0700 folder, with a limit of 1 byte, LC_ALL and PATH only, and no input", async () => {
+    const at = join(root, "seen");
+    const copy = copyOf("core", `cat > ${at}.in; cat /proc/$$/environ > ${at}.env; cat /proc/$$/limits > ${at}.limits; stat -c "%a %n" "$PWD" > ${at}.dir; echo "x Segmentation fault x" >&2; exit 139`);
+    const r = await run(["core-check"], { helper: copy, env: { ...SECRETS, CHOIBOT_AGENT_PASS: "made-up-pass-of-a-test" }, input: "input of the call" });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "ok\n", ""]);
+    expect(nulList(`${at}.env`).sort()).toEqual(["LC_ALL=C", "PATH=/usr/bin:/bin"]);
+    expect(coreLine(readFileSync(`${at}.limits`, "utf8"))).toBe(HARD_ZERO ? "0 0" : "1 1");
+    expect(readFileSync(`${at}.dir`, "utf8")).toMatch(new RegExp(`^700 ${root}/choibot-core\\.\\w+\n$`));
+    expect(readFileSync(`${at}.in`, "utf8")).toBe("");
+    expect(left()).toEqual([]);
+  });
+
+  it("not ok with no crash: a program with a hard limit of 0, a socket, a pattern that cannot be read", async () => {
+    const mark = join(root, "crashed");
+    const crash = `: > ${mark}; echo "Segmentation fault" >&2; exit 139`;
+    const copy = copyOf("|/x %p", crash);
+    const ends = async (p: Promise<Run>, line: string): Promise<void> => {
+      const r = await p;
+      expect([r.code, r.stdout, r.stderr]).toEqual([2, "", `choibot-agent-exec: ${line}\n`]);
+      expect([existsSync(mark), left()]).toEqual([false, []]);
+    };
+    await ends(runHardZero(copy, ["core-check"]), CORE_PROGRAM);
+    writeFileSync(join(root, "pattern"), "@/run/x.sock\n");
+    await ends(run(["core-check"], { helper: copy }), CORE_SOCKET);
+    await ends(runHardZero(copy, ["core-check"]), CORE_SOCKET);
+    rmSync(join(root, "pattern"));
+    await ends(run(["core-check"], { helper: copy }), CORE_UNKNOWN);
+  });
+
+  it("not ok when the kernel gave the memory away, when a file is there, or when the crash did not run; no folder stays", async () => {
+    const given = "core-check: a test crash gave its memory to a program or a file of this server (kernel.core_pattern)";
+    const cases: [string, string][] = [
+      [`echo "x Segmentation fault (core dumped) x" >&2; exit 139`, given],
+      [`echo "x Segmentation fault x" >&2; : > core; exit 139`, given],
+      [`echo "x Segmentation fault x" >&2; : > .core; exit 139`, given],
+      [`echo "x Segmentation fault x" >&2; exit 0`, "core-check: the test crash did not run (exit code 0)"],
+      [`echo "x Aborted x" >&2; exit 134`, "core-check: the test crash did not run (exit code 134)"],
+      [`exit 139`, "core-check: the test crash did not run (exit code 139)"],
+    ];
+    for (const [crash, line] of cases) {
+      const r = await run(["core-check"], { helper: copyOf("core", crash) });
+      expect([crash, r.code, r.stdout, r.stderr]).toEqual([crash, 2, "", `choibot-agent-exec: ${line}\n`]);
+      expect(left(), crash).toEqual([]);
+    }
+  }, 20_000);
+
+  it("a crash shell that does not end is killed at its time limit; a TERM ends the check; no folder and no process stay", async () => {
+    const pidOf = (): number => Number(readFileSync(join(root, "pid"), "utf8"));
+    const copy = copyOf("core", `echo $$ > ${join(root, "pid")}; exec /bin/sleep 300`, [["/usr/bin/timeout -k 2 10 ", "/usr/bin/timeout -k 2 1 "]]);
+    const r = await run(["core-check"], { helper: copy });
+    expect([r.code, r.stdout, r.stderr]).toEqual([2, "", "choibot-agent-exec: core-check: the test crash did not run (exit code 124)\n"]);
+    expect([alive(pidOf()), left()]).toEqual([false, []]);
+    rmSync(join(root, "pid"));
+    const child = spawn(copy, ["core-check"], { env: baseEnv() as NodeJS.ProcessEnv, stdio: "ignore" });
+    track(child.pid);
+    const code = new Promise<number | null>((res) => { child.on("exit", (c) => res(c)); });
+    await waitFor(() => existsSync(join(root, "pid")));
+    child.kill("SIGTERM");
+    expect(await within(code, 6000)).toBe(143);
+    expect([alive(pidOf()), left()]).toEqual([false, []]);
+  }, 20_000);
+});
+
 // env-check: the console's check at its start that the sudoers line keeps the agent keys
 // (env_keep), now that it gives sudo no --preserve-env list (sudo logs each of its values).
 describe("choibot-agent-exec: env-check", () => {
@@ -838,7 +955,7 @@ describe("choibot-agent-exec: claude-print", () => {
     const r = await run(["claude-print", "sonnet", system], { env: { ...SECRETS, ...env(), CHOIBOT_AGENT_PASS: "p" }, input: "the prompt\n" });
     expect(r.code, r.stderr).toBe(0);
     const args = [...r.stdout.matchAll(/^<([\s\S]*?)>$/gm)].map((m) => m[1]);
-    expect(args).toEqual(["-p", "--output-format", "json", "--tools", "", "--restricted", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", system]);
+    expect(args).toEqual(["-p", "--output-format", "json", "--tools", "", "--restricted", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", `--system-prompt=${system}`]);
     const cwd = readFileSync(join(home, "cwd"), "utf8").trim();
     expect(cwd).toMatch(/^\/tmp\/choibot-print\.[A-Za-z0-9]{6}$/);
     expect(existsSync(cwd)).toBe(false);
@@ -847,10 +964,46 @@ describe("choibot-agent-exec: claude-print", () => {
     expect(r.stdout.trim().endsWith("the prompt")).toBe(true);
   });
 
+  // Second read N6: the joined word must fit in one argument of exec (MAX_ARG_STRLEN 131071).
+  it("a system prompt that is too long for one argument with its option: exit 2 with one line, before the exec", async () => {
+    const most = 131071 - "--system-prompt=".length;
+    const fits = await run(["claude-print", "sonnet", "a".repeat(most)], { env: env(), input: "" });
+    expect(fits.code, fits.stderr.slice(0, 300)).toBe(0);
+    expect(fits.stdout).toContain(`<--system-prompt=${"a".repeat(most)}>`);
+    rmSync(join(home, "cwd"));
+    const long = await run(["claude-print", "sonnet", "a".repeat(most + 1)], { env: env(), input: "" });
+    expect([long.code, long.stdout]).toEqual([2, ""]);
+    expect(long.stderr.trim()).toBe(`choibot-agent-exec: claude-print: the system prompt is too long for one argument (131072 bytes with its option; at most 131071)`);
+    expect(existsSync(join(home, "cwd"))).toBe(false);
+  });
+
   it("with no system prompt (the Brain review): the flags and the model only", async () => {
     const r = await run(["claude-print", "haiku"], { env: env(), input: "" });
     expect(r.code, r.stderr).toBe(0);
     expect([...r.stdout.matchAll(/^<([\s\S]*?)>$/gm)].map((m) => m[1]).slice(-2)).toEqual(["--model", "haiku"]);
+  });
+
+  // An install of today with the one sign-in off (M4): the old form runs the first claude on
+  // AGENT_PATH as before (env's search), also a link or a file that a group can write. Only the
+  // launches on the token check it (claude_bin): see the --token forms below.
+  it("the old form runs the first claude on AGENT_PATH as before: a link, a dead link (the next one runs), a file that a group can write", async () => {
+    const real = join(bin, "claude");
+    const other = join(root, "linkbin");
+    mkdirSync(other);
+    symlinkSync(real, join(other, "claude"));
+    const dead = join(root, "deadbin");
+    mkdirSync(dead);
+    symlinkSync(join(root, "absent"), join(dead, "claude"));
+    for (const d of [other, dead]) {
+      writeConf([`AGENT_PATH=${d}:${bin}:/usr/bin:/bin`]);
+      const r = await run(["claude-print", "sonnet"], { env: env(), input: "" });
+      expect([d, r.code, r.stderr]).toEqual([d, 0, ""]);
+      expect([...r.stdout.matchAll(/^<([\s\S]*?)>$/gm)].map((m) => m[1]).slice(-2)).toEqual(["--model", "sonnet"]);
+    }
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    chmodSync(real, 0o775);
+    expect((await run(["claude-print", "sonnet"], { env: env(), input: "" })).code).toBe(0);
+    chmodSync(real, 0o755);
   });
 
   it("refuses a model name of another shape, a wrong count of arguments, and a config dir outside the agent's home", async () => {
@@ -922,13 +1075,25 @@ describe("choibot-agent-exec: claude-task", () => {
   const taskEnv = () => ({ CLAUDE_CONFIG_DIR: `${home}/.claude`, CHOIBOT_AGENT_ID: "cron:j1", PORT: "3999", CRON_DATA_DIR: "/x/cron", TZ: "UTC" });
   const argsOf = (out: string) => [...out.matchAll(/^<([\s\S]*?)>$/gm)].map((m) => m[1]);
 
-  it("runs claude in the task's cwd with -p, the prompt and the runner's flags, the env of spawn and the checked config dir", async () => {
+  it("runs claude in the task's cwd with -p, the runner's flags and the prompt last after \"--\", the env of spawn and the checked config dir", async () => {
     const repo = join(ws, "repo");
     mkdirSync(repo);
+    // The text of --append-system-prompt comes in its own word or in the word of the option; claude
+    // gets it in the word of the option (a text that starts with "-" is never read as a flag).
     const flags = ["--dangerously-skip-permissions", "--model", "sonnet", "--effort", "high", "--append-system-prompt", "Never merge.\nRules", "--setting-sources", "user", "--strict-mcp-config"];
+    const want = ["--dangerously-skip-permissions", "--model", "sonnet", "--effort", "high", "--append-system-prompt=Never merge.\nRules", "--setting-sources", "user", "--strict-mcp-config"];
+    const joined = await run(["claude-task", repo, "30", "--", "-p", "x y", ...want], { env: taskEnv() });
+    expect(joined.code, joined.stderr).toBe(0);
+    // Second read N3: the prompt goes on last, after "--" (the option scans of claude stop there).
+    expect(argsOf(joined.stdout)).toEqual(["-p", ...want, "--", "x y"]);
+    const dash = await run(["claude-task", repo, "30", "--", "-p", "x y", "--append-system-prompt", "--handle-uri"], { env: taskEnv() });
+    expect(argsOf(dash.stdout)).toEqual(["-p", "--append-system-prompt=--handle-uri", "--", "x y"]);
+    // Print mode takes one word as a prompt: a one-word task runs.
+    const word = await run(["claude-task", repo, "30", "--", "-p", "ok"], { env: taskEnv() });
+    expect([word.code, argsOf(word.stdout)]).toEqual([0, ["-p", "--", "ok"]]);
     const r = await run(["claude-task", repo, "30", "--", "-p", "do the task\nwith lines", ...flags], { env: { ...SECRETS, ...taskEnv() } });
     expect(r.code, r.stderr).toBe(0);
-    expect(argsOf(r.stdout)).toEqual(["-p", "do the task\nwith lines", ...flags]);
+    expect(argsOf(r.stdout)).toEqual(["-p", ...want, "--", "do the task\nwith lines"]);
     expect(r.stdout).toContain(`cwd=${repo}`);
     const env = Object.fromEntries(r.stdout.split("\n").filter((l) => l.startsWith("env:")).map((l) => { const kv = l.slice(4); const i = kv.indexOf("="); return [kv.slice(0, i), kv.slice(i + 1)]; }));
     // TERM=dumb: bash sets it when the caller gives none, and it is in the env_keep list (as for spawn).
@@ -952,6 +1117,15 @@ describe("choibot-agent-exec: claude-task", () => {
       [["claude-task", repo, "30", "--", "-p", "x", "--effort", "--x"], /effort refused/],
       [["claude-task", repo, "30", "--", "-p", "x", "--setting-sources", "project"], /setting sources other than user/],
       [["claude-task", repo, "30", "--", "-p", "x", "--append-system-prompt"], /needs a text/],
+      // Second read N3: the address rule and the hyphen rule of the prompt (after white space too).
+      [["claude-task", repo, "30", "--", "-p", "cc://host/s do it"], /claude-task: the prompt starts with an address \(scheme:\/\/\)/],
+      [["claude-task", repo, "30", "--", "-p", " \ncc://x"], /claude-task: the prompt starts with an address/],
+      [["claude-task", repo, "30", "--", "-p", "Web+x.y-z://a b"], /claude-task: the prompt starts with an address/],
+      [["claude-task", repo, "30", "--", "-p", "--handle-uri"], /claude-task: the prompt starts with a hyphen/],
+      [["claude-task", repo, "30", "--", "-p", "  -x y"], /claude-task: the prompt starts with a hyphen/],
+      // Second read N6: a joined text that is too long for one argument.
+      [["claude-task", repo, "30", "--", "-p", "x", "--append-system-prompt", "a".repeat(131071 - "--append-system-prompt=".length + 1)],
+        /^choibot-agent-exec: claude-task: the --append-system-prompt text is too long for one argument \(131072 bytes with its option; at most 131071\)$/m],
     ];
     for (const [args, why] of cases) {
       const r = await run(args, { env: taskEnv() });
@@ -959,6 +1133,10 @@ describe("choibot-agent-exec: claude-task", () => {
       expect(r.stderr).toMatch(why);
       expect(r.stdout).toBe("");
     }
+    // The longest joined text that fits goes on.
+    const most = 131071 - "--append-system-prompt=".length;
+    const fits = await run(["claude-task", repo, "30", "--", "-p", "x", "--append-system-prompt", "a".repeat(most)], { env: taskEnv() });
+    expect([fits.code, argsOf(fits.stdout)]).toEqual([0, ["-p", `--append-system-prompt=${"a".repeat(most)}`, "--", "x"]]);
     const outside = await run(["claude-task", repo, "30", "--", "-p", "x"], { env: { ...taskEnv(), CLAUDE_CONFIG_DIR: join(root, ".claude") } });
     expect([outside.code, outside.stderr]).toEqual([2, expect.stringMatching(/outside the agent's home/)]);
   });
@@ -1116,7 +1294,7 @@ describe("choibot-agent-exec: repo-clone, repo-remove, read-file", () => {
         terminals: { spawn: (o: Spawned) => { spawned.push(o); }, kill: () => {} } as never,
         store: new SessionStore(join(root, "store")), hub: new EventHub(), workspaceDir: ws, worktreeRoot: wt, port: 3100,
       };
-      const r = await spawnAgent(d, { repo, prompt: "hi", runtime: "claude" });
+      const r = await spawnAgent(d, { repo, prompt: "hi there", runtime: "claude" });
       if (!r.ok) throw new Error(`the spawn failed: ${r.error}`);
       const dest = join(homes, "clones", r.id);
       expect(g(dest, "rev-parse", "HEAD")).toBe(sha);
@@ -1444,7 +1622,7 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     expect(r.stderr).toMatch(/socket outside DTACH_DIR/);
   });
 
-  it("as that account: only probe, spawn, attach, kill, kill-clients, pids, alive, claude-auth, read-thread, session-ensure and git-safe", async () => {
+  it("as that account: only probe, env-check, core-check, spawn, attach, kill, kill-clients, pids, alive, claude-auth, read-thread, session-ensure, git-safe and home-remove", async () => {
     chiefConf();
     const f = join(homes, "chief", "fleet-master", "x.txt");
     writeFileSync(f, "x");
@@ -1460,11 +1638,20 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     expect(await run(["env-check"], { env: { CHOIBOT_AGENT_ID: "env-check" } })).toMatchObject({ code: 0, stdout: "CHOIBOT_AGENT_ID\n" });
   });
 
-  it("as that account: claude-auth (its own sign-in), read-thread and session-ensure (its own session files) and git-safe are taken", async () => {
+  it("as that account: core-check is taken", async () => {
     chiefConf();
-    for (const args of [["claude-auth", "status"], ["read-thread", "/x/projects/a.jsonl", "0", "0"], ["session-ensure", "0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e", "-x"], ["git-safe", "/x"]]) {
+    const pattern = join(root, "pattern");
+    writeFileSync(pattern, "@/run/x.sock\n");
+    const copy = helperCopy(HELPER, join(root, "helper-core"), [[CORE_PATTERN, pattern]]);
+    expect(await run(["core-check"], { helper: copy })).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: ${CORE_SOCKET}\n` });
+    if (!HARD_ZERO && !OWN_PATTERN.startsWith("@")) expect(await run(["core-check"])).toMatchObject({ code: 0, stdout: "ok\n", stderr: "" });
+  });
+
+  it("as that account: claude-auth (its own sign-in), read-thread and session-ensure (its own session files), git-safe and home-remove are taken", async () => {
+    chiefConf();
+    for (const args of [["claude-auth", "status"], ["read-thread", "/x/projects/a.jsonl", "0", "0"], ["session-ensure", "0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e", "-x"], ["git-safe", "/x"], ["home-remove", "app"]]) {
       const r = await run(args);
-      expect(r.stderr, args[0]).not.toMatch(/verb refused/);
+      expect(r.stderr, args[0]).not.toMatch(/verb refused|unknown verb/);
     }
   });
 
@@ -1549,7 +1736,7 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     expect(await run(["probe"])).toMatchObject({ code: 0, stdout: "ok\n" });
   });
 
-  it("as that account: spawn, attach, claude-auth and git-safe stop too; kill, pids and alive still work", async () => {
+  it("as that account: spawn, attach, claude-auth and git-safe stop too; kill, pids, alive and home-remove still work", async () => {
     chiefConf(ME.uid, chiefKeys().filter((l) => !l.startsWith("CHIEF_TMP_DIR=")));
     const s = join(chiefDtach, "choibot-fleet-master.sock");
     const cwd = join(homes, "chief", "fleet-master");
@@ -1568,6 +1755,11 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     expect(await run(["alive", s])).toMatchObject({ code: 0, stdout: "unknown\n" });
     expect((await run(["pids", s])).code).toBe(0);
     expect((await run(["kill", s])).code).toBe(0);
+    // home-remove starts nothing: the delete of a removed lead still works.
+    mkdirSync(join(homes, "chief", "leads", "app", "agent"), { recursive: true });
+    writeFileSync(join(homes, "chief", "leads", "app", "agent", "a"), "x");
+    expect(await run(["home-remove", "app"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(readdirSync(join(homes, "chief", "leads", "app", "agent"))).toEqual([]);
   });
 
   it("as that account: its sessions and its sign-in get the fixed TMPDIR and TSX_TSCONFIG_PATH, never the caller's; a worker gets neither", async () => {
@@ -2129,5 +2321,1832 @@ describe("git-safe", () => {
     conf({ agentUid: null });
     expect((await run(["git-safe", agent()])).stderr).toMatch(/git-safe: AGENT_UID is not in/);
     expect(entries()).toEqual([]);
+  });
+});
+
+// home-remove (the delete of a removed lead, chief/leads/purge.ts): the files of a lead home that
+// this account made, in AGENT_HOME_ROOT/leads/<area>/{agent,memory} (as the second account: in
+// AGENT_HOME_ROOT/chief/leads). All leads share one account, so a lead can put a link in its own
+// home that points into the home of another lead: a link at each level is refused, and the delete
+// never follows a link.
+describe("home-remove", () => {
+  let outside = "";
+  const lead = (area: string, ...p: string[]) => join(homes, "leads", area, ...p);
+  const put = (f: string): string => {
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, "x");
+    return f;
+  };
+  const refused = async (area: string, why: RegExp): Promise<void> => {
+    const r = await run(["home-remove", area]);
+    expect([JSON.stringify(area), r.code, r.stdout]).toEqual([JSON.stringify(area), 2, ""]);
+    expect(r.stderr.split("\n").filter(Boolean), JSON.stringify(area)).toHaveLength(1);
+    expect(r.stderr.trim(), JSON.stringify(area)).toMatch(/^choibot-agent-exec: /);
+    expect(r.stderr, JSON.stringify(area)).toMatch(why);
+  };
+  beforeEach(() => {
+    outside = mkdtempSync("/tmp/hct-");
+    extraDirs.push(outside);
+  });
+
+  it("removes the files of a lead home", async () => {
+    put(lead("app", "agent", "a"));
+    put(lead("app", "agent", ".git", "objects", "ab", "cd"));
+    put(lead("app", "memory", "m", "x"));
+    chmodSync(lead("app", "agent", ".git", "objects", "ab", "cd"), 0o444);
+    const web = put(lead("web", "agent", "a"));
+    const r = await run(["home-remove", "app"]);
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "", ""]);
+    // The agent and memory folders stay: the console deletes them.
+    expect(readdirSync(lead("app"), { recursive: true }).sort()).toEqual(["agent", "memory"]);
+    expect(existsSync(web)).toBe(true);
+  });
+
+  it("a missing agent/ or memory/ is fine", async () => {
+    put(lead("app", "agent", "a"));
+    expect(await run(["home-remove", "app"])).toMatchObject({ code: 0, stderr: "" });
+    expect(readdirSync(lead("app"), { recursive: true })).toEqual(["agent"]);
+    mkdirSync(lead("api"));
+    expect(await run(["home-remove", "api"])).toMatchObject({ code: 0, stderr: "" });
+  });
+
+  it("refuses an area that is a link", async () => {
+    const web = put(lead("web", "agent", "a"));
+    const mem = put(lead("web", "memory", "m"));
+    symlinkSync(lead("web"), lead("app"));
+    await refused("app", /home-remove: the lead home is a link: app/);
+    expect([existsSync(web), existsSync(mem)]).toEqual([true, true]);
+  });
+
+  it("refuses agent/ as a link to another lead's memory", async () => {
+    const mem = put(lead("web", "memory", "m"));
+    const own = put(lead("app", "memory", "x"));
+    symlinkSync(lead("web", "memory"), lead("app", "agent"));
+    await refused("app", /home-remove: agent is a link: app/);
+    // Nothing is deleted on a refusal.
+    expect([existsSync(mem), existsSync(own)]).toEqual([true, true]);
+  });
+
+  it("refuses memory/ as a link", async () => {
+    const web = put(lead("web", "agent", "a"));
+    const own = put(lead("app", "agent", "a"));
+    symlinkSync(lead("web", "agent"), lead("app", "memory"));
+    await refused("app", /home-remove: memory is a link: app/);
+    expect([existsSync(web), existsSync(own)]).toEqual([true, true]);
+  });
+
+  it("refuses leads/ as a link", async () => {
+    const f = put(join(outside, "leads", "app", "agent", "a"));
+    symlinkSync(join(outside, "leads"), join(homes, "leads"));
+    await refused("app", /home-remove: the leads folder is a link/);
+    expect(existsSync(f)).toBe(true);
+  });
+
+  it("a link inside agent/ that points outside: only the link goes", async () => {
+    const f = put(join(outside, "outside", "f"));
+    const d = put(join(outside, "dir", "g"));
+    const web = put(lead("web", "memory", "m"));
+    put(lead("app", "agent", "a"));
+    symlinkSync(f, lead("app", "agent", "l"));
+    symlinkSync(join(outside, "dir"), lead("app", "agent", "d"));
+    mkdirSync(lead("app", "memory", "sub"), { recursive: true });
+    symlinkSync(lead("web", "memory"), lead("app", "memory", "sub", "web"));
+    expect(await run(["home-remove", "app"])).toMatchObject({ code: 0, stderr: "" });
+    expect(readdirSync(lead("app"), { recursive: true }).sort()).toEqual(["agent", "memory"]);
+    expect([existsSync(f), existsSync(d), existsSync(web)]).toEqual([true, true, true]);
+  });
+
+  it("refuses a home whose real path is another path (a link above leads/)", async () => {
+    const f = put(join(outside, "leads", "app", "agent", "a"));
+    writeConf([`CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${outside}`, ...chiefKeys()]);
+    symlinkSync(outside, join(homes, "chief"));
+    await refused("app", /home-remove: the lead home is not its own real path: app/);
+    expect(existsSync(f)).toBe(true);
+  });
+
+  it("refuses a name with a slash, \"..\", \".\", an empty name and every other shape", async () => {
+    const web = put(lead("web", "agent", "a"));
+    const top = put(join(homes, "x"));
+    for (const area of ["app/agent", "../leads/web", "web/", "..", ".", "", "App", "-x", "a_b", "a.b", "a".repeat(33)]) {
+      await refused(area, /home-remove: area refused/);
+    }
+    await refused("app\n", /area holds a control character/);
+    expect([existsSync(web), existsSync(top)]).toEqual([true, true]);
+  });
+
+  it("refuses a home that is not there or not a folder", async () => {
+    await refused("app", /home-remove: no lead home: app/);
+    put(lead("api"));
+    await refused("api", /home-remove: no lead home: api/);
+  });
+
+  it("refuses a call without exactly one area", async () => {
+    for (const args of [[], ["app", "web"]]) {
+      const r = await run(["home-remove", ...args]);
+      expect([r.code, r.stdout]).toEqual([2, ""]);
+      expect(r.stderr).toMatch(/usage: home-remove <area>/);
+    }
+  });
+
+  it("runs for the second account under CHIEF_HOMES_REAL", async () => {
+    writeConf([`CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${outside}`, ...chiefKeys()]);
+    const chief = (...p: string[]) => join(homes, "chief", "leads", "app", ...p);
+    put(chief("agent", "a"));
+    put(chief("memory", "m", "x"));
+    const workers = put(lead("app", "agent", "a"));
+    expect(await run(["home-remove", "app"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(readdirSync(chief(), { recursive: true }).sort()).toEqual(["agent", "memory"]);
+    expect(existsSync(workers)).toBe(true);
+  });
+
+  it("the workers' helper (another uid is the second account) stays in AGENT_HOME_ROOT/leads", async () => {
+    writeConf([`CHIEF_UID=${ME.uid + 1}`, `CHIEF_DTACH_DIR=${outside}`, ...chiefKeys()]);
+    const chief = put(join(homes, "chief", "leads", "app", "agent", "a"));
+    put(lead("app", "agent", "a"));
+    expect(await run(["home-remove", "app"])).toMatchObject({ code: 0, stderr: "" });
+    expect(readdirSync(lead("app"), { recursive: true })).toEqual(["agent"]);
+    expect(existsSync(chief)).toBe(true);
+  });
+});
+
+// ---- one sign-in (piece H, W1): claude-token, spawn-claude and the --token forms ----------------
+// The key names that no new verb and no --token form takes from the caller (the helper's KEY_NAMES).
+const KEY_NAMES = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "CLAUDE_CODE_SIMPLE"];
+
+// A test home for the token, and a copy of the helper whose agent home is that folder (the
+// tests never touch the real ~/.config). `mark`: a made-up token that each sweep looks for.
+// `pattern`: the copy's stand-in for the kernel's core_pattern ("core", a file), so that a launch
+// does not depend on the test machine.
+type TokenHome = { h: string; helper: string; cfg: string; dir: string; tok: string; mark: string; pattern: string };
+function tokenHome(name = "home"): TokenHome {
+  const h = join(root, name);
+  mkdirSync(h, { mode: 0o700 });
+  const line = '  IFS=: read -r AGENT_USER _ _ _ _ AGENT_HOME _ <<<"$ent"\n';
+  const pattern = join(root, `core-pattern-${name}`);
+  writeFileSync(pattern, "core\n");
+  const helper = helperCopy(HELPER, join(root, `helper-${name}`), [[line, `${line}  AGENT_HOME=${h}\n`], [CORE_PATTERN, pattern]]);
+  const cfg = join(h, ".config");
+  const dir = join(cfg, "choibot");
+  return { h, helper, cfg, dir, tok: join(dir, "claude-token"), mark: `tok-${randomBytes(12).toString("hex")}`, pattern };
+}
+
+// The token file as the test writes it (0700 folders, a 0600 file), with `data` as given.
+function putToken(t: TokenHome, data: string): void {
+  for (const d of [t.cfg, t.dir]) {
+    mkdirSync(d, { recursive: true });
+    chmodSync(d, 0o700);
+  }
+  writeFileSync(t.tok, data);
+  chmodSync(t.tok, 0o600);
+}
+// A copy of the token home's helper where only the launch shell itself checks the core limit.
+const shellOnly = (t: TokenHome): string => helperCopy(t.helper, `${t.helper}-shell-only`, [["core_ready() {\n", "core_ready() {\n  return 0\n"]]);
+const modeOf = (f: string): number => lstatSync(f).mode & 0o777;
+const asideOf = (dir: string, name: string): string[] => readdirSync(dir).filter((e) => e.startsWith(`${name}.bad-`));
+const nulList = (f: string): string[] => readFileSync(f, "utf8").split("\0").slice(0, -1);
+
+describe("choibot-agent-exec: claude-token (one sign-in)", () => {
+  let t: TokenHome;
+  beforeEach(() => { t = tokenHome(); });
+  const tok = (args: string[], input = "", env: Record<string, string> = {}): Promise<Run> => run(["claude-token", ...args], { helper: t.helper, input, env });
+
+  it("set writes one line to a 0600 file in 0700 folders, also under umask 000; status shows its time; clear removes it and the temp files", async () => {
+    expect(await run(["probe"], { helper: t.helper })).toMatchObject({ code: 0, stdout: "ok\n" });
+    expect(await tok(["status"])).toMatchObject({ code: 0, stdout: "none\n", stderr: "" });
+    const r = await run(["-c", 'umask 000; exec "$0" claude-token set', t.helper], { helper: "/bin/sh", input: `${t.mark}\n` });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "", ""]);
+    expect(readFileSync(t.tok, "utf8")).toBe(`${t.mark}\n`);
+    expect([modeOf(t.cfg), modeOf(t.dir), modeOf(t.tok)]).toEqual([0o700, 0o700, 0o600]);
+    expect(readdirSync(t.dir)).toEqual(["claude-token"]);
+    const st = await tok(["status"]);
+    expect(st).toMatchObject({ code: 0, stdout: `set ${Math.floor(statSync(t.tok).mtimeMs / 1000)}\n`, stderr: "" });
+    // A new value with no final LF replaces the old one.
+    expect(await tok(["set"], "tok-2")).toMatchObject({ code: 0, stderr: "" });
+    expect(readFileSync(t.tok, "utf8")).toBe("tok-2\n");
+    // clear: the file and the temp files of a write (a file or a link, never followed) go; the folders stay.
+    writeFileSync(join(t.dir, ".claude-token.Ab12Cd"), "x");
+    const keep = join(root, "keep");
+    writeFileSync(keep, "keep");
+    symlinkSync(keep, join(t.dir, ".claude-token.Lnk123"));
+    expect(await tok(["clear"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(readdirSync(t.dir)).toEqual([]);
+    expect(readFileSync(keep, "utf8")).toBe("keep");
+    expect(await tok(["clear"])).toMatchObject({ code: 0, stderr: "" });
+    expect(await tok(["status"])).toMatchObject({ code: 0, stdout: "none\n" });
+    // With no .config at all: exit 0, and nothing is made.
+    rmSync(t.cfg, { recursive: true });
+    expect(await tok(["clear"])).toMatchObject({ code: 0, stderr: "" });
+    expect(existsSync(t.cfg)).toBe(false);
+  });
+
+  it("the core limit: set stores nothing when a crash of the helper could give the token away (exit 2, one line); status and clear go on", async () => {
+    for (const [pattern, line, go] of [
+      ["|/x %p", CORE_PROGRAM, (a: string[]) => runHardZero(t.helper, a, { input: `${t.mark}\n` })],
+      ["@/run/x.sock", CORE_SOCKET, (a: string[]) => run(a, { helper: t.helper, input: `${t.mark}\n` })],
+    ] as const) {
+      writeFileSync(t.pattern, `${pattern}\n`);
+      expect(await go(["claude-token", "set"])).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: ${line}\n` });
+      expect(existsSync(t.tok)).toBe(false);
+      expect(await go(["claude-token", "status"])).toMatchObject({ code: 0, stdout: "none\n", stderr: "" });
+      expect(await go(["claude-token", "clear"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    }
+    // A file pattern: a limit of 0 is enough.
+    writeFileSync(t.pattern, "core\n");
+    expect(await runHardZero(t.helper, ["claude-token", "set"], { input: `${t.mark}\n` })).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(readFileSync(t.tok, "utf8")).toBe(`${t.mark}\n`);
+  });
+
+  it("set refuses an empty token, more than 512 bytes, a space, a control character, a second line, a NUL and a byte that is not ASCII; 512 bytes are taken", async () => {
+    const cases: [string, RegExp][] = [
+      ["", /\(empty\)/], ["\n", /\(empty\)/], ["a".repeat(513), /more than 512 bytes/], [`${"a".repeat(513)}\n`, /more than 512 bytes/],
+      ["a".repeat(5000), /too long, or a NUL/], ["a\0b\n", /too long, or a NUL/],
+      ["a b\n", /a space, a control character/], ["a\tb\n", /a space/], ["a\x01b\n", /a space/], ["ab\r\n", /a space/], ["aé\n", /not ASCII/],
+      ["a\nb\n", /more than one line/], ["a\n\n", /more than one line/], ["a\nb", /more than one line/],
+    ];
+    for (const [input, re] of cases) {
+      const r = await tok(["set"], input);
+      expect(r.code, JSON.stringify(input)).toBe(2);
+      expect(r.stderr, JSON.stringify(input)).toMatch(re);
+      expect(existsSync(t.cfg), JSON.stringify(input)).toBe(false);
+    }
+    // The refusal never shows the token.
+    const shown = await tok(["set"], `${t.mark} x\n`);
+    expect(shown.code).toBe(2);
+    expect(shown.stderr).not.toContain(t.mark);
+    expect(await tok(["set"], `${"a".repeat(512)}\n`)).toMatchObject({ code: 0, stderr: "" });
+    expect(readFileSync(t.tok, "utf8")).toBe(`${"a".repeat(512)}\n`);
+  });
+
+  it("set: a link or a file at .config or choibot goes aside; a folder that others can write (choibot: not 0700) goes aside with its token removed first; a folder at claude-token goes aside", async () => {
+    const other = join(root, "other");
+    mkdirSync(join(other, "choibot"), { recursive: true });
+    writeFileSync(join(other, "choibot", "claude-token"), "old\n");
+    const cases: [string, (t: TokenHome) => void, (t: TokenHome) => void][] = [
+      ["config-link", (x) => symlinkSync(other, x.cfg), (x) => {
+        const [a] = asideOf(x.h, ".config");
+        expect(lstatSync(join(x.h, a)).isSymbolicLink()).toBe(true);
+        expect(readFileSync(join(other, "choibot", "claude-token"), "utf8")).toBe("old\n");
+      }],
+      ["config-file", (x) => writeFileSync(x.cfg, "x"), (x) => expect(lstatSync(join(x.h, asideOf(x.h, ".config")[0])).isFile()).toBe(true)],
+      ["config-open", (x) => { putToken(x, "old\n"); writeFileSync(join(x.dir, ".claude-token.Zz9999"), "old"); chmodSync(x.cfg, 0o777); }, (x) => {
+        const [a] = asideOf(x.h, ".config");
+        expect(readdirSync(join(x.h, a, "choibot"))).toEqual([]);
+      }],
+      ["choibot-link", (x) => { mkdirSync(x.cfg, { mode: 0o755 }); chmodSync(x.cfg, 0o755); symlinkSync(join(other, "choibot"), x.dir); }, (x) => {
+        expect(lstatSync(join(x.cfg, asideOf(x.cfg, "choibot")[0])).isSymbolicLink()).toBe(true);
+        expect(readFileSync(join(other, "choibot", "claude-token"), "utf8")).toBe("old\n");
+        // .config with mode 0755 is not moved: no group or other write.
+        expect([asideOf(x.h, ".config"), modeOf(x.cfg)]).toEqual([[], 0o755]);
+      }],
+      ["choibot-0750", (x) => { putToken(x, "old\n"); writeFileSync(join(x.dir, ".claude-token.Zz9999"), "old"); chmodSync(x.dir, 0o750); }, (x) => {
+        expect(readdirSync(join(x.cfg, asideOf(x.cfg, "choibot")[0]))).toEqual([]);
+      }],
+      ["token-dir", (x) => { putToken(x, "x"); rmSync(x.tok); mkdirSync(x.tok); }, (x) => {
+        expect(lstatSync(join(x.dir, asideOf(x.dir, "claude-token")[0])).isDirectory()).toBe(true);
+      }],
+    ];
+    for (const [name, setup, check] of cases) {
+      const x = tokenHome(name);
+      setup(x);
+      const r = await run(["claude-token", "set"], { helper: x.helper, input: `${x.mark}\n` });
+      expect([r.code, r.stderr], name).toEqual([0, ""]);
+      expect(readFileSync(x.tok, "utf8"), name).toBe(`${x.mark}\n`);
+      expect([lstatSync(x.cfg).isDirectory(), modeOf(x.dir), modeOf(x.tok)], name).toEqual([true, 0o700, 0o600]);
+      check(x);
+    }
+  });
+
+  it("clear: a token folder that is not 0700 goes aside with its token removed first; a folder at claude-token goes aside", async () => {
+    putToken(t, "old\n");
+    chmodSync(t.dir, 0o750);
+    expect(await tok(["clear"])).toMatchObject({ code: 0, stderr: "" });
+    expect(existsSync(t.dir)).toBe(false);
+    expect(readdirSync(join(t.cfg, asideOf(t.cfg, "choibot")[0]))).toEqual([]);
+    putToken(t, "x");
+    rmSync(t.tok);
+    mkdirSync(t.tok);
+    expect(await tok(["clear"])).toMatchObject({ code: 0, stderr: "" });
+    expect([existsSync(t.tok), asideOf(t.dir, "claude-token")]).toEqual([false, [expect.stringMatching(/^claude-token\.bad-\d+$/)]]);
+  });
+
+  it("status: none when the file is a link or empty, or a folder of its path is a link, not 0700 (choibot) or open to others (.config); it never reads the file", async () => {
+    const real = join(root, "real-token");
+    writeFileSync(real, "x\n");
+    const cases: [string, (x: TokenHome) => void][] = [
+      ["link", (x) => { putToken(x, "x"); rmSync(x.tok); symlinkSync(real, x.tok); }],
+      ["empty", (x) => putToken(x, "")],
+      ["choibot-0750", (x) => { putToken(x, "x"); chmodSync(x.dir, 0o750); }],
+      ["choibot-0710", (x) => { putToken(x, "x"); chmodSync(x.dir, 0o710); }],
+      ["config-0777", (x) => { putToken(x, "x"); chmodSync(x.cfg, 0o777); }],
+      ["config-0720", (x) => { putToken(x, "x"); chmodSync(x.cfg, 0o720); }],
+      ["config-link", (x) => { putToken(x, "x"); const o = join(root, `o-${basename(x.h)}`); execFileSync("/bin/mv", [x.cfg, o]); symlinkSync(o, x.cfg); }],
+    ];
+    for (const [name, setup] of cases) {
+      const x = tokenHome(name);
+      setup(x);
+      expect(await run(["claude-token", "status"], { helper: x.helper }), name).toMatchObject({ code: 0, stdout: "none\n", stderr: "" });
+    }
+    // A file that this account cannot read: none.
+    putToken(t, "x");
+    chmodSync(t.tok, 0o200);
+    expect(await tok(["status"])).toMatchObject({ code: 0, stdout: "none\n" });
+  });
+
+  it("usage: one of set, clear, status", async () => {
+    for (const args of [[], ["get"], ["set", "x"], ["status", "--token"]]) {
+      const r = await tok(args);
+      expect(r.code, args.join(" ")).toBe(2);
+      expect(r.stderr, args.join(" ")).toBe("choibot-agent-exec: usage: claude-token set|clear|status\n");
+    }
+  });
+});
+
+describe("choibot-agent-exec: the key rule of the new verbs and the --token forms", () => {
+  it("the list of the test is the helper's KEY_NAMES", () => {
+    const m = readFileSync(HELPER, "utf8").match(/^readonly KEY_NAMES=\(([^)]*)\)$/m);
+    expect(m?.[1].split(" ")).toEqual(KEY_NAMES);
+  });
+
+  it("claude-token, spawn-claude, claude-print --token, claude-task --token and claude-auth --token refuse each key in the env of the call, also an empty one", async () => {
+    const t = tokenHome();
+    putToken(t, `${t.mark}\n`);
+    const calls = [
+      ["claude-token", "status"], ["spawn-claude", sock("choibot-k.sock"), ws, "-", "--", "hi"], ["claude-print", "--token", "haiku"],
+      ["claude-task", "--token", ws, "1", "--", "-p", "x"], ["claude-auth", "--token", "status"],
+    ];
+    for (const args of calls) {
+      for (const k of KEY_NAMES) {
+        for (const v of ["x", ""]) {
+          const r = await run(args, { helper: t.helper, env: { [k]: v, CLAUDE_CONFIG_DIR: `${t.h}/.claude` } });
+          expect([r.code, r.stdout, r.stderr], `${args[0]} ${k}=${v}`).toEqual([2, "", `choibot-agent-exec: ${args[0]}: the key ${k} in the environment of the call is refused\n`]);
+        }
+      }
+    }
+  }, 30_000);
+});
+
+describe("choibot-agent-exec: spawn-claude", () => {
+  let t: TokenHome;
+  let bin = "";
+  let clone = "";
+  beforeEach(() => {
+    t = tokenHome();
+    bin = join(root, "agentbin");
+    mkdirSync(bin);
+    // The fake claude: its args, its env and its pid into the home, then a cat on the terminal.
+    writeFileSync(join(bin, "claude"), `#!/bin/bash\nprintf '%s\\0' "$@" > "${t.h}/claude.args"\ncat /proc/$$/environ > "${t.h}/claude.env"\necho $$ > "${t.h}/claude.pid.part"; mv "${t.h}/claude.pid.part" "${t.h}/claude.pid"\nexec /bin/cat\n`);
+    // The fake node of the onboard step: its args into the home.
+    writeFileSync(join(bin, "node"), `#!/bin/sh\nprintf '%s\\0' "$@" > "${t.h}/node.args"\n`);
+    chmodSync(join(bin, "claude"), 0o755);
+    chmodSync(join(bin, "node"), 0o755);
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    clone = join(homes, "clones", "w1");
+    mkdirSync(clone, { recursive: true });
+  });
+  const env = (): Record<string, string> => ({ ...SECRETS, CLAUDE_CONFIG_DIR: `${t.h}/./.claude`, CHOIBOT_AGENT_ID: "w1", LANG: "C.UTF-8" });
+  const refused = (args: string[]): Promise<Run> => run(["spawn-claude", sock("choibot-w1.sock"), ws, "-", "--", ...args], { helper: t.helper, env: env() });
+
+  // Starts a session and waits for the fake claude; returns its pid.
+  async function started(s: string, cwd: string, cl: string, args: string[], e = env()): Promise<{ pid: number; a: ReturnType<typeof ptyRun> }> {
+    const a = ptyRun(["spawn-claude", s, cwd, cl, "--", ...args], e, t.helper);
+    await waitFor(() => existsSync(join(t.h, "claude.pid")), 6000);
+    return { pid: Number(readFileSync(join(t.h, "claude.pid"), "utf8")), a };
+  }
+
+  it("starts dtach -A with the onboard step and claude on the token: the argv of the master, the env of claude, the token only in claude's env", async () => {
+    expect(await run(["claude-token", "set"], { helper: t.helper, input: `${t.mark}\n` })).toMatchObject({ code: 0 });
+    const settings = join(root, "settings.json");
+    writeFileSync(settings, "{}");
+    const args = [
+      "--dangerously-skip-permissions", "--model", "opus", "--effort", "high", "--resume=0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e",
+      "--settings", settings, "--append-system-prompt=Rules.\nLine two\twith a tab; $(not run) 'q'", "--system-prompt-snapshot", "off",
+      "--setting-sources", "user", "--", "do the task\nnow",
+    ];
+    const s = sock("choibot-w1.sock");
+    const { pid, a } = await started(s, clone, clone, args);
+    const master = masterOf(s)!;
+    const i = master.argv.indexOf("/bin/sh");
+    expect(master.argv.slice(0, i)).toEqual([DTACH_BIN, "-A", s, "-E", "-z", "-r", "winch"]);
+    expect(master.argv[i + 1]).toBe("-c");
+    expect(master.argv[i + 2]).toMatch(/^node -e "\$0" -- "\$1" "\$2" <\/dev\/null >\/dev\/null 2>&1; shift 2\n/);
+    expect(master.argv[i + 2]).toMatch(/\nexec "\$@"$/);
+    expect(master.argv.slice(i + 3)).toEqual([ONBOARD_JS, clone, "", join(bin, "claude"), ...args]);
+    expect(nulList(join(t.h, "node.args"))).toEqual(["-e", ONBOARD_JS, "--", clone, ""]);
+    expect(nulList(join(t.h, "claude.args"))).toEqual(args);
+    expect(parseEnviron(readFileSync(join(t.h, "claude.env"), "utf8"))).toEqual({
+      HOME: t.h, PATH: `${bin}:/usr/bin:/bin`, CHOIBOT_AGENT_ID: "w1", LANG: "C.UTF-8", TERM: "xterm-256color", CLAUDE_CONFIG_DIR: `${t.h}/.claude`, PWD: clone,
+      XDG_RUNTIME_DIR: `${t.h}/.r`, CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", CLAUDE_CODE_OAUTH_TOKEN: t.mark,
+    });
+    // No argv on the host holds the token; of the session's processes, only claude's env holds it.
+    for (const d of readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+      let cmd = "";
+      try { cmd = readFileSync(`/proc/${d}/cmdline`, "latin1"); } catch { continue; }
+      expect(cmd.includes(t.mark), `cmdline of ${d}`).toBe(false);
+    }
+    const tree = sessionTreePids(s, { cgroupRoot: "/nonexistent" }).map((p) => p.pid);
+    expect(tree).toContain(pid);
+    for (const p of [...tree, a.p.pid]) {
+      let e = "";
+      try { e = readFileSync(`/proc/${p}/environ`, "latin1"); } catch { continue; }
+      expect(e.includes(t.mark), `environ of ${p}`).toBe(p === pid);
+    }
+    expect(modeOf(join(t.h, ".r"))).toBe(0o700);
+    a.p.kill();
+  }, 20_000);
+
+  it("the runtime folder: a link, a file or a folder that is not 0700 goes aside, then a new 0700 one", async () => {
+    putToken(t, `${t.mark}\n`);
+    const r = join(t.h, ".r");
+    for (const setup of [() => symlinkSync(root, r), () => writeFileSync(r, "x"), () => { mkdirSync(r); chmodSync(r, 0o755); }]) {
+      for (const e of readdirSync(t.h)) if (e === ".r" || e.startsWith(".r.bad-") || e.startsWith("claude.")) rmSync(join(t.h, e), { recursive: true, force: true });
+      setup();
+      const s = sock("choibot-w1.sock");
+      const { a } = await started(s, ws, "-", ["--", "hi there"]);
+      expect([lstatSync(r).isDirectory(), modeOf(r), asideOf(t.h, ".r").length]).toEqual([true, 0o700, 1]);
+      a.p.kill();
+      await within(a.exited, 4000).catch(() => undefined);
+      for (const p of sessionTreePids(s, { cgroupRoot: "/nonexistent" })) {
+        try { process.kill(p.pid, "SIGKILL"); } catch { /* gone */ }
+      }
+      await waitFor(() => !existsSync(s) || masterOf(s) === undefined, 4000);
+      rmSync(s, { force: true });
+    }
+  }, 30_000);
+
+  it("moment (a): with no sign-in (no file, a link, a folder that is not 0700) exit 78 before any start: no socket, no runtime folder, no onboard step", async () => {
+    const s = sock("choibot-w1.sock");
+    const other = join(root, "other-token");
+    writeFileSync(other, "x\n");
+    const setups = [
+      () => undefined,
+      () => { putToken(t, "x\n"); rmSync(t.tok); symlinkSync(other, t.tok); },
+      () => { putToken(t, "x\n"); chmodSync(t.dir, 0o750); },
+    ];
+    for (const setup of setups) {
+      rmSync(t.cfg, { recursive: true, force: true });
+      setup();
+      const r = await run(["spawn-claude", s, ws, "-", "--", "--model", "opus", "--", "hi there"], { helper: t.helper, env: env() });
+      expect([r.code, r.stdout, r.stderr]).toEqual([78, "", "choibot-agent-exec: no Claude sign-in for this account\n"]);
+      expect([existsSync(s), existsSync(join(t.h, ".r")), existsSync(join(t.h, "node.args"))]).toEqual([false, false, false]);
+    }
+  });
+
+  it("moment (b): the file goes after the check: the terminal shows the line and claude never runs", async () => {
+    putToken(t, `${t.mark}\n`);
+    writeFileSync(join(bin, "node"), `#!/bin/sh\nsleep 0.5\nrm -f "${t.tok}"\n`);
+    const s = sock("choibot-w1.sock");
+    const a = ptyRun(["spawn-claude", s, ws, "-", "--", "--", "hi there"], env(), t.helper);
+    await waitFor(() => a.out().includes("no Claude sign-in for this account"), 6000);
+    await within(a.exited, 6000);
+    expect(existsSync(join(t.h, "claude.pid"))).toBe(false);
+    expect(a.out()).not.toContain(t.mark);
+  }, 20_000);
+
+  it("the core limit: claude has 1 byte; a launch that cannot have it is refused before any start (exit 2, one line, no socket, no runtime folder)", async () => {
+    putToken(t, `${t.mark}\n`);
+    const s = sock("choibot-w1.sock");
+    const args = ["spawn-claude", s, ws, "-", "--", "--", "hi there"];
+    writeFileSync(t.pattern, "|/x %p\n");
+    expect(await runHardZero(t.helper, args, { env: env() })).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: ${CORE_PROGRAM}\n` });
+    writeFileSync(t.pattern, "@/run/x.sock\n");
+    expect(await run(args, { helper: t.helper, env: env() })).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: ${CORE_SOCKET}\n` });
+    expect([existsSync(s), existsSync(join(t.h, ".r")), existsSync(join(t.h, "node.args"))]).toEqual([false, false, false]);
+    writeFileSync(t.pattern, HARD_ZERO ? "core\n" : "|/x %p\n");
+    const { pid, a } = await started(s, ws, "-", ["--", "hi there"]);
+    expect(coreLine(readFileSync(`/proc/${pid}/limits`, "utf8"))).toBe(HARD_ZERO ? "0 0" : "1 1");
+    a.p.kill();
+  }, 20_000);
+
+  it("the core limit in the launch shell: the terminal shows the line and claude never runs", async () => {
+    putToken(t, `${t.mark}\n`);
+    writeFileSync(t.pattern, "|/x %p\n");
+    const s = sock("choibot-w1.sock");
+    const a = ptyRun(["--core=0:0", shellOnly(t), "spawn-claude", s, ws, "-", "--", "--", "hi there"], env(), "/usr/bin/prlimit");
+    await waitFor(() => a.out().replace(/\r?\n/g, "").includes(CORE_PROGRAM), 6000);
+    await within(a.exited, 6000);
+    expect(existsSync(join(t.h, "claude.pid"))).toBe(false);
+    expect(a.out()).not.toContain(t.mark);
+  }, 20_000);
+
+  it("the clone: '-' or a real folder <AGENT_HOME_ROOT>/clones/<agent id>; another path, a link, a missing folder or a bad id is refused", async () => {
+    symlinkSync(clone, join(homes, "clones", "lnk"));
+    const cases: [string, RegExp][] = [
+      [ws, /clone outside the clones folder/], [join(homes, "clones"), /clone outside the clones folder/], ["clones/w1", /clone outside/],
+      [`${homes}/clones/../clones/w1`, /agent id refused/], [`${clone}/`, /agent id refused/], [join(clone, "x"), /agent id refused/],
+      [join(homes, "clones", "-x"), /agent id refused/], [join(homes, "clones", "lnk"), /the clone is not a folder/],
+      [join(homes, "clones", "gone"), /the clone is not a folder/], [`${clone}\n`, /control character/],
+    ];
+    for (const [c, re] of cases) {
+      const r = await run(["spawn-claude", sock("choibot-w1.sock"), ws, c, "--", "--", "hi there"], { helper: t.helper, env: env() });
+      expect(r.code, c).toBe(2);
+      expect(r.stderr, c).toMatch(re);
+    }
+  });
+
+  it("usage: the socket, the cwd, the clone, then --", async () => {
+    for (const args of [[], ["/x.sock"], [sock("choibot-w1.sock"), ws, "-"], [sock("choibot-w1.sock"), ws, "-", "hi"], [sock("choibot-w1.sock"), ws, "--", "hi"]]) {
+      const r = await run(["spawn-claude", ...args], { helper: t.helper, env: env() });
+      expect([r.code, r.stderr], args.join(" ")).toEqual([2, "choibot-agent-exec: usage: spawn-claude <socket> <cwd> <clone|-> -- <claude args...>\n"]);
+    }
+  });
+
+  it("the flag list: another flag, a flag twice, a bad value, --settings that is not a small regular file, a text with a control character, --disallowedTools, an empty prompt", async () => {
+    const settings = join(root, "settings.json");
+    writeFileSync(settings, "{}");
+    const big = join(root, "big.json");
+    writeFileSync(big, "x".repeat(1024 * 1024 + 1));
+    const lnk = join(root, "lnk.json");
+    symlinkSync(settings, lnk);
+    const cases: [string[], RegExp][] = [
+      [["--bare"], /argument refused: --bare$/m], [["-p", "hi"], /argument refused: -p$/m], [["--print"], /argument refused: --print$/m],
+      [["--mcp-config", "/x"], /argument refused: --mcp-config$/m], [["--add-dir", "/"], /argument refused: --add-dir$/m],
+      [["--model", "opus", "--model", "haiku"], /--model given twice/], [["--dangerously-skip-permissions", "--dangerously-skip-permissions"], /given twice/],
+      [["--model", "Opus"], /model name refused/], [["--model"], /model name refused/], [["--model", "-x"], /model name refused/],
+      [["--effort", "x1"], /effort refused/], [["--resume=abc"], /session id refused/], [["--resume=0b9c5a4e;rm-x"], /session id refused/],
+      [["--settings", "rel.json"], /--settings must be an absolute path/], [["--settings", lnk], /not a regular file/],
+      [["--settings", root], /not a regular file/], [["--settings", join(root, "none.json")], /not a regular file/],
+      [["--settings", big], /larger than 1048576 bytes/], [["--settings"], /--settings needs a file/],
+      [["--append-system-prompt=a\x01b"], /control character other than LF and TAB/], [["--append-system-prompt=a\rb"], /control character/],
+      [["--system-prompt-snapshot", "on"], /other than off refused/], [["--setting-sources", "user,project"], /other than user refused/],
+      [["--setting-sources", "user", "--setting-sources", "user"], /--setting-sources given twice/],
+      [["--disallowedTools", "Bash"], /argument refused: --disallowedTools/], [["--model", "opus", "--", ""], /the prompt is empty/],
+      [["--model", "opus", "-x"], /argument refused: -x$/m], [["hi", "there"], /argument refused: hi$/m], [["--", "a\x1bb x"], /prompt holds a control character/],
+      [[`--x${"y".repeat(100)}`], new RegExp(`argument refused: --x${"y".repeat(61)}$`, "m")], [["--x\x01y"], /argument refused: --x\?y$/m],
+    ];
+    for (const [args, re] of cases) {
+      const r = await refused(args);
+      expect(r.code, JSON.stringify(args)).toBe(2);
+      expect(r.stderr, JSON.stringify(args)).toMatch(re);
+    }
+  });
+
+  it("one argument of 131071 bytes (the most one argument can hold) passes the check, as --append-system-prompt=<text> and as the prompt; then 78 with no sign-in", async () => {
+    const text = `${"a\n".repeat(65535)}a`;
+    expect(Buffer.byteLength(text)).toBe(131071);
+    const sys = `--append-system-prompt=${"a\n".repeat(65524)}`;
+    expect(Buffer.byteLength(sys)).toBe(131071);
+    const r = await refused([sys, "--", text]);
+    expect([r.code, r.stderr]).toEqual([78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+  });
+
+  // The joined word goes to claude as one argument: its text passes text_ok (131049 bytes) but the
+  // word is 131072 bytes, one more than one argument of exec holds. Such a word cannot reach the
+  // helper through exec (E2BIG), so claude_args runs here in one shell (the helper without its last
+  // line, `main "$@"`), where a function takes a word of any size: exit 2 with the flag name only.
+  it("--append-system-prompt=<text> of 131072 bytes in all is refused by one_arg, with the flag name only; 131071 bytes in all goes on", async () => {
+    const most = 131071 - "--append-system-prompt=".length;
+    expect(most).toBe(131048);
+    const inShell = (n: number): Promise<{ code: number; stdout: string; stderr: string }> => new Promise((res) => {
+      const script = 'source <(sed "\\$d" "$1"); IS_CHIEF=0; w="--append-system-prompt=$(head -c "$2" /dev/zero | tr "\\0" a)"; '
+        + 'claude_args spawn-claude "$w" -- "two words"; printf "%s\\n" "${#CLAUDE_ARGS[@]} ${#CLAUDE_ARGS[0]}"';
+      execFile("bash", ["-p", "-c", script, "_", HELPER, String(n)], { env: { PATH: "/usr/bin:/bin" } as Record<string, string> as NodeJS.ProcessEnv, encoding: "utf8" }, (e, stdout, stderr) =>
+        res({ code: e ? (typeof e.code === "number" ? e.code : -1) : 0, stdout, stderr }));
+    });
+    const over = await inShell(most + 1);
+    expect([over.code, over.stdout, over.stderr]).toEqual([2, "",
+      "choibot-agent-exec: spawn-claude: --append-system-prompt is too long for one argument (131072 bytes with its option; at most 131071)\n"]);
+    const fits = await inShell(most);
+    expect([fits.code, fits.stdout, fits.stderr]).toEqual([0, "3 131071\n", ""]);
+    // Through exec, the 131072-byte word does not reach the helper; the 131071-byte word does (78).
+    await expect(refused([`--append-system-prompt=${"a".repeat(most + 1)}`])).rejects.toMatchObject({ code: "E2BIG" });
+    const exec = await refused([`--append-system-prompt=${"a".repeat(most)}`, "--", "two words"]);
+    expect([exec.code, exec.stderr]).toEqual([78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+  });
+
+  it("a prompt whose trimmed text is one plain word is refused (the name message for a listed name, the form message for any other); a prompt with more words goes on (78 with no sign-in)", async () => {
+    const forms = CLAUDE_COMMANDS.flatMap((c) => [c, ` ${c}`, `\t${c}\n`, `\n${c} \t`]);
+    const rs = await Promise.all(forms.map((p) => refused(["--model", "opus", "--", p])));
+    rs.forEach((r, i) => expect([JSON.stringify(forms[i]), r.code, r.stdout, r.stderr]).toEqual([
+      JSON.stringify(forms[i]), 2, "", "choibot-agent-exec: spawn-claude: the prompt is the name of a Claude command\n",
+    ]));
+    // The dispatch words of claude 2.1.332 that the list does not hold, and words of no command.
+    const words = ["attach", "logs", "stop", "respawn", "rm", "daemon", "remote", "sync", "bridge", "self-hosted-runner", "self-hosted-agent-proxy", "doctors", "hi", " x-1\n"];
+    for (const p of words) {
+      const r = await refused(["--model", "opus", "--", p]);
+      expect([p, r.code, r.stderr]).toEqual([p, 2, "choibot-agent-exec: spawn-claude: the prompt is one word of the form of a Claude command\n"]);
+    }
+    for (const p of ["doctor please", "Doctor", "Hi", "mcp add"]) {
+      const r = await refused(["--model", "opus", "--", p]);
+      expect([p, r.code, r.stderr]).toEqual([p, 78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+    }
+  }, 30_000);
+
+  it("a prompt that starts with an address of the form scheme:// or with a hyphen, after white space, is refused; one that only holds it later goes on (78 with no sign-in)", async () => {
+    for (const p of ["cc://", "cc://host", " cc://x more words", "\t\ncc+unix:///run/x.sock", "cc+unix:// ", "CC://h", "http://x", "a://"]) {
+      const r = await refused(["--model", "opus", "--", p]);
+      expect([JSON.stringify(p), r.code, r.stdout, r.stderr]).toEqual([JSON.stringify(p), 2, "", "choibot-agent-exec: spawn-claude: the prompt starts with an address (scheme://)\n"]);
+    }
+    for (const p of ["-", "--handle-uri", " --ignore-persisted-trust", "-p two words"]) {
+      const r = await refused(["--model", "opus", "--", p]);
+      expect([JSON.stringify(p), r.code, r.stdout, r.stderr]).toEqual([JSON.stringify(p), 2, "", "choibot-agent-exec: spawn-claude: the prompt starts with a hyphen\n"]);
+    }
+    for (const p of ["open cc://h", "1://h", "cc:/h", "cc+unix:/h", "fix --handle-uri"]) {
+      const r = await refused(["--model", "opus", "--", p]);
+      expect([p, r.code, r.stderr]).toEqual([p, 78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+    }
+  }, 30_000);
+
+  it("the prompt comes only after \"--\", as the last argument; a word with no flag before it is refused", async () => {
+    const cases: [string[], RegExp][] = [
+      [["--model", "opus", "a prompt with words"], /argument refused: a prompt with words/],
+      [["--model", "opus", "--"], /"--" must come just before the prompt, the last argument/],
+      [["--", "two words", "--model", "opus"], /"--" must come just before the prompt, the last argument/],
+      [["--", ""], /the prompt is empty/],
+      [["--", "two words", "--"], /"--" must come just before the prompt/],
+    ];
+    for (const [args, re] of cases) {
+      const r = await refused(args);
+      expect([JSON.stringify(args), r.code]).toEqual([JSON.stringify(args), 2]);
+      expect(r.stderr, JSON.stringify(args)).toMatch(re);
+    }
+  });
+
+  it("--resume and --append-system-prompt take their value only in the word of the option; --resume only a UUID", async () => {
+    const id = "0b5f3c2e-1a2b-4c3d-8e9f-001122334455";
+    const cases: [string[], RegExp][] = [
+      [["--resume", id], /argument refused: --resume/],
+      [["--resume=-cd000000"], /session id refused/],
+      [["--resume=0b5f3c2e1a2b4c3d8e9f001122334455"], /session id refused/],
+      [[`--resume=${id.toUpperCase()}`], /session id refused/],
+      [[`--resume=${id}`, `--resume=${id}`], /--resume given twice/],
+      [["--append-system-prompt", "text"], /argument refused: --append-system-prompt/],
+      [["--append-system-prompt=a", "--append-system-prompt=b"], /--append-system-prompt given twice/],
+    ];
+    for (const [args, re] of cases) {
+      const r = await refused(args);
+      expect([JSON.stringify(args), r.code]).toEqual([JSON.stringify(args), 2]);
+      expect(r.stderr, JSON.stringify(args)).toMatch(re);
+    }
+    for (const args of [[`--resume=${id}`], ["--append-system-prompt=--handle-uri", "--", "two words"]]) {
+      const r = await refused(args);
+      expect([JSON.stringify(args), r.code, r.stderr]).toEqual([JSON.stringify(args), 78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+    }
+  });
+
+  it("the workers' account gets no home mark: none in a folder of the form of a home, and the homes of the second account are refused for it", async () => {
+    putToken(t, `${t.mark}\n`);
+    const cwd = join(homes, "leads", "console", "agent");
+    mkdirSync(cwd, { recursive: true });
+    const { a } = await started(sock("choibot-w1.sock"), cwd, "-", ["--", "go on"]);
+    expect(nulList(join(t.h, "node.args"))).toEqual(["-e", ONBOARD_JS, "--", "", ""]);
+    a.p.kill();
+    rmSync(join(t.h, "node.args"));
+    const cdt = mkdtempSync("/tmp/hct-");
+    extraDirs.push(cdt);
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `CHIEF_UID=${ME.uid + 1}`, `CHIEF_DTACH_DIR=${cdt}`, ...chiefKeys()]);
+    const home = join(homes, "chief", "leads", "console", "agent");
+    mkdirSync(home, { recursive: true });
+    const r = await run(["spawn-claude", sock("choibot-w2.sock"), home, "-", "--", "--", "go on"], { helper: t.helper, env: env() });
+    expect([r.code, r.stderr]).toEqual([2, `choibot-agent-exec: cwd in the persistent agents' homes refused for this account: ${home}\n`]);
+    expect(existsSync(join(t.h, "node.args"))).toBe(false);
+  });
+
+  describe("as the persistent agents' account", () => {
+    let chiefDtach = "";
+    let keys: string[] = [];
+    beforeEach(() => {
+      chiefDtach = mkdtempSync("/tmp/hct-");
+      extraDirs.push(chiefDtach);
+      mkdirSync(join(homes, "chief", "fleet-master"), { recursive: true });
+      keys = chiefKeys();
+      writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`, ...keys]);
+    });
+    const chiefSock = (): string => {
+      const s = join(chiefDtach, "choibot-fleet-master.sock");
+      sockets.push(s);
+      return s;
+    };
+
+    it("a clone is refused; `--setting-sources user` is added when it is absent (before the prompt), never twice; claude gets the account's TMPDIR and tsconfig", async () => {
+      putToken(t, `${t.mark}\n`);
+      const cwd = join(homes, "chief", "fleet-master");
+      const r = await run(["spawn-claude", chiefSock(), cwd, clone, "--", "hi"], { helper: t.helper, env: env() });
+      expect([r.code, r.stderr]).toEqual([2, "choibot-agent-exec: spawn-claude: a clone is refused for this account\n"]);
+      const s = chiefSock();
+      const { a } = await started(s, cwd, "-", ["--model", "opus", "--", "the prompt"]);
+      expect(nulList(join(t.h, "claude.args"))).toEqual(["--model", "opus", "--setting-sources", "user", "--", "the prompt"]);
+      const e = parseEnviron(readFileSync(join(t.h, "claude.env"), "utf8"));
+      expect([e.TMPDIR, e.TSX_TSCONFIG_PATH, e.CLAUDE_CODE_OAUTH_TOKEN]).toEqual([keyOf(keys, "CHIEF_TMP_DIR"), ROOT_FILE, t.mark]);
+      a.p.kill();
+      await within(a.exited, 4000).catch(() => undefined);
+      for (const p of sessionTreePids(s, { cgroupRoot: "/nonexistent" })) {
+        try { process.kill(p.pid, "SIGKILL"); } catch { /* gone */ }
+      }
+      await waitFor(() => masterOf(s) === undefined, 4000);
+      rmSync(s, { force: true });
+      rmSync(join(t.h, "claude.pid"));
+      const b = await started(s, cwd, "-", ["--setting-sources", "user", "--model", "opus"]);
+      expect(nulList(join(t.h, "claude.args"))).toEqual(["--setting-sources", "user", "--model", "opus"]);
+      b.a.p.kill();
+    }, 30_000);
+
+    it("the home mark: the helper names the agent folder of a home of this account (fleet master, Coordinator, a lead) from its own settings, never another folder", async () => {
+      putToken(t, `${t.mark}\n`);
+      const ch = join(homes, "chief");
+      mkdirSync(join(ch, "leads", "web"), { recursive: true });
+      symlinkSync(join(ch, "leads", "console", "agent"), join(ch, "leads", "web", "agent"));
+      mkdirSync(join(ch, "leads", "evil"), { recursive: true });
+      mkdirSync(join(ch, "fleet-master", "memory"), { recursive: true });
+      symlinkSync(join(ch, "fleet-master", "memory"), join(ch, "leads", "evil", "agent"));
+      const a32 = join(ch, "leads", "a".repeat(32), "agent");
+      const cases: [string, string][] = [
+        [join(ch, "fleet-master", "agent"), join(ch, "fleet-master", "agent")],
+        [join(ch, "coordinator", "agent"), join(ch, "coordinator", "agent")],
+        [join(ch, "leads", "console", "agent"), join(ch, "leads", "console", "agent")],
+        [join(ch, "leads", "a.b-c_1", "agent"), ""],
+        // A link to a home: its real path (ONBOARD_JS marks only Claude's real cwd).
+        [join(ch, "leads", "web", "agent"), join(ch, "leads", "console", "agent")],
+        // The limits of the lead rule (areas.ts AREA_RE): at most 32 bytes of a-z, 0-9 and "-", no first "-".
+        [a32, a32], [join(ch, "leads", "1-a", "agent"), join(ch, "leads", "1-a", "agent")],
+        [join(ch, "leads", "a".repeat(33), "agent"), ""], [join(ch, "leads", "a".repeat(64), "agent"), ""],
+        [join(ch, "leads", "-x", "agent"), ""], [join(ch, "leads", "App", "agent"), ""], [join(ch, "leads", "a_b", "agent"), ""],
+        [join(ch, "leads", "a.b", "agent"), ""], [join(ch, "leads", "\u00e9", "agent"), ""],
+        // A link of the form of a home to a folder that is not one: its real path is not a home.
+        [join(ch, "leads", "evil", "agent"), ""],
+        [ch, ""], [join(ch, "fleet-master"), ""], [join(ch, "fleet-master", "memory"), ""], [join(ch, "fleet-master", "inbox"), ""],
+        [join(ch, "leads", "console"), ""], [join(ch, "leads", "console", "memory"), ""], [join(ch, "leads", "console", "agent", "sub"), ""],
+        [join(ch, "leads", "x", "y", "agent"), ""], [join(ch, "leads", ".x", "agent"), ""], [join(ch, "cron-master", "agent"), ""], [join(ch, "other", "agent"), ""],
+      ];
+      let n = 0;
+      for (const [cwd, home] of cases) {
+        mkdirSync(cwd, { recursive: true });
+        const s = join(chiefDtach, `choibot-h${n++}.sock`);
+        sockets.push(s);
+        const { a } = await started(s, cwd, "-", ["--", "go on"]);
+        expect([cwd, nulList(join(t.h, "node.args"))]).toEqual([cwd, ["-e", ONBOARD_JS, "--", "", home && realpathSync(home)]]);
+        a.p.kill();
+        rmSync(join(t.h, "claude.pid"));
+        rmSync(join(t.h, "node.args"));
+      }
+    }, 150_000);
+
+    it("--settings of a lead: each entry up to / is checked (not of the workers' account, no access list, not writable by every account); a good file goes on to the next flag", async () => {
+      putToken(t, `${t.mark}\n`);
+      const cwd = join(homes, "chief", "fleet-master");
+      const box = mkdtempSync("/tmp/hct-");
+      extraDirs.push(box);
+      const at = (...p: string[]) => join(box, ...p);
+      writeFileSync(at("s.json"), "{}");
+      writeFileSync(at("w.json"), "{}");
+      chmodSync(at("w.json"), 0o666);
+      mkdirSync(at("open"));
+      chmodSync(at("open"), 0o777);
+      writeFileSync(at("open", "s.json"), "{}");
+      mkdirSync(at("acl"), { mode: 0o700 });
+      writeFileSync(at("acl", "s.json"), "{}");
+      execFileSync("setfacl", ["-m", `u:${NOBODY}:---`, at("acl")]);
+      const base = [`AGENT_PATH=${bin}:/usr/bin:/bin`, `CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`];
+      const asWorker = [...keys.filter((l) => !l.startsWith("AGENT_UID=")), `AGENT_UID=${ME.uid}`];
+      const cases: [string[], string, string][] = [
+        [keys, at("w.json"), `every account can write ${at("w.json")}`],
+        [keys, at("open", "s.json"), `every account can write ${at("open")}`],
+        [keys, at("acl", "s.json"), `${at("acl")} has an access list`],
+        // The workers' account owns the file (here: the test account is set as AGENT_UID).
+        [asWorker, at("s.json"), `${at("s.json")} is of the workers' account`],
+      ];
+      for (const [k, f, why] of cases) {
+        writeConf([...base, ...k]);
+        const r = await run(["spawn-claude", chiefSock(), cwd, "-", "--", "--settings", f, "--", "go on"], { helper: t.helper, env: env() });
+        expect([f, r.code, r.stderr]).toEqual([f, 2, `choibot-agent-exec: spawn-claude: --settings: ${why}\n`]);
+      }
+      writeConf([...base, ...keys]);
+      const r = await run(["spawn-claude", chiefSock(), cwd, "-", "--", "--settings", at("s.json"), "--effort", "X", "--", "go on"], { helper: t.helper, env: env() });
+      expect([r.code, r.stderr]).toEqual([2, "choibot-agent-exec: spawn-claude: effort refused\n"]);
+    });
+
+    it("claude-token and claude-auth --token status are taken; claude-print --token and claude-task --token are refused", async () => {
+      writeFileSync(join(bin, "claude"), "#!/bin/sh\necho \"args: $*\"\n");
+      expect(await run(["claude-token", "set"], { helper: t.helper, input: `${t.mark}\n` })).toMatchObject({ code: 0, stderr: "" });
+      expect((await run(["claude-token", "status"], { helper: t.helper })).stdout).toMatch(/^set \d+\n$/);
+      expect(await run(["claude-auth", "--token", "status"], { helper: t.helper, env: env() })).toMatchObject({ code: 0, stdout: "args: auth status\n" });
+      for (const args of [["claude-print", "--token", "haiku"], ["claude-task", "--token", ws, "1", "--", "-p", "x"]]) {
+        const r = await run(args, { helper: t.helper, env: env() });
+        expect([r.code, r.stderr], args[0]).toEqual([2, `choibot-agent-exec: verb refused for the persistent agents' account: ${args[0]}\n`]);
+      }
+      expect(await run(["claude-token", "clear"], { helper: t.helper })).toMatchObject({ code: 0, stderr: "" });
+      expect(existsSync(t.tok)).toBe(false);
+    });
+  });
+});
+
+describe("choibot-agent-exec: the --token forms of claude-auth, claude-print and claude-task", () => {
+  let t: TokenHome;
+  let bin = "";
+  beforeEach(() => {
+    t = tokenHome();
+    bin = join(root, "agentbin");
+    mkdirSync(bin);
+    // The fake: each arg between markers, its cwd, its env, then its stdin.
+    writeFileSync(join(bin, "claude"), `#!/bin/bash\nfor a in "$@"; do printf '<%s>\\n' "$a"; done\necho "cwd=$(pwd -P)"\ncat /proc/$$/environ | tr '\\0' '\\n' | sort | sed 's/^/env:/'\ncat\n`);
+    chmodSync(join(bin, "claude"), 0o755);
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+  });
+  const argsOf = (out: string): string[] => [...out.matchAll(/^<([\s\S]*?)>$/gm)].map((m) => m[1]);
+  const envOf = (out: string): Record<string, string> => Object.fromEntries(out.split("\n").filter((l) => l.startsWith("env:")).map((l) => {
+    const kv = l.slice(4);
+    const i = kv.indexOf("=");
+    return [kv.slice(0, i), kv.slice(i + 1)];
+  }));
+  const base = (): Record<string, string> => ({ CLAUDE_CONFIG_DIR: `${t.h}/.claude`, LANG: "C.UTF-8" });
+  const tokenKeys = (token = t.mark): Record<string, string> => ({
+    XDG_RUNTIME_DIR: `${t.h}/.r`, CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_OAUTH_TOKEN: token,
+  });
+  const calls = (): string[][] => [
+    ["claude-auth", "--token", "status"], ["claude-print", "--token", "sonnet", "sys"], ["claude-task", "--token", ws, "5", "--", "-p", "the task", "--model", "sonnet"],
+  ];
+
+  it("claude-auth --token status: `claude auth status` in the home, today's env plus the token keys (and PWD: the launch shell sets it)", async () => {
+    putToken(t, `${t.mark}\n`);
+    const r = await run(["claude-auth", "--token", "status"], { helper: t.helper, env: { ...SECRETS, ...base(), TZ: "UTC" } });
+    expect(r.code, r.stderr).toBe(0);
+    expect(argsOf(r.stdout)).toEqual(["auth", "status"]);
+    expect(r.stdout).toContain(`cwd=${t.h}\n`);
+    expect(envOf(r.stdout)).toEqual({ HOME: t.h, PATH: `${bin}:/usr/bin:/bin`, CLAUDE_CONFIG_DIR: `${t.h}/.claude`, NO_COLOR: "1", TERM: "dumb", LANG: "C.UTF-8", TZ: "UTC", PWD: t.h, ...tokenKeys() });
+    expect(modeOf(join(t.h, ".r"))).toBe(0o700);
+  });
+
+  it("claude-auth --token status: the claude of claude_bin only; a link first on AGENT_PATH is refused with exit 2, and nothing runs", async () => {
+    putToken(t, `${t.mark}\n`);
+    const other = join(t.h, "..", "tokenlinkbin");
+    mkdirSync(other, { recursive: true });
+    symlinkSync(join(bin, "claude"), join(other, "claude"));
+    writeConf([`AGENT_PATH=${other}:${bin}:/usr/bin:/bin`]);
+    const r = await run(["claude-auth", "--token", "status"], { helper: t.helper, env: base() });
+    expect([r.code, r.stderr, r.stdout]).toEqual([2, `choibot-agent-exec: ${other}/claude is a link, not a regular file (run strong-setup again)\n`, ""]);
+  });
+
+  // M4: an install of today with the one sign-in off. A global npm install puts a link first on
+  // AGENT_PATH (<prefix>/bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/cli.js): the
+  // old forms of claude-print and claude-task run it as before; the --token forms refuse it.
+  it("a global npm install (a link): the old forms of claude-print and claude-task run it as before; each --token form refuses it with exit 2", async () => {
+    putToken(t, `${t.mark}\n`);
+    const npm = join(root, "npm");
+    const pkg = join(npm, "lib", "node_modules", "@anthropic-ai", "claude-code");
+    mkdirSync(pkg, { recursive: true });
+    mkdirSync(join(npm, "bin"));
+    writeFileSync(join(pkg, "cli.js"), readFileSync(join(bin, "claude")), { mode: 0o755 });
+    symlinkSync("../lib/node_modules/@anthropic-ai/claude-code/cli.js", join(npm, "bin", "claude"));
+    writeConf([`AGENT_PATH=${join(npm, "bin")}:/usr/bin:/bin`]);
+    for (const args of [["claude-print", "sonnet", "sys"], ["claude-task", ws, "5", "--", "-p", "the task", "--model", "sonnet"]]) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([args[0], r.code, r.stderr]).toEqual([args[0], 0, ""]);
+      expect(argsOf(r.stdout), args[0]).toContain("sonnet");
+      expect(envOf(r.stdout).CLAUDE_CODE_OAUTH_TOKEN, args[0]).toBeUndefined();
+    }
+    for (const args of calls()) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([args[0], r.code, r.stderr, r.stdout]).toEqual([args[0], 2, `choibot-agent-exec: ${join(npm, "bin")}/claude is a link, not a regular file (run strong-setup again)\n`, ""]);
+    }
+  });
+
+  it("each --token form: a dead link, a claude that a group or every account can write, or a claude of another owner than the config file is refused with exit 2, and nothing runs", async () => {
+    putToken(t, `${t.mark}\n`);
+    const real = join(bin, "claude");
+    const dead = join(root, "deadbin");
+    mkdirSync(dead);
+    symlinkSync(join(root, "absent"), join(dead, "claude"));
+    writeConf([`AGENT_PATH=${dead}:${bin}:/usr/bin:/bin`]);
+    for (const args of calls()) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([args[0], r.code, r.stderr, r.stdout]).toEqual([args[0], 2, `choibot-agent-exec: ${dead}/claude is a link, not a regular file (run strong-setup again)\n`, ""]);
+    }
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    for (const m of [0o775, 0o757]) {
+      chmodSync(real, m);
+      for (const args of calls()) {
+        const r = await run(args, { helper: t.helper, env: base() });
+        expect([m, args[0], r.code, r.stderr, r.stdout]).toEqual([m, args[0], 2, `choibot-agent-exec: ${real} is writable by a group or by every account (run strong-setup again)\n`, ""]);
+      }
+    }
+    chmodSync(real, 0o755);
+    // The owner rule: a copy of the helper that reads another owner for the config file (its uid + 1).
+    const copy = join(root, "helper-owner");
+    const line = 'owner=$(stat -c %u -- "$CONF") || die "config: $CONF cannot be read"';
+    const text = readFileSync(t.helper, "utf8");
+    expect(text.split(line)).toHaveLength(2);
+    writeFileSync(copy, text.replace(line, 'owner=$(( $(stat -c %u -- "$CONF") + 1 )) || die "config: $CONF cannot be read"'), { mode: 0o755 });
+    for (const args of calls()) {
+      const r = await run(args, { helper: copy, env: base() });
+      expect([args[0], r.code, r.stdout]).toEqual([args[0], 2, ""]);
+      expect(r.stderr).toMatch(new RegExp(`^choibot-agent-exec: ${real} is not of the owner of \\S+ \\(run strong-setup again\\)\n$`));
+    }
+    // The old forms (the one sign-in off) run the same claude as before.
+    for (const args of [["claude-print", "sonnet"], ["claude-task", ws, "5", "--", "-p", "x"]]) {
+      expect((await run(args, { helper: copy, env: base() })).code, args[0]).toBe(0);
+    }
+  });
+
+  describe("the core limit", () => {
+    const ran = (): boolean => existsSync(join(t.h, "ran"));
+    beforeEach(() => {
+      putToken(t, `${t.mark}\n`);
+      writeFileSync(join(bin, "claude"), `#!/bin/sh\n: > "${t.h}/ran"\ncat /proc/self/limits\n`);
+    });
+    // Exit 2, the one line, no claude, no runtime folder (the refusal comes before it), no token.
+    const refuses = async (how: string, go: (args: string[]) => Promise<Run>, line: string): Promise<void> => {
+      for (const args of calls()) {
+        const r = await go(args);
+        expect([how, args[0], r.code, r.stdout, r.stderr]).toEqual([how, args[0], 2, "", line]);
+        expect([how, args[0], ran(), existsSync(join(t.h, ".r"))]).toEqual([how, args[0], false, false]);
+      }
+    };
+    const goesOn = async (how: string, go: (args: string[]) => Promise<Run>, limit: string): Promise<void> => {
+      for (const args of calls()) {
+        const r = await go(args);
+        expect([how, args[0], r.code, r.stderr, coreLine(r.stdout), ran()]).toEqual([how, args[0], 0, "", limit, true]);
+        rmSync(join(t.h, "ran"));
+      }
+    };
+    const direct = (args: string[]): Promise<Run> => run(args, { helper: t.helper, env: base(), input: "the prompt" });
+    const hardZero = (args: string[]): Promise<Run> => runHardZero(t.helper, args, { env: base(), input: "the prompt" });
+
+    it.skipIf(HARD_ZERO)("1 byte, soft and hard: each launch starts claude with it, also when a program gets the crashes; a socket and a pattern that cannot be read refuse", async () => {
+      await goesOn("core", direct, "1 1");
+      writeFileSync(t.pattern, "|/x %p\n");
+      await goesOn("|", direct, "1 1");
+      rmSync(join(t.h, ".r"), { recursive: true });
+      writeFileSync(t.pattern, "@/run/x.sock\n");
+      await refuses("@", direct, `choibot-agent-exec: ${CORE_SOCKET}\n`);
+      rmSync(t.pattern);
+      await refuses("absent", direct, `choibot-agent-exec: ${CORE_UNKNOWN}\n`);
+    }, 20_000);
+
+    it("a hard limit of 0: a program and a socket refuse, a file goes on with 0", async () => {
+      writeFileSync(t.pattern, "|/x %p\n");
+      await refuses("|", hardZero, `choibot-agent-exec: ${CORE_PROGRAM}\n`);
+      writeFileSync(t.pattern, "@/run/x.sock\n");
+      await refuses("@", hardZero, `choibot-agent-exec: ${CORE_SOCKET}\n`);
+      writeFileSync(t.pattern, "core\n");
+      await goesOn("core", hardZero, "0 0");
+    }, 20_000);
+
+    it("a limit that cannot be set refuses", async () => {
+      // A copy whose shell asks for a limit that the kernel refuses (over the hard limit 0).
+      const copy = helperCopy(t.helper, join(root, "helper-core"), [["ulimit -c 0 2>/dev/null ||", "ulimit -c 1 2>/dev/null ||"]]);
+      await refuses("no limit", (args) => runHardZero(copy, args, { env: base() }), `choibot-agent-exec: ${CORE_NO_LIMIT}\n`);
+    }, 20_000);
+
+    it("the launch shell refuses on its own, before it reads the token (a copy where the helper's own check does nothing)", async () => {
+      const copy = shellOnly(t);
+      writeFileSync(t.pattern, "|/x %p\n");
+      for (const args of calls()) {
+        const r = await runHardZero(copy, args, { env: base() });
+        expect([args[0], r.code, r.stdout, r.stderr, ran()]).toEqual([args[0], 2, "", `${CORE_PROGRAM}\n`, false]);
+      }
+    });
+  });
+
+  it("claude-task, both forms: a link in place of the folder after its check is refused with exit 2, and nothing runs", async () => {
+    putToken(t, `${t.mark}\n`);
+    const other = join(root, "other-folder");
+    mkdirSync(other);
+    // A copy that puts the link there between the check of the folder and the cd.
+    const copy = join(root, "helper-cwd");
+    const line = "  if (( token )); then claude_bin; fi\n  cd -P ";
+    const text = readFileSync(t.helper, "utf8");
+    expect(text.split(line)).toHaveLength(2);
+    writeFileSync(copy, text.replace(line, `  mv -- "$CWD_REAL" "$CWD_REAL.old"; ln -s -- '${other}' "$CWD_REAL"\n${line}`), { mode: 0o755 });
+    for (const form of [[], ["--token"]]) {
+      const cwd = join(ws, `swap${form.length}`);
+      mkdirSync(cwd);
+      const r = await run(["claude-task", ...form, cwd, "5", "--", "-p", "the task"], { helper: copy, env: base() });
+      expect([form, r.code, r.stderr, r.stdout]).toEqual([form, 2, `choibot-agent-exec: cwd changed: ${cwd}\n`, ""]);
+    }
+  });
+
+  it("claude-print --token: the fixed flags, the prompt on stdin, today's env plus API_TIMEOUT_MS, PWD and the token keys", async () => {
+    putToken(t, `${t.mark}\n`);
+    const r = await run(["claude-print", "--token", "sonnet", "sys\nline"], { helper: t.helper, env: { ...SECRETS, ...base() }, input: "the prompt\n" });
+    expect(r.code, r.stderr).toBe(0);
+    expect(argsOf(r.stdout)).toEqual(["-p", "--output-format", "json", "--tools", "", "--restricted", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt=sys\nline"]);
+    const cwd = r.stdout.match(/^cwd=(\/tmp\/choibot-print\.[A-Za-z0-9]{6})$/m)?.[1];
+    expect(cwd).toBeTruthy();
+    expect(envOf(r.stdout)).toEqual({ HOME: t.h, PATH: `${bin}:/usr/bin:/bin`, CLAUDE_CONFIG_DIR: `${t.h}/.claude`, NO_COLOR: "1", TERM: "dumb", LANG: "C.UTF-8", API_TIMEOUT_MS: "120000", PWD: cwd, ...tokenKeys() });
+    expect(r.stdout.trim().endsWith("the prompt")).toBe(true);
+  });
+
+  it("claude-task --token: in the task's cwd, today's env plus the token keys (and PWD: the launch shell sets it)", async () => {
+    putToken(t, `${t.mark}\n`);
+    const env = { ...SECRETS, CLAUDE_CONFIG_DIR: `${t.h}/.claude`, CHOIBOT_AGENT_ID: "cron:j1", TZ: "UTC" };
+    const r = await run(["claude-task", "--token", ws, "5", "--", "-p", "the task\nline", "--model", "sonnet"], { helper: t.helper, env });
+    expect(r.code, r.stderr).toBe(0);
+    expect(argsOf(r.stdout)).toEqual(["-p", "--model", "sonnet", "--", "the task\nline"]);
+    expect(r.stdout).toContain(`cwd=${ws}\n`);
+    expect(envOf(r.stdout)).toEqual({ HOME: t.h, PATH: `${bin}:/usr/bin:/bin`, CLAUDE_CONFIG_DIR: `${t.h}/.claude`, CHOIBOT_AGENT_ID: "cron:j1", TZ: "UTC", TERM: "dumb", PWD: ws, ...tokenKeys() });
+  });
+
+  it("with no sign-in each exits 78 before claude runs; a file of one LF: 78 (cannot be read); a file with no final LF: the token as is", async () => {
+    for (const args of calls()) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([r.code, r.stdout, r.stderr], args[0]).toEqual([78, "", "choibot-agent-exec: no Claude sign-in for this account\n"]);
+    }
+    expect(existsSync(join(t.h, ".r"))).toBe(false);
+    putToken(t, "\n");
+    for (const args of calls()) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([r.code, r.stdout, r.stderr], args[0]).toEqual([78, "", "the Claude sign-in of this account cannot be read\n"]);
+    }
+    putToken(t, t.mark);
+    for (const args of calls()) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect(r.code, `${args[0]} ${r.stderr}`).toBe(0);
+      expect(envOf(r.stdout).CLAUDE_CODE_OAUTH_TOKEN, args[0]).toBe(t.mark);
+    }
+  });
+
+  it("the texts: a control character other than LF and TAB in the system prompt, the task prompt or --append-system-prompt is refused", async () => {
+    putToken(t, `${t.mark}\n`);
+    const cases: [string[], RegExp][] = [
+      [["claude-print", "--token", "sonnet", "a\x01b"], /claude-print: the system prompt holds a control character/],
+      [["claude-task", "--token", ws, "5", "--", "-p", "a\x1bb"], /claude-task: .*control character/],
+      [["claude-task", "--token", ws, "5", "--", "-p", "x", "--append-system-prompt", "a\rb"], /claude-task: .*control character/],
+    ];
+    for (const [args, re] of cases) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect(r.code, args.join(" ")).toBe(2);
+      expect(r.stderr, args.join(" ")).toMatch(re);
+    }
+  });
+
+  it("usage: claude-auth --token takes status only; the old forms still drop each key of KEY_NAMES", async () => {
+    for (const args of [["claude-auth", "--token"], ["claude-auth", "--token", "login"], ["claude-auth", "--token", "logout"], ["claude-auth", "--token", "status", "x"]]) {
+      const r = await run(args, { helper: t.helper, env: base() });
+      expect([r.code, r.stderr], args.join(" ")).toEqual([2, "choibot-agent-exec: usage: claude-auth --token status\n"]);
+    }
+    const keys = Object.fromEntries(KEY_NAMES.map((k) => [k, "a-key"]));
+    for (const args of [["claude-auth", "status"], ["claude-print", "sonnet"], ["claude-task", ws, "5", "--", "-p", "x"]]) {
+      const r = await run(args, { helper: t.helper, env: { ...keys, ...base() } });
+      expect(r.code, `${args[0]} ${r.stderr}`).toBe(0);
+      expect(Object.keys(envOf(r.stdout)).filter((k) => KEY_NAMES.includes(k)), args[0]).toEqual([]);
+    }
+  });
+});
+
+// ---- headless sessions (piece H, group B): caps and the h-verbs ----------------------------------
+const HOLDER_SRC = fileURLToPath(new URL("../agents/headless/holder.sh", import.meta.url));
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const BOOT_ID = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+// A frame as host.ts writes it (the JSON is ASCII: chars = bytes).
+const frameOf = (id: string, json: string): string => `\n${json.length} ${id} ${json}\n`;
+const userJson = (text: string): string => JSON.stringify({ type: "user", message: { role: "user", content: text } });
+const fieldsOf = (pid: number): string[] => {
+  const s = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return s.slice(s.lastIndexOf(") ") + 2).split(" ");
+};
+const gone = (pid: number, start: string): boolean => startOf(pid) !== start;
+// The fake tool (in its cwd): its env, args and pid into files, then each input line back as
+// "got:<line>" on stdout. $1 picks a way: exit=N, term (TERM to itself), noint (ignores INT),
+// stubborn (ignores TERM and reads nothing), kid (a child in its session), away (a child in a new session).
+const FAKE_TOOL = `#!/bin/bash
+cat /proc/$$/environ > tool.env
+printf '%s\\0' "$@" > tool.args
+case \${1-} in
+  exit=*) echo "tool: bye" >&2; exit "\${1#exit=}" ;;
+  term) kill -TERM $$ ;;
+  noint) trap '' INT ;;
+  kid) sleep 300 & echo $! > kid.pid.part; mv kid.pid.part kid.pid ;;
+  away) /usr/bin/setsid -f /bin/sh -c 'echo $$ > kid.pid.part; mv kid.pid.part kid.pid; exec /bin/sleep 300'
+    while [ ! -e kid.pid ]; do sleep 0.02; done ;;
+esac
+echo $$ > tool.pid.part; mv tool.pid.part tool.pid
+if [ "\${1-}" = stubborn ]; then trap '' TERM; exec /bin/sleep 300; fi
+while IFS= read -r l; do printf 'got:%s\\n' "$l"; done
+echo "tool: end" >&2
+`;
+
+describe("choibot-agent-exec: headless sessions (caps and the h-verbs)", () => {
+  let hd = "";
+  let bin = "";
+  beforeEach(() => {
+    hd = join(homes, ".headless");
+    mkdirSync(hd, { mode: 0o700 });
+    chmodSync(hd, 0o700);
+    bin = join(root, "hbin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "faketool"), FAKE_TOOL, { mode: 0o755 });
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`]);
+  });
+  const sd = (id: string, f = ""): string => join(hd, id, f);
+  const cwdOf = (id: string): string => {
+    const d = join(ws, id);
+    mkdirSync(d, { recursive: true });
+    return d;
+  };
+  type Started = { holder: number; hstart: string; tool: number; tstart: string; cwd: string; gen: string };
+  // Starts the fake tool as session `id` and waits for its own pid file.
+  async function spawned(id: string, args: string[] = [], o: { env?: Record<string, string>; helper?: string; cwd?: string } = {}): Promise<Started> {
+    const cwd = o.cwd ?? cwdOf(id);
+    const r = await run(["hspawn", id, cwd, "stream", "--", "faketool", ...args], { env: o.env, helper: o.helper });
+    expect([r.code, r.stdout, r.stderr]).toEqual([0, "", ""]);
+    const [hp, hs] = readFileSync(sd(id, "holder"), "utf8").split(" ");
+    const [tp, ts] = readFileSync(sd(id, "pid"), "utf8").split(" ");
+    track(Number(hp));
+    track(Number(tp));
+    await waitFor(() => existsSync(join(cwd, "tool.pid")), 4000);
+    return { holder: Number(hp), hstart: hs!, tool: Number(tp), tstart: ts!, cwd, gen: readFileSync(sd(id, "gen"), "utf8").trim() };
+  }
+  const alive = async (id: string): Promise<{ holder: boolean; tool: boolean; gen: string | null; exit: null | { code: number; signal: string | null; at: number } }> => {
+    const r = await run(["halive", id]);
+    expect([r.code, r.stderr]).toEqual([0, ""]);
+    return JSON.parse(r.stdout);
+  };
+  const send = (id: string, data: string): Promise<Run> => run(["hsend", id], { input: data });
+  // hstream until `until` holds for its stdout (then the reader closes), or to its own end.
+  function stream(args: string[], until?: (out: string) => boolean): Promise<{ out: string; code: number | null; ended: boolean }> {
+    return new Promise((res, rej) => {
+      const c = spawn(HELPER, ["hstream", ...args], { env: baseEnv() as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+      track(c.pid);
+      let out = "";
+      let done = false;
+      const timer = setTimeout(() => { c.kill("SIGKILL"); rej(new Error(`hstream timeout: ${JSON.stringify(out.slice(0, 300))}`)); }, 8000);
+      c.stdout.on("data", (d) => {
+        out += d;
+        if (!done && until?.(out)) { done = true; c.kill("SIGTERM"); }
+      });
+      c.on("close", (code) => { clearTimeout(timer); res({ out, code, ended: !done }); });
+    });
+  }
+  const header = (out: string): { gen: string | null; size: number; from: number } => JSON.parse(out.slice(0, out.indexOf("\n")));
+  const body = (out: string): string => out.slice(out.indexOf("\n") + 1);
+
+  it("caps: hverbs=1 with the headless folder of the conf, the tools on AGENT_PATH; 0 with no folder or a bad one", async () => {
+    expect(await run(["caps"])).toMatchObject({ code: 0, stdout: "hverbs=1 tools=\n", stderr: "" });
+    for (const t of ["grok", "claude", "codex"]) writeFileSync(join(bin, t), "#!/bin/sh\n", { mode: 0o755 });
+    chmodSync(join(bin, "codex"), 0o644); // not executable: not a tool
+    expect((await run(["caps"])).stdout).toBe("hverbs=1 tools=claude,grok\n");
+    chmodSync(hd, 0o755);
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=claude,grok\n");
+    chmodSync(hd, 0o700);
+    const link = join(homes, ".hlink");
+    symlinkSync(hd, link);
+    for (const v of [link, "relative/dir", join(homes, "absent"), `${hd}/`]) {
+      writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${v}`]);
+      expect((await run(["caps"])).stdout, v).toBe("hverbs=0 tools=claude,grok\n");
+    }
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=claude,grok\n");
+    // Second read N4: the claude of caps passes the check of the launch (claude_bin), or caps does
+    // not name it: a link, a file that a group or every account can write, another owner.
+    const real = join(bin, "claude");
+    chmodSync(real, 0o775);
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=grok\n");
+    chmodSync(real, 0o755);
+    const lbin = join(root, "caps-linkbin");
+    mkdirSync(lbin);
+    symlinkSync(real, join(lbin, "claude"));
+    writeConf([`AGENT_PATH=${lbin}:${bin}:/usr/bin:/bin`]);
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=grok\n");
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    const copy = join(root, "agent-exec-caps-owner");
+    const line = 'owner=$(stat -c %u -- "$CONF") || die "config: $CONF cannot be read"';
+    writeFileSync(copy, readFileSync(HELPER, "utf8").replace(line, 'owner=$(( $(stat -c %u -- "$CONF") + 1 )) || die "config: $CONF cannot be read"'), { mode: 0o755 });
+    expect(await run(["caps"], { helper: copy })).toMatchObject({ code: 0, stdout: "hverbs=0 tools=grok\n", stderr: "" });
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=claude,grok\n");
+    expect(await run(["caps", "x"])).toMatchObject({ code: 2, stderr: "choibot-agent-exec: usage: caps\n" });
+    expect(await run(["caps"], { env: { OPENAI_API_KEY: "k" } })).toMatchObject({ code: 2, stderr: "choibot-agent-exec: caps: the key OPENAI_API_KEY in the environment of the call is refused\n" });
+  });
+
+  it("an access list on the headless folder or on a session folder (the mode bits stay 0700): caps says hverbs=0 and each h-verb refuses it", async () => {
+    execFileSync("setfacl", ["-m", `u:${NOBODY}:---`, hd]);
+    expect(statSync(hd).mode & 0o777).toBe(0o700);
+    expect((await run(["caps"])).stdout).toBe("hverbs=0 tools=\n");
+    const r = await run(["hspawn", "w1", cwdOf("w1"), "stream", "--", "faketool"]);
+    expect([r.code, r.stderr]).toEqual([2, `choibot-agent-exec: hspawn: HEADLESS_DIR is not a 0700 folder of this account: ${hd}\n`]);
+    expect(await run(["halive", "w1"])).toMatchObject({ code: 2, stderr: `choibot-agent-exec: halive: HEADLESS_DIR is not a 0700 folder of this account: ${hd}\n` });
+    execFileSync("setfacl", ["-b", hd]);
+    expect((await run(["caps"])).stdout).toBe("hverbs=1 tools=\n");
+    mkdirSync(sd("w2"), { mode: 0o700 });
+    execFileSync("setfacl", ["-m", `u:${NOBODY}:---`, sd("w2")]);
+    expect(statSync(sd("w2")).mode & 0o777).toBe(0o700);
+    for (const args of [["hspawn", "w2", cwdOf("w2"), "stream", "--", "faketool"], ["halive", "w2"], ["hkill", "w2"]]) {
+      const x = await run(args);
+      expect([args[0], x.code, x.stderr]).toEqual([args[0], 2, `choibot-agent-exec: ${args[0]}: the session folder is not a 0700 folder of this account: w2\n`]);
+    }
+    expect(existsSync(sd("w2", "holder"))).toBe(false);
+  });
+
+  it("a file of a session that turns into a link between the check and the open (a copy of the helper with a hook there): refused, the other file is not read", async () => {
+    const gen = "0b9c5a4e-7f1d-4c2a-9e3b-1d2c3b4a5f6e";
+    mkdirSync(sd("w1"), { mode: 0o700 });
+    writeFileSync(sd("w1", "gen"), `${gen}\n`);
+    expect(await alive("w1")).toEqual({ holder: false, tool: false, gen, exit: null });
+    const open = '  exec {HFD}< "$f" || die "$VERB: cannot open $f"\n';
+    const src = readFileSync(HELPER, "utf8");
+    expect(src.split(open).length).toBe(2);
+    const copy = join(root, "helper-swap");
+    writeFileSync(copy, src.replace(open, `  if [[ $f == gen ]]; then ln -sfn -- ${ROOT_FILE} gen; fi\n${open}`), { mode: 0o755 });
+    const r = await run(["halive", "w1"], { helper: copy });
+    expect([r.code, r.stdout, r.stderr]).toEqual([2, "", "choibot-agent-exec: halive: gen changed while it was opened\n"]);
+    expect(readlinkSync(sd("w1", "gen"))).toBe(ROOT_FILE);
+  });
+
+  it("hspawn starts the holder in a new session: the files and their modes, the holder file, the tool's env (TODO key fixed to 1), argv and cwd; no env file left", async () => {
+    const s = await spawned("w1", ["a b", "--model", "x\ty"], { env: { ...SECRETS, CHOIBOT_AGENT_ID: "w1", LANG: "C.UTF-8", CLAUDE_CODE_ENABLE_TODO_TOOLS: "0" } });
+    expect(readdirSync(sd("w1")).sort()).toEqual(["err.log", "gen", "holder", "in.fifo", "out.jsonl", "passed", "pid"]);
+    expect(modeOf(sd("w1"))).toBe(0o700);
+    for (const f of ["err.log", "gen", "holder", "out.jsonl", "passed", "pid", "in.fifo"]) expect(modeOf(sd("w1", f)), f).toBe(0o600);
+    expect(lstatSync(sd("w1", "in.fifo")).isFIFO()).toBe(true);
+    expect(s.gen).toMatch(UUID);
+    const hf = readFileSync(sd("w1", "holder"), "utf8").trim().split(" ");
+    expect(hf).toHaveLength(4);
+    expect([hf[1], hf[2]]).toEqual([startOf(s.holder), BOOT_ID]);
+    expect(hf[3]).toBe(readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"))!.slice(3));
+    // The holder leads its own session; the tool is in it.
+    expect([fieldsOf(s.holder)[2], fieldsOf(s.holder)[3]]).toEqual([String(s.holder), String(s.holder)]);
+    expect(fieldsOf(s.tool)[3]).toBe(String(s.holder));
+    expect(readFileSync(sd("w1", "pid"), "utf8")).toBe(`${s.tool} ${startOf(s.tool)} ${BOOT_ID}\n`);
+    expect(parseEnviron(readFileSync(join(s.cwd, "tool.env"), "utf8"))).toEqual({
+      HOME: ME.homedir, PATH: `${bin}:/usr/bin:/bin`, CHOIBOT_AGENT_ID: "w1", LANG: "C.UTF-8", TERM: "dumb", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1",
+    });
+    expect(nulList(join(s.cwd, "tool.args"))).toEqual(["a b", "--model", "x\ty"]);
+    expect(readlinkSync(`/proc/${s.tool}/cwd`)).toBe(s.cwd);
+    expect(await alive("w1")).toEqual({ holder: true, tool: true, gen: s.gen, exit: null });
+    // A second start on a live id: exit 4, and the files stay as they are.
+    await send("w1", frameOf("m1", userJson("one")));
+    await waitFor(() => readFileSync(sd("w1", "out.jsonl"), "utf8").includes("one"));
+    const before = readFileSync(sd("w1", "out.jsonl"), "utf8");
+    const r4 = await run(["hspawn", "w1", s.cwd, "stream", "--", "faketool"]);
+    expect([r4.code, r4.stdout, r4.stderr]).toEqual([4, "", "choibot-agent-exec: hspawn: a holder runs for this id: w1\n"]);
+    expect([readFileSync(sd("w1", "out.jsonl"), "utf8"), readFileSync(sd("w1", "gen"), "utf8").trim(), existsSync(sd("w1", "out.1.jsonl"))]).toEqual([before, s.gen, false]);
+    expect(await alive("w1")).toEqual({ holder: true, tool: true, gen: s.gen, exit: null });
+    // An absolute command path in an AGENT_PATH folder; a fake codex by its name.
+    writeFileSync(join(bin, "codex"), FAKE_TOOL, { mode: 0o755 });
+    const cwd = cwdOf("w2");
+    expect(await run(["hspawn", "w2", cwd, "stream", "--", "codex", "exec", "--json"])).toMatchObject({ code: 0, stderr: "" });
+    track(Number(readFileSync(sd("w2", "holder"), "utf8").split(" ")[0]));
+    await waitFor(() => existsSync(join(cwd, "tool.pid")));
+    track(Number(readFileSync(join(cwd, "tool.pid"), "utf8")));
+    expect(nulList(join(cwd, "tool.args"))).toEqual(["exec", "--json"]);
+    expect(readlinkSync(`/proc/${readFileSync(join(cwd, "tool.pid"), "utf8").trim()}/exe`)).toBe("/usr/bin/bash");
+    const c3 = cwdOf("w3");
+    expect(await run(["hspawn", "w3", c3, "stream", "--", join(bin, "faketool"), "x"])).toMatchObject({ code: 0, stderr: "" });
+    track(Number(readFileSync(sd("w3", "holder"), "utf8").split(" ")[0]));
+    await waitFor(() => existsSync(join(c3, "tool.pid")));
+    track(Number(readFileSync(join(c3, "tool.pid"), "utf8")));
+    for (const id of ["w1", "w2", "w3"]) expect(await run(["hkill", id])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+  }, 20_000);
+
+  it("hspawn refusals: id, cwd, mode, --, the command, --bare, a control character, a key, the folder; none makes a session folder", async () => {
+    const cwd = cwdOf("w1");
+    const cases: Array<[string[], string, Record<string, string>?]> = [
+      [["hspawn", "../x", cwd, "stream", "--", "faketool"], "agent id refused: ../x"],
+      [["hspawn", "-x", cwd, "stream", "--", "faketool"], "agent id refused: -x"],
+      [["hspawn", "w1", "/etc", "stream", "--", "faketool"], "cwd outside WORKTREE_ROOT, WORKSPACE_DIR and AGENT_HOME_ROOT: /etc"],
+      [["hspawn", "w1", "rel", "stream", "--", "faketool"], "cwd must be an absolute path: rel"],
+      [["hspawn", "w1", cwd, "pty", "--", "faketool"], "hspawn: mode refused: pty"],
+      [["hspawn", "w1", cwd, "stream", "-x", "faketool"], "usage: hspawn <id> <cwd> stream -- <command> [args...]"],
+      [["hspawn", "w1", cwd, "stream", "--"], "usage: hspawn <id> <cwd> stream -- <command> [args...]"],
+      [["hspawn", "w1", cwd, "stream", "--", "sh"], "hspawn: the command is not on AGENT_PATH: sh"].map((x, i) => (i === 1 ? x : x)) as [string[], string],
+      [["hspawn", "w1", cwd, "stream", "--", "-c"], "hspawn: the command starts with -: -c"],
+      [["hspawn", "w1", cwd, "stream", "--", "hbin/faketool"], "hspawn: a command path must be absolute: hbin/faketool"],
+      [["hspawn", "w1", cwd, "stream", "--", "/usr/sbin/nologin"], "hspawn: the command is not on AGENT_PATH: /usr/sbin/nologin"],
+      [["hspawn", "w1", cwd, "stream", "--", `${bin}/../hbin/faketool`], `hspawn: the command is not on AGENT_PATH: ${bin}/../hbin/faketool`],
+      [["hspawn", "w1", cwd, "stream", "--", "absent"], "hspawn: the command is not on AGENT_PATH: absent"],
+      [["hspawn", "w1", cwd, "stream", "--", "faketool", "--bare"], "hspawn: argument refused: --bare"],
+      [["hspawn", "w1", cwd, "stream", "--", "faketool", "a\u0007b"], "hspawn: argument holds a control character other than LF and TAB"],
+      [["hspawn", "w1", cwd, "stream", "--", "faketool"], "hspawn: the key CLAUDE_CODE_OAUTH_TOKEN in the environment of the call is refused", { CLAUDE_CODE_OAUTH_TOKEN: "t" }],
+    ];
+    // "sh" is in /usr/bin (on AGENT_PATH): the case above wants a name that is not.
+    cases[7] = [["hspawn", "w1", cwd, "stream", "--", "nosuchtool"], "hspawn: the command is not on AGENT_PATH: nosuchtool"];
+    for (const [args, why, env] of cases) {
+      const r = await run(args, { env });
+      expect([r.code, r.stdout, r.stderr], args.join(" ")).toEqual([2, "", `choibot-agent-exec: ${why}\n`]);
+    }
+    expect(readdirSync(hd)).toEqual([]);
+    // The folder: missing in the conf, not 0700, a link; the session folder: a link, a file.
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`]);
+    expect((await run(["hspawn", "w1", cwd, "stream", "--", "faketool"])).stderr).toBe(`choibot-agent-exec: hspawn: config: HEADLESS_DIR missing in ${conf}\n`);
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`]);
+    chmodSync(hd, 0o750);
+    expect((await run(["hspawn", "w1", cwd, "stream", "--", "faketool"])).stderr).toBe(`choibot-agent-exec: hspawn: HEADLESS_DIR is not a 0700 folder of this account: ${hd}\n`);
+    chmodSync(hd, 0o700);
+    const away = join(root, "away");
+    mkdirSync(away, { mode: 0o700 });
+    symlinkSync(away, sd("w1"));
+    expect(await run(["hspawn", "w1", cwd, "stream", "--", "faketool"])).toMatchObject({ code: 2, stderr: "choibot-agent-exec: hspawn: the session folder is a link: w1\n" });
+    for (const v of ["hstream w1 - 0", "halive w1", "hread w1 err", "hkill w1 purge"]) {
+      expect(await run(v.split(" ")), v).toMatchObject({ code: 2, stderr: `choibot-agent-exec: ${v.split(" ")[0]}: the session folder is a link: w1\n` });
+    }
+    expect(await send("w1", frameOf("m1", userJson("x")))).toMatchObject({ code: 2, stderr: "choibot-agent-exec: hsend: the session folder is a link: w1\n" });
+    expect([readdirSync(away), lstatSync(sd("w1")).isSymbolicLink()]).toEqual([[], true]);
+    rmSync(sd("w1"));
+    writeFileSync(sd("w1"), "");
+    expect((await run(["hspawn", "w1", cwd, "stream", "--", "faketool"])).stderr).toBe("choibot-agent-exec: hspawn: the session folder is not a 0700 folder of this account: w1\n");
+  });
+
+  it("hsend: a frame reaches the tool (escaped accent and emoji pass); a raw byte, a NUL, a cut or second frame, a bad length or id are refused; no holder: exit 3", async () => {
+    expect(await send("w1", frameOf("m0", userJson("x")))).toMatchObject({ code: 3, stderr: "choibot-agent-exec: hsend: no holder for this id: w1\n" });
+    const s = await spawned("w1");
+    const esc = '{"type":"user","message":{"role":"user","content":"caf\\u00e9 \\ud83d\\ude00"}}';
+    expect(await send("w1", frameOf("m1", esc))).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(await send("w1", frameOf("m2", userJson("two")))).toMatchObject({ code: 0, stderr: "" });
+    await waitFor(() => readFileSync(sd("w1", "out.jsonl"), "utf8").includes("two"));
+    expect(readFileSync(sd("w1", "out.jsonl"), "utf8")).toBe(`\ngot:${esc}\ngot:${userJson("two")}\n`);
+    expect(await run(["hread", "w1", "passed"])).toMatchObject({ code: 0, stdout: "m1\nm2\n", stderr: "" });
+    const bad: Array<[string, string]> = [
+      [frameOf("m3", '{"type":"user","c":"café"}'), "the frame holds a byte that is not printable ASCII or LF"],
+      [`\n${11} m3 {"a":"\u0000"}\n`, "the frame holds a byte that is not printable ASCII or LF"],
+      [frameOf("m3", '{"a":"\tb"}'), "the frame holds a byte that is not printable ASCII or LF"],
+      [frameOf("m3", "{}").slice(1), "not a frame"],
+      [frameOf("m3", "{}").slice(0, -1), "not a frame"],
+      [frameOf("m3", "{}") + frameOf("m4", "{}").slice(1), "more than one frame"],
+      ["\n3 m3 {}\n", "not a frame"],
+      ["\n02 m3 {}\n", "not a frame"],
+      ["\n2 m_3 {}\n", "not a frame"],
+      [`\n2 ${"a".repeat(65)} {}\n`, "not a frame"],
+      ["\n2 {}\n", "not a frame"],
+      ["", "not a frame"],
+      [`\n1048577 m3 ${"a".repeat(1048704)}\n`, "the frame is larger than 1048704 bytes"],
+      [`\n1048577 m3 ${"a".repeat(1048577)}\n`, "not a frame"], // JSON longer than 1 MiB
+    ];
+    for (const [data, why] of bad) {
+      const r = await send("w1", data);
+      expect([r.code, r.stderr], JSON.stringify(data.slice(0, 40))).toEqual([2, `choibot-agent-exec: hsend: ${why}\n`]);
+    }
+    // The largest frame passes (1 MiB of JSON).
+    const big = `{"type":"user","x":"${"b".repeat(1048576 - 22)}"}`;
+    expect(big.length).toBe(1048576);
+    const r = await send("w1", frameOf("m9", big));
+    expect([r.code, r.stderr]).toEqual([0, ""]);
+    await waitFor(() => statSync(sd("w1", "out.jsonl")).size > 1048576, 6000);
+    expect(await run(["hsend", "w1", "x"])).toMatchObject({ code: 2, stderr: "choibot-agent-exec: usage: hsend <id>\n" });
+    expect(await run(["hkill", "w1"])).toMatchObject({ code: 0 });
+    expect(gone(s.tool, s.tstart) && gone(s.holder, s.hstart)).toBe(true);
+    expect(await send("w1", frameOf("m5", userJson("late")))).toMatchObject({ code: 3, stderr: "choibot-agent-exec: hsend: no holder for this id: w1\n" });
+  }, 30_000);
+
+  it("hstream: the header, then the bytes from the offset; it follows while the tool lives and ends with it; gen.1 gives out.1.jsonl; a new start moves the files", async () => {
+    expect(await run(["hstream", "w1", "-", "0"])).toMatchObject({ code: 0, stdout: '{"gen":null,"size":0,"from":0}\n', stderr: "" });
+    const s = await spawned("w1");
+    await send("w1", frameOf("m1", userJson("one")));
+    const one = `\ngot:${userJson("one")}\n`;
+    await waitFor(() => readFileSync(sd("w1", "out.jsonl"), "utf8") === one);
+    // Live: it follows; a frame sent now comes out on the same stream.
+    const live = stream(["w1", s.gen, "0"], (o) => o.includes("two"));
+    await waitFor(() => existsSync(sd("w1", "out.jsonl")));
+    await new Promise((r) => setTimeout(r, 300));
+    await send("w1", frameOf("m2", userJson("two")));
+    const a = await live;
+    expect(header(a.out)).toEqual({ gen: s.gen, size: one.length, from: 0 });
+    expect(body(a.out)).toBe(`${one}got:${userJson("two")}\n`);
+    const size = statSync(sd("w1", "out.jsonl")).size;
+    // From an offset with the current gen; "-", an unknown gen or an offset above the size: from 0.
+    const at = (await stream(["w1", s.gen, String(one.length)], (o) => o.endsWith("two\"}}\n"))).out;
+    expect([header(at), body(at)]).toEqual([{ gen: s.gen, size, from: one.length }, `got:${userJson("two")}\n`]);
+    for (const [g, off] of [["-", "5"], ["00000000-0000-4000-8000-000000000000", "5"], [s.gen, String(size + 1)]]) {
+      const o = (await stream(["w1", g!, off!], (x) => x.endsWith("two\"}}\n"))).out;
+      expect(header(o), `${g} ${off}`).toEqual({ gen: s.gen, size, from: 0 });
+    }
+    // The tool ends: a stream ends by itself after the last byte.
+    const end = stream(["w1", s.gen, "0"]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await run(["hkill", "w1"])).toMatchObject({ code: 0 });
+    const e = await end;
+    expect([e.ended, e.code, body(e.out)]).toEqual([true, 0, readFileSync(sd("w1", "out.jsonl"), "utf8")]);
+    // Ended: no follow.
+    expect(await run(["hstream", "w1", s.gen, "1"])).toMatchObject({ code: 0, stdout: `{"gen":"${s.gen}","size":${size},"from":1}\n${readFileSync(sd("w1", "out.jsonl"), "utf8").slice(1)}` });
+    // A new start: out.jsonl to out.1.jsonl, gen to gen.1, passed and exit go.
+    writeFileSync(sd("w1", "exit"), "143\n");
+    const old = readFileSync(sd("w1", "out.jsonl"), "utf8");
+    const s2 = await spawned("w1");
+    expect(s2.gen).not.toBe(s.gen);
+    expect([readFileSync(sd("w1", "gen.1"), "utf8"), readFileSync(sd("w1", "out.1.jsonl"), "utf8")]).toEqual([`${s.gen}\n`, old]);
+    expect([existsSync(sd("w1", "exit")), readFileSync(sd("w1", "passed"), "utf8")]).toEqual([false, ""]);
+    const o1 = await run(["hstream", "w1", s.gen, "1"]);
+    expect(o1).toMatchObject({ code: 0, stdout: `{"gen":"${s.gen}","size":${old.length},"from":1}\n${old.slice(1)}`, stderr: "" });
+    for (const [g, off, why] of [["x", "0", "gen refused: x"], [s.gen.toUpperCase(), "0", `gen refused: ${s.gen.toUpperCase()}`], ["-", "-1", "offset refused: -1"], ["-", "01", "offset refused: 01"], ["-", "1e3", "offset refused: 1e3"]]) {
+      expect(await run(["hstream", "w1", g!, off!]), `${g} ${off}`).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: hstream: ${why}\n` });
+    }
+    expect(await run(["hkill", "w1"])).toMatchObject({ code: 0 });
+  }, 40_000);
+
+  it("hstream frees the disk blocks below the offset in 64 MiB steps and keeps the LF before the offset", async () => {
+    const s = await spawned("w1");
+    expect(await run(["hkill", "w1"])).toMatchObject({ code: 0 });
+    const f = sd("w1", "out.jsonl");
+    const MiB = 1024 * 1024;
+    const line = `${"x".repeat(1023)}\n`;
+    const probe = join(root, "probe");
+    writeFileSync(probe, Buffer.alloc(65536, 1));
+    let punch = true;
+    try { execFileSync("/usr/bin/fallocate", ["--punch-hole", "--offset", "0", "--length", "32768", probe], { stdio: "ignore" }); } catch { punch = false; }
+    // An offset of exactly 64 MiB: the LF at 64 MiB - 1 stays, so nothing is freed.
+    writeFileSync(f, line.repeat(65 * 1024 + 1)); // 65 MiB + 1 KiB of whole lines
+    const size = statSync(f).size;
+    const r0 = await run(["hstream", "w1", s.gen, String(64 * MiB)]);
+    expect([r0.code, r0.stderr, header(r0.stdout), body(r0.stdout).length]).toEqual([0, "", { gen: s.gen, size, from: 64 * MiB }, MiB + 1024]);
+    expect(readFileSync(f).equals(Buffer.from(line.repeat(65 * 1024 + 1)))).toBe(true);
+    // One line further: the first 64 MiB are freed (read back as zero bytes), the size stays.
+    const off = 64 * MiB + 1024;
+    const r = await run(["hstream", "w1", s.gen, String(off)]);
+    expect([r.code, r.stderr, header(r.stdout), body(r.stdout)]).toEqual([0, "", { gen: s.gen, size, from: off }, line.repeat(1024)]);
+    const buf = readFileSync(f);
+    expect([buf.length, buf[off - 1], buf[64 * MiB]]).toEqual([size, 10, 120]);
+    if (punch) expect([buf[0], buf[64 * MiB - 1], buf.subarray(0, 64 * MiB).every((x) => x === 0)]).toEqual([0, 0, true]);
+  }, 30_000);
+
+  it("hkill: TERM to the holder's session (a child of the tool too), KILL after 5 s for one that ignores TERM; nothing runs: exit 0; int: SIGINT first", async () => {
+    expect(await run(["hkill", "w0"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    const s = await spawned("w1", ["kid"]);
+    const kid = Number(readFileSync(join(s.cwd, "kid.pid"), "utf8"));
+    const kstart = startOf(kid);
+    track(kid);
+    expect(fieldsOf(kid)[3]).toBe(String(s.holder));
+    const k = await run(["hkill", "w1"]);
+    expect([k.code, k.stdout, k.stderr]).toEqual([0, "", ""]);
+    expect([gone(s.tool, s.tstart), gone(s.holder, s.hstart), gone(kid, kstart)]).toEqual([true, true, true]);
+    expect(k.ms).toBeLessThan(4000);
+    // The sweep sends TERM in no fixed order: when the tool ends first, the holder writes its
+    // TERM exit before its own TERM comes (the console reads it with its own "killed" mark).
+    const a1 = await alive("w1");
+    expect([a1.holder, a1.tool, a1.gen]).toEqual([false, false, s.gen]);
+    expect([null, "143 TERM"]).toContain(a1.exit === null ? null : `${a1.exit.code} ${a1.exit.signal}`);
+    const st = await spawned("w2", ["stubborn"]);
+    const k2 = await run(["hkill", "w2"]);
+    expect([k2.code, gone(st.tool, st.tstart), gone(st.holder, st.hstart)]).toEqual([0, true, true]);
+    expect(k2.ms).toBeGreaterThanOrEqual(4900);
+    // int: a tool that takes SIGINT ends with 130; the holder writes it.
+    writeFileSync(join(bin, "nodetool"), `#!${process.execPath}\nprocess.on("SIGINT", () => process.exit(130));\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
+    const c = cwdOf("w3");
+    expect(await run(["hspawn", "w3", c, "stream", "--", "nodetool"])).toMatchObject({ code: 0, stderr: "" });
+    const [hp, hs] = readFileSync(sd("w3", "holder"), "utf8").split(" ");
+    const [tp, ts] = readFileSync(sd("w3", "pid"), "utf8").split(" ");
+    track(Number(hp));
+    track(Number(tp));
+    await new Promise((r) => setTimeout(r, 500));
+    const t0 = Date.now();
+    const k3 = await run(["hkill", "w3", "int"]);
+    expect([k3.code, k3.stderr, gone(Number(tp), ts!), gone(Number(hp), hs!)]).toEqual([0, "", true, true]);
+    const a = await alive("w3");
+    expect([a.holder, a.tool, a.exit?.code, a.exit?.signal]).toEqual([false, false, 130, "INT"]);
+    expect(a.exit!.at).toBeGreaterThanOrEqual(t0 - 1000);
+    expect(a.exit!.at).toBeLessThanOrEqual(Date.now() + 1000);
+    expect(await run(["hread", "w3", "exit"])).toMatchObject({ code: 0, stdout: "130\n" });
+    // A tool that ignores SIGINT: after 10 s, hkill goes on as with no word.
+    const sb = await spawned("w4", ["noint"]);
+    const k4 = await run(["hkill", "w4", "int"]);
+    expect([k4.code, gone(sb.tool, sb.tstart), gone(sb.holder, sb.hstart)]).toEqual([0, true, true]);
+    expect(k4.ms).toBeGreaterThanOrEqual(9900);
+    expect(await run(["hkill", "w4", "now"])).toMatchObject({ code: 2, stderr: "choibot-agent-exec: usage: hkill <id> [int|purge]\n" });
+  }, 40_000);
+
+  it("hkill sweeps the scope of the id (a process in a new session), never a cgroup of another name", async () => {
+    const id = `hk${randomBytes(4).toString("hex")}`;
+    const cwd = cwdOf(id);
+    const r = await new Promise<number | null>((res) => {
+      const c = spawn("/usr/bin/systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=agent-headless-${id}`, "--",
+        HELPER, "hspawn", id, cwd, "stream", "--", "faketool", "away"], { env: { ...process.env, ...baseEnv() } as NodeJS.ProcessEnv, stdio: "ignore" });
+      c.on("close", (code) => res(code));
+    });
+    expect(r).toBe(0);
+    const hf = readFileSync(sd(id, "holder"), "utf8").trim().split(" ");
+    track(Number(hf[0]));
+    expect(hf[3]).toMatch(new RegExp(`/agent-headless-${id}\\.scope$`));
+    await waitFor(() => existsSync(join(cwd, "kid.pid")));
+    const kid = Number(readFileSync(join(cwd, "kid.pid"), "utf8"));
+    const kstart = startOf(kid);
+    track(kid);
+    expect(fieldsOf(kid)[3]).not.toBe(hf[0]);
+    expect(await run(["hkill", id])).toMatchObject({ code: 0, stderr: "" });
+    expect(gone(kid, kstart)).toBe(true);
+    // In the test's own cgroup (not a scope of this id): the process in a new session stays.
+    const s = await spawned("w2", ["away"]);
+    const kid2 = Number(readFileSync(join(s.cwd, "kid.pid"), "utf8"));
+    const k2start = startOf(kid2);
+    track(kid2);
+    expect(await run(["hkill", "w2"])).toMatchObject({ code: 0, stderr: "" });
+    expect([gone(s.tool, s.tstart), gone(kid2, k2start)]).toEqual([true, false]);
+  }, 30_000);
+
+  it("hkill purge: the session folder goes (links in it go, never their targets); a missing folder: exit 0", async () => {
+    const s = await spawned("w1");
+    const keep = join(root, "keep");
+    mkdirSync(join(keep, "in"), { recursive: true });
+    writeFileSync(join(keep, "in", "f"), "x");
+    symlinkSync(keep, sd("w1", "lnk"));
+    mkdirSync(join(sd("w1"), "sub", "deep"), { recursive: true });
+    writeFileSync(join(sd("w1"), "sub", "deep", "f"), "x");
+    expect(await run(["hkill", "w1", "purge"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect([existsSync(sd("w1")), readFileSync(join(keep, "in", "f"), "utf8"), gone(s.tool, s.tstart)]).toEqual([false, "x", true]);
+    expect(await run(["hkill", "w1", "purge"])).toMatchObject({ code: 0, stderr: "" });
+  }, 20_000);
+
+  it("halive and hread: the exit code with its signal and time; a pid or holder file of another start, boot or form is not live; hread's windows", async () => {
+    const s = await spawned("w1", ["exit=3"]).catch(() => undefined);
+    void s;
+    await waitFor(() => existsSync(sd("w1", "exit")));
+    const a = await alive("w1");
+    expect([a.holder, a.tool, a.exit?.code, a.exit?.signal]).toEqual([false, false, 3, null]);
+    expect(a.exit!.at).toBe(Math.floor(statSync(sd("w1", "exit")).mtimeMs));
+    expect(await run(["hread", "w1", "err"])).toMatchObject({ code: 0, stdout: "tool: bye\n", stderr: "" });
+    expect(await run(["hread", "w1", "exit"])).toMatchObject({ code: 0, stdout: "3\n" });
+    const cwd = cwdOf("w2");
+    expect(await run(["hspawn", "w2", cwd, "stream", "--", "faketool", "term"])).toMatchObject({ code: 0 });
+    await waitFor(() => existsSync(sd("w2", "exit")));
+    expect((await alive("w2")).exit).toMatchObject({ code: 143, signal: "TERM" });
+    // Live checks: another start time, another boot, a pid of another account, a bad form.
+    const t = await spawned("w3");
+    const pidLine = readFileSync(sd("w3", "pid"), "utf8");
+    for (const bad of [`${t.tool} 1 ${BOOT_ID}\n`, `${t.tool} ${t.tstart} 00000000-0000-0000-0000-000000000000\n`, `1 ${startOf(1) || "1"} ${BOOT_ID}\n`, `${t.tool}\n`, "x y z\n", ""]) {
+      writeFileSync(sd("w3", "pid"), bad);
+      expect((await alive("w3")).tool, bad).toBe(false);
+    }
+    writeFileSync(sd("w3", "pid"), pidLine);
+    expect(await alive("w3")).toMatchObject({ holder: true, tool: true });
+    for (const bad of ["x\n", "999 1 2 3\n", "1.5\n", "-1\n", "1000\n"]) {
+      writeFileSync(sd("w3", "exit"), bad);
+      expect((await alive("w3")).exit, bad).toBe(null);
+    }
+    rmSync(sd("w3", "exit"));
+    writeFileSync(sd("w3", "gen"), "not-a-uuid\n");
+    expect((await alive("w3")).gen).toBe(null);
+    expect(await alive("w9")).toEqual({ holder: false, tool: false, gen: null, exit: null });
+    // hread: passed whole up to 1 MiB, else the last 1 MiB from a line start; err the last 64 KiB.
+    const ids = Array.from({ length: 20000 }, (_, i) => `id-${String(i).padStart(60, "0")}\n`).join(""); // 1.28 MB
+    writeFileSync(sd("w3", "passed"), ids);
+    const p = (await run(["hread", "w3", "passed"])).stdout;
+    expect(p.length).toBeLessThanOrEqual(1048576);
+    expect(ids.endsWith(p) && ids[ids.length - p.length - 1] === "\n" && p.length > 1048576 - 64).toBe(true);
+    writeFileSync(sd("w3", "passed"), "a\nb\n");
+    expect((await run(["hread", "w3", "passed"])).stdout).toBe("a\nb\n");
+    writeFileSync(sd("w3", "err.log"), `${"e".repeat(70000)}END`);
+    const e = (await run(["hread", "w3", "err"])).stdout;
+    expect([e.length, e.endsWith("END")]).toEqual([65536, true]);
+    writeFileSync(sd("w3", "exit"), `${"9".repeat(100)}\n2\n`);
+    expect((await run(["hread", "w3", "exit"])).stdout).toBe("9".repeat(64));
+    rmSync(sd("w3", "exit"));
+    expect(await run(["hread", "w3", "exit"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(await run(["hread", "w9", "err"])).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    symlinkSync(join(root, "agent-exec.conf"), sd("w3", "exit"));
+    expect(await run(["hread", "w3", "exit"])).toMatchObject({ code: 2, stdout: "", stderr: "choibot-agent-exec: hread: exit is a link\n" });
+    expect(await run(["hread", "w3", "pid"])).toMatchObject({ code: 2, stderr: "choibot-agent-exec: hread: name refused: pid\n" });
+    expect(await run(["hkill", "w3"])).toMatchObject({ code: 0 });
+  }, 30_000);
+
+  it("hspawn: a holder that writes no pid file in 10 s: exit 5 with the end of err.log, the holder group killed; one that ends at once: exit 5 at once", async () => {
+    const mk = (name: string, body: string): string => {
+      const f = join(root, name);
+      writeFileSync(f, replaceBlock(readFileSync(HELPER, "utf8"), "HOLDER_SH", heredocBlock("HOLDER_SH", body)), { mode: 0o755 });
+      return f;
+    };
+    const quick = mk("helper-quick", "echo 'holder: broke' >&2\nexit 70\n");
+    const cwd = cwdOf("w1");
+    const r = await run(["hspawn", "w1", cwd, "stream", "--", "faketool"], { helper: quick });
+    expect([r.code, r.stderr]).toEqual([5, "choibot-agent-exec: hspawn: the holder wrote no pid file in 10 s: w1\nholder: broke\n"]);
+    expect(r.ms).toBeLessThan(3000);
+    expect(existsSync(sd("w1", "env"))).toBe(false);
+    const slow = mk("helper-slow", `echo $$ > ${join(root, "slow.pid")}\nexec /bin/sleep 300\n`);
+    const r2 = await run(["hspawn", "w2", cwdOf("w2"), "stream", "--", "faketool"], { helper: slow });
+    expect([r2.code, r2.stderr]).toEqual([5, "choibot-agent-exec: hspawn: the holder wrote no pid file in 10 s: w2\n"]);
+    expect(r2.ms).toBeGreaterThanOrEqual(9900);
+    const sp = Number(readFileSync(join(root, "slow.pid"), "utf8"));
+    await waitFor(() => startOf(sp) === "", 2000);
+    expect(existsSync(sd("w2", "env"))).toBe(false);
+  }, 30_000);
+
+  // Second read N5: also a C1 control in its UTF-8 form (C2 80 to C2 9F; C2 9B is CSI), and a pair
+  // that a drop joins (C2 C2 9B 9B). Other UTF-8 text (NBSP C2 A0, é, € with its byte 82) stays.
+  it("hspawn: the end of err.log on stderr keeps text, tab and line end, and drops each other control byte (an escape sequence does not reach a log or a terminal)", async () => {
+    const f = join(root, "helper-esc");
+    const body = "printf 'holder: \\033[31mred\\033[0m\\ta\\033]0;title\\007b\\rc\\001\\177d\\302\\2330m\\302\\302\\233\\233e\\302\\200f\\302\\240g\\303\\251h\\342\\202\\254i\\n' >&2\nexit 70\n";
+    writeFileSync(f, replaceBlock(readFileSync(HELPER, "utf8"), "HOLDER_SH", heredocBlock("HOLDER_SH", body)), { mode: 0o755 });
+    const r = await run(["hspawn", "w1", cwdOf("w1"), "stream", "--", "faketool"], { helper: f });
+    expect(readFileSync(sd("w1", "err.log"), "latin1")).toBe("holder: \x1b[31mred\x1b[0m\ta\x1b]0;title\x07b\rc\x01\x7fd\xc2\x9b0m\xc2\xc2\x9b\x9be\xc2\x80f\xc2\xa0g\xc3\xa9h\xe2\x82\xaci\n");
+    expect([r.code, r.stderr]).toEqual([5, "choibot-agent-exec: hspawn: the holder wrote no pid file in 10 s: w1\nholder: [31mred[0m\ta]0;titlebcd0mef\u00a0g\u00e9h\u20aci\n"]);
+  });
+
+  it("hsend with a 1 s limit (a copy of the helper): a lock or a write that does not end gives exit 5 while the holder lives, exit 3 when the holder ended during the wait", async () => {
+    const copy = join(root, "agent-exec-hsend-1s");
+    writeFileSync(copy, readFileSync(HELPER, "utf8").replace(/^readonly HSEND_LIMIT=\d+$/m, "readonly HSEND_LIMIT=1"));
+    chmodSync(copy, 0o755);
+    // A session folder with a live holder of this account and a FIFO that nobody reads: the
+    // open of dd blocks (as when the holder ends between the check and the open).
+    const dir = sd("w9");
+    mkdirSync(dir, { mode: 0o700 });
+    execFileSync("mkfifo", ["-m", "600", join(dir, "in.fifo")]);
+    const holder = (): number => {
+      const c = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
+      track(c.pid);
+      writeFileSync(join(dir, "holder"), `${c.pid} ${startOf(c.pid!)} ${BOOT_ID} x\n`, { mode: 0o600 });
+      return c.pid!;
+    };
+    // True when a process in the session folder runs a command line that starts with `head`.
+    const runs = (head: string): boolean => readdirSync("/proc").some((n) => {
+      if (!/^\d+$/.test(n)) return false;
+      try { return readlinkSync(`/proc/${n}/cwd`) === dir && readFileSync(`/proc/${n}/cmdline`, "latin1").startsWith(head); } catch { return false; }
+    });
+    const ends = async (pid: number, head: string, p: Promise<Run>): Promise<Run> => {
+      await waitFor(() => runs(head), 4000);
+      process.kill(pid, "SIGKILL");
+      await waitFor(() => startOf(pid) === "", 2000);
+      return p;
+    };
+    const frame = frameOf("m1", userJson("x"));
+    const late = "choibot-agent-exec: hsend: the write did not end in 1 s: w9\n";
+    const gone3 = "choibot-agent-exec: hsend: no holder for this id: w9\n";
+    let h = holder();
+    expect(await run(["hsend", "w9"], { helper: copy, input: frame })).toMatchObject({ code: 5, stderr: late });
+    expect(await ends(h, "dd\0", run(["hsend", "w9"], { helper: copy, input: frame }))).toMatchObject({ code: 3, stderr: gone3 });
+    // The lock of the folder held by another call.
+    h = holder();
+    const lock = spawn("flock", ["-x", dir, "/bin/sleep", "30"], { stdio: "ignore" });
+    track(lock.pid);
+    await waitFor(() => { try { execFileSync("flock", ["-n", dir, "true"]); return false; } catch { return true; } }, 4000);
+    expect(await run(["hsend", "w9"], { helper: copy, input: frame })).toMatchObject({ code: 5, stderr: "choibot-agent-exec: hsend: another write of this id did not end in 1 s: w9\n" });
+    expect(await ends(h, "flock\0-w\0", run(["hsend", "w9"], { helper: copy, input: frame }))).toMatchObject({ code: 3, stderr: gone3 });
+    lock.kill("SIGKILL");
+  }, 30_000);
+
+  it("a key in the env of the call is refused by each h-verb", async () => {
+    for (const v of [["hspawn", "w1", ws, "stream", "--", "faketool"], ["hspawn-claude", "w1", ws, "-", "--"], ["hsend", "w1"], ["hstream", "w1", "-", "0"], ["hkill", "w1"], ["halive", "w1"], ["hread", "w1", "err"]]) {
+      for (const k of KEY_NAMES) {
+        const r = await run(v, { env: { [k]: "x" } });
+        expect([r.code, r.stderr], `${v[0]} ${k}`).toEqual([2, `choibot-agent-exec: ${v[0]}: the key ${k} in the environment of the call is refused\n`]);
+      }
+    }
+  }, 30_000);
+
+  describe("hspawn-claude", () => {
+    let t: TokenHome;
+    let clone = "";
+    beforeEach(() => {
+      t = tokenHome();
+      writeFileSync(join(bin, "claude"), `#!/bin/bash\nprintf '%s\\0' "$@" > "${t.h}/claude.args"\ncat /proc/$$/environ > "${t.h}/claude.env"\necho $$ > "${t.h}/claude.pid.part"; mv "${t.h}/claude.pid.part" "${t.h}/claude.pid"\nexec /bin/cat\n`, { mode: 0o755 });
+      writeFileSync(join(bin, "node"), `#!/bin/sh\nprintf '%s\\0' "$@" > "${t.h}/node.args"\n`, { mode: 0o755 });
+      clone = join(homes, "clones", "w1");
+      mkdirSync(clone, { recursive: true });
+    });
+    const env = (): Record<string, string> => ({ ...SECRETS, CLAUDE_CONFIG_DIR: `${t.h}/.claude`, CHOIBOT_AGENT_ID: "w1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "0" });
+    const hc = (id: string, cwd: string, cl: string, args: string[], e = env()): Promise<Run> => run(["hspawn-claude", id, cwd, cl, "--", ...args], { helper: t.helper, env: e });
+
+    it("starts claude with the stream flags on the token: argv, env (token only in claude's env, TODO key 1), the onboard step; a frame reaches it", async () => {
+      putToken(t, `${t.mark}\n`);
+      const args = ["--dangerously-skip-permissions", "--model", "opus", "--disallowedTools", "Bash,Edit", "--setting-sources", "user"];
+      expect(await hc("w1", clone, clone, args)).toMatchObject({ code: 0, stdout: "", stderr: "" });
+      await waitFor(() => existsSync(join(t.h, "claude.pid")));
+      const pid = Number(readFileSync(join(t.h, "claude.pid"), "utf8"));
+      const [hp] = readFileSync(sd("w1", "holder"), "utf8").split(" ");
+      track(Number(hp));
+      track(pid);
+      expect(nulList(join(t.h, "claude.args"))).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages", ...args]);
+      expect(nulList(join(t.h, "node.args"))).toEqual(["-e", ONBOARD_JS, "--", clone, ""]);
+      expect(parseEnviron(readFileSync(join(t.h, "claude.env"), "utf8"))).toEqual({
+        HOME: t.h, PATH: `${bin}:/usr/bin:/bin`, CHOIBOT_AGENT_ID: "w1", TERM: "dumb", CLAUDE_CONFIG_DIR: `${t.h}/.claude`, PWD: clone,
+        XDG_RUNTIME_DIR: `${t.h}/.r`, CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", CLAUDE_CODE_OAUTH_TOKEN: t.mark,
+      });
+      for (const d of readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+        let cmd = "";
+        let e = "";
+        try { cmd = readFileSync(`/proc/${d}/cmdline`, "latin1"); e = readFileSync(`/proc/${d}/environ`, "latin1"); } catch { continue; }
+        expect(cmd.includes(t.mark), `cmdline of ${d}`).toBe(false);
+        expect(e.includes(t.mark), `environ of ${d}`).toBe(Number(d) === pid);
+      }
+      for (const f of readdirSync(sd("w1"))) {
+        if (f !== "in.fifo") expect(readFileSync(sd("w1", f), "latin1").includes(t.mark), f).toBe(false);
+      }
+      expect(await send("w1", frameOf("m1", userJson("hi")))).toMatchObject({ code: 0 });
+      await waitFor(() => readFileSync(sd("w1", "out.jsonl"), "utf8").includes('"hi"'));
+      expect(await hc("w1", clone, clone, args)).toMatchObject({ code: 4, stdout: "", stderr: "choibot-agent-exec: hspawn-claude: a holder runs for this id: w1\n" });
+      expect(await run(["hkill", "w1"], { helper: t.helper })).toMatchObject({ code: 0 });
+    }, 20_000);
+
+    it("refusals: --bare, a prompt, another --setting-sources, a clone outside; no sign-in: exit 78 and no folder change (78 a); a token line that cannot be read: hread exit 78 (78 b)", async () => {
+      putToken(t, `${t.mark}\n`);
+      const cases: Array<[string[], string]> = [
+        [["--bare"], "hspawn-claude: argument refused: --bare"],
+        [["the prompt"], "hspawn-claude: argument refused: the prompt"],
+        [["--setting-sources", "project"], "hspawn-claude: setting sources other than user refused"],
+        [["--input-format", "text"], "hspawn-claude: argument refused: --input-format"],
+        [["-p"], "hspawn-claude: argument refused: -p"],
+      ];
+      for (const [args, why] of cases) {
+        const r = await hc("w1", ws, "-", args);
+        expect([r.code, r.stderr], args.join(" ")).toEqual([2, `choibot-agent-exec: ${why}\n`]);
+      }
+      expect(await run(["hspawn-claude", "w1", ws, "-", "x"], { helper: t.helper, env: env() })).toMatchObject({ code: 2, stderr: "choibot-agent-exec: usage: hspawn-claude <id> <cwd> <clone|-> -- <claude args...>\n" });
+      expect(readdirSync(hd)).toEqual([]);
+      // 78 (a): an earlier session's files stay as they are.
+      mkdirSync(sd("w1"), { mode: 0o700 });
+      writeFileSync(sd("w1", "out.jsonl"), "old\n");
+      writeFileSync(sd("w1", "gen"), "11111111-1111-4111-8111-111111111111\n");
+      rmSync(t.tok);
+      const r = await hc("w1", ws, "-", []);
+      expect([r.code, r.stderr]).toEqual([78, "choibot-agent-exec: no Claude sign-in for this account\n"]);
+      expect(readdirSync(sd("w1")).sort()).toEqual(["gen", "out.jsonl"]);
+      expect(readFileSync(sd("w1", "out.jsonl"), "utf8")).toBe("old\n");
+      // 78 (b): the file is there (not empty) but holds no token line.
+      putToken(t, "\n");
+      expect(await hc("w1", ws, "-", [])).toMatchObject({ code: 0, stderr: "" });
+      track(Number(readFileSync(sd("w1", "holder"), "utf8").split(" ")[0]));
+      await waitFor(() => existsSync(sd("w1", "exit")));
+      expect(await run(["hread", "w1", "exit"], { helper: t.helper })).toMatchObject({ code: 0, stdout: "78\n" });
+      expect((await run(["halive", "w1"], { helper: t.helper })).stdout).toMatch(/^\{"holder":false,"tool":false,"gen":"[0-9a-f-]{36}","exit":\{"code":78,"signal":null,"at":\d+\}\}\n$/);
+      expect((await run(["hread", "w1", "err"], { helper: t.helper })).stdout).toBe("the Claude sign-in of this account cannot be read\n");
+      expect(existsSync(join(t.h, "claude.pid"))).toBe(false);
+    }, 20_000);
+
+    it("the core limit: claude has 1 byte; a launch that cannot have it is refused with no folder change; the launch shell's own refusal is in the error output", async () => {
+      putToken(t, `${t.mark}\n`);
+      writeFileSync(t.pattern, "|/x %p\n");
+      const args = ["hspawn-claude", "w1", ws, "-", "--"];
+      expect(await runHardZero(t.helper, args, { env: env() })).toMatchObject({ code: 2, stdout: "", stderr: `choibot-agent-exec: ${CORE_PROGRAM}\n` });
+      expect([readdirSync(hd), existsSync(join(t.h, ".r"))]).toEqual([[], false]);
+      expect(await runHardZero(shellOnly(t), args, { env: env() })).toMatchObject({ code: 0, stderr: "" });
+      track(Number(readFileSync(sd("w1", "holder"), "utf8").split(" ")[0]));
+      await waitFor(() => existsSync(sd("w1", "exit")));
+      expect((await run(["hread", "w1", "exit"], { helper: t.helper })).stdout).toBe("2\n");
+      expect((await run(["hread", "w1", "err"], { helper: t.helper })).stdout).toBe(`${CORE_PROGRAM}\n`);
+      expect(existsSync(join(t.h, "claude.pid"))).toBe(false);
+      if (HARD_ZERO) writeFileSync(t.pattern, "core\n");
+      expect(await hc("w1", ws, "-", [])).toMatchObject({ code: 0, stderr: "" });
+      await waitFor(() => existsSync(join(t.h, "claude.pid")));
+      const pid = Number(readFileSync(join(t.h, "claude.pid"), "utf8"));
+      track(Number(readFileSync(sd("w1", "holder"), "utf8").split(" ")[0]));
+      track(pid);
+      expect(coreLine(readFileSync(`/proc/${pid}/limits`, "utf8"))).toBe(HARD_ZERO ? "0 0" : "1 1");
+      expect(await run(["hkill", "w1"], { helper: t.helper })).toMatchObject({ code: 0 });
+    }, 20_000);
+
+    it("as the persistent agents' account: CHIEF_HEADLESS_DIR; --setting-sources user added; hspawn refused", async () => {
+      putToken(t, `${t.mark}\n`);
+      const chd = join(homes, "chief", ".headless");
+      const cwd = join(homes, "chief", "fleet-master", "agent");
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(chd, { mode: 0o700 });
+      const cdt = mkdtempSync("/tmp/hct-");
+      extraDirs.push(cdt);
+      writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`, `CHIEF_HEADLESS_DIR=${chd}`, `CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${cdt}`, ...chiefKeys()]);
+      expect(await run(["caps"], { helper: t.helper })).toMatchObject({ code: 0, stdout: "hverbs=1 tools=claude\n", stderr: "" });
+      const r = await run(["hspawn", "w1", cwd, "stream", "--", "faketool"], { helper: t.helper });
+      expect([r.code, r.stderr]).toEqual([2, "choibot-agent-exec: verb refused for the persistent agents' account: hspawn\n"]);
+      expect(await hc("fleet-master", cwd, "-", ["--model", "opus"])).toMatchObject({ code: 0, stderr: "" });
+      await waitFor(() => existsSync(join(t.h, "claude.pid")));
+      track(Number(readFileSync(join(chd, "fleet-master", "holder"), "utf8").split(" ")[0]));
+      track(Number(readFileSync(join(t.h, "claude.pid"), "utf8")));
+      expect(nulList(join(t.h, "claude.args")).slice(7)).toEqual(["--model", "opus", "--setting-sources", "user"]);
+      // No home word from hspawn-claude, also in the agent folder of a home (claude -p asks no folder question).
+      expect(nulList(join(t.h, "node.args"))).toEqual(["-e", ONBOARD_JS, "--", "", ""]);
+      expect(readdirSync(hd)).toEqual([]);
+      expect(await run(["halive", "fleet-master"], { helper: t.helper })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^\{"holder":true,"tool":true,/) });
+      expect(await run(["hkill", "fleet-master", "purge"], { helper: t.helper })).toMatchObject({ code: 0, stderr: "" });
+      expect(readdirSync(chd)).toEqual([]);
+      // Without CHIEF_HEADLESS_DIR: hverbs=0 (HEADLESS_DIR is the workers' folder).
+      writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`, `CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${cdt}`, ...chiefKeys()]);
+      expect((await run(["caps"], { helper: t.helper })).stdout).toBe("hverbs=0 tools=claude\n");
+    }, 20_000);
+  });
+});
+
+describe("deploy/choibot-agent-exec: the embedded copies (scripts/embed-helper.ts)", () => {
+  it("ONBOARD_JS between its marks is the text of claude-trust.ts (after a change there, run the embed script)", () => {
+    const src = readFileSync(HELPER, "utf8");
+    expect(replaceBlock(src, "ONBOARD_JS", heredocBlock("ONBOARD_JS", ONBOARD_JS))).toBe(src);
+    const block = src.slice(src.indexOf("# BEGIN ONBOARD_JS\n"), src.indexOf("# END ONBOARD_JS\n"));
+    const out = execFileSync("/bin/bash", ["-c", `${block}\nprintf '%s' "$ONBOARD_JS"`], { encoding: "utf8" });
+    expect(out).toBe(ONBOARD_JS);
+  });
+
+  it("HOLDER_SH between its marks is the text of server/agents/headless/holder.sh (after a change there, run the embed script)", () => {
+    const src = readFileSync(HELPER, "utf8");
+    const holder = readFileSync(HOLDER_SRC, "utf8");
+    expect(replaceBlock(src, "HOLDER_SH", heredocBlock("HOLDER_SH", holder))).toBe(src);
+    const block = src.slice(src.indexOf("# BEGIN HOLDER_SH\n"), src.indexOf("# END HOLDER_SH\n"));
+    const out = execFileSync("/bin/bash", ["-c", `${block}\nprintf '%s' "$HOLDER_SH"`], { encoding: "utf8" });
+    expect(out).toBe(holder);
+  });
+
+  it("each copy loads only in the functions that use it, before the use (a load at the top cost each call of the helper about 8 ms)", () => {
+    const src = readFileSync(HELPER, "utf8");
+    expect(src).toMatch(/^load_onboard_js\(\) \{\n# BEGIN ONBOARD_JS\n/m);
+    expect(src).toMatch(/\n# END ONBOARD_JS\n {2}readonly ONBOARD_JS\n\}\n/);
+    expect(src).toMatch(/^load_holder_sh\(\) \{\n# BEGIN HOLDER_SH\n/m);
+    expect(src).toMatch(/\n# END HOLDER_SH\n {2}readonly HOLDER_SH\n\}\n/);
+    const body = (fn: string): string => {
+      const i = src.indexOf(`\n${fn}() {\n`);
+      expect(i, fn).toBeGreaterThan(0);
+      return src.slice(i, src.indexOf("\n}\n", i));
+    };
+    for (const [fn, load, use] of [
+      ["cmd_spawn_claude", "load_onboard_js", '"$ONBOARD_JS"'],
+      ["cmd_hspawn_claude", "load_onboard_js", '"$ONBOARD_JS"'],
+      ["h_launch", "load_holder_sh", '"$HOLDER_SH"'],
+    ]) {
+      const b = body(fn);
+      expect(b.indexOf(`\n  ${load}\n`), fn).toBeGreaterThan(0);
+      expect(b.indexOf(`\n  ${load}\n`), fn).toBeLessThan(b.indexOf(use));
+    }
+    // No other use of the two texts.
+    expect(src.split("\n").filter((l) => !l.trimStart().startsWith("#") && /"\$(ONBOARD_JS|HOLDER_SH)"/.test(l))).toHaveLength(3);
+  });
+
+  it("heredocBlock refuses a text with no final LF, a NUL or its own end line; replaceBlock wants exactly one begin mark and an end mark", () => {
+    expect(() => heredocBlock("X", "a")).toThrow(/newline/);
+    expect(() => heredocBlock("X", "a\0\n")).toThrow(/NUL/);
+    expect(() => heredocBlock("X", "a\nX_END\nb\n")).toThrow(/X_END/);
+    expect(heredocBlock("X", "a\n")).toBe("IFS= read -r -d '' X <<'X_END' || :\na\nX_END\n");
+    expect(() => replaceBlock("x", "X", "")).toThrow(/begin mark/);
+    expect(() => replaceBlock("# BEGIN X\n# BEGIN X\n# END X\n", "X", "")).toThrow(/begin mark/);
+    expect(() => replaceBlock("# BEGIN X\n", "X", "")).toThrow(/end mark/);
+    expect(replaceBlock("a\n# BEGIN X\nold\n# END X\nb\n", "X", "new\n")).toBe("a\n# BEGIN X\nnew\n# END X\nb\n");
   });
 });

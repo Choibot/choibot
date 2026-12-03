@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
-import { addWork, backWork, dropWork, fetchWork, lateWord, makeItem, moveId, orderWork, readGate, renameWork, settledOrder, shownIds, sortWord, topWork, WorkRefused } from "./work";
+import { addWork, backWork, dropWork, fetchWork, firstWork, lateWord, makeItem, moveId, orderWork, readGate, refusedWork, renameWork, settledOrder, shownIds, sortWord, topWork, WorkRefused } from "./work";
+import type { WorkView } from "../../server/chief/work/types";
+import { Remembered } from "./viewCache";
 
 const deps = (res: Response | (() => Response)) => {
   const fn = vi.fn(async () => (typeof res === "function" ? res() : res));
@@ -148,5 +150,22 @@ describe("readGate", () => {
     expect(g.fresh(a)).toBe(true);
     expect(g.take(b)).toBe(true);
     expect(g.fresh(a)).toBe(false);
+  });
+});
+
+describe("the remembered list of a lead", () => {
+  const view = { area: "console", count: 1 } as WorkView;
+  const store = () => { const st = new Remembered<WorkView>(2); st.set("console", view); return st; };
+  it("a pane that opens again starts with the last list; a first open and no area start with none", () => {
+    expect(firstWork(store(), "console")).toEqual({ area: "console", view, refusal: null, remembered: true });
+    expect(firstWork(store(), "other").view).toBeNull();
+    expect(firstWork(store(), null)).toEqual({ area: null, view: null, refusal: null, remembered: false });
+  });
+  it("a refused read takes a remembered list away and shows its sentence", () => {
+    expect(refusedWork(firstWork(store(), "console"), "console", "Pair this browser.")).toEqual({ area: "console", view: null, refusal: "Pair this browser.", remembered: false });
+  });
+  it("a refused read keeps a list that this pane read itself", () => {
+    const s = { area: "console", view, refusal: null, remembered: false };
+    expect(refusedWork(s, "console", "Pair this browser.")).toBe(s);
   });
 });

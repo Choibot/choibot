@@ -6,6 +6,7 @@ import { PR_URL_RE } from "../../master/events.js";
 import { oneLine } from "../../text.js";
 import { isWidgetId } from "../../widgets/paths.js";
 import type { QueueKind } from "../kinds.js";
+import { isNotice } from "./notice.js";
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN } from "./rich.js";
 import type { QueueItem } from "./types.js";
 
@@ -198,6 +199,13 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
     case "question":
       // A pin ticket: only Pin or No, with no text and no image.
       if (item.pin) return value === "pin" || value === "no" ? done(false) : fail("value must be pin or no");
+      // A notice (notice.ts): Done, or a text. Nobody gets the answer, so it takes no image.
+      if (isNotice(item)) {
+        if (value !== "approve" && value !== "reply") return fail("value must be approve or reply");
+        if (images.length > 0) return fail("a notice takes no images");
+        if (value === "approve" && text) return fail("approve takes no text: send a text as reply");
+        return done(value === "reply");
+      }
       if (value === "reply") return done(true, true);
       return fail("value must be reply");
     // The console's own ticket (spec §5.7): no value is an answer. Deploy has its own route.

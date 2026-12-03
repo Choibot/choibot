@@ -112,12 +112,12 @@ describe("GET /api/agents/:id/thread: subagents", () => {
     const body = res.json();
     expect(body.items).toMatchObject([
       { kind: "user", id: "u1" },
-      { kind: "step", id: "toolu_1", tool: "Agent", label: "Build the reminders (subagent)", agent: DONE, bg: true },
-      { kind: "step", id: "toolu_2", tool: "Agent", label: "Review the reminders feature (subagent)", agent: RUN, bg: true },
+      { kind: "step", id: "toolu_1", tool: "Agent", label: "Build the reminders (sub-agent)", agent: DONE, bg: true },
+      { kind: "step", id: "toolu_2", tool: "Agent", label: "Review the reminders feature (sub-agent)", agent: RUN, bg: true },
       { kind: "assistant", id: "a1" },
       { kind: "note", id: "n1", text: "Subagent finished: Build the reminders" },
     ]);
-    expect(body.subs[DONE]).toMatchObject({ description: "Build the reminders", agentType: "general-purpose", state: "done", end: TS, steps: 2, step: "Fetch the facts (subagent)" });
+    expect(body.subs[DONE]).toMatchObject({ description: "Build the reminders", agentType: "general-purpose", state: "done", end: TS, steps: 2, step: "Fetch the facts (sub-agent)" });
     expect(body.subs[RUN]).toMatchObject({ description: "Review the reminders feature", state: "running", steps: 1, step: "Read the spec" });
     expect(Object.keys(body.subs).sort()).toEqual([RUN, DONE].sort());
     // No brief, no tool input or output, no notification text.
@@ -187,7 +187,7 @@ describe("GET /api/agents/:id/thread: subagents", () => {
     expect(body.items).toMatchObject([
       { kind: "user", id: "b2", text: "Build it." },
       { kind: "step", id: "toolu_b", tool: "Bash", label: "Run the tests", end: TS },
-      { kind: "step", id: "toolu_c", tool: "Agent", label: "Fetch the facts (subagent)", agent: NESTED, bg: true },
+      { kind: "step", id: "toolu_c", tool: "Agent", label: "Fetch the facts (sub-agent)", agent: NESTED, bg: true },
       { kind: "assistant", id: "s6", text: "The reminders are **built**.", final: true },
     ]);
     // Its own state, and the state of the subagent it started.

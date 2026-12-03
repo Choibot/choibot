@@ -4,7 +4,15 @@
 // optional steps, and says pass or fail for each step. README.md next to this file says what
 // it proves, what it cannot prove, and the checks a person does on the first real server.
 //
-//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--only a|b|c] [--headless-leads]
+//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--only a|b|c] [--terminal] [--headless-leads]
+//
+// Default: each install is as set-up makes it: its settings file has the three switches of
+// agents with no terminal, so every lead and helper runs with no terminal.
+// --terminal: the state of an install from before. Set-up writes the three switches; the fake
+// systemctl removes them before the first start of the console. Agents run in a terminal; at the
+// end, A turns the switches on with the button in Settings.
+// --headless-leads: no effect (each lead of the default run has no terminal); with --terminal the
+// test refuses it (exit 2).
 //
 // It runs three installs, each in a throwaway folder with its own HOME, an empty environment and
 // a PATH of fakes (scripts/install-test/run.sh):
@@ -19,42 +27,79 @@ import { QRCodeSVG } from "qrcode.react";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   Fail, PRIVATE_NAME, Root, Steps, findPlaywright, freePort, haveOpenssl, listenersOf, must, mustBePlain, mustHave,
   notPlain, portDiff, run, sha256, sleep, snapshot, snapshotDiff, stopCommands,
 } from "./lib/harness.mjs";
 import { TG_USER, fakePrivateAddress, fakeTelegram } from "./lib/net.mjs";
+// The three switches of agents with no terminal, as set-up writes them.
+import { NO_TERMINAL_KEYS } from "../../server/agents/switches.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const KEEP = flag("--keep");
-// --headless-leads: the lead of install A runs with no terminal (AGENT_HEADLESS_LEADS=1). The tour
-// then also checks that its pane has no terminal, that its first message goes through the message
-// stream, and that no dialog of a terminal shows. Install B keeps its lead in a terminal.
-const HEADLESS_LEADS = flag("--headless-leads");
-// The lead of the tour (the area "hello" of the repo hello).
-const LEAD = "lead-hello";
-// The systemd scope of that lead: a real transient scope of this user (headless/local.ts runs the
-// real systemd-run). Its name is the product's rule: DEFAULT_UNIT_PREFIX + the id + ".scope". A
-// transient unit leaves no file; the run checks that the scope is there while the lead runs and
-// that it is gone at the end.
+// --terminal: each install is one from before. Set-up writes the three switches; the fake
+// systemctl removes them from the settings file before the first start of the console (for B: the
+// first start that succeeds), from state/drop-env.
+const TERMINAL = flag("--terminal");
+const NO_TERMINAL = !TERMINAL;
+// --headless-leads: no effect; with --terminal, exit 2.
+if (TERMINAL && flag("--headless-leads")) { console.error("--terminal and --headless-leads: give one of them."); process.exit(2); }
+// The systemd scope of an agent with no terminal: a real transient scope of this user
+// (headless/local.ts runs the real systemd-run). Each console of the run has its own tag (the
+// test seam CHIEF_TEST_UNIT_TAG, server/testseams.ts: the run's tag + the letter of the install),
+// so the name is DEFAULT_UNIT_PREFIX + "<tag>-" + the agent id + ".scope": never the name of a
+// scope of another run or of a console of this machine. A transient unit leaves no file; the run
+// checks each scope while its agent runs, and at the end that each scope of the run is gone.
 const LOCAL_TS = fileURLToPath(new URL("../../server/agents/headless/local.ts", import.meta.url));
-const unitPrefix = HEADLESS_LEADS ? /^export const DEFAULT_UNIT_PREFIX = "([A-Za-z0-9_-]+)";$/m.exec(readFileSync(LOCAL_TS, "utf8"))?.[1] : undefined;
-if (HEADLESS_LEADS && !unitPrefix) { console.error(`--headless-leads: no DEFAULT_UNIT_PREFIX in ${LOCAL_TS}.`); process.exit(2); }
-const LEAD_SCOPE = `${unitPrefix}${LEAD}.scope`;
-const STOP_SCOPE = `systemctl --user stop ${LEAD_SCOPE}`;
-// true or false; an error of systemctl (no user manager, no bus) throws with its text.
-async function scopeLive() {
-  const r = await run("systemctl", ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager", LEAD_SCOPE]);
-  if (r.code !== 0) throw new Error(`systemctl --user list-units ${LEAD_SCOPE} failed (exit ${r.code}): ${r.out.trim().slice(0, 300)}`);
-  return r.out.split("\n").some((l) => l.trim().split(/\s+/)[0] === LEAD_SCOPE);
+// The rooms of the console (server/setup/rooms.ts ROOMS): all open at the end of the tour.
+const ROOM_IDS = JSON.parse(/^export const ROOMS = (\[[^\]]+\]) as const;$/m.exec(readFileSync(fileURLToPath(new URL("../../server/setup/rooms.ts", import.meta.url)), "utf8"))?.[1] ?? "null");
+if (!Array.isArray(ROOM_IDS) || ROOM_IDS.length < 5) throw new Error("server/setup/rooms.ts has no list ROOMS that this test reads");
+const unitPrefix = /^export const DEFAULT_UNIT_PREFIX = "([A-Za-z0-9_-]+)";$/m.exec(readFileSync(LOCAL_TS, "utf8"))?.[1];
+if (!unitPrefix) { console.error(`No DEFAULT_UNIT_PREFIX in ${LOCAL_TS}.`); process.exit(2); }
+const scopeOf = (root, id) => `${unitPrefix}${UNIT_TAG.get(root)}-${id}.scope`;
+// The scopes that this run saw live (exact name → its install): z3 waits until each one is gone.
+const scopes = new Map();
+// The names of the units that systemctl lists for `unit` (an exact name, or a pattern that only
+// reads); an error of systemctl (no user manager, no bus) throws.
+async function unitsLike(unit) {
+  const r = await run("systemctl", ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager", unit]);
+  if (r.code !== 0) throw new Error(`systemctl --user list-units ${unit} failed (exit ${r.code}): ${r.out.trim().slice(0, 300)}`);
+  return r.out.split("\n").map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
+}
+// true or false for ONE exact unit name.
+const scopeLive = async (unit) => (await unitsLike(unit)).includes(unit);
+// Each unit of one console of this run: its names start with the exact prefix of its tag.
+async function scopesOf(root) {
+  const prefix = `${unitPrefix}${UNIT_TAG.get(root)}-`;
+  return (await unitsLike(`${prefix}*`)).filter((u) => u.startsWith(prefix));
+}
+// The tag is the only guard against a stop of a scope of another console (local.ts stops
+// <prefix><id>.scope at each launch). So before each install: the env of the console (the fake
+// systemctl adds state/service-env at each start) has CHIEF_TEST=1 and the tag of this install.
+function mustTagged(root) {
+  const lines = root.read("state/service-env").split("\n");
+  must(lines.includes("CHIEF_TEST=1") && lines.includes(`CHIEF_TEST_UNIT_TAG=${UNIT_TAG.get(root)}`),
+    `The env of the console in ${root.dir} has no CHIEF_TEST=1 or no CHIEF_TEST_UNIT_TAG=${UNIT_TAG.get(root)}: its agents would run in scopes with no tag.`);
+}
+// An agent that runs in a scope with no tag of this run: no further start. Every console of the
+// run stops, each later step is skipped, and the end steps (z1-z4) run. The scope itself stays: its
+// name can be the name of a scope of another console, so the person stops it by its name.
+let halted = null;
+async function haltRun(why) {
+  halted = why;
+  S.stopped = true;
+  S.stopReason = "the run stopped: an agent ran in a scope with no tag";
+  stopCommands();
+  for (const R of [A, B, C]) await R.down().catch(() => {});
+  throw new Fail(why);
 }
 const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
 const OUT = value("--out") ?? join(tmpdir(), `choibot-path-test-${stamp}`);
-const tag = Math.random().toString(36).slice(2, 8);
+const tag = randomBytes(3).toString("hex");
 const P = `https://${PRIVATE_NAME}`;
 const REPOS = [
   { slug: "ada-dev/hello", private: true, archived: false, language: "JavaScript", pushedAt: new Date(Date.now() - 3_600_000).toISOString(), sizeKb: 120, push: true },
@@ -90,15 +135,16 @@ if (!chromium) {
   process.exit(2);
 }
 if (!haveOpenssl()) { console.error("The path test needs `openssl` for the certificate of its fake private address."); process.exit(2); }
-if (HEADLESS_LEADS) {
-  const live = await scopeLive().catch((e) => { console.error(`--headless-leads: ${e.message}`); process.exit(2); });
-  if (live) { console.error(`--headless-leads: the unit ${LEAD_SCOPE} is there already (another run?). Stop it first: ${STOP_SCOPE}`); process.exit(2); }
-}
 
 const S = new Steps(OUT, { until: value("--until") });
 const A = new Root(`/tmp/choibot-it-pa${tag}`, await freePort());
 const B = new Root(`/tmp/choibot-it-pb${tag}`, await freePort());
 const C = new Root(`/tmp/choibot-it-pc${tag}`, await freePort());
+// "pt" first: a tag never looks like the start of a worker id (hex).
+const UNIT_TAG = new Map([[A, `pt${tag}a`], [B, `pt${tag}b`], [C, `pt${tag}c`]]);
+if (![...UNIT_TAG.values()].every((t) => /^[a-z0-9]{1,16}$/.test(t))) { console.error(`A bad unit tag: ${tag}`); process.exit(2); }
+// The env of each console of the run (the fake systemctl adds it to the unit's own at each start).
+const consoleEnv = (R) => ({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())], env: { CHIEF_TEST_UNIT_TAG: UNIT_TAG.get(R) } });
 let tg, address, browser, laptop, page, phone;
 const before = await snapshot();
 console.log(`The new-server test. Output folder of a failed step: ${OUT}\n`);
@@ -215,8 +261,10 @@ function rows(pg) {
 }
 
 // The steps of the Set-up list that the installs do. Each one acts as a person does.
-function flows(root, pg, { headlessLead = false, repo: repoName = "hello" } = {}) {
+function flows(root, pg, { repo: repoName = "hello" } = {}) {
   const { row, open, state, recheck, seeStep } = rows(pg);
+  // The lead of the tour: the area of its repo (src/lib/areaFromRepo.ts; both names are areas).
+  const LEAD = `lead-${repoName}`;
 
   async function githubCode() {
     const said = await see(row("github"), CODE_RE, "The row shows no code for github.com");
@@ -281,37 +329,116 @@ function flows(root, pg, { headlessLead = false, repo: repoName = "hello" } = {}
     const origin = (await root.sh(`git -C ${root.home}/workspace/hello config --get remote.origin.url`)).out.trim();
     must(/^https:\/\/github\.com\/ada-dev\/hello(\.git)?$/.test(origin), `The copy of the repo has the address “${origin}”.`);
   }
-  // The tour: one press makes the lead of the repo; the user sends it the example task, and the
-  // lead starts a helper (the fake lead of fakes/agent) that does the work.
+  // The tour: one press makes the lead of the repo; the card S8 sends it the mission (a page with
+  // the last changes of the repo), and the lead starts ONE helper (the fake lead of fakes/agent)
+  // that makes the page and adds the pin ticket.
   const helpers = () => (root.read("state/agent.log").match(/^\[[^\]]+\] helper started/gm) ?? []).length;
   const agentLog = () => `\n--- the fake agents said:\n${root.read("state/agent.log").slice(-800)}`;
+  // The line of the stage: a tour step is "Step 7 of 9", with no title (lib/setup headline).
+  async function stageLine(n) {
+    let last = "";
+    await until(async () => {
+      const all = await pg.locator("span[role=status]").allInnerTexts();
+      last = all.join(" | ");
+      return all.some((t) => t.trim() === `Step ${n} of 9`);
+    }, `The line of the stage does not say “Step ${n} of 9” (with no title)`, 30_000)
+      .catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n--- the lines said: ${last || "(none)"}`); });
+  }
   async function makeLead() {
     const r = await open("lead");
-    await see(r, `Its repo: ${repoName}.`, "The lead card does not name the repo");
+    await see(r, `It plans the work for ${repoName} and starts helpers.`, "The lead card does not name the repo");
+    await stageLine(7);
     await r.getByRole("button", { name: "Make my lead", exact: true }).click();
     await until(async () => (await steps(pg)).lead?.state === "done", "The step Make your lead is not done after “Make my lead”", 60_000, 500);
-    // The page goes into the lead's view, with the first task to send.
-    await see(pg.locator("[data-example-task]").first(), "Send", "The lead's view does not show the first task", 30_000);
-    if (headlessLead) await leadHasNoTerminal();
+    // On a desktop the stage moves into its sidebar row, and the page shows the lead's thread.
+    await until(async () => (await pg.locator("section[data-step], [data-end]").count()) === 0, "The page did not go into the lead's view after “Make my lead”", 20_000, 300);
+    if (NO_TERMINAL) await leadHasNoTerminal();
+    await setupPage();
+    await stageLine(8);
   }
-  // --headless-leads. The lead runs as `claude -p` with a message stream: the fake agent is that
+  // The card S8 of the stage (not the guide's): its state is in `data-mission-state`.
+  const mission = (p = pg) => p.locator("[data-mission-state]:not(section[aria-label=Guide] *)").first();
+  const missionSend = (p = pg) => p.locator("[data-mission-send]:not(section[aria-label=Guide] *)");
+  async function missionIs(want, what, p = pg, ms = 40_000) {
+    let last = "";
+    await until(async () => {
+      last = (await mission(p).getAttribute("data-mission-state", { timeout: 2000 }).catch(() => null)) ?? "(no card)";
+      return want.includes(last);
+    }, what, ms, 300).catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n--- the card is in the state “${last}”${agentLog()}`); });
+    return last;
+  }
+  // While the lead works the card has no button: no Send, no other press.
+  async function noButton(where) {
+    must((await missionSend().count()) === 0, `${where}: the card still has “Send”.`);
+    must((await mission().locator("button").count()) === 0, `${where}: the card has a button (${(await mission().locator("button").allInnerTexts()).join(", ")}).`);
+  }
+  // The mission messages that came to the lead: each one holds the ask once.
+  const ASK = `Make me a page for ${repoName}: the number of changes in the last 7 days and a table of the last 8 changes.`;
+  const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.filter((b) => b?.type === "text").map((b) => b.text).join("\n") : "");
+  function missionsSent() {
+    const lead = `lead-${repoName}`;
+    if (!NO_TERMINAL) return root.read(`state/claude-log/${lead}.input`).split(ASK).length - 1;
+    const got = root.read(`state/claude-log/${lead}.stream`).split("\n").filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((m) => m?.type === "user").map((m) => textOf(m.message));
+    must(!/not a stream line/.test(root.read("state/agent.log")), `The lead's stream got a line that is not JSON${agentLog()}`);
+    return got.filter((t) => t.includes(ASK)).length;
+  }
+  // With no terminal, an agent runs as `claude -p` with a message stream: the fake agent is that
   // session (fakes/agent). The fake TUI (scripts/chief-fake-claude.sh) never starts for it, and it
   // gets no key of a terminal (a dialog's key would be one).
   const claudeLog = () => { try { return readdirSync(join(root.state, "claude-log")); } catch { return []; } };
   const leadLines = (name) => root.read(`state/claude-log/${LEAD}.${name}`).split("\n").filter(Boolean);
-  async function noDialog(where) {
+  // The size of each file of the fake's log now: `known` of noDialog.
+  const logSizes = () => new Map(claudeLog().map((n) => [n, root.read(`state/claude-log/${n}`).length]));
+  // The files of a terminal session of an agent: the fake TUI's argv, env and input.
+  const tuiFiles = (id) => claudeLog().filter((n) => n.startsWith(`${id}.argv.`) || n.startsWith(`${id}.env.`) || n === `${id}.input`);
+  // `known`: name → size of files from a terminal of before (Settings steps); one that did not grow is old.
+  async function noDialog(where, known = new Map()) {
     must((await pg.locator('section[aria-label="The agent waits on a prompt"]').count()) === 0, `${where}: a dialog of the agent shows (the folder trust or the Claude login).`);
-    const tui = claudeLog().filter((n) => n.startsWith(`${LEAD}.argv.`) || n.startsWith(`${LEAD}.env.`) || n === `${LEAD}.input`);
+    const tui = tuiFiles(LEAD).filter((n) => known.get(n) !== root.read(`state/claude-log/${n}`).length);
     must(tui.length === 0, `${where}: the lead started in a terminal, or keys of a terminal came to it (${tui.join(", ")}).`);
   }
-  async function leadHasNoTerminal() {
+  // The systemd scope of an agent with no terminal: the unit that its session really runs in (the
+  // fake agent writes it from its cgroup) has the tag of this console, and it is live. A name with
+  // no tag stops the run at once. z3 later waits until the scope is gone.
+  async function scopeIsLive(id, who) {
+    const unit = scopeOf(root, id);
+    const got = await until(() => root.read(`state/claude-log/${id}.stream-scope`).split("\n").filter(Boolean).at(-1) ?? false,
+      `${who} (${id}) did not say its systemd unit (fakes/agent: ${id}.stream-scope)`, 5000, 250);
+    if (got.startsWith(unitPrefix) && !got.startsWith(`${unitPrefix}${UNIT_TAG.get(root)}-`)) {
+      await haltRun(`${who} (${id}) runs in the systemd unit “${got}”, not in ${unit}: the tag of this console is not in use. ` +
+        `Each console of the test is stopped. If that unit is still there, stop it by its name: systemctl --user stop ${got}`);
+    }
+    must(got === unit, `${who} (${id}) runs in “${got}”, not in the systemd scope ${unit}.`);
+    must(await scopeLive(unit), `${who} runs, but the systemd scope ${unit} is not there (a wrong unit name?).`);
+    scopes.set(unit, root);
+  }
+  // A new helper with no terminal: the helper whose id the lead got from `agents spawn` (its last
+  // "helper started" line) has a record that says so, a Claude with a message stream, a live scope
+  // with the tag, and the fake TUI never started for it. `seen`: the names in the fake's log before.
+  async function helperHasNoTerminal(seen) {
+    const spawned = new RegExp(`^\\[${LEAD}\\] helper started \\(stream\\): [^{\\n]*\\{\\s*"id":\\s*"([^"]+)"`, "gm");
+    const id = await until(() => [...root.read("state/agent.log").matchAll(spawned)].at(-1)?.[1] ?? false,
+      `The lead's stream session did not get the id of a helper from \`agents spawn\`${agentLog()}`, 30_000, 500);
+    must(!seen.has(`${id}.stream-argv`), `The last helper that the lead started (${id}) is not a new one${agentLog()}`);
+    await until(() => claudeLog().includes(`${id}.stream-argv`), `The new helper ${id} did not start with a message stream${agentLog()}`, 30_000, 500);
+    await until(async () => (await api(pg, `/api/agents/${id}`)).body?.host === "headless", `The record of the helper ${id} does not say that it has no terminal (host “headless”)`, 30_000, 500);
+    // The fake makes the file before it writes the line: wait for the line.
+    const line = await until(() => root.read(`state/claude-log/${id}.stream-argv`).split("\n").filter(Boolean).at(-1) ?? false,
+      `The new helper ${id} did not write its arguments (fakes/agent: ${id}.stream-argv)`, 10_000, 250);
+    const argv = JSON.parse(line);
+    must(argv.includes("-p") && argv[argv.indexOf("--input-format") + 1] === "stream-json", `The helper's Claude has no message stream: ${argv.join(" ").slice(0, 300)}`);
+    await scopeIsLive(id, "The helper");
+    must(tuiFiles(id).length === 0, `The helper started in a terminal (${tuiFiles(id).join(", ")}).`);
+  }
+  async function leadHasNoTerminal({ known } = {}) {
     await until(async () => (await api(pg, `/api/agents/${LEAD}`)).body?.host === "headless", "The record of the lead does not say that it has no terminal (host “headless”)", 30_000, 500);
     await until(() => new RegExp(`^\\[${LEAD}\\] stream mode started`, "m").test(root.read("state/agent.log")), `The lead did not start with a message stream${agentLog()}`, 30_000, 500);
     const argv = JSON.parse(leadLines("stream-argv").at(-1) ?? "[]");
     must(argv.includes("-p") && argv[argv.indexOf("--input-format") + 1] === "stream-json", `The lead's Claude has no message stream: ${argv.join(" ").slice(0, 300)}`);
     must(argv[argv.indexOf("--disallowedTools") + 1] === "AskUserQuestion", "The lead's Claude can ask a question that nobody sees (no --disallowedTools AskUserQuestion).");
     // The scope is there while the lead runs: so the name that the start and z3 check is the right one.
-    must(await scopeLive(), `The lead runs, but the systemd scope ${LEAD_SCOPE} is not there (a wrong unit name?).`);
+    await scopeIsLive(LEAD, "The lead");
     // The pane knows the host when its ⋯ menu has the items of a lead with no terminal.
     await until(async () => {
       for (const more of await pg.getByRole("button", { name: "More", exact: true }).all()) {
@@ -327,49 +454,11 @@ function flows(root, pg, { headlessLead = false, repo: repoName = "hello" } = {}
     must((await pg.getByRole("group", { name: "Agent view" }).count()) === 0, "The lead's view has the switch Thread / Terminal.");
     must((await pg.getByRole("button", { name: "Terminal", exact: true }).count()) === 0, "The lead's view has a Terminal tab.");
     must((await pg.locator(".xterm").count()) === 0, "The lead's view shows a terminal.");
-    await noDialog("The lead's view");
+    await noDialog("The lead's view", known);
   }
-  // The first message came to the lead's session through the stream, whole.
-  function sentByStream(example) {
-    const want = example.replace(/\s+/g, " ").trim();
-    must(want.length > 0, "The card of the first task has no text.");
-    const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.filter((b) => b?.type === "text").map((b) => b.text).join("\n") : "");
-    const got = leadLines("stream").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((m) => m?.type === "user").map((m) => textOf(m.message).replace(/\s+/g, " ").trim());
-    must(got.some((t) => t.includes(want)), `The lead's stream did not get the first task.\n--- the task: ${want.slice(0, 200)}\n--- the stream had: ${got.map((t) => t.slice(0, 120)).join(" | ") || "(no message)"}`);
-    must(!/not a stream line/.test(root.read("state/agent.log")), `The lead's stream got a line that is not JSON${agentLog()}`);
-  }
-  // "Send" goes to the lead's view. The Set-up page comes back with its button in the sidebar.
+  // The Set-up page: its row in the sidebar ("Set-up"), when the page shows another view.
   async function setupPage() {
     await press(pg.getByRole("button", { name: /^Set-up/ }).first(), async () => (await pg.locator("section[data-step], [data-end]").count()) > 0, "The Set-up page did not come back");
-  }
-  async function startAgent() {
-    if ((await steps(pg)).lead?.state !== "done") await makeLead();
-    const n = helpers();
-    // The card of the first task: in the lead's view, else on the stage of the Set-up page.
-    let card = pg.locator("[data-example-task]").first();
-    if ((await card.count()) === 0) { await setupPage(); card = (await open("agent")).locator("[data-example-task]"); }
-    const send = card.getByRole("button", { name: "Send", exact: true });
-    await send.waitFor({ timeout: 20_000 });
-    const example = headlessLead ? await card.locator("p").first().innerText() : "";
-    await send.click();
-    await until(() => helpers() > n, `The lead did not start a helper for the task${agentLog()}`, 40_000);
-    if (headlessLead) {
-      sentByStream(example);
-      must(new RegExp(`^\\[${LEAD}\\] helper started \\(stream\\): `, "m").test(root.read("state/agent.log")), `The helper was not started by the lead's stream session${agentLog()}`);
-      await noDialog("After the first task");
-    }
-    await setupPage();
-    if (headlessLead) await noDialog("The Set-up page after the first task");
-  }
-  async function agentStops() {
-    root.set("agent-mode", "stop");
-    await startAgent();
-    await seeStep("agent", "Your helper stopped. Tell your lead in Leads.", "The card does not say that the helper stopped", 40_000);
-    root.set("agent-mode", "pr");
-    const n = helpers();
-    await tellLead("Try the task again.");
-    await until(() => helpers() > n, `The lead did not start a new helper${agentLog()}`, 40_000);
-    await setupPage();
   }
   // The user writes to the lead in its view: its row under "Leads" in the sidebar.
   async function tellLead(words) {
@@ -379,40 +468,45 @@ function flows(root, pg, { headlessLead = false, repo: repoName = "hello" } = {}
     await box.fill(words);
     await box.press("Enter");
   }
-  // The fake agent made a real commit with the commit name, pushed it and opened a pull request.
-  async function pullRequest() {
-    await until(() => root.has("gh/prs/ada-dev__hello/1.json"), `No pull request came to the fake GitHub.\n--- the fake agent said:\n${root.read("state/agent.log").slice(-600)}`, 60_000);
-    const pr = JSON.parse(root.read("gh/prs/ada-dev__hello/1.json"));
-    const author = (await root.remoteGit("ada-dev/hello", "log", "-1", "--format=%an", pr.headRefName)).out.trim();
-    must(author === "Ada Dev", `The commit of the agent has the author “${author}”, not the commit name of the step.`);
-    await state("agent", "done", "The step Start the first agent is not done after the pull request", 60_000);
-    return pr;
-  }
-  async function ticketInRow() {
-    const r = await open("merge");
-    const card = r.locator("[data-part=ticket]");
-    const said = await see(card, PR_TITLE, "The row Merge the first PR does not show the ticket");
-    mustHave(said, "ada-dev/hello #1", "The ticket in the row");
-    return card;
-  }
-  async function merge() {
-    const card = await ticketInRow();
-    await card.getByRole("button", { name: "Merge PR #1" }).click();
-    await card.getByRole("button", { name: "Cancel" }).waitFor({ timeout: 15_000 });
-    // The console has a new answer for the step list now, as after each read of the page
-    // (it keeps one for 5 seconds). The step after this one asks: is the answer after the
-    // merge the new one?
-    await until(async () => Date.now() - ((await api(pg, "/api/setup/steps")).body?.checkedAt ?? 0) < 1500, "The console gave no new answer for the step list", 20_000, 500);
-    await card.getByRole("button", { name: "Merge", exact: true }).click();
-    await until(async () => /\(#1\)/.test((await root.remoteGit("ada-dev/hello", "log", "-1", "--format=%s", "main")).out), "The main branch on the fake GitHub has no merge commit", 30_000);
-    must(JSON.parse(root.read("gh/prs/ada-dev__hello/1.json")).state === "MERGED", "The pull request on the fake GitHub is not merged.");
-    // The ticket of the helper's pull request is closed as merged (the Queue's word for it).
-    const merged = async () => ((await api(pg, "/api/queue?status=all")).body?.items ?? [])
-      .some((i) => i.kind === "pr" && /\/pull\/1$/.test(i.pr?.url ?? "") && i.status === "withdrawn" && i.lastError === "merged");
-    await until(merged, "The ticket of the pull request does not say “merged”", 20_000, 200);
-  }
-  return { row, open, state, recheck, connectGithub, expiredCode, commitName, repo, startAgent, agentStops, pullRequest, ticketInRow, merge, setupPage };
+  // The pin ticket of the mission, as the Queue has it (all states).
+  const pinTicket = async () => ((await api(pg, "/api/queue?status=all")).body?.items ?? []).find((i) => i.pin?.widget === "last-changes") ?? null;
+  return {
+    row, open, state, recheck, seeStep, connectGithub, expiredCode, commitName, repo, makeLead, tellLead, setupPage, stageLine,
+    helpers, agentLog, noDialog, mission, missionSend, missionIs, noButton, missionsSent, pinTicket,
+    LEAD, claudeLog, logSizes, tuiFiles, leadHasNoTerminal, helperHasNoTerminal,
+  };
 }
+
+// The files of the first helper's session in the fake's log: its env lines (a command as this
+// agent sources them) and the file of what the console sent it. With no terminal: <id>.stream-env
+// and <id>.stream (fakes/agent); in a terminal: <id>.env.<n> and <id>.input (the fake TUI).
+function helperFiles(root) {
+  const dir = join(root.state, "claude-log");
+  const re = NO_TERMINAL ? /^(?!lead-)([^.?]+)\.stream-env$/ : /^(?!lead-|print\.)([^.]+)\.env\.\d+$/;
+  const name = (existsSync(dir) ? readdirSync(dir) : []).find((n) => re.test(n));
+  if (!name) return null;
+  const id = re.exec(name)[1];
+  return { id, env: join(dir, name), input: join(dir, `${id}.${NO_TERMINAL ? "stream" : "input"}`) };
+}
+
+// The settings file of an install, and its lines of the three switches.
+const settingsOf = (root) => join(root.home, "choibot/app/.env");
+const SWITCH_LINE = new RegExp(`^(${NO_TERMINAL_KEYS.join("|")})=`);
+// After the install line: the three switches = 1 (the set-up of a new install), or none of them
+// (--terminal: set-up wrote them, and the fake systemctl removed them before the first start that
+// succeeded).
+function switchesAfterInstall(root) {
+  const t = root.read("home/choibot/app/.env");
+  const got = NO_TERMINAL_KEYS.map((k) => [k, new RegExp(`^${k}=(.*)$`, "m").exec(t)?.[1]]);
+  const said = got.map(([k, v]) => (v === undefined ? `${k} (none)` : `${k}=${v}`)).join(", ");
+  if (NO_TERMINAL) must(got.every(([, v]) => v === "1"), `The settings file of the new install does not have the three switches = 1: ${said}.`);
+  else must(got.every(([, v]) => v === undefined), `--terminal: a switch is in the settings file of an install from before: ${said}.`);
+}
+// --terminal: the state of an install from before. Set-up writes the three switches; the fake
+// systemctl removes them from the settings file before the first start of the console that
+// succeeds (state/drop-env, used once; for B that is step b2), so the console never runs with them
+// before the Settings steps.
+const asBefore = (root) => { if (TERMINAL) root.set("drop-env", NO_TERMINAL_KEYS.join("\n")); };
 
 // The pairing screen, and no other answer, at one address of a console with no paired device.
 async function lockedAt(pg, base) {
@@ -488,35 +582,43 @@ async function main() {
   if (!only || only === "a") await pathA();
   if (!only || only === "b") await pathB();
   if (!only || only === "c") await pathC();
+  if (!only || only === "a") await settingsPress();
 }
 
 // ---------------------------------------------------------------- install A
 
 async function pathA() {
-  const f = flows(A, page, { headlessLead: HEADLESS_LEADS });
+  const f = flows(A, page);
   // The end card of the stage, and the card of one step on the stage (not the guide's).
   const done = page.locator("[data-end]");
   const onStage = (id) => page.locator(`section[data-step=${id}]:not(section[aria-label=Guide] *)`).first();
-  // An optional step from the end card. A step that stays on the stage after its action
-  // (Stage.tsx STAYS) has "Back" to the end card.
+  // An optional step, from the end card. The end card of a pinned page has no list of the optional
+  // steps (Stage.tsx EndCard): then the step comes from its row in the fold "All steps". A step
+  // that stays on the stage after its action (Stage.tsx STAYS) has "Back" to the end card.
   const pickOptional = async (id) => {
     const back = page.getByRole("button", { name: "Back", exact: true });
     if ((await done.count()) === 0 && (await back.count()) > 0) await back.first().click();
-    await done.locator(`li[data-step=${id}] button`).click({ timeout: 15_000 });
+    await done.waitFor({ timeout: 15_000 });
+    const fromEnd = done.locator(`li[data-step=${id}] button`);
+    if (await fromEnd.count()) await fromEnd.click({ timeout: 15_000 });
+    else await f.open(id);
     await onStage(id).waitFor({ timeout: 15_000 });
     return onStage(id);
   };
-  let out = "", scriptCode = "", pr = null, envFile = "", phonePage = null;
+  let out = "", scriptCode = "", helper = null, phonePage = null;
 
   await S.step("a1", "A · The install line: one script, no question, no sudo", async () => {
     await A.make();
-    A.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())], env: HEADLESS_LEADS ? { AGENT_HEADLESS_LEADS: "1" } : {} });
+    A.serviceEnv(consoleEnv(A));
     await A.tool("tailscale", "no-address");   // Tailscale is on the server and signed in
+    asBefore(A);
+    mustTagged(A);
     const r = await A.install();
     out = r.out;
     writeFileSync(join(OUT, "a-install.txt"), out);
     S.logs.set("install A", () => out.split("\n").slice(-40).join("\n"));
     must(r.code === 0, `The install line ended with exit code ${r.code}.\n${out.slice(-1500)}`);
+    switchesAfterInstall(A);
     for (const part of ["Step 1 of 2 · Set up your server", "Step 2 of 2 · Open it", /Done in \d+ min \d+ s\. ChoiBot runs on your server\./]) mustHave(out, part, "The output of the install line");
     must(A.read("state/sudo.log").trim() === "", `The install line ran sudo:\n${A.read("state/sudo.log")}`);
     scriptCode = CODE_RE.exec(out.split("Pair your first device")[1] ?? "")?.[0] ?? "";
@@ -583,10 +685,12 @@ async function pathA() {
 
   await S.step("a8", "A · The Set-up page is the home, with the step to do now: Log in to Claude", async () => {
     await page.reload({ waitUntil: "load" });
-    const said = await see(page.locator("body"), /Step \d of 9 · /, "The Set-up page has no line with the step to do now");
+    await see(page.locator("body"), /Step \d of 9/, "The Set-up page has no line with the step to do now");
     must((await api(page, "/api/setup/home")).body?.home === true, "The console does not say that the Set-up page is its home.");
     for (const id of ["install", "access", "pair"]) await f.state(id, "done", `The step “${id}” is not done on a new install`);
-    mustHave(said, "Step 2 of 9 · Log in to Claude", "The head of the Set-up page");
+    // A tour step: the line has no title (the card has it).
+    await f.stageLine(2);
+    await see(onStage("claude"), "Log in to Claude", "The card of the stage is not Log in to Claude");
     await f.state("claude", "turn", "Log in to Claude is not the user's turn");
     // No login yet: the guide cannot answer, and one plain line says so (after its first read of
     // the login). The list works.
@@ -612,8 +716,10 @@ async function pathA() {
     must(A.has("home/.claude/.credentials.json"), "No Claude login is on the server after the login on the page.");
     const log = A.read("state/choibot.log");
     must(!log.includes("good-code-1234") && !log.includes("a-wrong-code-0000"), "The log of the console holds the code of the login.");
-    const said = await see(page.locator("body"), "Step 5 of 9 · Connect GitHub", "After the login the step to do now is not Connect GitHub");
+    await f.stageLine(5);
+    await see(onStage("github"), "Connect GitHub", "After the login the step to do now is not Connect GitHub");
     await f.state("github", "turn", "Connect GitHub is not the user's turn");
+    const said = await body(page);
     mustBePlain(said.split("Set up ChoiBot")[1] ?? said, "The Set-up page after the login");
   }, { needs: ["a8"] });
 
@@ -648,53 +754,169 @@ async function pathA() {
   await S.step("a12", "A · The commit name comes from the GitHub account", () => f.commitName(), { needs: ["a11"] });
   await S.step("a13", "A · Pick a repo: it is copied to the server; a repo with no push access is off", () => f.repo(), { needs: ["a12"] });
 
-  await S.step("a14", "A · The first agent makes a real commit and a pull request", async () => {
-    A.set("agent-mode", "pr");
-    await f.startAgent();
-    pr = await f.pullRequest();
-    // The helper's own identity (the lead's session has one too).
-    envFile = readdirSync(join(A.state, "claude-log")).filter((n) => /\.env\.\d+$/.test(n) && !n.startsWith("print.") && !n.startsWith("lead-")).map((n) => join(A.state, "claude-log", n))[0];
+  await S.step("a14", "A · The lead with one press; the card S8 shows the ask of the page and “Send”", async () => {
+    await f.makeLead();
+    await f.missionIs(["ask"], "The card S8 is not in the state “ask” after the lead");
+    await see(onStage("agent"), "Make me a page for hello: the number of changes in the last 7 days and a table of the last 8 changes.", "The card S8 does not show the ask");
+    must((await f.missionSend().count()) === 1, "The card S8 has no “Send”.");
+    const m = (await api(page, "/api/setup/steps")).body?.mission;
+    must(m?.state === "ask" && m.area === "hello" && m.tries === 0, `The mission of the server is ${JSON.stringify(m)}.`);
   }, { needs: ["a13"] });
 
-  await S.step("a15", "A · Its ticket shows in the row and in the Queue", async () => {
-    await f.ticketInRow();
-    await page.locator('button[title="Decisions waiting on you"]').click();
-    await see(page.locator("body"), PR_TITLE, "The Queue does not show the ticket");
-    await page.getByRole("button", { name: /^Set-up/ }).first().click();
-    await see(page.locator("body"), "Set up ChoiBot", "The Set-up page did not come back");
+  let helpersBefore = 0, seenBefore = new Set();
+  await S.step("a15", "A · “Send” on two pages at the same time, and a late send: the lead gets ONE message; the card says “Sent”, with no button", async () => {
+    // The lead waits in its turn before it starts the helper: the card stays in "sent".
+    A.set("lead-hold", "1");
+    A.set("pin-hold", "1");
+    helpersBefore = f.helpers();
+    seenBefore = new Set(f.claudeLog());
+    const tab = await page.context().newPage();
+    S.pages.set("second page", tab);
+    try {
+      await tab.goto(P, { waitUntil: "load" });
+      const send2 = f.missionSend(tab);
+      await until(async () => (await send2.count()) > 0 && (await send2.first().isVisible()), "The second page does not show “Send” on the card S8", 30_000, 300);
+      // Both pages press at the same time: neither page read the steps after the other's press.
+      const [, pressed2] = await Promise.all([
+        f.missionSend().first().click(),
+        send2.first().click({ timeout: 5000 }).then(() => true, () => false),
+      ]);
+      // The press of a page that did not read the steps again: the same request as its button.
+      const late = await apiPost(tab, "/api/setup/mission", { area: "hello" });
+      must(late.status === 200 && late.body?.state === "sent", `A late send of the mission got the answer ${late.status}: ${JSON.stringify(late.body)}`);
+      await f.missionIs(["sent"], "This page does not say “Sent” after its press");
+      await f.missionIs(["sent"], "The second page does not say “Sent” after its press", tab);
+      await f.noButton("The card in the state “sent”");
+      must((await f.missionSend(tab).count()) === 0, "The second page still has “Send”.");
+      S.note(`Mission: the second page's button ${pressed2 ? "was pressed with the first" : "was gone before its press"}; its late POST got ${late.status}.`);
+      await until(() => f.missionsSent() >= 1, `The lead got no mission message${f.agentLog()}`, 30_000, 300);
+      must(f.helpers() === helpersBefore, `The lead started a helper while it waits in its turn${f.agentLog()}`);
+    } finally {
+      await tab.close().catch(() => {});
+      S.pages.delete("second page");
+    }
+    // The lead goes on and starts the helper (it waits in its turn: pin-hold). A second message
+    // of the mission came before the helper, or not at all: count when the helper is there.
+    A.set("lead-hold");
+    await until(() => f.helpers() > helpersBefore, `The lead did not start a helper${f.agentLog()}`, 40_000, 300);
+    await f.missionIs(["helper"], "The card does not say “Helper started” while the helper works");
+    const n = f.missionsSent();
+    must(n === 1, `Two presses of “Send” and a late send sent ${n} mission messages to the lead.`);
+    const m = (await api(page, "/api/setup/steps")).body?.mission;
+    must(m?.tries === 1, `The mission of the server has ${m?.tries} tries after two presses and a late send.`);
   }, { needs: ["a14"] });
 
-  await S.step("a16", "A · Merge from the row: a real merge on the fake GitHub", () => f.merge(), { needs: ["a15"] });
+  await S.step("a16", "A · The lead starts ONE helper: the card says “Helper started”, with no button, also after a reload", async () => {
+    await f.missionIs(["helper"], "The card does not say “Helper started” while the helper works");
+    await f.noButton("The card in the state “helper”");
+    await page.reload({ waitUntil: "load" });
+    if ((await page.locator("section[data-step], [data-end]").count()) === 0) await f.setupPage().catch(() => {});
+    await f.missionIs(["helper"], "After a reload the card is not in the state “helper”");
+    await f.noButton("The card in the state “helper”, after a reload");
+    must(f.helpers() === helpersBefore + 1, `The lead started ${f.helpers() - helpersBefore} helpers for one mission${f.agentLog()}`);
+    must(f.missionsSent() === 1, `The lead got ${f.missionsSent()} mission messages.`);
+    mustHave(A.read("state/agent.log"), "Last changes page", "The log of the fake agents (the title of the helper)");
+    if (NO_TERMINAL) {
+      must(new RegExp(`^\\[${f.LEAD}\\] helper started \\(stream\\): `, "m").test(A.read("state/agent.log")), `The helper was not started by the lead's stream session${f.agentLog()}`);
+      await f.noDialog("After the mission");
+      await f.helperHasNoTerminal(seenBefore);
+    }
+  }, { needs: ["a15"] });
 
-  await S.step("a17", "A · Right after the merge, the step list says “Merged” (the page reads it at once)", async () => {
-    const merge = (await steps(page)).merge;
-    must(merge?.state === "done", `The page reads the step list right after its own Merge. The console gave the answer from before the merge: “${merge?.text}”. So the page can stay on the old state until “Check again” or its next slow read (30 s).`);
-  }, { needs: ["a16"] });
-
-  await S.step("a18", "A · The done screen: one calm line and the optional steps for what comes next", async () => {
-    // What a person does when the page did not change by itself (step a17): "Check again", in
-    // the fold "All steps".
+  await S.step("a17", "A · The page is made: the pin card shows the page in its frame; “Pin” pins it", async () => {
+    A.set("pin-hold");
+    await until(async () => (await f.pinTicket()) ?? false, `The helper added no pin ticket${f.agentLog()}`, 60_000, 500);
+    const card = onStage("merge");
+    await until(async () => (await card.locator("[data-pin-step=pin]").count()) > 0, "The stage does not show the pin card (S9) after the pin ticket", 40_000, 400)
+      .catch(async (e) => { throw new Fail(`${e.message}\n--- the page said:\n${(await body(page)).slice(-1200)}`); });
+    await f.stageLine(9);
+    must(f.helpers() === helpersBefore + 1, `The lead started ${f.helpers() - helpersBefore} helpers for one mission${f.agentLog()}`);
+    // The frame shows the page itself: its stat and a row of its data.json. The console can write
+    // a new data.json (autoRefresh), so the test reads the file again at each look.
+    const dir = [...A.read("state/agent.log").matchAll(/page files in (\S+)/g)].at(-1)?.[1];
+    must(dir, `The helper did not say where it wrote the page${f.agentLog()}`);
+    const frame = card.locator("[data-pin-frame]");
+    let shown = "", rowsNow = [];
     await until(async () => {
-      if (await done.count()) return true;
-      const all = page.getByRole("button", { name: /^All steps/ });
-      if ((await all.getAttribute("aria-expanded", { timeout: 2000 }).catch(() => null)) === "false") await all.click({ timeout: 3000 }).catch(() => {});
-      await page.getByRole("button", { name: "Check again" }).first().click({ timeout: 3000 }).catch(() => {});
-      await sleep(2000);
-      return false;
-    }, "No done screen after the merge, also not after “Check again”", 40_000, 200);
-    const said = await text(done);
-    mustHave(said, "Set-up is done", "The done screen");
-    for (const part of ["All rooms are open. Explore.", "Optional next steps", "Add your phone", "Telegram", "Open the console"]) mustHave(said, part, "The done screen");
-    mustBePlain(said, "The done screen");
+      try { rowsNow = (JSON.parse(readFileSync(join(dir, "data.json"), "utf8")).rows ?? []).map((r) => r?.what).filter(Boolean); } catch { rowsNow = []; }
+      shown = await text(frame);
+      return (shown.includes("Changes, last 7 days") && rowsNow.some((w) => shown.includes(w))) || false;
+    }, "The frame of the pin card does not show the page (its stat and a row of its data.json)", 20_000, 400)
+      .catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n--- the frame said:\n${shown.slice(0, 800)}\n--- the rows of data.json: ${rowsNow.join(" | ")}`); });
+    await shot(page, "pin-card");
+    await card.locator("[data-pin-go]").click();
+    const t = await until(async () => { const i = await f.pinTicket(); return i?.status === "answered" ? i : false; }, "The pin ticket is not answered after “Pin”", 20_000, 300);
+    must(t.answer?.value === "pin", `The pin ticket has the answer ${JSON.stringify(t.answer)}.`);
+    // The page reads the step list right after its own Pin (no wait for the slow read).
+    await until(async () => (await steps(page)).merge?.state === "done", "The step S9 is not done right after “Pin”", 10_000, 300);
+    // The step list of the page (the fold "All steps"), with no reload: S8 and S9 are done, each
+    // with its done line. Then the fold closes again (as it was).
+    const all = page.getByRole("button", { name: /^All steps/ });
+    if ((await all.getAttribute("aria-expanded", { timeout: 15_000 })) === "false") await all.click();
+    const li = (id) => page.locator(`li[data-step=${id}]:not(section[aria-label=Guide] *)`).first();
+    for (const [id, line] of [["agent", "Your page is ready."], ["merge", "Answered"]]) {
+      let said = "";
+      await until(async () => {
+        said = await text(li(id)).catch(() => "(no row)");
+        return ((await li(id).getAttribute("data-state", { timeout: 2000 })) === "done" && said.includes(line)) || false;
+      }, `“All steps”: the row ${id} is not done with “${line}” after “Pin” (no reload)`, 20_000, 300)
+        .catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n--- the row said: ${said}`); });
+    }
+    if ((await all.getAttribute("aria-expanded")) === "true") await all.click();
+    // The helper's own identity (the lead's session has one too).
+    helper = helperFiles(A);
+    must(helper, "The fake's log has no env lines of the helper.");
   }, { needs: ["a16"] });
+
+  await S.step("a18", "A · The end card says the page is pinned; “Open my page” opens it in Pages; all rooms are open; the home is the console", async () => {
+    const said = await see(done, "Your page is pinned", "No end card “Your page is pinned” after “Pin”", 20_000);
+    mustHave(said, "It is in Pages.", "The end card");
+    must(!said.includes("Optional next steps"), "The end card of a pinned page shows the optional steps.");
+    mustBePlain(said, "The end card");
+    await done.locator("[data-pin-open]").click();
+    await page.locator("div[data-page]").first().waitFor({ timeout: 20_000 });
+    const rowSaid = await see(page.locator("aside [data-page-row]").first(), "last changes", "The page is not in “Pages” in the sidebar");
+    must(rowSaid.includes("hello"), `The sidebar row of the page says “${rowSaid}”.`);
+    // The end of the tour opens every room (setup/tour.ts observe); "allOpen" is only the press
+    // of "Skip" / "Open all rooms".
+    const tour = (await api(page, "/api/setup/tour")).body;
+    const shut = ROOM_IDS.filter((r) => !(tour?.rooms ?? []).includes(r));
+    must(shut.length === 0, `Not all rooms are open after the pin (closed: ${shut.join(", ")}): ${JSON.stringify(tour)}`);
+    // A new load: the home is the console, not the Set-up page.
+    const tab = await page.context().newPage();
+    S.pages.set("new load", tab);
+    try {
+      await tab.goto(P, { waitUntil: "load" });
+      must((await api(tab, "/api/setup/home")).body?.home === false, "The console says that the Set-up page is still its home.");
+      await see(tab.locator("body"), "Select or start an agent.", "After a new load the home is not the console");
+      const home = await body(tab);
+      must(!home.includes("Set up ChoiBot") && (await tab.locator("section[data-step], [data-end]").count()) === 0, `After a new load the home is the Set-up page:\n${home.slice(0, 600)}`);
+    } finally {
+      await tab.close().catch(() => {});
+      S.pages.delete("new load");
+    }
+    // Back to the end card, for the optional steps.
+    await f.setupPage();
+    await done.waitFor({ timeout: 15_000 });
+  }, { needs: ["a17"] });
 
   await S.step("a19", "A · Add your phone: one press shows the picture; a phone that opens the address in the picture adds itself with one press", async () => {
     // The requests for a new code from this page: one for each press, never one for a render.
     let codes = 0;
     const count = (r) => { if (r.method() === "POST" && new URL(r.url()).pathname === "/api/chief/devices/add") codes += 1; };
     page.on("request", count);
+    // A press on the end card starts the code at once (Stage.tsx startsAtOnce). The end card of a
+    // pinned page has no list: the row of the fold puts the card on the stage, and its button
+    // “Add your phone” is the one press.
+    const startPhone = async () => {
+      const c = await pickOptional("phone");
+      const start = c.getByRole("button", { name: "Add your phone", exact: true });
+      await until(async () => (await start.count()) > 0 || /No camera\?/.test(await text(c)), "The phone card shows no code and no “Add your phone”", 15_000, 300);
+      if (await start.count()) await start.click();
+      return c;
+    };
     // One press: the code picture shows with no second button.
-    const card = await pickOptional("phone");
+    const card = await startPhone();
     const said = await see(card, /No camera\?[\s\S]*[0-9A-Z]{4}-[0-9A-Z]{4}/, "One press on “Add your phone” shows no code picture with its code", 15_000);
     await shot(page, "add-your-phone-one-press");
     must((await card.locator("svg title").allTextContents()).includes("Code picture for the new device"), "The card has no code picture.");
@@ -731,7 +953,7 @@ async function pathA() {
     await done.waitFor({ timeout: 15_000 });
     await sleep(2000);
     must(codes === 1, `“Back” asked for a code with no press (${codes} codes).`);
-    const again = await pickOptional("phone");
+    const again = await startPhone();
     await see(again, /No camera\?[\s\S]*[0-9A-Z]{4}-[0-9A-Z]{4}/, "A second press on “Add your phone” shows no code", 15_000);
     await sleep(2000);
     must(codes === 2, `Two presses on “Add your phone” asked for ${codes} codes.`);
@@ -781,20 +1003,19 @@ async function pathA() {
   await S.step("a22", "A · Telegram: a ticket card arrives in the private chat", async () => {
     writeFileSync(join(A.dir, "tmp/ticket.json"), JSON.stringify({ kind: "choice", title: "Which name for the new page?", body: "Pick one name.", options: [{ key: "A", label: "Start" }, { key: "B", label: "Home" }] }));
     // The first agent asks, with its own identity and the command of its instructions.
-    const r = await A.sh(`set -a; . ${envFile}; set +a; PATH=${A.home}/choibot/node/bin:$PATH PORT=${A.port} ${A.home}/choibot/app/node_modules/.bin/tsx ${A.home}/choibot/app/bin/choibot.ts queue add < ${A.dir}/tmp/ticket.json`);
+    const r = await A.sh(`set -a; . ${helper.env}; set +a; PATH=${A.home}/choibot/node/bin:$PATH PORT=${A.port} ${A.home}/choibot/app/node_modules/.bin/tsx ${A.home}/choibot/app/bin/choibot.ts queue add < ${A.dir}/tmp/ticket.json`);
     ticketId = /"id":\s*"([a-z0-9]+)"/.exec(r.out)?.[1] ?? "";
     must(r.code === 0 && ticketId, `The agent could not add a ticket:\n${r.out}`);
     card = await until(() => tg.sent.find((m) => m.method === "sendMessage" && Number(m.chat_id) === TG_USER.id && (m.text ?? "").includes("Which name for the new page?")), "No ticket card came to the private chat");
     must(card.reply_markup?.inline_keyboard?.flat().some((b) => b.text === "Start"), "The card has no answer buttons.");
-  }, { needs: ["a21", "a14"] });
+  }, { needs: ["a21", "a17"] });
 
   await S.step("a23", "A · Telegram: one tap answers the ticket, and the agent gets the answer", async () => {
     tg.tap(card, card.reply_markup.inline_keyboard.flat().find((b) => b.text === "Start").callback_data);
     const item = await until(async () => { const i = (await api(page, `/api/queue/${ticketId}`)).body; return i?.status === "answered" ? i : false; }, "The ticket is not answered after the tap");
     must(item.answer?.value === "A" && item.answer?.via === "telegram", `The ticket has the answer ${JSON.stringify(item.answer)}.`);
     await until(() => tg.sent.some((m) => m.method === "editMessageText" && (m.text ?? "").includes("✓")), "The card in Telegram does not show the answer");
-    const agent = envFile.replace(/\.env\.\d+$/, ".input");
-    await until(() => readFileSync(agent, "utf8").includes(`[queue ${ticketId}] choice: A`), "The agent did not get the answer in its session");
+    await until(() => existsSync(helper.input) && readFileSync(helper.input, "utf8").includes(`[queue ${ticketId}] choice: A`), "The agent did not get the answer in its session");
   }, { needs: ["a22"] });
 
   await S.step("a24", "A · The lead of the repo: after the set-up its step names its room", async () => {
@@ -819,6 +1040,173 @@ async function pathA() {
     must(!/uncaughtException/.test(A.read("state/choibot.log")), "The log of the console has an “uncaughtException” line.");
   }, { needs: ["a18"] });
 
+  await S.step("a25w", "A · The Work panel of a lead opens by itself with work, stays as the person leaves it, and never covers the thread by itself", async () => {
+    const tab = await page.context().newPage();
+    S.pages.set("work panel", tab);
+    await tab.setViewportSize({ width: 1440, height: 900 });
+    const work = "/api/work/hello";
+    const add = async (title) => { const r = await apiPost(tab, `${work}/items`, { title }); must(r.status < 300, `The item “${title}” was not saved (${r.status}).`); };
+    const panel = tab.locator('aside[aria-label="Quick view of the work list"]');
+    const button = tab.getByRole("button", { name: "Quick view of the work list" });
+    const tabs = tab.getByRole("group", { name: "Pane tab" });
+    const open = async () => (await panel.getAttribute("inert", { timeout: 5000 })) === null;
+    const fold = async (what) => { await sleep(1500); must(!(await open()), what); };
+    const lead = () => press(tab.locator(`button[title^="Lead · hello"]`).first(), async () => (await tabs.count()) > 0, "The lead did not open");
+    // To another page and back to the lead, with no reload: the page remembers the list.
+    const away = async () => { await tab.locator('button[title="Decisions waiting on you"]').click(); await until(async () => (await tabs.count()) === 0, "The lead is still on the page"); };
+    const drop = async () => { const l = (await api(tab, work)).body; for (const r of [...l.waits, ...l.work, ...l.next]) await apiPost(tab, `${work}/items/${r.id}/drop`); };
+    // The width of the panel in each frame from now on.
+    const watch = () => tab.evaluate(() => {
+      const seen = window.panelWidths = [];
+      const frame = () => {
+        if (window.panelWidths !== seen) return;
+        const el = document.querySelector('aside[aria-label="Quick view of the work list"]')?.parentElement;
+        if (el) seen.push(Math.round(el.getBoundingClientRect().width));
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    });
+    const widths = async () => { await sleep(600); return tab.evaluate(() => [...new Set(window.panelWidths.splice(0))]); };
+    // The list is there with `count` open items when the Work tab button has that count in its
+    // `data-items` mark (the label itself shows no count).
+    const items = (count) => async () => (await tabs.locator(`button[data-items="${count}"]`).count()) === 1;
+    // Load the page again and go to the lead, and wait for the list with `count` open items.
+    const enter = async (count) => {
+      await tab.goto(P, { waitUntil: "load" });
+      await lead();
+      await until(items(count), `The Work tab does not have the mark of ${count} open items`);
+    };
+    await tab.goto(P, { waitUntil: "load" });
+    // The work of the tour ends here: the list has no open item.
+    await drop();
+    const left = (await api(tab, work)).body;
+    const sort = left.sort.length;
+    must(left.waits.length + left.work.length + left.next.length === 0, "The list of the lead still has an open item.");
+
+    await enter(sort);
+    await fold("The panel is open for a lead with no work.");
+    await watch();
+    await add("Write the release notes");
+    await until(open, "The panel did not open when the first item came");
+    const slide = await widths();
+    must(slide[0] === 0 && slide.length > 2, `The panel did not open with its motion (widths ${slide}).`);
+
+    // Back to the lead: the panel is open from its first frame. Work that ended on the way: closed.
+    await away();
+    await watch();
+    await lead();
+    await until(open, "The panel is not open when the person comes back");
+    const back = await widths();
+    must(back.length === 1 && back[0] > 0, `The panel moved when the person came back (widths ${back}).`);
+    await away();
+    await drop();
+    await lead();
+    await until(async () => !(await open()), "The panel stays open for a lead whose work ended");
+    await add("Write the release notes");
+    await add("Fix the login error on the phone");
+    await add("Show the last backup on the status page");
+    const n = sort + 3;
+    await enter(n);
+    await until(open, "The panel is not open for a lead with work");
+    await see(panel, "Write the release notes", "The panel does not show the item");
+    await shot(tab, "work-open-1");
+
+    // Where the panel would cover the thread, it stays closed; the list is loaded (the Work tab has the mark).
+    await tab.setViewportSize({ width: 1000, height: 800 });
+    await enter(n);
+    must((await panel.evaluate((e) => e.parentElement.dataset.mode)) === "sheet", "At 1000 px the panel is not over the thread: this check needs a narrower page.");
+    await fold("The panel opened by itself over the thread.");
+    await tab.setViewportSize({ width: 390, height: 844 });
+    await enter(n);
+    must((await panel.count()) === 0, "The phone has the panel.");
+    await shot(tab, "work-open-2");
+
+    // The person's choice stays, also when work comes later.
+    await tab.setViewportSize({ width: 1440, height: 900 });
+    await enter(n);
+    await until(open, "The panel is not open again on the wide page");
+    await panel.getByRole("button", { name: "Close the quick view" }).click();
+    await enter(n);
+    await fold("The panel that the person closed is open after a reload.");
+    await add("Check the prices on the plan page");
+    await until(items(n + 1), "The new item did not come to the page");
+    await fold("New work opened the panel that the person closed.");
+    await button.click();
+    await until(open, "The button did not open the panel");
+    await enter(n + 1);
+    await until(open, "The panel that the person opened is closed after a reload");
+    await tab.close();
+    S.pages.delete("work panel");
+  }, { needs: ["a25"] });
+
+  await S.step("a25s", "A · A helper whose turn ended with sub-agents at work does not look idle, and its panel lists them all", async () => {
+    // The turn of the helper ends while two sub-agents go on: the test writes the files that Claude
+    // Code writes for them, and posts the same hooks.
+    const tab = await page.context().newPage();
+    S.pages.set("sub-agents", tab);
+    await tab.setViewportSize({ width: 1440, height: 900 });
+    await tab.goto(P, { waitUntil: "load" });
+    const agents = async () => (await api(tab, "/api/agents")).body?.sessions ?? [];
+    const helper = (await agents()).find((a) => !a.kind && a.label === "First task" && (a.status === "idle" || a.status === "running"));
+    must(helper, "No live helper “First task” is in the list of agents.");
+    const rec = JSON.parse(A.read(`home/choibot/app/.agent-data/${helper.id}.json`));
+    const now = async () => (await agents()).find((a) => a.id === helper.id);
+    const session = rec.sessionId;
+    must(session, "The record of the helper has no session.");
+    const project = join(A.home, ".claude/projects", (rec.cwd ?? rec.worktree).replace(/[/.]/g, "-"));
+    const subs = join(project, session, "subagents");
+    mkdirSync(subs, { recursive: true });
+    appendFileSync(join(project, `${session}.jsonl`), "");   // the session file itself is there
+    const line = (id, ago, message) => JSON.stringify({ isSidechain: true, agentId: id, sessionId: session, uuid: `${id}-${ago}`, timestamp: new Date(Date.now() - ago * 1000).toISOString(), type: message.role, message }) + "\n";
+    const tasks = [["a1c0ffee00000001", "Read the old texts"], ["a1c0ffee00000002", "Count the pages"]];
+    const file = (id) => join(subs, `agent-${id}.jsonl`);
+    for (const [id, title] of tasks) {
+      writeFileSync(join(subs, `agent-${id}.meta.json`), JSON.stringify({ agentType: "general-purpose", description: title }));
+      writeFileSync(file(id), line(id, 60, { role: "user", content: `${title}.` })
+        + line(id, 30, { role: "assistant", model: "fake", stop_reason: "tool_use", content: [{ type: "tool_use", id: `t-${id}`, name: "Read", input: { file_path: "/README.md" } }] }));
+    }
+    const hook = async (name, more = {}) => {
+      const r = await fetch(`http://127.0.0.1:${A.port}/api/agents/${helper.id}/hook?token=${encodeURIComponent(rec.hookToken)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hook_event_name: name, session_id: session, ...more }) });
+      must(r.ok, `The console did not take the hook ${name} (${r.status}).`);
+    };
+    const left = (...ids) => ({ background_tasks: tasks.filter(([id]) => ids.includes(id)).map(([id, description]) => ({ id, type: "subagent", status: "running", description, agent_type: "general-purpose" })) });
+    const [one, two] = tasks.map(([id]) => id);
+    await hook("UserPromptSubmit", { prompt: "Read the old texts and count the pages." });
+    for (const id of [one, two]) await hook("SubagentStart", { agent_id: id, agent_type: "general-purpose" });
+    await hook("Stop", left(one, two));
+    await until(async () => (await now()).bg?.length === 2, "The console does not know the two sub-agents");
+
+    // The side bar row, the head and the panel say it, with no reload.
+    const row = tab.locator(`[data-open-agent="${helper.id}"] button`, { hasText: "First task" }).first();
+    const sign = () => row.locator("[role=img]").first().getAttribute("aria-label", { timeout: 5000 });   // its state, in words
+    const says = (re, what) => until(async () => { const w = await sign(); return re.test(w); }, what);
+    await says(/^2 sub-agents work$/, "The row of the helper does not say that two sub-agents work");
+    const word = tab.getByRole("button", { name: "2 sub-agents work", exact: true });
+    await press(row, async () => (await word.count()) > 0, "The head of the helper does not say that two sub-agents work");
+    const panel = tab.getByRole("complementary", { name: "Sub-agents" });
+    await press(word, async () => panel.isVisible(), "The state word did not open the panel");
+    const said = await see(panel, "Count the pages", "The panel does not list the sub-agents");
+    must(said.includes("Working") && said.includes("Read the old texts") && !said.includes("Done"), `The panel does not show two sub-agents at work:\n${said}`);
+
+    // One ends: it stays in the list. Then the other one: the helper is idle again.
+    const end = async (id, ...rest) => {
+      appendFileSync(file(id), line(id, 1, { role: "assistant", model: "fake", stop_reason: "end_turn", content: [{ type: "text", text: "It is done." }] }));
+      await hook("SubagentStop", { agent_id: id, agent_type: "general-purpose", ...left(...rest) });
+    };
+    await end(one, two);
+    await says(/^1 sub-agent works$/, "The row of the helper does not say that one sub-agent works");
+    await see(panel, /Working[\s\S]*Count the pages[\s\S]*Done[\s\S]*Read the old texts/, "The panel does not show one sub-agent at work and one that is done");
+    await end(two);
+    await says(/^(?!.*sub-agent)/, "The row of the helper still says that a sub-agent works");
+    await see(panel, /Done[\s\S]*Count the pages/, "The panel does not keep the sub-agents that are done");
+    must(!(await text(panel)).includes("Working"), "The panel still shows a sub-agent at work.");
+    must((await now()).bg?.length === 0, "The console still has background work of the helper.");
+    await panel.getByRole("button", { name: "Close the sub-agents" }).click();
+    await until(async () => !(await panel.isVisible()), "The panel did not close");
+    await tab.close();
+    S.pages.delete("sub-agents");
+  }, { needs: ["a14", "a25"] });
+
   await S.step("a26", "A · Settings > Devices says in plain and true words how the console is protected", async () => {
     await page.goto(P, { waitUntil: "load" });
     await press(page.getByRole("button", { name: "Settings", exact: true }), async () => (await page.getByRole("button", { name: "Devices", exact: true }).count()) > 0, "Settings did not open");
@@ -830,6 +1218,143 @@ async function pathA() {
     // Telegram is connected in this install (step a21): a tap on a card in the user's own chat answers as the user.
     if (S.ok("a21")) must(!/Devices pair from your server, not from Telegram\. With a fleet master chat connected/.test(part), `Protection names only the fleet master chat, but tickets come to the user's own chat here:\n${part.trim().slice(0, 400)}`);
   }, { needs: ["a7"] });
+
+  await S.step("a26m", "A · The model of a lead changes in its message box: one button and one menu, no second one in the list", async () => {
+    const tab = await page.context().newPage();
+    S.pages.set("model button", tab);
+    await tab.goto(P, { waitUntil: "load" });
+    const button = tab.locator("button[data-model-button]");
+    await press(tab.locator('button[title^="Lead · hello"]').first(), async () => (await button.count()) > 0, "The lead has no model button");
+    must((await button.count()) === 1, `The page has ${await button.count()} model buttons, not 1.`);
+    const model = (await button.textContent()).trim();
+    must((await button.getAttribute("aria-label")) === `Model of Lead · hello: ${model}`, "The model button does not say its agent and its model.");
+    const box = tab.locator("textarea").first();
+    const between = async (where) => {
+      const [b, f, send] = [await button.boundingBox(), await box.boundingBox(), await tab.getByRole("button", { name: "Send", exact: true }).boundingBox()];
+      must(b.x >= f.x + f.width && b.x + b.width <= send.x, `${where}: the model button is not between the text and Send.`);
+      must(f.width >= 150 && send.x + send.width <= tab.viewportSize().width, `${where}: the model button takes the room of the text (${Math.round(f.width)} px) or of Send.`);
+    };
+    await between("Computer");
+    await box.fill("A text that I did not send");
+    const menu = tab.getByRole("menu");
+    await press(button, async () => (await menu.count()) === 1, "The model menu did not open");
+    const rows = await menu.getByRole("menuitemradio").allTextContents();
+    must(rows.join(" ") === "Fable Opus Sonnet Haiku", `The model menu has these rows: ${rows.join(", ")}`);
+    must((await menu.getByRole("menuitemradio", { checked: true }).textContent()) === model, "The mark of the menu is not on the model of the button.");
+    await tab.keyboard.press("Escape");
+    await until(async () => (await menu.count()) === 0, "Esc did not close the model menu");
+    must((await box.inputValue()) === "A text that I did not send", "The text in the message box is gone.");
+    must(await box.evaluate((el) => el === document.activeElement), "The focus is not in the message box after the menu.");
+    await box.fill("");
+    await tab.setViewportSize({ width: 390, height: 844 });
+    await tab.goto(P, { waitUntil: "load" });
+    await press(tab.locator('button[title^="Lead · hello"]').first(), async () => (await button.count()) === 1, "Phone: the lead has no model button");
+    await between("Phone");
+    await tab.close();
+  }, { needs: ["a18"] });
+
+  await S.step("a26c", "A · The message box: the commands at “/”, the full width for a long text, a picture in place of its path", async () => {
+    const tab = await page.context().newPage();
+    S.pages.set("message box", tab);
+    await tab.goto(P, { waitUntil: "load" });
+    const box = tab.locator("[data-composer] textarea");
+    const send = tab.getByRole("button", { name: "Send", exact: true });
+    const commands = tab.getByRole("listbox", { name: "Commands" });
+    const focused = async (when) => must(await box.evaluate((el) => el === document.activeElement), `The focus is not in the message box ${when}.`);
+    const openLead = () => press(tab.locator('button[title^="Lead · hello"]').first(), async () => (await box.count()) === 1, "The lead has no message box");
+    const asks = [];
+    tab.on("request", (r) => { if (r.method() === "POST" && /\/(message|input|upload)\b/.test(r.url())) asks.push(r.url()); });
+
+    // The commands: at "/" only, and a pick goes into the box. The person sends it.
+    await openLead();
+    must((await box.getAttribute("placeholder")) === "Message the agent", `The empty box says “${await box.getAttribute("placeholder")}”.`);
+    await box.click();
+    must((await commands.count()) === 0, "The commands show with an empty box.");
+    await box.pressSequentially("/");
+    await until(async () => (await commands.count()) === 1, "The commands do not show at “/”");
+    const names = async () => (await commands.getByRole("option").allInnerTexts()).map((r) => r.split(/\s/)[0]).join(" ");
+    must((await names()) === "/compact /clear", `The commands are: ${await names()}`);
+    await box.pressSequentially("cl");
+    must((await names()) === "/clear", `The commands for “/cl” are: ${await names()}`);
+    await box.press("Enter");
+    must((await box.inputValue()) === "/clear" && (await commands.count()) === 0, `Enter did not put the command into the box: “${await box.inputValue()}”.`);
+    await focused("after a pick");
+    await sleep(500);
+    must(asks.length === 0, "The pick of a command sent a message.");
+
+    // The form: one line has the buttons beside it; a longer text has the full width, with the
+    // buttons under it. The change keeps the focus and the caret.
+    const forms = async (where) => {
+      const size = async () => {
+        const field = await box.evaluate((el) => { const r = el.parentElement.getBoundingClientRect(); return { width: r.width, height: r.height }; });
+        return { field, text: await box.boundingBox(), send: await send.boundingBox() };
+      };
+      await box.fill("One line");
+      const one = await size();
+      must(one.text.x + one.text.width <= one.send.x && one.field.height < 60, `${where}: one line is not in one row with Send (the box is ${Math.round(one.field.height)} px high).`);
+      await box.evaluate((el) => el.setSelectionRange(3, 3));
+      await box.pressSequentially(" short text that gets more and more words until it does not fit beside the buttons of the box, also on a wide screen");
+      const at = await box.evaluate((el) => [el.selectionStart, el.selectionEnd, el.value.length - 5]);
+      must(at[0] === at[1] && at[0] === at[2], `${where}: the caret is at ${at[0]}, not at ${at[2]}, after the box changed its form.`);
+      await focused(`after the change of its form (${where})`);
+      await box.fill(["One", "two", "three", "four", "five", "six"].join("\n"));
+      const six = await size();
+      must(six.text.width >= six.field.width - 30, `${where}: the text has ${Math.round(six.text.width)} px of the ${Math.round(six.field.width)} px of the box.`);
+      must(six.send.y >= six.text.y + six.text.height, `${where}: Send is not under the text of six lines.`);
+      must(six.field.height - six.text.height < 60, `${where}: the box has ${Math.round(six.field.height - six.text.height)} px without text.`);
+      must(await box.evaluate((el) => el.scrollHeight <= el.clientHeight + 1), `${where}: the six lines do not all show.`);
+      await box.fill("One line");
+      must((await size()).field.height === one.field.height, `${where}: the box is not one row again.`);
+      await box.fill("");
+    };
+    await forms("Computer");
+    await tab.setViewportSize({ width: 390, height: 844 });
+    await tab.goto(P, { waitUntil: "load" });
+    await openLead();
+    await forms("Phone");
+
+    // A picture: in the box and in the chat it shows as a picture. The agent gets its path.
+    await tab.setViewportSize({ width: 1280, height: 900 });
+    await tab.goto(P, { waitUntil: "load" });
+    const helper = ((await api(tab, "/api/agents")).body?.sessions ?? []).find((a) => !a.kind && a.label === "First task" && (a.status === "idle" || a.status === "running"));
+    must(helper, "No live helper “First task” is in the list of agents.");
+    const head = tab.locator(`[data-open-agent="${helper.id}"] button`, { hasText: "First task" }).first();
+    await press(head, async () => (await box.count()) === 1 && (await tab.locator("button[data-model-button]").getAttribute("aria-label", { timeout: 1000 })).includes("First task"), "The helper has no message box");
+    await box.click();
+    await box.evaluate(async (el) => {
+      const c = Object.assign(document.createElement("canvas"), { width: 60, height: 40 });
+      c.getContext("2d").fillRect(10, 10, 30, 20);
+      const data = new DataTransfer();
+      data.items.add(new File([await new Promise((done) => c.toBlob(done, "image/png"))], "view.png", { type: "image/png" }));
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    const waiting = tab.getByRole("list", { name: "Files of the message" });
+    const drawn = (img) => img.evaluate((el) => el.complete && el.naturalWidth === 60);
+    await until(async () => (await waiting.getByRole("img").count()) === 1 && drawn(waiting.locator("img")), "The box does not show the picture");
+    must((await box.inputValue()) === "", `The box shows a text for the picture: “${await box.inputValue()}”.`);
+    await tab.reload({ waitUntil: "load" });
+    await press(head, async () => (await waiting.locator("img").count()) === 1, "The picture is not in the box after a reload");
+    await until(() => drawn(waiting.locator("img")), "The box does not draw the picture after a reload");
+    A.set("agent-mode", "stop");   // the helper takes the message and does no second task
+    try {
+      await box.fill("Look at this picture");
+      await box.press("Enter");
+      const sent = tab.getByRole("img", { name: "Sent picture", exact: true });
+      await until(async () => (await sent.count()) === 1 && drawn(sent), "The chat does not show the sent picture");
+      must((await waiting.count()) === 0 && (await box.inputValue()) === "", "The box is not empty after the send.");
+      must(!/screenshot-\d+/.test(await body(tab)), "The page shows the path of the picture.");
+      if (NO_TERMINAL) {
+        const got = await until(() => /Look at this picture ([^"\\\s]+\/screenshot-[\d-]+\.png) ?"/.exec(A.read(`state/claude-log/${helper.id}.stream`)), "The helper did not get the text and the path of the picture");
+        const rec = JSON.parse(A.read(`home/choibot/app/.agent-data/${helper.id}.json`));
+        must(readFileSync(resolve(rec.cwd ?? rec.worktree, got[1])).subarray(1, 4).toString() === "PNG", "The path that the helper got has no picture.");
+        await until(() => A.read("state/agent.log").includes("stopped with no pull request"), "The helper did not take the message");
+        const gone = await api(tab, `/api/agents/${helper.id}/upload/screenshot-1-1.png`);
+        must(gone.status === 404 && gone.body?.error === "not found", `A picture that is not there answered ${gone.status} ${JSON.stringify(gone.body)}.`);
+      }
+    } finally { A.set("agent-mode"); }
+    await tab.close();
+    S.pages.delete("message box");
+  }, { needs: ["a18", "a25s"] });
 
   await S.step("a27", "A · A command in a person's shell talks to its own console (the port is not the default one)", async () => {
     const log = A.read("state/net.log").length;
@@ -843,6 +1368,7 @@ async function pathA() {
   await S.step("a28", "A · A second run of the install line changes nothing", async () => {
     const unit = join(A.home, ".config/systemd/user/choibot.service"), settings = join(A.home, "choibot/app/.env");
     const was = { unit: sha256(unit), settings: sha256(settings), pid: A.servicePid(), devices: (await api(page, "/api/brain/devices")).body?.length };
+    mustTagged(A);
     const r = await A.install();
     writeFileSync(join(OUT, "a-install-2.txt"), r.out);
     must(r.code === 0, `The second run ended with exit code ${r.code}.\n${r.out.slice(-1200)}`);
@@ -871,10 +1397,13 @@ async function pathB() {
 
   await S.step("b1", "B · A failed install step: the login is only an offer; with “no” the step prints its fix, no AI", async () => {
     await B.make(S.ok("a1") ? A : undefined);
-    B.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())] });
+    B.serviceEnv(consoleEnv(B));
     await B.tool("tailscale", "none");   // no Tailscale on this server: the SSH tunnel is the way in
     B.set("service", "stuck");
+    // --terminal: the first start that works (step b2) removes the switches.
+    asBefore(B);
     // The person at the terminal presses Enter at the offer of the login: Enter means no.
+    mustTagged(B);
     const r = await B.install(["ANSWER=Log in to Claude now=>"]);
     out = r.out;
     writeFileSync(join(OUT, "b-install-1.txt"), out);
@@ -903,6 +1432,7 @@ async function pathB() {
       `Bash\t${JSON.stringify({ command: "systemctl --user reset-failed choibot.service" })}`,
     ].join("\n") + "\n");
     // The person at the terminal: "y" to the offer of the login, then Enter to start the agent.
+    mustTagged(B);
     const r = await B.install(["ANSWER=Log in to Claude now=>y", "ANSWER=Press Enter to start it=>"]);
     out = r.out;
     writeFileSync(join(OUT, "b-install-2.txt"), out);
@@ -918,6 +1448,7 @@ async function pathB() {
     mustHave(out, /Done in \d+ min \d+ s\. ChoiBot runs on your server\./, "The output of the install line");
     must(B.read("state/sudo.log").trim() === "", "The install agent ran sudo.");
     must(await B.up(), "The console does not answer after the repair.");
+    switchesAfterInstall(B);
     plainOutput(out.split("(the test's stand-in")[0] + (out.split("Step 1 of 2 · Set up your server, again")[1] ?? ""), "The output of the repaired install");
     B.fakeGithub(REPOS);
     await B.makeRemote("ada-dev/hello");
@@ -958,9 +1489,16 @@ async function pathB() {
   }, { needs: ["b2"] });
 
   await S.step("b6", "B · With the SSH tunnel only, the step to do now is Connect GitHub", async () => {
-    const said = await see(pg.locator("body"), /Step \d of 9 · /, "The Set-up page has no line with the step to do now");
-    const now = /Step \d of 9 · [^\n]+/.exec(said)[0];
-    must(now.includes("Connect GitHub"), `The user came in through the SSH tunnel, as the install line said. The page says “${now}” and gives the Tailscale step as the one to do now.`);
+    await see(pg.locator("body"), /Step \d of 9/, "The Set-up page has no line with the step to do now");
+    // A tour step: the line has no title, the card on the stage is the step.
+    let now = "", card = "";
+    await until(async () => {
+      now = (await pg.locator("span[role=status]").allInnerTexts()).map((t) => t.trim()).find((t) => /^Step \d of 9/.test(t)) ?? "";
+      card = (await pg.locator("section[data-step]").first().getAttribute("data-step", { timeout: 2000 }).catch(() => null)) ?? "(none)";
+      return now === "Step 5 of 9" && card === "github";
+    }, "x", 20_000, 400).catch(() => {
+      throw new Fail(`The user came in through the SSH tunnel, as the install line said. The page says “${now}” with the card “${card}” on the stage, and gives the Tailscale step as the one to do now.`);
+    });
   }, { needs: ["b5"] });
 
   await S.step("b7", "B · No Claude login: one plain line says that the guide is off, and the list works", async () => {
@@ -991,23 +1529,120 @@ async function pathB() {
     mustBePlain(said, "The Set-up page at the plan limit");
   }, { needs: ["b10"] });
 
-  await S.step("b12", "B · The first agent stops with no pull request: the row says so, “Try again” works", async () => {
-    await f.agentStops();
-    await f.pullRequest();
+  await S.step("b12", "B · The lead and “Send”; the helper stops with no page: the card says so, and “Try again” sends the mission again", async () => {
+    await f.makeLead();
+    // The helper of the first send ends its turn with no page and no ticket.
+    B.set("agent-mode", "stop");
+    const seen = new Set(f.claudeLog());
+    await f.missionSend().first().click();
+    await f.missionIs(["sent", "helper", "stopped"], "The card does not say “Sent” after “Send”");
+    await until(() => f.helpers() > 0, `The lead did not start a helper${f.agentLog()}`, 40_000, 300);
+    if (NO_TERMINAL) { await f.noDialog("After the mission"); await f.helperHasNoTerminal(seen); }
+    // "stopped" comes after a quiet window (server/setup/mission.ts STOP_QUIET_MS) with no press.
+    await f.missionIs(["stopped"], "The card does not say that the lead stopped with no page", pg, 90_000);
+    mustHave(B.read("state/agent.log"), "stopped with no page", "The log of the fake agents");
+    const card = f.mission();
+    mustHave(await text(card), "Your lead stopped with no page.", "The card S8 after the stop");
+    const again = f.missionSend();
+    must((await again.count()) === 1 && (await text(again.first())).trim() === "Try again", `The card S8 after the stop has no “Try again”: ${(await card.locator("button").allInnerTexts()).join(", ")}`);
+    must(f.missionsSent() === 1, `The lead got ${f.missionsSent()} mission messages for one “Send”.`);
   }, { needs: ["b10"] });
 
-  await S.step("b13", "B · The ticket in the row; Merge from the row (the guide is off)", () => f.merge(), { needs: ["b12"] });
+  await S.step("b12a", "B · “Try again”: the lead gets the mission a second time and starts a new helper; “Skip” while it makes the page: every room opens", async () => {
+    // The helper of the second send waits in its turn before it writes the page: the mission still
+    // runs at "Skip".
+    B.set("agent-mode");
+    B.set("pin-hold", "1");
+    const n = f.helpers();
+    const seen = new Set(f.claudeLog());
+    await f.missionSend().first().click();
+    await until(async () => (await api(pg, "/api/setup/steps")).body?.mission?.tries === 2 || false, "The mission of the server does not have 2 tries after “Try again”", 15_000, 300);
+    await until(() => f.missionsSent() === 2, `The lead did not get the mission a second time (${f.missionsSent()} messages)${f.agentLog()}`, 30_000, 300);
+    await until(() => f.helpers() > n, `The lead did not start a new helper after “Try again”${f.agentLog()}`, 40_000, 300);
+    if (NO_TERMINAL) await f.helperHasNoTerminal(seen);
+    await f.missionIs(["helper"], "The card does not say “Helper started” while the new helper works");
+    await f.noButton("The card in the state “helper”, after “Try again”");
+    await pg.getByRole("button", { name: "Skip", exact: true }).first().click({ timeout: 10_000 });
+    await until(async () => (await api(pg, "/api/setup/tour")).body?.allOpen === true, "“Skip” did not open every room", 15_000, 300);
+    must(f.missionsSent() === 2, `The lead got ${f.missionsSent()} mission messages for “Send” and “Try again”.`);
+  }, { needs: ["b12"] });
 
-  await S.step("b14", "B · With the SSH tunnel only, the set-up ends: the done screen shows", async () => {
-    await until(async () => (await steps(pg)).merge?.state === "done", "The step Merge the first PR is not done on the server", 30_000);
-    // The done screen comes by itself. "Check again" is what a person presses when it does not.
-    if (!(await pg.locator("[data-end]").count())) {
-      const all = pg.getByRole("button", { name: /^All steps/ });
-      if ((await all.getAttribute("aria-expanded", { timeout: 2000 }).catch(() => null)) === "false") await all.click({ timeout: 2000 }).catch(() => {});
-      await pg.getByRole("button", { name: "Check again" }).first().click({ timeout: 2000 }).catch(() => {});
-    }
-    await see(pg.locator("[data-end]").first(), "Set-up is done", "The first pull request is merged, but the page shows no done screen: a step is still open for a user of the SSH tunnel", 15_000);
+  await S.step("b13", "B · After “Skip” the pin ticket comes in the Queue; “Pin” there pins the page", async () => {
+    B.set("pin-hold");
+    await until(async () => (await f.pinTicket()) ?? false, `The helper added no pin ticket${f.agentLog()}`, 60_000, 500);
+    await pg.locator('button[title="Decisions waiting on you"]').first().click({ timeout: 10_000 });
+    const detail = pg.locator("section[data-queue-detail]").first();
+    await until(async () => {
+      // A pin ticket's pane is the page itself (PinPreview), with its own head.
+      if ((await detail.locator("[data-pin-preview]").count()) > 0) return true;
+      await pg.getByRole("listbox", { name: "Open" }).getByText("Pin your first page?").first().click({ timeout: 3000 }).catch(() => {});
+      return false;
+    }, "The Queue does not open the pin ticket", 30_000, 500);
+    await see(detail.locator("[data-pin-preview]"), "Last changes", "The pin ticket's pane does not show the page");
+    await detail.getByRole("group", { name: "Answer" }).getByRole("button", { name: /^Pin/ }).click();
+    const t = await until(async () => { const i = await f.pinTicket(); return i?.status === "answered" ? i : false; }, "The pin ticket is not answered after “Pin” in the Queue", 20_000, 300);
+    must(t.answer?.value === "pin" && t.answer?.via === "tab", `The pin ticket has the answer ${JSON.stringify(t.answer)}.`);
+  }, { needs: ["b12a"] });
+
+  await S.step("b14", "B · With the SSH tunnel only, the set-up ends: Settings > Set-up has the page steps done; the Set-up page shows its end card", async () => {
+    await until(async () => (await steps(pg)).merge?.state === "done", "The step S9 is not done on the server after the pin", 30_000);
+    const nav = pg.getByRole("navigation", { name: "Settings sections" });
+    await press(pg.getByRole("button", { name: "Settings", exact: true }), async () => (await nav.count()) > 0, "Settings did not open");
+    await nav.getByRole("button", { name: "Set-up", exact: true }).first().click();
+    await f.state("agent", "done", "Settings > Set-up: the step S8 is not done after the pin");
+    await f.state("merge", "done", "Settings > Set-up: the step S9 is not done after the pin");
+    await see(pg.locator("body"), "Set-up is done", "Settings > Set-up does not say that the set-up is done: a step is still open for a user of the SSH tunnel", 15_000);
+    // The Set-up page (its row in the sidebar): the end card. The page was pinned, so the end card
+    // is the pinned page's (Stage.tsx EndCard), not "Set-up is done".
+    await f.setupPage();
+    const said = await see(pg.locator("[data-end]").first(), "Your page is pinned", "The Set-up page shows no end card after the pin: a step is still open for a user of the SSH tunnel", 20_000);
+    mustHave(said, "It is in Pages.", "The end card");
   }, { needs: ["b13"] });
+
+  // The GitHub way of a change (a release gate): a task typed to the lead, its helper's pull request
+  // on the fake GitHub with the commit name of the step, and "Merge" in the Queue.
+  await S.step("b14m", "B · A task for the lead: its helper opens a pull request with the commit name of the step; “Merge PR #1” in the Queue merges it", async () => {
+    B.set("agent-mode", "pr");
+    const n = f.helpers();
+    const seen = new Set(f.claudeLog());
+    await f.tellLead("Add a Run it locally section to the README.");
+    await until(() => f.helpers() > n, `The lead did not start a helper for the task${f.agentLog()}`, 40_000, 300);
+    if (NO_TERMINAL) await f.helperHasNoTerminal(seen);
+    await until(() => B.has("gh/prs/ada-dev__hello/1.json"), `No pull request came to the fake GitHub${f.agentLog()}`, 60_000);
+    const pr = JSON.parse(B.read("gh/prs/ada-dev__hello/1.json"));
+    must(pr.title === PR_TITLE, `The pull request has the title “${pr.title}”.`);
+    const author = (await B.remoteGit("ada-dev/hello", "log", "-1", "--format=%an", pr.headRefName)).out.trim();
+    must(author === "Ada Dev", `The commit of the helper has the author “${author}”, not the commit name of the step.`);
+    const item = await until(async () => ((await api(pg, "/api/queue")).body?.items ?? []).find((i) => i.kind === "pr" && /\/pull\/1$/.test(i.pr?.url ?? "")) ?? false,
+      `The pull request has no ticket in the Queue${f.agentLog()}`, 30_000, 500);
+    must(item.title === PR_TITLE, `The ticket of the pull request has the title “${item.title}”.`);
+    // The Queue (not the ticket line above the message box): its list and its pane.
+    await pg.locator('button[title="Decisions waiting on you"]').first().click({ timeout: 10_000 });
+    const detail = pg.locator("section[data-queue-detail]").first();
+    const button = detail.getByRole("button", { name: "Merge PR #1", exact: true });
+    await until(async () => {
+      if ((await detail.count()) && (await text(detail).catch(() => "")).includes(PR_TITLE) && (await button.count()) > 0) return true;
+      await pg.getByRole("listbox", { name: "Open" }).getByText(PR_TITLE).first().click({ timeout: 3000 }).catch(() => {});
+      return false;
+    }, "The Queue does not open the ticket of the pull request with “Merge PR #1”", 30_000, 500);
+    // The pane names the repo by its area ("hello"); the confirm names the GitHub repo.
+    await button.click();
+    const box = detail.locator("[data-merge][data-confirm]");
+    const asked = await see(box, "ada-dev/hello #1?", "The press of “Merge PR #1” does not show the confirm", 15_000);
+    must(!/Merge anyway\?/.test(asked), `The confirm asks “Merge anyway?”: ${asked}`);
+    await box.getByRole("button", { name: "Merge", exact: true }).click();
+    await until(async () => /\(#1\)/.test((await B.remoteGit("ada-dev/hello", "log", "-1", "--format=%s", "main")).out), "The main branch on the fake GitHub has no merge commit (#1)", 30_000);
+    must(JSON.parse(B.read("gh/prs/ada-dev__hello/1.json")).state === "MERGED", "The pull request on the fake GitHub is not merged.");
+    // The ticket closes as merged (the Queue's word for it).
+    const merged = async () => ((await api(pg, "/api/queue?status=all")).body?.items ?? [])
+      .some((i) => i.id === item.id && i.status === "withdrawn" && i.lastError === "merged");
+    await until(merged, "The ticket of the pull request is not closed as merged", 20_000, 200);
+    // A later pull request of a helper of the lead does not take the place of the pinned page: the
+    // mission's ticket is the one with the person's first answer (server/setup/mission.ts).
+    await f.setupPage();
+    const end = await see(pg.locator("[data-end]").first(), "Your page is pinned", "After the merge of a later task, the end card of the Set-up page lost the pinned page", 20_000);
+    mustHave(end, "It is in Pages.", "The end card after a later merge");
+  }, { needs: ["b14"] });
 
   await S.step("b15", "B · Add a device at the tunnel address: the page says what a new device needs", async () => {
     await pg.goto(B.base, { waitUntil: "load" });
@@ -1225,14 +1860,17 @@ async function pathC() {
 
   await S.step("c1", "C · The install line, with no Tailscale; GitHub is not connected", async () => {
     await C.make(S.ok("a1") ? A : S.ok("b2") ? B : undefined);
-    C.serviceEnv({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())] });
+    C.serviceEnv(consoleEnv(C));
     await C.tool("tailscale", "none");
+    asBefore(C);
+    mustTagged(C);
     const r = await C.install();
     out = r.out;
     writeFileSync(join(OUT, "c-install.txt"), out);
     S.logs.set("install C", () => out.split("\n").slice(-40).join("\n"));
     must(r.code === 0, `The install line ended with exit code ${r.code}.\n${out.slice(-1500)}`);
     mustHave(out, /Done in \d+ min \d+ s\. ChoiBot runs on your server\./, "The output of the install line");
+    switchesAfterInstall(C);
     scriptCode = CODE_RE.exec(out.split("Pair your first device")[1] ?? "")?.[0] ?? "";
     must(scriptCode, "The install line printed no code for the first device.");
     writeFileSync(join(C.dir, "fakebin/gh"), noLoginGh(C));
@@ -1252,7 +1890,8 @@ async function pathC() {
     await card.locator("input").fill("good-code-1234#state");
     await r.getByRole("button", { name: "Finish", exact: true }).click();
     await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
-    await see(pg.locator("body"), "Step 5 of 9 · Connect GitHub", "After the login the step to do now is not Connect GitHub");
+    await f.stageLine(5);
+    await see(pg.locator("section[data-step=github]").first(), "Connect GitHub", "After the login the step to do now is not Connect GitHub");
   }, { needs: ["c1"] });
 
   // The second way of step 5: the quiet link under its action changes the card in place.
@@ -1332,31 +1971,45 @@ async function pathC() {
     must(/name = ChoiBot/.test(cfg) && /email = console@noreply\.invalid/.test(cfg), "git on the server has no name for commits after “Make the repo”.");
   }, { needs: ["c4"] });
 
-  await S.step("c6", "C · The lead and its helper: a commit on the helper's branch and its branch ticket, with no push", async () => {
+  await S.step("c6", "C · An own task typed to the lead (no “Send”): its helper commits on its branch and adds the branch ticket, with no push", async () => {
     C.set("agent-mode", "local");
-    await f.startAgent();
+    // The person types an own task to the lead (no "Send" on the card S8): the lead starts a
+    // helper for it, and its branch ticket is the tour's ticket (setup/missionFacts.ts).
+    await f.makeLead();
+    const n = f.helpers();
+    const seen = new Set(f.claudeLog());
+    await f.tellLead("Add a Run it locally section to the README.");
+    await until(() => f.helpers() > n, `The lead did not start a helper for the task${f.agentLog()}`, 40_000, 300);
+    if (NO_TERMINAL) { await f.noDialog("After the task"); await f.helperHasNoTerminal(seen); }
     item = await until(async () => (await tickets()).find((i) => i.kind === "pr" && i.pr && "local" in i.pr) ?? false,
       `No branch ticket came to the Queue.\n--- the fake agents said:\n${C.read("state/agent.log").slice(-800)}`, 60_000, 500);
     branch = item.pr.local.branch;
     must(item.title === PR_TITLE, `The branch ticket has the title “${item.title}”.`);
-    mustHave(C.read("state/agent.log"), `branch ${branch}: its ticket was added`, "The log of the fake agents");
-    must((await git(`log -1 --format=%s '${branch}'`)).out.trim() === commit, `The branch ${branch} has no commit of the helper.`);
+    await until(async () => C.read("state/agent.log").includes(`branch ${branch}: its ticket was added`) || false,
+      `The log of the fake agents has no line “branch ${branch}: its ticket was added”.`, 30_000, 500);
+    await until(async () => (await git(`log -1 --format=%s '${branch}'`)).out.trim() === commit || false,
+      `The branch ${branch} has no commit of the helper.`, 30_000, 500);
     must((await git(`merge-base --is-ancestor '${branch}' main`)).code !== 0, `The branch ${branch} is in main before the merge.`);
     tip = (await git(`rev-parse '${branch}'`)).out.trim();
-    await f.state("agent", "done", "The step Start the first agent is not done after the branch ticket", 60_000);
+    await f.setupPage();
+    await f.state("agent", "done", "The step S8 is not done after the branch ticket", 60_000);
+    must(f.missionsSent() === 0, "The console sent the mission to the lead with no press of “Send”.");
   }, { needs: ["c5"] });
 
-  await S.step("c7", "C · The set-up card of the first merge: the branch ticket, with branch words and no GitHub words", async () => {
+  await S.step("c7", "C · The card S9 “Answer your first ticket”: the branch ticket, with branch words and no GitHub words", async () => {
+    await f.stageLine(9);
     const r = await f.open("merge");
+    await see(r, "Answer your first ticket", "The card S9 of a typed task does not say “Answer your first ticket”");
+    must((await r.locator("[data-pin-step=pr]").count()) > 0, "The card S9 is not the merge card of a ticket (data-pin-step=pr).");
     const card = r.locator("[data-part=ticket]");
-    await see(card, PR_TITLE, "The step Merge the first PR does not show the branch ticket");
+    await see(card, PR_TITLE, "The step S9 does not show the branch ticket");
     const head = (await text(card.locator("[data-part=where]").first())).replace(/\s+/g, " ").trim();
     must(/^Branch /.test(head) && head.includes(branch), `The line under the title says “${head}”, not “Branch ${branch}”.`);
     must(!/Pull request|GitHub/.test(head), `The line under the title has GitHub words: “${head}”.`);
     must(!(await text(card)).includes("Open on GitHub"), "The ticket card has a link to GitHub.");
     const btn = card.locator("[data-merge] button").first();
     await until(async () => (await btn.innerText({ timeout: 2000 }).catch(() => "")).includes("Merge into main") || false, "The ticket card has no button “Merge into main”", 20_000, 300);
-    await picture(pg, card, `Set-up, the step “Merge the first PR”: the card of the branch ticket. The line under its title says “Branch ${branch}”; its button says “Merge into main”.`, { n: 8 });
+    await picture(pg, card, `Set-up, the step S9 “Answer your first ticket”: the card of the branch ticket. The line under its title says “Branch ${branch}”; its button says “Merge into main”.`, { n: 8 });
   }, { needs: ["c6"] });
 
   const mergeButton = () => detail.getByRole("button", { name: `Merge branch ${branch} into main`, exact: true });
@@ -1462,6 +2115,113 @@ async function pathC() {
   S.pages.delete("laptop C");
 }
 
+// ------------------------------------------- Settings: the switches of an install from before
+
+// --terminal: install A is an install from before, its agents in a terminal. The button of the
+// row "Agents work in the background" (Settings, section "Agents with no terminal") turns the three switches on
+// (server/settings/noterminal.ts): the console writes them and restarts; a helper from before
+// keeps its terminal; the idle lead moves at the start of the console; a new helper has no
+// terminal. With no --terminal, set-up turned the switches on: each step says so.
+async function settingsPress() {
+  const f = flows(A, page);
+  const ROUTE = "/api/settings/no-terminal";
+  const OFF = "only with --terminal: set-up turned the switches on; the button is for an install from before";
+  const step = (id, title, fn, needs) => S.step(id, title, () => (TERMINAL ? fn() : OFF), TERMINAL ? { needs } : {});
+  let was = null, old = null, seen = null, booted = null;
+  // The record of an agent in a terminal has no `host` (server/agents/store.ts: absent = a terminal).
+  const inTerminal = async (id, what) => {
+    const r = await api(page, `/api/agents/${id}`);
+    must(r.status === 200 && r.body && typeof r.body === "object" && !("host" in r.body), `${what} (answer ${r.status}, host ${JSON.stringify(r.body?.host ?? null)})`);
+  };
+
+  await step("s1", "A · Settings, an install from before: the switches are off, a save can follow, and the agents run in a terminal", async () => {
+    await page.goto(P, { waitUntil: "load" });
+    const g = await api(page, ROUTE);
+    must(g.status === 200 && g.body?.on === false && g.body?.canSave === true, `The row does not say “off” with a save that can follow: ${g.status} ${JSON.stringify(g.body)}`);
+    must(Number.isFinite(g.body.bootAt), `The answer has no start time of the console: ${JSON.stringify(g.body)}`);
+    await inTerminal(f.LEAD, "The record of the lead does not say that it runs in a terminal before the save");
+    must(f.tuiFiles(f.LEAD).length > 0, "The lead never ran in a terminal before the save.");
+    old = helperFiles(A);
+    must(old, "No helper of A ran in a terminal before the save.");
+    await inTerminal(old.id, "The record of the helper does not say that it runs in a terminal before the save");
+    was = { text: A.read("home/choibot/app/.env"), pid: A.servicePid(), bootAt: g.body.bootAt };
+  }, ["a17"]);
+
+  await step("s2", "A · The save, as the paired device: the answer says that the console restarts", async () => {
+    const r = await apiPost(page, ROUTE, { on: true });
+    must(r.status === 200 && r.body?.ok === true && r.body?.restarting === true, `The save answered ${r.status} ${JSON.stringify(r.body)}.`);
+    // The start time of the console that answered: a new value after it means a restart.
+    must(r.body.bootAt === was.bootAt, `The save gave another start time than the row: ${r.body.bootAt} / ${was.bootAt}.`);
+  }, ["s1"]);
+
+  await step("s3", "A · The settings file: the three switches = 1, and each other line as before", async () => {
+    const now = A.read("home/choibot/app/.env");
+    for (const k of NO_TERMINAL_KEYS) {
+      const lines = now.split("\n").filter((l) => l.startsWith(`${k}=`));
+      must(lines.length === 1 && lines[0] === `${k}=1`, `The settings file has for ${k}: ${lines.join(" | ") || "(no line)"}.`);
+    }
+    // No line of the file in a message: it holds the bot token.
+    const rest = (t) => t.split("\n").filter((l) => !SWITCH_LINE.test(l)).join("\n").replace(/\n+$/, "");
+    must(rest(now) === rest(was.text), "The save changed other lines of the settings file.");
+  }, ["s2"]);
+
+  await step("s4", "A · The console restarts by itself, and after it the switches are on", async () => {
+    let g = null;
+    await until(async () => {
+      g = await api(page, ROUTE).catch(() => null);   // the page can reload while the console restarts
+      return g?.status === 200 && g.body?.on === true;
+    }, `The console did not come back with the switches on (pid ${was.pid} → ${A.servicePid()}): ${JSON.stringify(g?.body ?? null)}`, 90_000, 1000);
+    must(Number.isFinite(g.body.bootAt) && g.body.bootAt > was.bootAt, `The switches are on, but the start time of the console is not new: ${g.body.bootAt} / ${was.bootAt} (pid ${was.pid} → ${A.servicePid()}).`);
+    must(A.servicePid() !== was.pid, `The switches are on, but the console has the pid of before the save: ${was.pid}.`);
+    booted = g.body.bootAt;
+  }, ["s2"]);
+
+  await step("s5", "A · The helper from before keeps its terminal, and a message still reaches it", async () => {
+    await page.goto(P, { waitUntil: "load" });
+    await inTerminal(old.id, "The record of the helper from before does not say that it runs in a terminal after the restart");
+    const words = `Are you still there ${randomBytes(4).toString("hex")}`;
+    const r = await apiPost(page, `/api/agents/${old.id}/input`, { msgId: `path-test-${randomBytes(6).toString("hex")}`, text: words });
+    must(r.status === 200, `The message to the helper from before was refused: ${r.status} ${JSON.stringify(r.body)}`);
+    await until(() => existsSync(old.input) && readFileSync(old.input, "utf8").includes(words), "The helper from before did not get the message in its terminal", 30_000, 500);
+  }, ["s4"]);
+
+  await step("s6", "A · The lead moves to no terminal at the start of the console, and takes a task there", async () => {
+    // Only a lead that is idle at the start moves then (chief/leads/lead.ts moveAtBoot).
+    await until(async () => (await api(page, `/api/agents/${f.LEAD}`).catch(() => null))?.body?.host === "headless",
+      "The lead did not move to no terminal at the start of the console", 60_000, 1000);
+    // From now on, a file of its terminal that is new or grows means keys of a terminal for it.
+    const known = f.logSizes();
+    seen = new Set(f.claudeLog());
+    const n = f.helpers();
+    A.set("agent-mode", "stop");   // the new helper stops at once: no second pull request
+    await page.goto(P, { waitUntil: "load" });
+    await f.tellLead("One more task: read the README.");
+    await until(() => f.helpers() > n, `The lead did not start a helper after its move${f.agentLog()}`, 40_000);
+    await f.leadHasNoTerminal({ known });
+    const argv = JSON.parse(A.read(`state/claude-log/${f.LEAD}.stream-argv`).split("\n").filter(Boolean).at(-1) ?? "[]");
+    S.note(`s6: the lead's first session with no terminal ${argv.some((a) => a === "--resume" || a.startsWith("--resume=")) ? "went on with its session of the terminal (--resume)" : "is a new session (no --resume)"}.`);
+  }, ["s4"]);
+
+  await step("s7", "A · A new helper starts with no terminal", () => f.helperHasNoTerminal(seen), ["s6"]);
+
+  await step("s8", "A · A second save: the switches are on already; no write and no restart", async () => {
+    const sum = sha256(settingsOf(A)), pid = A.servicePid();
+    const r = await apiPost(page, ROUTE, { on: true });
+    must(r.status === 200 && r.body?.ok === true && r.body?.restarting === false, `The second save answered ${r.status} ${JSON.stringify(r.body)}.`);
+    must(r.body.bootAt === booted, `The second save gave another start time than the console after the restart (step s4): ${r.body.bootAt} / ${booted}.`);
+    // No restart: the pid stays for 5 s.
+    for (const end = Date.now() + 5000; Date.now() < end; await sleep(250)) must(A.servicePid() === pid, `The second save restarted the console (pid ${pid} → ${A.servicePid()}).`);
+    must(sha256(settingsOf(A)) === sum, "The second save changed the settings file.");
+  }, ["s4"]);
+
+  await step("s9", "A · A save with another body is refused, and the file stays as it is", async () => {
+    const sum = sha256(settingsOf(A));
+    const r = await apiPost(page, ROUTE, { on: false });
+    must(r.status === 400 && r.body?.error === "The request was not understood.", `A save with { on: false } answered ${r.status} ${JSON.stringify(r.body)}.`);
+    must(sha256(settingsOf(A)) === sum, "A refused save changed the settings file.");
+  }, ["s4"]);
+}
+
 // ------------------------------------------------------------- the end of a run
 
 // Ctrl-C, or a stop from outside: no process and no folder of the test stays behind.
@@ -1488,6 +2248,8 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 let crashed = null;
 try { await main(); } catch (e) { crashed = e; }
+// After a halt (haltRun) the end steps run: they say what the run left.
+if (halted) { S.stopped = false; S.stopReason = undefined; }
 
 await S.step("z1", "Every port of the test listens on 127.0.0.1 only", async () => {
   const l = await listenersOf([...A.pids(), ...B.pids(), ...C.pids(), process.pid]);
@@ -1504,6 +2266,7 @@ await S.step("z2", "No process of the test called another console of this machin
 
 if (KEEP) {
   console.log(`\n--keep: the test roots stay. A: ${A.dir} (${P} → port ${A.port}), B: ${B.dir} (${B.base}), C: ${C.dir} (${C.base}).`);
+  if (scopes.size) console.log(`The systemd scopes of their agents go with them: ${[...scopes.keys()].join(", ")}`);
   console.log(`To stop them: scripts/install-test/run.sh down ${A.dir}; scripts/install-test/run.sh down ${B.dir}; scripts/install-test/run.sh down ${C.dir}`);
 } else {
   await browser?.close().catch(() => {});
@@ -1519,8 +2282,15 @@ if (KEEP) {
     const left = [...A.pids(), ...B.pids(), ...C.pids()];
     must(left.length === 0, `Processes of the test are left: ${left.join(", ")}`);
     must(!A.has("") && !B.has("") && !C.has(""), "A folder of the test is left.");
-    // The holder of the lead with no terminal ends with its program; systemd then drops the scope.
-    if (HEADLESS_LEADS) await until(async () => !(await scopeLive()), `The systemd scope of the lead is left: ${LEAD_SCOPE}. Stop it: ${STOP_SCOPE}`, 20_000, 500);
+    // The holder of an agent with no terminal ends with its program; systemd then drops the scope.
+    // Each scope that the run saw, by its exact name; then every unit of the run, also one that no
+    // step saw: a list (it only reads) by the exact prefix of each console. Never a stop by pattern.
+    for (const unit of scopes.keys()) await until(async () => !(await scopeLive(unit)), `A systemd scope of the test is left: ${unit}. Stop it: systemctl --user stop ${unit}`, 60_000, 500);
+    const ofRun = async () => [...await scopesOf(A), ...await scopesOf(B), ...await scopesOf(C)];
+    const end = Date.now() + 60_000;
+    let units = await ofRun();
+    while (units.length && Date.now() < end) { await sleep(500); units = await ofRun(); }
+    must(units.length === 0, `Systemd units of the test are left: ${units.join(", ")}. Stop each by its name: systemctl --user stop <name>`);
   });
   await S.step("z4", "The system of the real user is as before: units, services, data folders, crontab, ports", async () => {
     const after = await snapshot();
@@ -1537,6 +2307,7 @@ const table = S.table();
 writeFileSync(join(OUT, "result.txt"), `${table}\n`);
 console.log(`\n${table}`);
 if (crashed) console.error(`\nThe test itself stopped: ${crashed?.stack ?? crashed}`);
+if (halted) console.error(`\nThe run stopped at once: ${halted}`);
 if (!S.failed() && !crashed && !KEEP) rmSync(OUT, { recursive: true, force: true });
 else console.log(`\nThe output folder: ${OUT} (result.txt, and for each failed step its picture and the last lines of the logs)`);
 if (KEEP) { await browser?.close().catch(() => {}); await address?.close(); await tg?.close(); }

@@ -11,7 +11,7 @@
 //                                                          "<version> <commit> <channel>"
 //   node release.mjs notes <file>                          the notes of a published release, checked
 //   node release.mjs expires <builtAt> <days>              the end time of a published release
-//   node release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE]
+//   node release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security]
 //                                                          write <out>/index-v2.json (and check it)
 //   node release.mjs join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>...
 //                                                          write <out>/index-v2.json.sigs from the signatures;
@@ -241,7 +241,8 @@ function checkV1Fields(i, v) {
   checkFacts(i, ["file"]);
   if (i.v !== v || i.arch !== "x86_64" || i.os !== "ubuntu-24.04") fail("v, arch or os is wrong");
   if (!Number.isInteger(i.size) || i.size < 1 || !HEX64.test(i.sha256)) fail("size or sha256 is wrong");
-  if (i.minFrom !== 0 || i.security !== false || i.claude !== null || i.hold !== false || i.revoke.length !== 0) fail("a field of a later phase is set");
+  if (i.minFrom !== 0 || (v === 1 && i.security !== false) || i.claude !== null || i.hold !== false || i.revoke.length !== 0) fail("a field of a later phase is set");
+  if (typeof i.security !== "boolean") fail("security is not true or false");
   const ends = expiresRefusal(i.expires, i.builtAt);
   if (ends) fail(ends);
   if (i.rootParts.length !== ROOT_PARTS.length || i.rootParts.some((r, n) => r.path !== ROOT_PARTS[n].path || r.from !== ROOT_PARTS[n].from || !HEX64.test(r.sha256))) fail("rootParts is wrong");
@@ -415,7 +416,8 @@ const FIELDS_V2 = [...FIELDS, "rootCopy", "rootFloor", "rootRevoked", "updater",
 const OPTIONAL_V2 = ["updater", "trust"];
 const isRecord = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
 
-// index-v2.json: the fields of index.json with v 2, then rootCopy, rootFloor, rootRevoked; then
+// index-v2.json: the fields of index.json with v 2 and its own security flag (index.json always has
+// false), then rootCopy, rootFloor, rootRevoked; then
 // updater only when the stage has app/deploy/choibot-update (it needs the 40-hex commit the file
 // comes from); then trust only when a signers text is given (the latest trust block of the release
 // folder, so a server that missed a release still gets it).
@@ -424,6 +426,7 @@ export function indexV2(f, tar, stage, o) {
   const i = {};
   for (const k of FIELDS) i[k] = v1[k];
   i.v = 2;
+  i.security = o.security ?? false;
   i.rootCopy = rootCopyHash(stage);
   i.rootFloor = o.rootFloor;
   i.rootRevoked = Array.isArray(o.rootRevoked) ? [...o.rootRevoked] : o.rootRevoked;
@@ -627,16 +630,17 @@ function writeJson(file, value, max = Infinity) {
   writeText(file, `${JSON.stringify(value, null, 2)}\n`, max);
 }
 
-// The options of a command (each with a value; each at most once, but an option of `many` can be
-// given again and gives a list) and the other arguments.
-function options(cmd, args, known, many = []) {
+// The options of a command (each with a value, but one of `flags` has none; each at most once, but
+// an option of `many` can be given again and gives a list) and the other arguments.
+function options(cmd, args, known, many = [], flags = []) {
   const o = {};
   const rest = [];
   for (let k = 0; k < args.length; k += 1) {
     const a = args[k];
     if (!a.startsWith("--")) { rest.push(a); continue; }
-    if (!known.includes(a)) fail(`${a} is not an option of ${cmd}`);
+    if (!known.includes(a) && !flags.includes(a)) fail(`${a} is not an option of ${cmd}`);
     if (Object.hasOwn(o, a) && !many.includes(a)) fail(`${a} is given twice`);
+    if (flags.includes(a)) { o[a] = true; continue; }
     if (k + 1 >= args.length) fail(`${a} needs a value`);
     const v = args[++k];
     o[a] = many.includes(a) ? [...(o[a] ?? []), v] : v;
@@ -682,8 +686,8 @@ function main(argv) {
     return writeJson(join(out, "index.json"), i, INDEX_MAX);
   }
   if (cmd === "index-v2") {
-    const { o, rest } = options(cmd, argv.slice(1), ["--root-floor", "--revoke", "--updater-commit", "--trust"]);
-    if (rest.length !== 3) fail("usage: release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE]");
+    const { o, rest } = options(cmd, argv.slice(1), ["--root-floor", "--revoke", "--updater-commit", "--trust"], [], ["--security"]);
+    if (rest.length !== 3) fail("usage: release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security]");
     const [outDir, factsFile, stageDir] = rest;
     const floor = o["--root-floor"] ?? "0";
     if (!WHOLE.test(floor)) fail(`--root-floor is not a whole number: ${JSON.stringify(floor)}`);
@@ -696,6 +700,7 @@ function main(argv) {
       rootRevoked: revoke === undefined ? [] : revoke.split(",").map(Number),
       updaterCommit: o["--updater-commit"],
       trust: o["--trust"] === undefined ? undefined : readFileSync(o["--trust"], "utf8"),
+      security: o["--security"] === true,
     }));
     return writeJson(join(out, "index-v2.json"), i, INDEX_MAX);
   }
@@ -737,7 +742,7 @@ function main(argv) {
     if (hex !== named) fail(`the root copy of the ${kind} is ${hex}, the index names ${named}`);
     return;
   }
-  fail("usage: release.mjs check <stage> | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
+  fail("usage: release.mjs check <stage> | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

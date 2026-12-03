@@ -3,6 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { chiefFetch } from "./chief";
 import { avatarVariant } from "./leadAvatar";
 import { actionError, type ActionResult } from "./settings";
+import type { BgTask } from "./bgWork";
 
 // `avatar`: the user's "Change avatar" pick for the area (0 or absent = the name's own creature).
 export type LeadRow = {
@@ -22,6 +23,8 @@ export type LeadRow = {
   terminal?: true;
   // The item "Run with no terminal" of its pane, as the server decides it; why: what holds it.
   noTerminal?: { why?: string };
+  // The background work of the lead (src/lib/bgWork.ts); absent = not known.
+  bg?: BgTask[];
 };
 
 // The areas that have a lead, each with its avatar pick: what LeadAvatar and the Queue need to

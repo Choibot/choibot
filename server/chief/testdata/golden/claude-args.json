@@ -1,13 +1,12 @@
 {
   "full": [
-    "--append-system-prompt",
-    "SP",
+    "--append-system-prompt=SP",
     "--dangerously-skip-permissions",
     "--settings",
     "/s.json",
-    "--resume",
-    "sid-1",
-    "go"
+    "--resume=sid-1",
+    "--",
+    "go on"
   ],
   "bare": [
     "--dangerously-skip-permissions"

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FILE_EXTS, IMAGE_TYPES, MAX_UPLOAD_BYTES, guardFileDrops, hasFiles, insertPaths, uploadFile, uploadPath } from "./upload";
+import { FILE_EXTS, IMAGE_TYPES, MAX_UPLOAD_BYTES, guardFileDrops, hasFiles, insertPaths, uploadFile, uploadPath, uploadSrc } from "./upload";
 import * as server from "../../server/agents/upload";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -48,6 +48,13 @@ describe("uploadFile", () => {
     vi.stubGlobal("fetch", fetchMock);
     expect(await uploadFile("/u", file("big.png", "image/png", MAX_UPLOAD_BYTES + 1))).toEqual({ error: "too large (max 10 MB)" });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("uploadSrc", () => {
+  it("is the address of one picture that went to an agent, with both parts encoded", () => {
+    expect(uploadSrc("agent-1", "screenshot-1-0.png")).toBe("/api/agents/agent-1/upload/screenshot-1-0.png");
+    expect(uploadSrc("a/1", "../x y.png")).toBe("/api/agents/a%2F1/upload/..%2Fx%20y.png");
   });
 });
 

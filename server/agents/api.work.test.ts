@@ -54,7 +54,7 @@ async function setup(withWork = true) {
     ...(withWork ? { work: { check: (c: string, i: string) => checkItemOfLead({ store: work, agents: store }, c, i), link: (l: string, i: string, r: string) => linkOnCreate({ store: work, agents: store }, l, i, r) } } : {}),
   });
   const spawn = (headers: Record<string, string>, payload: Record<string, unknown>) =>
-    app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go", repo, ...payload } });
+    app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go on", repo, ...payload } });
   return { spawn, work, store, app };
 }
 

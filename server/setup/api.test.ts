@@ -2,8 +2,13 @@
 // few seconds, and nothing in the answer but plain words.
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
+import type { AgentRecord } from "../agents/store.js";
+import type { QueueItem } from "../chief/queue/types.js";
 import { CLAUDE_STATUS_LIMIT, consoleStepProbes, makesStale, registerSetupApi, STEPS_TTL_MS } from "./api.js";
-import { CHECK_FAILED, CLAUDE_UNCHECKED, STEPS, TOUR_STEPS, runSteps, stepOf, type BoxFacts, type Probes } from "./steps.js";
+import { CHECK_FAILED, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_STOPPED, HELPER_WORKS, MISSION_STOPPED, STEPS, TOUR_STEPS, runSteps, stepOf, type BoxFacts, type Probes } from "./steps.js";
+import type { MissionView } from "./mission.js";
+import { missionAsk } from "./missionRecipe.js";
+import { consoleProbes } from "./probes.js";
 
 const BOX: BoxFacts = {
   linux: true, node: "22.11.0", userServices: true, missingTools: [], checkout: true, settings: true,
@@ -18,24 +23,24 @@ function probes(over: Partial<Probes> = {}): Probes {
     repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }),
     devices: async () => ({ pairing: true, count: 1 }),
     agents: async () => ({ started: 0, running: 0, pullRequests: 0, tickets: true }),
-    leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
+    leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 }),
     merged: async () => ({ count: 0 }),
     answered: async () => ({ count: 0 }),
     telegram: async () => ({ bot: "none", account: false, tested: false, name: null, tickets: false, master: false }),
     leads: async () => ({ on: true, live: 0 }),
-    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null, readme: false }),
+    tourFacts: async () => ({ repo: null, lead: null, helper: null, ticket: null }),
     persistentLogin: async () => ({ wanted: false, ready: false, loggedIn: false, waits: [] }),
     ...over,
   };
 }
 
-function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean; tour?: () => boolean | Promise<boolean>; commitPair?: () => Promise<{ name: string; email: string }>; gitVersion?: () => Promise<string> } = {}) {
+function app(o: { make?: () => Partial<Probes>; now?: () => number; log?: (s: string) => void; newInstall?: boolean; strong?: () => boolean; githubApp?: boolean; tour?: () => boolean | Promise<boolean>; ended?: () => Promise<boolean>; commitPair?: () => Promise<{ name: string; email: string }>; gitVersion?: () => Promise<string>; mission?: () => Promise<MissionView>; making?: () => { busy: boolean; failed: boolean } } = {}) {
   const a = Fastify();
   const make = vi.fn(o.make ?? (() => probes()));
   const steps = registerSetupApi(a, {
     probes: make, now: o.now, log: o.log ?? (() => {}), ...(o.newInstall !== undefined ? { newInstall: o.newInstall } : {}), ...(o.strong ? { strong: o.strong } : {}),
-    ...(o.githubApp ? { githubApp: true } : {}), ...(o.tour ? { tour: o.tour } : {}), ...(o.commitPair ? { commitPair: o.commitPair } : {}),
-    ...(o.gitVersion ? { gitVersion: o.gitVersion } : {}),
+    ...(o.githubApp ? { githubApp: true } : {}), ...(o.tour ? { tour: o.tour } : {}), ...(o.ended ? { ended: o.ended } : {}), ...(o.commitPair ? { commitPair: o.commitPair } : {}),
+    ...(o.gitVersion ? { gitVersion: o.gitVersion } : {}), ...(o.mission ? { mission: o.mission } : {}), ...(o.making ? { making: o.making } : {}),
   });
   return { a, make, steps, get: async () => (await a.inject({ method: "GET", url: "/api/setup/steps" })) };
 }
@@ -92,7 +97,7 @@ describe("GET /api/setup/steps", () => {
   });
 
   it("a tour answer has the next line; a console with no tour has none; a facts failure gives null and a log line", async () => {
-    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null, readme: false };
+    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null };
     const on = (await app({ tour: () => true, make: () => probes({ tourFacts: async () => facts, leads: async () => ({ on: true, live: 1 }) }) }).get()).json();
     expect(on.next).toMatchObject({ phase: "approve", repo: "shop" });
     expect((await app().get()).json()).not.toHaveProperty("next");
@@ -104,11 +109,11 @@ describe("GET /api/setup/steps", () => {
   });
 
   it("active: no Approve your lead; not active or no reader of it: the line as it was", async () => {
-    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null, readme: false };
+    const facts = { repo: "shop", lead: { area: "shop", waits: true }, helper: null, ticket: null };
     const ALL = { active: true as const, agent: true, chief: true, chiefLoggedIn: true };
     const next = async (over: Partial<Probes>) =>
       (await app({ tour: () => true, make: () => probes({ tourFacts: async () => facts, leads: async () => ({ on: true, live: 1 }), ...over }) }).get()).json().next;
-    expect(await next({ oneSignIn: async () => ALL })).toMatchObject({ step: "agent", phase: "first-task", target: { kind: "lead", area: "shop" } });
+    expect(await next({ oneSignIn: async () => ALL })).toMatchObject({ step: "agent", phase: "first-task", target: { kind: "stage", step: "agent" } });
     expect(await next({ oneSignIn: async () => ({ active: false }) })).toMatchObject({ step: "agent", phase: "approve", text: "Approve your lead" });
     expect(await next({})).toMatchObject({ step: "agent", phase: "approve", text: "Approve your lead" });
   });
@@ -120,6 +125,73 @@ describe("GET /api/setup/steps", () => {
     expect(body.steps.map((x: { id: string }) => x.id)).not.toContain("persistent");
     expect(body.steps.find((x: { id: string }) => x.id === "lead")).toMatchObject({ optional: true });
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/tour store did not answer: disk/));
+  });
+
+  it("a tour answer has the mission view, read fresh on each read inside the kept few seconds; no tour: none", async () => {
+    let n = 0;
+    const view = (): MissionView => ({ state: n === 1 ? "ask" : "sent", area: "shop", repo: "shop", ask: missionAsk("shop"), tries: n === 1 ? 0 : 1, ticket: null });
+    const mission = vi.fn(async () => { n++; return view(); });
+    const { make, steps } = app({ now: () => 1_000, tour: () => true, mission });
+    expect((await steps.read()).mission).toMatchObject({ state: "ask", tries: 0 });
+    expect((await steps.read()).mission).toMatchObject({ state: "sent", tries: 1 });
+    // The checks ran once (the kept answer); the mission was read on each call.
+    expect(make).toHaveBeenCalledTimes(1);
+    expect(mission).toHaveBeenCalledTimes(2);
+    // The kept answer has no mission: last() is the kept part only.
+    expect(steps.last()).not.toHaveProperty("mission");
+    const plain = app({ mission: vi.fn(async () => view()) });
+    expect((await plain.get()).json()).not.toHaveProperty("mission");
+    // A read of the mission that fails: the list with no mission, and a line in the log.
+    const log = vi.fn();
+    const bad = await app({ log, tour: () => true, mission: async () => { throw new Error("no file"); } }).steps.read();
+    expect(bad).not.toHaveProperty("mission");
+    expect(bad.steps.length).toBeGreaterThan(0);
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/mission was not read: no file/));
+  });
+
+  it("a tour answer has the lead's making state, read fresh on each read inside the kept few seconds; no tour: none", async () => {
+    let busy = true;
+    const making = vi.fn(() => ({ busy, failed: !busy }));
+    const { make, steps } = app({ now: () => 1_000, tour: () => true, making });
+    expect((await steps.read()).making).toEqual({ busy: true, failed: false });
+    busy = false;
+    expect((await steps.read()).making).toEqual({ busy: false, failed: true });
+    expect(make).toHaveBeenCalledTimes(1);
+    expect(making).toHaveBeenCalledTimes(2);
+    expect(steps.last()).not.toHaveProperty("making");
+    expect((await app({ making }).get()).json()).not.toHaveProperty("making");
+    // A read that throws: the list with no making state, and a line in the log.
+    const log = vi.fn();
+    const bad = await app({ log, tour: () => true, making: () => { throw new Error("gone"); } }).steps.read();
+    expect(bad).not.toHaveProperty("making");
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/making state was not read: gone/));
+  });
+
+  it("a tour answer: the S8 line and the next line follow the fresh mission view (review C)", async () => {
+    let state: MissionView["state"] = "helper";
+    const mission = vi.fn(async (): Promise<MissionView> => ({ state, area: "api", repo: "api", ask: missionAsk("api"), tries: state === "ask" ? 0 : 1, ticket: null }));
+    // The kept checks: the lead is done, its helper is at rest (the old text: stopped).
+    const facts = { repo: "shop", lead: { area: "shop", waits: false }, helper: null, ticket: null };
+    const make = () => probes({ leads: async () => ({ on: true, live: 1 }), leadAgents: async () => ({ started: 1, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 }), tourFacts: async () => facts });
+    const { steps } = app({ now: () => 1_000, tour: () => true, mission, make });
+    const agent = (b: { steps: { id: string; text: string }[] }) => b.steps.find((x) => x.id === "agent")!.text;
+    const helper = await steps.read();
+    expect(agent(helper)).toBe(HELPER_WORKS);
+    expect(helper.next).toMatchObject({ step: "agent", phase: "helper-works", text: "Your lead makes your page", repo: "api" });
+    state = "stopped";
+    expect(agent(await steps.read())).toBe(MISSION_STOPPED);
+    state = "sent";
+    const sent = await steps.read();
+    expect(agent(sent)).toBe(HELPER_NONE);
+    expect(sent.next?.text).not.toBe("Ask your lead for a page");
+    // ask (no record): the checks' own text; the repo of the view.
+    state = "ask";
+    const ask = await steps.read();
+    expect(agent(ask)).toBe(HELPER_STOPPED);
+    expect(ask.next).toMatchObject({ phase: "first-task", repo: "api" });
+    expect(ask.next).not.toHaveProperty("example");
+    // The kept part is not changed by a read.
+    expect(agent(steps.last()!)).toBe(HELPER_STOPPED);
   });
 
   it("an answer with a login that could not be read is not kept: Check again checks again at once", async () => {
@@ -172,9 +244,12 @@ describe("GET /api/setup/steps", () => {
     expect(make).toHaveBeenCalledTimes(2);
   });
 
-  it("a change of a pull request ticket makes the kept answer old; no other event does", () => {
+  it("a change of a pull request ticket or a pin ticket makes the kept answer old; no other event does", () => {
     // The page reads the list right after its own Merge: the answer from before the merge must not come back.
     expect(makesStale({ type: "queue", item: { kind: "pr" } })).toBe(true);
+    // The same for the pin ticket of the page (S8 and S9 of the tour).
+    expect(makesStale({ type: "queue", item: { kind: "question", pin: { widget: "w" } } })).toBe(true);
+    expect(makesStale({ type: "queue", item: { kind: "question" } })).toBe(false);
     expect(makesStale({ type: "queue", item: { kind: "choice" } })).toBe(false);
     expect(makesStale({ type: "agent-status" })).toBe(false);
     expect(makesStale({ type: "reminders" })).toBe(false);
@@ -292,25 +367,85 @@ describe("the home of the console", () => {
     expect(await home(a)).toEqual({ home: true });
   });
 
-  it("a tour: the home comes from the merge check alone, so the list and /home agree (lead review N3)", async () => {
-    // Merged, but the helper step of the tour is open: the tour list shows the merge as waiting.
+  it("a tour: the home comes from the check of the tour's last step alone, so the list and /home agree (lead review N3)", async () => {
+    // Answered, but the helper step of the tour is open: the tour list shows the last step as waiting.
     const calls: string[] = [];
-    const mergedOnly = (): Partial<Probes> => new Proxy(probes({ merged: async () => ({ count: 1 }) }), {
+    const answeredOnly = (): Partial<Probes> => new Proxy(probes({ answered: async () => ({ count: 1 }) }), {
       get: (t, name: string) => () => { calls.push(name); return (t as unknown as Record<string, () => Promise<unknown>>)[name](); },
     });
     let t = 1000;
-    const done = app({ newInstall: true, tour: () => true, now: () => t, make: mergedOnly });
+    const done = app({ newInstall: true, tour: () => true, now: () => t, make: answeredOnly });
     const list = (await done.get()).json();
     expect(list.steps.find((x: { id: string }) => x.id === "merge").state).toBe("blocked");
     expect(list.home).toBe(false);
     expect(await home(done.a)).toEqual({ home: false }); // the kept answer
-    expect(calls.filter((c) => c === "merged")).toHaveLength(1); // one check of the merge for the list
+    expect(calls.filter((c) => c === "answered")).toHaveLength(1); // one check of the last step for the list
     t += STEPS_TTL_MS;
     expect(await home(done.a)).toEqual({ home: false }); // a new check
-    // Nothing merged: the Set-up page stays the home, in the list and in /home.
-    const open = app({ newInstall: true, tour: () => true });
+    expect(calls.filter((c) => c === "merged")).toHaveLength(0); // S9 done: the merge of the old list is not read
+    // Nothing answered, but a merged pull request of any agent: the home ends as it did before the
+    // tour (also after Skip), in the list and in /home. The S8 and S9 rows keep the mission's rule.
+    const mergedOnly = () => probes({ leads: async () => ({ on: true, live: 1 }), merged: async () => ({ count: 1 }) });
+    const merged1 = app({ newInstall: true, tour: () => true, make: mergedOnly });
+    const body = (await merged1.get()).json();
+    expect(body.home).toBe(false);
+    expect(body.steps.find((x: { id: string }) => x.id === "agent")).toMatchObject({ state: "todo", text: HELPER_NONE });
+    expect(body.steps.find((x: { id: string }) => x.id === "merge")).toMatchObject({ state: "blocked", blockedBy: "agent" });
+    expect(await home(app({ newInstall: true, tour: () => true, make: mergedOnly }).a)).toEqual({ home: false });
+    // Nothing merged and no answered ticket: the Set-up page stays the home, in the list and in /home.
+    const open = app({ newInstall: true, tour: () => true, make: () => probes({ leads: async () => ({ on: true, live: 1 }) }) });
     expect((await open.get()).json().home).toBe(true);
     expect(await home(open.a)).toEqual({ home: true });
+  });
+
+  it("a tour that has ended (tour.json): the home is false and S8 and S9 stay done, with the ticket, the helper record and the lead gone", async () => {
+    // Nothing answered, nothing merged, no ticket, no helper, no lead: the facts are gone.
+    const gone = () => probes();
+    const ended = app({ newInstall: true, tour: () => true, ended: async () => true, make: gone });
+    expect(await home(ended.a)).toEqual({ home: false });
+    const list = (await ended.get()).json();
+    expect(list.steps.find((x: { id: string }) => x.id === "agent")).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(list.steps.find((x: { id: string }) => x.id === "merge")).toMatchObject({ state: "done", text: "Answered" });
+    expect(list.home).toBe(false);
+    // Not ended: the same facts keep the home, and the two rows open.
+    const open = app({ newInstall: true, tour: () => true, ended: async () => false, make: gone });
+    expect(await home(open.a)).toEqual({ home: true });
+    const openList = (await open.get()).json();
+    expect(openList.home).toBe(true);
+    expect(openList.steps.find((x: { id: string }) => x.id === "merge").state).not.toBe("done");
+    // A read of the end that fails: not ended, and a log line.
+    const logs: string[] = [];
+    const failed = app({ newInstall: true, tour: () => true, ended: async () => { throw new Error("EIO"); }, make: gone, log: (s) => logs.push(s) });
+    expect(await home(failed.a)).toEqual({ home: true });
+    expect((await failed.get()).json().home).toBe(true);
+    expect(logs.join("\n")).toMatch(/EIO/);
+    // A console with no tour never reads the end.
+    const noTour = vi.fn(async () => true);
+    expect(await home(app({ newInstall: true, ended: noTour, make: gone }).a)).toEqual({ home: true });
+    expect(noTour).not.toHaveBeenCalled();
+  });
+
+  it("a tour: a pin ticket answered ends the home with no pull request; an open one keeps it (review A)", async () => {
+    const records = [{ id: "lead-shop", kind: "lead" }, { id: "h1", spawnedBy: "lead-shop", createdAt: 1 }] as AgentRecord[];
+    const real = (items: QueueItem[]): Partial<Probes> => consoleProbes({
+      env: {}, agents: { list: async () => records, exists: async () => true },
+      chief: { problem: null, devices: { list: async () => [] }, queue: { list: async () => items } },
+      areas: { read: async () => ({ shop: { repos: ["shop"], leadId: "lead-shop" } }) },
+      bot: async () => ({ ok: true as const, username: "b", name: "B" }),
+    });
+    const pin = (o: Partial<QueueItem> = {}): QueueItem => ({ id: "t1", agentId: "h1", kind: "question", status: "open", createdAt: 2, pin: { widget: "last-changes" }, ...o }) as QueueItem;
+    const answered = pin({ status: "answered", answer: { value: "pin" } as QueueItem["answer"] });
+    const onTour = (items: QueueItem[]) => app({ newInstall: true, tour: () => true, make: () => probes(real(items)) });
+    for (const value of ["pin", "no"]) {
+      const end = onTour([pin({ status: "answered", answer: { value } as QueueItem["answer"] })]);
+      expect(await home(end.a), value).toEqual({ home: false });
+      expect((await end.get()).json().home, value).toBe(false);
+    }
+    const waits = onTour([pin()]);
+    expect(await home(waits.a)).toEqual({ home: true });
+    expect((await waits.get()).json().home).toBe(true);
+    // A console with no tour does not change: no merged pull request, the Set-up page stays the home.
+    expect(await home(app({ newInstall: true, make: () => probes(real([answered])) }).a)).toEqual({ home: true });
   });
 
   it("uses the list it has when that one is new enough", async () => {

@@ -112,6 +112,11 @@
 .dot[data-tone="warn"] { background: var(--warn); }
 .dot[data-tone="run"] { box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 28%, transparent); }
 .state { flex: none; }
+/* The word that names sub-agents is a button: the same look, a hit area of 44 px on a touch screen. */
+button.state { position: relative; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+button.state:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 2px; }
+@media (hover: hover) { button.state:hover { text-decoration: underline; } }
+@media (pointer: coarse) { button.state::after { content: ""; position: absolute; inset: -14px -8px; } }
 /* A long state ("No output 1 h 20 min") stays whole while the line has room for it: the branch
    gives way first (a long branch name must not cut the amber mark). 13 px: the dot and its gap. */
 .state[data-tone="warn"] { min-width: 0; max-width: calc(100% - 13px); overflow: hidden; text-overflow: ellipsis; }
@@ -151,6 +156,12 @@
 .seg[aria-pressed="true"] { background: var(--bg-1); color: var(--ink-0); box-shadow: var(--shadow); }
 .seg:disabled { opacity: 0.45; cursor: default; }
 .seg:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+/* A ticket waits for the person: a still blue dot. It is absolute, so the word does not move when it shows:
+   at the top right of the word "Work" (in the 10 px padding of the segment; a wide segment on the phone).
+   Only the tab label has it: the quick view button names the ticket in its label and its title. */
+.segWord { position: relative; }
+.waitDot { position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--turn); pointer-events: none; }
+.segWord > .waitDot { top: 1px; left: calc(100% + 2px); }
 
 /* Interrupt (Esc) and Stop: quiet buttons, a fill on hover. */
 .act {
@@ -224,10 +235,9 @@ button.files:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1p
 /* A lead's Work tab: the chat stack stays mounted under it (hidden), the list scrolls. */
 .chat { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .chat[hidden] { display: none; }
-.workBody { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; background: var(--bg-2); }
+.workBody { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; background: var(--canvas); }
 /* A lead's body: the chat or the Work tab, and the quick view panel on the right. */
 .split { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
-.segN { margin-left: 6px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .switch[data-full] { width: 100%; }
 .switch[data-full] .seg { flex: 1; padding: 6px 0; font-size: var(--text-base); }
 .pane:not([data-mode="terminal"]) .chat { gap: 0; }

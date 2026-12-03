@@ -107,6 +107,19 @@ describe("fleet", () => {
     expect(w.calls).toEqual([]);
   });
 
+  it("an idle agent or lead with background work at work is working, with the word", () => {
+    const bg = [{ id: "s1", kind: "sub" as const, at: NOW - MIN }, { id: "s2", kind: "sub" as const, at: NOW - MIN }];
+    const lines = agentLines([
+      { id: "a1", status: "idle", bg }, { id: "a2", status: "idle", bg: [] }, { id: "a3", status: "idle" },
+      { id: "a4", status: "idle", bg: [{ id: "c", kind: "cmd", at: NOW - 61 * MIN }] },
+    ], null, NOW);
+    expect(lines[0]).toBe("Agents: 4 (1 working, 3 waiting)");
+    expect(lines[1]).toBe("  a1 working (2 sub-agents work) · -");
+    expect(lines.slice(2).every((l) => l.includes(" waiting "))).toBe(true);
+    expect(leadLines([{ area: "web", leadId: "l1", status: "idle", reportAt: null, bg: [{ id: "w", kind: "flow", at: NOW }] }], NOW)[1])
+      .toBe("  web working (a workflow runs) · no report");
+  });
+
   it("the small parts", () => {
     expect([ago(0), ago(59 * MIN), ago(47 * HOUR), ago(48 * HOUR)]).toEqual(["now", "59m", "47h", "2d"]);
     expect(agentLines([], SUMMARY_CAP)).toEqual(["Agents: 0"]);

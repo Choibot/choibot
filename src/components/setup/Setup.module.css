@@ -208,3 +208,10 @@ button.head:focus-visible { outline: 1.5px solid var(--ink-2); outline-offset: -
 .marks li[data-done] .marksDot { border: 0; color: var(--ok); font-weight: var(--weight-semibold); }
 .wrap[data-phone] .now { font-size: var(--text-phone-sm); }
 .wrap[data-phone] .marks { font-size: var(--text-phone-sm); }
+/* The marks of the tour's page (MissionStep): one mark a line, at the size of the card's line. A
+   done mark has a green dot; the first mark that is not done has the dot that pulses. */
+.missionMarks { flex-direction: column; gap: 8px; font-size: var(--text-sm); }
+.missionMarks li[data-now] { color: var(--ink-1); }
+.missionMarks li[data-done] .marksDot, .missionMarks li[data-now] .marksDot { border: 0; }
+/* Words for a screen reader only (the " done" of a done mark). */
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

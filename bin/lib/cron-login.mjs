@@ -12,6 +12,8 @@ import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { names } from "../../server/names.mjs";
+// The switch: the one reader of the console (server/agents/onesignin.ts oneSignInSwitch uses it too).
+import { oneSignInOn } from "../../server/agents/switches.mjs";
 
 /** The id of the main login (the real Claude folder). */
 export const MAIN_LOGIN = "default";
@@ -93,8 +95,6 @@ export function consoleDefaultLogin(env) {
 /** The login of a run on the one sign-in (piece S): the token, not a login folder. */
 export const ONE_SIGN_IN_LOGIN = "one";
 
-// server/agents/onesignin.ts oneSignInSwitch(): the exact value "1" only.
-const oneSignInSwitch = (env) => env.CLAUDE_ONE_SIGN_IN === "1";
 // server/agents/onesignin.ts mintRecordFile() and readMintRecord(): the record parses. Nothing of
 // it is kept. A file that cannot be read is no record here (readMintRecord throws on EACCES).
 // A record with `off` is no record (R33): the console wrote that its mode is not active.
@@ -113,6 +113,6 @@ const hasMintRecord = (env) => {
  * @returns {{ login: string, oneSignIn: boolean }}
  */
 export function strongLogin(env) {
-  const one = oneSignInSwitch(env) && hasMintRecord(env);
+  const one = oneSignInOn(env) && hasMintRecord(env);
   return { login: one ? ONE_SIGN_IN_LOGIN : MAIN_LOGIN, oneSignIn: one };
 }

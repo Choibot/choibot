@@ -25,6 +25,8 @@ export type SubagentState = {
   id: string;
   description: string;
   agentType: string;
+  // Its model, as the meta file names it (absent when it names none).
+  model?: string;
   // running: no end recorded and the file is still written to. done: its turn
   // ended. stopped: no end recorded, and nothing can write it any more (the
   // agent's process is gone) or nothing did for `stale` ms.
@@ -104,7 +106,7 @@ export async function openSubagentDir(sessionPath: string): Promise<SubagentDir 
   }
 }
 
-type Meta = { description: string; agentType: string; finished: boolean; mtime: number; depth: number };
+type Meta = { description: string; agentType: string; model: string; finished: boolean; mtime: number; depth: number };
 
 const flat = (v: unknown, max: number): string => {
   const t = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
@@ -144,6 +146,7 @@ async function readMetaNow(path: string, limits: SubagentLimits): Promise<Meta |
     return {
       description: flat(m.description, 140),
       agentType: flat(m.agentType, 60),
+      model: flat(m.model, 60),
       finished: m.finished === true,
       mtime: st.mtimeMs,
       depth: typeof m.spawnDepth === "number" && m.spawnDepth > 0 ? Math.floor(m.spawnDepth) : 1,
@@ -265,19 +268,29 @@ function stateOf(meta: Meta | null, sum: { final: boolean; mtime: number }, ctx:
 // others are left out of this answer and kept here; the next requests of that session look at
 // them (the page draws such a subagent from its launch step meanwhile).
 export const FIRST_LOOK_BUDGET = 12;
+// `calls`: this request's own budget of helper calls (the list of sub-agents gives 36); `max`: the
+// most sub-agents it names (the list names its whole page).
+export type SubagentOpts = { calls?: number; max?: number };
 export const FIRST_LOOK_CALLS = 3;
 const later = new Map<string, Set<string>>();
-// Whether a session has subagents left for a later request.
-export const hasLaterSubagents = (sessionPath: string): boolean => later.has(sessionPath);
+// Whether a session has subagents left for a later request; with `ids`: one of these.
+export const hasLaterSubagents = (sessionPath: string, ids?: readonly string[]): boolean => {
+  const left = later.get(sessionPath);
+  return left !== undefined && (ids === undefined || ids.some((id) => left.has(id)));
+};
 
 // The state of the named subagents of one session: `ids` in order, at most
 // MAX_SUBAGENTS, each checked before it becomes a file name. A subagent with
 // no file is left out.
 export async function subagentStates(
-  sessionPath: string, ids: readonly string[], ctx: SubagentCtx, limits: SubagentLimits = SUBAGENT_LIMITS,
+  sessionPath: string, ids: readonly string[], ctx: SubagentCtx, limits: SubagentLimits = SUBAGENT_LIMITS, opts: SubagentOpts = {},
 ): Promise<Record<string, SubagentState>> {
   const out: Record<string, SubagentState> = {};
-  const wanted = [...new Set([...ids, ...(later.get(sessionPath) ?? [])])].filter(isSubagentId).slice(0, MAX_SUBAGENTS);
+  const all = [...new Set([...ids, ...(later.get(sessionPath) ?? [])])].filter(isSubagentId);
+  const max = opts.max ?? MAX_SUBAGENTS;
+  const wanted = all.slice(0, max);
+  // What the cut leaves stays for the next request.
+  const cut = all.slice(max);
   later.delete(sessionPath);
   if (wanted.length === 0) return out;
   const dir = await openSubagentDir(sessionPath);
@@ -286,7 +299,7 @@ export async function subagentStates(
   const left: string[] = [];
   try {
     const budget = { left: limits.budget };
-    let firstCalls = FIRST_LOOK_BUDGET;
+    let firstCalls = opts.calls ?? FIRST_LOOK_BUDGET;
     for (const id of wanted) {
       const key = `${sessionPath}\0${id}`;
       const first = strong && !summaries.has(key);
@@ -305,6 +318,7 @@ export async function subagentStates(
         id,
         description: meta?.description ?? "",
         agentType: meta?.agentType ?? "",
+        ...(meta?.model ? { model: meta.model } : {}),
         state,
         last: mtime,
         ...(read?.first ? { start: read.first } : {}),
@@ -318,8 +332,8 @@ export async function subagentStates(
   } finally {
     await dir.close();
   }
-  if (left.length) {
-    later.set(sessionPath, new Set(left));
+  if (left.length || cut.length) {
+    later.set(sessionPath, new Set([...left, ...cut]));
     while (later.size > limits.cache) later.delete(later.keys().next().value as string);
   }
   return out;

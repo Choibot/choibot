@@ -5,17 +5,18 @@
 // GET /api/leads (the Master pane's source) and the workers from GET /api/agents.
 import type { LeadRow } from "./leads";
 import { limitWord } from "./accounts";
+import { bgWord, type BgTask } from "./bgWork";
 
 type Rec = { id: string; spawnedBy?: string; closedAt?: number };
 type Store = { getItem(k: string): string | null; setItem(k: string, v: string): void };
 // waits: it waits for the second sign-in (server/chief/chiefwait.ts). host, noTerminal: as LeadRow.
 // `hostKnown`: host and noTerminal come from a live row (useLiveLead); without it the host is not known yet.
-export type Lead = { id: string; area: string; status: string; waits?: boolean; waitsLogin?: boolean; model?: string; account?: string; host?: "headless"; noTerminal?: { why?: string }; hostKnown?: true };
+export type Lead = { id: string; area: string; status: string; waits?: boolean; waitsLogin?: boolean; model?: string; account?: string; host?: "headless"; noTerminal?: { why?: string }; hostKnown?: true; bg?: BgTask[] };
 export type AgentGroups<T extends Rec, L extends { id: string } = Lead> = { leads: { lead: L; workers: T[] }[]; other: T[]; closed: T[] };
 
 // The started leads that have a record (the Master pane's rule for an openable lead), in order.
 export function leadsOf(rows: LeadRow[]): Lead[] {
-  return rows.flatMap((r) => (r.leadId && r.status != null ? [{ id: r.leadId, area: r.area, status: r.status, ...(r.waits ? { waits: true } : {}), ...(r.model ? { model: r.model } : {}), ...(r.account ? { account: r.account } : {}), ...(r.host ? { host: r.host } : {}), ...(r.noTerminal ? { noTerminal: r.noTerminal } : {}) }] : []));
+  return rows.flatMap((r) => (r.leadId && r.status != null ? [{ id: r.leadId, area: r.area, status: r.status, ...(r.waits ? { waits: true } : {}), ...(r.model ? { model: r.model } : {}), ...(r.account ? { account: r.account } : {}), ...(r.host ? { host: r.host } : {}), ...(r.noTerminal ? { noTerminal: r.noTerminal } : {}), ...(r.bg ? { bg: r.bg } : {}) }] : []));
 }
 
 // Keeps the list order (the server's saved rail order) inside every section. A record whose id is
@@ -97,9 +98,11 @@ export function browserStore(): Store | null {
 }
 
 // A sidebar row's status, drawn as a dot in the token colours; the word is its title and
-// aria-label. idle = the agent waits for you ("your turn").
+// aria-label. idle = the agent waits for you ("your turn"), unless its background work still runs.
 export type Dot = "turn" | "run" | "ok" | "err" | "idle";
-export function statusDot(status: string): { dot: Dot; word: string } {
+export function statusDot(status: string, a?: { bg?: BgTask[] }, now?: number): { dot: Dot; word: string } {
+  const word = bgWord({ status, bg: a?.bg }, now);
+  if (word) return { dot: "run", word };
   switch (status) {
     case "running": return { dot: "run", word: "running" };
     case "idle": return { dot: "turn", word: "your turn" };
@@ -111,9 +114,9 @@ export function statusDot(status: string): { dot: Dot; word: string } {
 
 // The dot of an agent in the list. A limit in its way (its turn was cut, or it waits for a
 // login with room) is said in plain words: such an agent is not "your turn".
-export function agentDot(a: { status: string; stop?: { why: "limit" | "model" | "login"; text: string }; waitsLogin?: { until: number | null } }): { dot: Dot; word: string } {
+export function agentDot(a: { status: string; stop?: { why: "limit" | "model" | "login"; text: string }; waitsLogin?: { until: number | null }; bg?: BgTask[] }, now?: number): { dot: Dot; word: string } {
   const word = limitWord(a);
-  return word ? { dot: a.waitsLogin ? "idle" : "err", word } : statusDot(a.status);
+  return word ? { dot: a.waitsLogin ? "idle" : "err", word } : statusDot(a.status, a, now);
 }
 
 // A Closed row: a session that still runs keeps its live dot; a stopped one is the empty ring.

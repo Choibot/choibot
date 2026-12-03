@@ -93,6 +93,35 @@ describe("unsorted", () => {
     f = { ...f, sorted: { q0000000e: { dismissed: { line: "x", at: NOW } } } };
     expect(unsorted(f, facts({ tickets })).map((t) => t.id)).toEqual(["q0000000a"]);
   });
+  it("a notice of a script is in no lead's list, also when it is answered, and also in the area `notice`", () => {
+    const from = { agentId: "console", createdBy: { agentId: "console", kind: "script" as const }, repo: "script/notice", area: "script/notice" };
+    const tickets = [
+      ticket({ id: "q0000000a", ...from }),
+      answered("q0000000b", NOW - DAY_MS, { ...from, answer: { value: "approve", by: "user", via: "tab", at: NOW - DAY_MS } }),
+      answered("q0000000c", NOW - DAY_MS, { ...from, answer: { value: "reply", text: "I look at it", by: "user", via: "telegram", at: NOW - DAY_MS } }),
+      ticket({ id: "q0000000d", ...from, status: "withdrawn" }),
+      answered("q0000000e", NOW - DAY_MS),
+    ];
+    for (const leadId of [LEAD, "lead-notice"]) {
+      const fa = facts({ leadId, tickets, agents: [agent({ id: "w1", spawnedBy: leadId })] });
+      const own = leadId === LEAD ? ["q0000000e"] : [];
+      expect(ownTickets(fa).map((t) => t.id)).toEqual(own);
+      expect(unsorted(withItem(), fa).map((t) => t.id)).toEqual(own);
+      const v = deriveView("notice", withItem(), fa);
+      expect(v.sort.map((r) => r.ticket)).toEqual(own);
+      expect(v.next.map((r) => r.id)).toEqual(["w1"]);
+    }
+  });
+  it("a lead that links the id of a notice by hand sees its id, its title and its state at that item, not its text", () => {
+    const notice = (o: Partial<QueueItem> = {}): QueueItem =>
+      ticket({ id: "q0000000a", agentId: "console", createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", title: "Disk", body: "SECRET-TEXT", ...o });
+    const f = link(withItem(), "q0000000a");
+    const open = deriveView("notice", f, facts({ tickets: [notice()] }));
+    expect(open.waits.map((r) => r.links.tickets)).toEqual([[{ id: "q0000000a", title: "Disk", status: "open" }]]);
+    const done = deriveView("notice", f, facts({ tickets: [notice({ status: "answered", answer: { value: "approve", by: "user", via: "tab", at: NOW } })] }));
+    expect([done.next.map((r) => r.id), done.sort]).toEqual([["w1"], []]);
+    expect(JSON.stringify([open, done])).not.toContain("SECRET-TEXT");
+  });
 });
 
 describe("deriveView", () => {
@@ -203,7 +232,7 @@ describe("nest", () => {
     const n = nestOf(view(f, fa));
     expect(n.own.map((s) => s.id)).toEqual(["q0000000b"]);
     expect(n.workers.map((w) => w.id)).toEqual(["agent-1", "agent-2"]);
-    expect(n.workers[0]!.tickets[0]).toEqual({ id: "q0000000a", title: "Plan and spec", kind: "turn" });
+    expect(n.workers[0]!.tickets[0]).toEqual({ id: "q0000000a", title: "Plan and spec", kind: "turn", at: NOW });
     expect(n.workers[0]).toMatchObject({ label: "worker", open: true, dot: "run", word: "running", held: false });
     expect(n.workers[1]).toMatchObject({ open: true, dot: "turn", word: "your turn", held: false, tickets: [] });
     expect(n.state).toBe("runs");
@@ -262,12 +291,26 @@ describe("nest", () => {
     expect(n.workers[0]).toMatchObject({ dot: "err", word: "its Claude login is signed out", held: true });
   });
 
+  it("a strip has at (createdAt); only a pr ticket has prNumber", () => {
+    const pr = ticket({ id: "q0000000a", kind: "pr", createdAt: NOW - 50, pr: { url: "https://github.com/o/r/pull/7", number: 7 } });
+    const noNum = ticket({ id: "q0000000c", kind: "pr", createdAt: NOW - 40, pr: { url: "https://github.com/o/r/pulls", number: 0 } });
+    const q = ticket({ id: "q0000000b", createdAt: NOW - 60 });
+    let f = withItem();
+    for (const t of [pr, noNum, q]) f = link(f, t.id);
+    const own = nestOf(view(f, facts({ tickets: [pr, noNum, q] }))).own;
+    const by = (id: string) => own.find((x) => x.id === id)!;
+    expect(by("q0000000a")).toMatchObject({ at: NOW - 50, prNumber: 7 });
+    expect(by("q0000000c")).toMatchObject({ at: NOW - 40, prNumber: null });
+    expect(by("q0000000b").at).toBe(NOW - 60);
+    expect("prNumber" in by("q0000000b")).toBe(false);
+  });
+
   it("a closed worker shows only with a strip, with closedDot", () => {
     const closed = agent({ id: "agent-1", status: "done", closedAt: 5 });
     const f = link(withItem(), "agent-1");
     let n = nestOf(view(f, facts({ agents: [closed], tickets: [ticket({ id: "q0000000a", agentId: "agent-1" })] })));
     expect(n.workers).toEqual([{ id: "agent-1", label: "worker", open: false, dot: "idle", word: "stopped", held: false,
-      tickets: [{ id: "q0000000a", title: "Plan and spec", kind: "turn" }] }]);
+      tickets: [{ id: "q0000000a", title: "Plan and spec", kind: "turn", at: NOW }] }]);
     expect(n.state).toBe("quiet");
     // With no ticket the item works only by its second worker: the closed one has no line.
     n = nestOf(view(link(f, "agent-2"), facts({ agents: [closed, agent({ id: "agent-2", createdAt: 2 })] })));
@@ -282,8 +325,8 @@ describe("nest", () => {
       choice: { options: [{ key: "A", label: "Option A" }] }, answer: answer(NOW - 2000, "A") });
     const n = nestOf(view(link(withItem(), "agent-1"), facts({ agents: [agent({ id: "agent-1" })], tickets: [pr, old, choice] })));
     expect(n.workers[0]!.tickets).toEqual([
-      { id: "q0000000a", title: "Plan and spec", kind: "answered", word: closedText(pr) },
-      { id: "q0000000c", title: "Plan and spec", kind: "answered", word: closedText(choice) },
+      { id: "q0000000a", title: "Plan and spec", kind: "answered", at: NOW - 10, prNumber: 201, word: closedText(pr) },
+      { id: "q0000000c", title: "Plan and spec", kind: "answered", at: NOW - 5, word: closedText(choice) },
     ]);
     expect(closedText(pr)).toBe("Approved");
     expect(closedText(choice)).toBe("A · Option A");
@@ -302,11 +345,11 @@ describe("nest", () => {
     for (const t of tickets) f = link(f, t.id);
     const n = nestOf(view(f, facts({ tickets })));
     expect(n.own).toEqual([
-      { id: "q0000000c", title: "Plan and spec", kind: "turn" },
-      { id: "q0000000e", title: "Plan and spec", kind: "turn" },
-      { id: "q0000000d", title: "Plan and spec", kind: "turn" },
-      { id: "q0000000b", title: "Plan and spec", kind: "snoozed", until: later },
-      { id: "q0000000a", title: "Plan and spec", kind: "answered", word: "yes" },
+      { id: "q0000000c", title: "Plan and spec", kind: "turn", at: NOW - 3 },
+      { id: "q0000000e", title: "Plan and spec", kind: "turn", at: NOW - 2 },
+      { id: "q0000000d", title: "Plan and spec", kind: "turn", at: NOW - 1 },
+      { id: "q0000000b", title: "Plan and spec", kind: "snoozed", at: NOW - 8, until: later },
+      { id: "q0000000a", title: "Plan and spec", kind: "answered", at: NOW - 9, word: "yes" },
     ]);
     expect(n.workers).toEqual([]);
     expect(n.state).toBe("quiet");
@@ -361,7 +404,7 @@ describe("nest", () => {
       for (const r of both(changes, merged)) {
         expect(r.nest!.workers[0]!.pr).toEqual({ url: PR, number: 201, state: "merged" });
         expect(r.links.prs).toEqual([{ url: PR, number: 201, state: "merged" }]);
-        expect(r.nest!.workers[0]!.tickets).toEqual([{ id: "q0000000a", title: "Plan and spec", kind: "answered", word: closedText(changes) }]);
+        expect(r.nest!.workers[0]!.tickets).toEqual([{ id: "q0000000a", title: "Plan and spec", kind: "answered", at: NOW - 20, prNumber: 201, word: closedText(changes) }]);
       }
       expect(closedText(changes)).toBe("Changes requested: fix it");
     });

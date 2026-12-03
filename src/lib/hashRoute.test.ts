@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { mintBoxCode } from "../../server/chief/firstrun";
 import { PAIR_PAGE } from "./addDevice";
-import { applyHashRoute, deviceCodeForward, parseHashRoute, prHash, type HashActs } from "./hashRoute";
+import { applyHashRoute, deviceCodeForward, parseHashRoute, prHash, serviceHash, type HashActs } from "./hashRoute";
 import { markPhoneBack, phoneBack } from "./phoneBack";
 
 describe("parseHashRoute", () => {
@@ -67,6 +67,15 @@ describe("parseHashRoute", () => {
       expect(parseHashRoute(bad), bad).toBeNull();
     }
   });
+  it("parses the route of a service (the link of its failed ticket), and serviceHash builds it", () => {
+    expect(parseHashRoute("#service=web-2")).toEqual({ kind: "service", name: "web-2" });
+    expect(parseHashRoute(`service=${"a".repeat(31)}`)).toEqual({ kind: "service", name: "a".repeat(31) });
+    for (const bad of ["#service=", "#service=a", "#service=Web", "#service=2web", "#service=-x", "#service=a_b", "#service=a/b", "#service=web&x=1", "#service=web ", "#service=web#x", `#service=${"a".repeat(32)}`]) {
+      expect(parseHashRoute(bad), bad).toBeNull();
+    }
+    expect(serviceHash("web-2")).toBe("/#service=web-2");
+    expect(serviceHash("a b")).toBeNull();
+  });
   it("parses the route of a pinned page and rejects an id that is not a page id", () => {
     expect(parseHashRoute("#page=p123456789")).toEqual({ kind: "page", id: "p123456789" });
     expect(parseHashRoute("page=pa1b2c3d4e")).toEqual({ kind: "page", id: "pa1b2c3d4e" });
@@ -121,7 +130,7 @@ function acts(): { log: string[]; acts: HashActs } {
     log,
     acts: {
       clear: at("clear"), pair: at("pair"), deviceCode: at("deviceCode"), reconcile: at("reconcile"), pr: at("pr"),
-      recurring: at("recurring"), page: at("page"), setupPhone: at("setupPhone"), settings: at("settings"),
+      recurring: at("recurring"), service: at("service"), page: at("page"), setupPhone: at("setupPhone"), settings: at("settings"),
     },
   };
 }
@@ -141,6 +150,12 @@ describe("applyHashRoute: the way back from the account page of Add your phone",
     expect(a.log).toEqual(["clear mark=null", "setupPhone mark=null"]);
   });
 
+  it("#service= opens that service: the hash is cleared first, so the same link works again", () => {
+    const a = acts();
+    expect(applyHashRoute("#service=web", a.acts)).toEqual({ kind: "service", name: "web" });
+    expect(a.log).toEqual(["clear mark=null", 'service "web" mark=null']);
+  });
+
   it("a hash that is no route: nothing is cleared and nothing opens", () => {
     for (const h of ["", "#", "#settings=rules", "#setup=telegram", "#settings=devices&x=1"]) {
       const a = acts();
@@ -154,5 +169,18 @@ describe("applyHashRoute: the way back from the account page of Add your phone",
     const a = acts();
     applyHashRoute("#brain=diff", a.acts);
     expect(a.log).toEqual(["clear mark=null", 'settings "rules" mark=null']);
+  });
+});
+
+describe("applyHashRoute: a bare #agent=<id> is cleared", () => {
+  it("#agent=lead-console is no route, and the address loses it", () => {
+    const a = acts();
+    expect(applyHashRoute("#agent=lead-console", a.acts)).toBeNull();
+    expect(a.log).toEqual(["clear mark=null"]);
+  });
+  it("another unknown hash stays", () => {
+    const a = acts();
+    expect(applyHashRoute("#other", a.acts)).toBeNull();
+    expect(a.log).toEqual([]);
   });
 });

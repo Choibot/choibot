@@ -197,7 +197,9 @@ describe("the one sign-in: the runner's choice is the console's", () => {
     ["a sign-out keeps the record with both false: the token still", "1", JSON.stringify({ mintedAt: NOW, setOn: { chief: false, agent: false } }), "one"],
     ["a setOn of another shape still parses", "1", JSON.stringify({ mintedAt: NOW, setOn: 1 }), "one"],
     ["the switch off", undefined, RECORD, "default"],
-    ...["", "0", "true", "yes", " 1", "1 ", "01"].map((sw): [string, string, string, string] => [`the switch ${JSON.stringify(sw)} is not on`, sw, RECORD, "default"]),
+    ...["", "0", "true", "yes", "01", "11"].map((sw): [string, string, string, string] => [`the switch ${JSON.stringify(sw)} is not on`, sw, RECORD, "default"]),
+    // One rule for the three switches (server/agents/switches.mjs): spaces around the 1 are trimmed.
+    ...[" 1", "1 ", " 1 "].map((sw): [string, string, string, string] => [`the switch ${JSON.stringify(sw)} is on`, sw, RECORD, "one"]),
     ["a broken record", "1", "{not json", "default"],
     ["an empty record file", "1", "", "default"],
     ["a record with no mintedAt", "1", JSON.stringify({ setOn: {} }), "default"],

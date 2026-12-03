@@ -62,6 +62,22 @@ describe("the status file", () => {
     expect(read()).toEqual({ problem: "the status file is not JSON" });
   });
 
+  it("attention: the two words and null as they are; no field, another word or another type is not known, and the status still reads", () => {
+    const attention = (v: object) => {
+      put({ ...good, ...v });
+      const r = read();
+      if (!("status" in r)) throw new Error(JSON.stringify(r));
+      expect(r.status.available?.version).toBe(849);
+      return r.status.attention;
+    };
+    expect(attention({ attention: "root-busy" })).toBe("root-busy");
+    expect(attention({ attention: "security-blocked" })).toBe("security-blocked");
+    expect(attention({ attention: null })).toBeNull();
+    for (const other of [{}, ...["", "none", "unknown", "Root-Busy", "root-busy\r\nx: 1", "x".repeat(10_000), 5, true, ["root-busy"], { word: "root-busy" }].map((a) => ({ attention: a }))]) {
+      expect(attention(other)).toBeUndefined();
+    }
+  });
+
   it("refuses a file that is too large, a folder, and a link", () => {
     put(" ".repeat(STATUS_MAX + 1));
     expect(read()).toEqual({ problem: "the status file is too large" });

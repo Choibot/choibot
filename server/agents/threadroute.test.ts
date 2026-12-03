@@ -94,6 +94,16 @@ describe("GET /api/agents/:id/thread", () => {
     expect(res.body).not.toContain("cat .env");
   });
 
+  it("gives the background work of the record: absent when the record has none (not known)", async () => {
+    const bg = [{ id: "s1", kind: "sub", at: 5 }];
+    await store.save(rec({ id: "withbg", sessionId: "sess-1", status: "idle", bg } as Partial<AgentRecord>));
+    expect((await get("/api/agents/withbg/thread")).json().bg).toEqual(bg);
+    expect((await get("/api/agents/a1/thread")).json()).not.toHaveProperty("bg");
+    // No session file: the answer still has it.
+    await store.save(rec({ id: "nofilebg", sessionId: "none", status: "idle", bg } as Partial<AgentRecord>));
+    expect((await get("/api/agents/nofilebg/thread")).json()).toMatchObject({ ok: false, bg });
+  });
+
   it("returns only the appended items for an `after` cursor", async () => {
     const first = (await get("/api/agents/a1/thread")).json();
     const none = (await get(`/api/agents/a1/thread?after=${first.end}&session=sess-1`)).json();

@@ -13,6 +13,8 @@
  * @property {boolean} legacy always false: no install keeps other names
  * @property {string} unit the systemd user unit the console runs in
  * @property {string} cronUnitPrefix a cron job's units: <prefix><job>.service and .timer
+ * @property {string} svcUnitPrefix a service's unit: <prefix><name>.service
+ * @property {string} svcSlice the slice that holds every service unit
  * @property {string} dataDir the data dir name under $XDG_DATA_HOME (default ~/.local/share)
  * @property {string} configDir the dir name under ~/.config (the user token file)
  * @property {string} envPrefix the prefix of the env keys the console gives its agents
@@ -29,6 +31,8 @@ export const NEW_NAMES = Object.freeze({
   legacy: false,
   unit: "choibot.service",
   cronUnitPrefix: "choibot-cron-",
+  svcUnitPrefix: "choibot-svc-",
+  svcSlice: "choibot-services.slice",
   dataDir: "choibot",
   configDir: "choibot",
   envPrefix: "CHOIBOT_",

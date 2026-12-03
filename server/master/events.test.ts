@@ -157,6 +157,15 @@ describe("EventQueue mapping", () => {
     expect(q.digest()).toBeNull();
   });
 
+  it("no quiet policy: the waiting line comes at once, also while a sub-agent works", async () => {
+    const { hub, q } = setup({ recs: {
+      [A]: { id: A, repo: "/ws/app-shop", status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] },
+    } });
+    await q.start();
+    hub.emitEvent({ type: "agent-status", agentId: A, status: "idle" });
+    await flush();
+    expect(q.digest()).toBe("[events] agent-" + A.slice(0, 8) + " app-shop waiting");
+  });
   it("a quiet done (a sign-out of its login ended the agent) adds no line; a later status is news again", async () => {
     const { hub, q } = setup();
     await q.start();
@@ -400,6 +409,24 @@ describe("EventQueue queue lines: drain, cap, order, validation (fix round 1)", 
     expect(logs.every((l) => l.startsWith("[master] queue digest: skipped"))).toBe(true);
     expect(queueDigestLine({ itemId: "qaaaaaaa1", kind: "choice", repo: "a b" })).toBeNull();
     expect(queueDigestLine({ itemId: "qaaaaaaa1", kind: "choice", repo: "app-shop" })).toBe("queue qaaaaaaa1 choice app-shop");
+  });
+
+  it("requeueDigest takes no notice of a script: the master gets no line for it", () => {
+    const { q } = setup();
+    // The same repo word on each, so that only the source decides.
+    const it = (id: string, o: Partial<QueueItem>) => ({
+      id, kind: "question", repo: "app", area: "app", agentId: "console", createdBy: { agentId: "console", kind: "script" }, status: "open", ...o,
+    }) as QueueItem;
+    requeueDigest([
+      it("qaaaaaaa1", {}),
+      it("qaaaaaaa2", { status: "snoozed", snoozedUntil: 99 }),
+      it("qaaaaaaa3", { status: "answered" }),
+      it("qaaaaaaa4", { status: "withdrawn" }),
+    ], q);
+    expect(q.digest()).toBeNull();
+    // The same question of a worker has its line.
+    requeueDigest([it("qaaaaaaa5", { agentId: A, createdBy: { agentId: A, kind: "worker" } })], q);
+    expect(q.digest()).toBe("[events] queue qaaaaaaa5 question app");
   });
 
   it("requeueDigest re-adds snoozed items without a recommend too", () => {

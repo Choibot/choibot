@@ -13,6 +13,8 @@ import { dragLeaveRow, dragOverRow, dropOnRow, dropSide, keepLine, pageFailed, t
 import { movePage } from "../lib/usePages";
 import { runtimeLabel } from "../lib/runtimes";
 import { useEvents } from "../lib/useEvents";
+import { useBgClock } from "../lib/useBgClock";
+import { bgOfEvent, type BgTask } from "../lib/bgWork";
 import type { RoomId, TourView } from "../lib/tour";
 import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
@@ -76,17 +78,19 @@ function NewMark({ on }: { on: boolean }) {
   return on ? <span className={s.srOnly}>, {NEW_WORD}</span> : null;
 }
 
-// The name of a row and its model tag ("opus"): the tag always shows, the same on every row; the
-// name takes the rest of the line and is cut with "…" (the full name is in the row's hover text
-// and the pane's header). The tag's title says the model in full and the login.
-function NameTag({ name, isNew, model, account }: { name: string; isNew: boolean; model: string | undefined; account?: string }) {
+// The name of a row and its model tag ("opus"), then the row's other words (`children`), on one
+// line. A long name is cut with "…" (the full name is in the row's hover text and the pane's
+// header). In a narrow row the name keeps its first 8 characters, and the tag gets shorter or goes
+// away (.line in the CSS). The tag's title says the model in full and the login.
+function NameTag({ name, isNew, model, account, children }: { name: string; isNew: boolean; model: string | undefined; account?: string; children?: ReactNode }) {
   const word = modelWord(model);
   return (
-    <>
+    <span className={s.line}>
       <span className={`${s.nm} ${isNew ? s.nmNew : ""}`}>{name}</span>
       <NewMark on={isNew} />
       {word && <span className={s.tag} data-model-tag="" title={modelTag(model, account)?.title}>{word}</span>}
-    </>
+      {children}
+    </span>
   );
 }
 
@@ -196,14 +200,21 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
   // The lead rows load once the chief queue is known to be on (the page passes `leads` then).
   useEffect(() => { if (leadsOn) loadLeads(); else setLeadRows([]); }, [leadsOn]); // eslint-disable-line react-hooks/exhaustive-deps
   useEvents((e) => {
-    const ev = e as { type: string; agentId?: string; status?: string };
+    const ev = e as { type: string; agentId?: string; status?: string; bg?: BgTask[] };
+    // The list of background work changed alone: only the row's word (the dot) changes.
+    if (ev.type === "agent-bg" && ev.agentId && ev.bg) {
+      const bg = ev.bg;
+      if (leadRows.some((l) => l.id === ev.agentId)) setLeadRows((ls) => ls.map((l) => (l.id === ev.agentId ? { ...l, bg } : l)));
+      else setSessions((s) => s.map((x) => (x.id === ev.agentId ? { ...x, bg } : x)));
+    }
     if (ev.type === "agent-status" && ev.agentId) {
       // Unknown agent (just spawned/resumed) → re-fetch so it appears in the rail
       // with full metadata; known agent → update its status dot in place. A lead
       // (not in GET /api/agents) updates its own row.
-      if (leadRows.some((l) => l.id === ev.agentId)) setLeadRows((ls) => ls.map((l) => (l.id === ev.agentId ? { ...l, status: ev.status ?? l.status } : l)));
+      // Status and bg change in one state change: no frame with "your turn" in between.
+      if (leadRows.some((l) => l.id === ev.agentId)) setLeadRows((ls) => ls.map((l) => (l.id === ev.agentId ? { ...l, status: ev.status ?? l.status, bg: bgOfEvent(ev, l.bg) } : l)));
       else if (!sessions.some((x) => x.id === ev.agentId)) refresh();
-      else setSessions((s) => s.map((x) => (x.id === ev.agentId ? { ...x, status: ev.status ?? x.status } : x)));
+      else setSessions((s) => s.map((x) => (x.id === ev.agentId ? { ...x, status: ev.status ?? x.status, bg: bgOfEvent(ev, x.bg) } : x)));
     }
     // A closed agent was used again: the server cleared closedAt.
     if (ev.type === "agent-reopened" && ev.agentId) {
@@ -252,6 +263,8 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
   };
 
   const groups = groupAgents(sessions, leadsOn ? leadRows : []);
+  // A limit of a background entry passes: the rows are drawn again then.
+  useBgClock([...sessions, ...leadRows]);
 
   // The first load only (nothing remembered): the rows show together once the first reads are in
   // (the agents, the queue's state, the leads), or after HOLD_MS. Each read moved the rows that
@@ -384,11 +397,12 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           {...intent(a.id)} title={`${where ? `${a.label} · ${where}${a.baseBranch ? ` → ${a.baseBranch}` : ""}` : a.label}${login ? ` · @${login}` : ""}${isNew ? ` · ${NEW_WORD}` : ""}`}>
           <StatusDot status={agentDot(a)} />
           {/* The model only ("opus"); the login is in the hover text and the pane's header. */}
-          <NameTag name={a.label} isNew={isNew} model={agentModel(a)} account={a.account} />
-          {a.id === fresh && <span className={s.tag} data-helper-new="">New</span>}
-          {/* Only non-Claude agents are badged with their runtime. */}
-          {a.runtime && a.runtime !== "claude" && <span className={s.tag} title={`runtime: ${runtimeLabel(a.runtime)}`}>{runtimeLabel(a.runtime)}</span>}
-          {limitTag(a) && <span className={s.tag} data-limit="" title={limitWord(a) ?? undefined}>{limitTag(a)}</span>}
+          <NameTag name={a.label} isNew={isNew} model={agentModel(a)} account={a.account}>
+            {a.id === fresh && <span className={s.tag} data-helper-new="">New</span>}
+            {/* Only non-Claude agents are badged with their runtime. */}
+            {a.runtime && a.runtime !== "claude" && <span className={s.tag} title={`runtime: ${runtimeLabel(a.runtime)}`}>{runtimeLabel(a.runtime)}</span>}
+            {limitTag(a) && <span className={s.tag} data-limit="" title={limitWord(a) ?? undefined}>{limitTag(a)}</span>}
+          </NameTag>
         </button>
         {remindBadge(a.id)}
         {queue && <OpenCount n={queue.byAgent[a.id]} />}
@@ -430,7 +444,7 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
           aria-label={fold} title={fold}
         ><ChevronIcon open={expanded} /></button>
         <button onClick={pickLead} {...intent(l.id, false)} className={s.pick} aria-current={leads?.selected === l.id || undefined} title={`Lead · ${l.area}${loginOf(l.account) ? ` · @${loginOf(l.account)}` : ""}${isNew ? ` · ${NEW_WORD}` : ""}`}>
-          <LeadAvatar area={l.area} size={phone ? 36 : 24} status={statusDot(l.status)} />
+          <LeadAvatar area={l.area} size={phone ? 36 : 24} status={statusDot(l.status, l)} />
           <NameTag name={l.area} isNew={isNew} model={l.model} account={l.account} />
         </button>
         {remindBadge(l.id)}
@@ -580,8 +594,10 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
               <button onClick={() => select(a.id)} {...intent(a.id)} className={s.pick} aria-current={a.id === selected || undefined}
                 title={(a.head ?? a.branch) ? `${a.label} · ${a.head ?? a.branch}` : a.label}>
                 <StatusDot status={closedDot(a.status)} />
-                <span className={s.nm}>{a.label}</span>
-                {!held && <span className={s.mt} title="Deleted for good when this reaches 0">{daysLeft(a.closedAt!)}d left</span>}
+                <span className={s.line}>
+                  <span className={s.nm}>{a.label}</span>
+                  {!held && <span className={s.mt} title="Deleted for good when this reaches 0">{daysLeft(a.closedAt!)}d left</span>}
+                </span>
               </button>
               {remindBadge(a.id)}
               {queue && <OpenCount n={queue.byAgent[a.id]} />}

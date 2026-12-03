@@ -7,6 +7,7 @@
 // shows one widget over the pane. Auto-refresh runs only while the strip is
 // open and the browser tab is visible. The ⋯ menu of a box and of the large view
 // pins the widget to the sidebar as a page (only while the console has pages).
+// `agentName`: the agent's title (its pane header's); each box head names it.
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { latestRequest } from "../lib/latest-request";
@@ -40,7 +41,7 @@ export function widgetsKnown(agentId: string): boolean {
 }
 
 // `onKnown`: the first answer of the list (or its failure) is in, so the strip has its height.
-export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: () => void }) {
+export function WidgetStrip({ agentId, agentName, onKnown }: { agentId: string; agentName?: string; onKnown?: () => void }) {
   const onKnownRef = useRef(onKnown);
   onKnownRef.current = onKnown;
   const [widgets, setWidgets] = useState<WidgetInfo[] | null>(() => lastWidgets.get(agentId) ?? null);
@@ -116,9 +117,10 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
       <div className={s.row} style={{ display: collapsed ? "none" : "flex" }}>
         {list.map((w) => (
           <WidgetFrame
-            key={w.id}
+            key={`${agentId}/${w.id}`}
             agentId={agentId}
             info={w}
+            agentName={agentName}
             size="box"
             autoActive={!collapsed && visible}
             onChanged={reload}
@@ -132,9 +134,10 @@ export function WidgetStrip({ agentId, onKnown }: { agentId: string; onKnown?: (
           <div className={s.backdrop} onClick={() => setLarge(null)} />
           <div className={s.overlay}>
             <WidgetFrame
-              key={`large-${largeInfo.id}`}
+              key={`large-${agentId}/${largeInfo.id}`}
               agentId={agentId}
               info={largeInfo}
+              agentName={agentName}
               size="large"
               autoActive={false}
               onChanged={reload}

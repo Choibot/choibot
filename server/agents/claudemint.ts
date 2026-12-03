@@ -14,7 +14,7 @@
 // 0700 folder of the data dir is the HOME of the command. It is removed in every outcome, and
 // again at console start (sweepMintDirs: a kill -9 leaves it).
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, mkdirSync, rmSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import * as pty from "node-pty";
@@ -26,6 +26,10 @@ import type { MintRecord, TokenAccount } from "./onesignin.js";
 export const MINT_MS = 1_020_000;
 // No link after this time: the command does not answer.
 const FIRST_MS = 20_000;
+// The time between the typed code and its Enter. Claude Code takes an Enter only when it comes by
+// itself: in one read with the code it is a part of the typed text, and nothing is sent. Measured
+// with 2.1.334: the code is read 5 to 33 ms after the write (33 ms with a fifth of one CPU).
+export const ENTER_MS = 400;
 // The bytes of output kept at most. Before the code, an overflow drops all the bytes and keeps
 // only the new chunk (the link comes early). After the code, an overflow ends with "not-read".
 const KEEP_BYTES = 262_144;
@@ -40,6 +44,9 @@ export const TOKEN_BODY = { min: 20, max: 400 } as const;
 const TOKEN_MARK = Buffer.from("sk-ant-");
 const OAT_MARK = Buffer.from("oat01-");
 const PREFIX = Buffer.from(TOKEN_PREFIX);
+// The words of a code that Claude refuses (the "wrong-code" words of loginFailure). They are looked
+// for in the bytes: no string is made while a token can still come.
+const REFUSALS = ["wasn't accepted", "incomplete, expired, already used"].map((w) => Buffer.from(w));
 const ESC = 0x1b;
 const isBody = (b: number): boolean =>
   (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x5f || b === 0x2d;
@@ -62,6 +69,8 @@ export type ClaudeMintDeps = {
   // PATH and LANG of the command come from here; nothing else does.
   env?: Record<string, string | undefined>;
   ptySpawn?: typeof pty.spawn;
+  // The text of /proc/<pid>/limits of the command, null = cannot be read.
+  limitsOf?: (pid: number) => string | null;
   // Hands the token to one account. True = saved. The caller must not keep the Buffer: it is
   // filled with zeros after the stores.
   store: (a: TokenAccount, token: Buffer) => Promise<boolean>;
@@ -77,6 +86,7 @@ export type ClaudeMintDeps = {
   onPartial: (r: MintRecord) => Promise<void>;
   mintMs?: number;
   firstMs?: number;
+  enterMs?: number;
   checkMs?: number;
   now?: () => number;
   // Log lines name only the step and the reason.
@@ -122,6 +132,17 @@ type Run = {
   storing: boolean;
 };
 
+// The shell that starts `claude setup-token`. It sets a core limit of 1 byte (soft and hard), so a
+// crash of Claude gives its memory (the token) to no file and no crash reporter. With no prlimit,
+// or a hard limit that does not allow it, it tries `ulimit -c 0`, then goes on: it never stops a
+// sign-in, and the console's log says so (sayLimit). `exec` keeps the pid, the terminal and the kill
+// as they are.
+export const CORE_SH = '/usr/bin/prlimit --core=1:1 --pid $$ >/dev/null 2>&1 || ulimit -c 0 2>/dev/null || :\nexec "$@"';
+
+function readLimits(pid: number): string | null {
+  try { return readFileSync(`/proc/${pid}/limits`, "utf8"); } catch { return null; }
+}
+
 export class ClaudeMint {
   private st: MintState = { state: "idle" };
   private run: Run | null = null;
@@ -165,7 +186,7 @@ export class ClaudeMint {
         this.end(run, "no-claude");
         return this.st;
       }
-      proc = (this.d.ptySpawn ?? pty.spawn)(bin, ["setup-token"], {
+      proc = (this.d.ptySpawn ?? pty.spawn)("/bin/sh", ["-c", CORE_SH, "sh", bin, "setup-token"], {
         name: "xterm-256color", cols: 400, rows: 50, cwd: dir, env: ptyEnv, encoding: null,
       });
     } catch {
@@ -192,10 +213,17 @@ export class ClaudeMint {
     run.out.wipe();
     this.set({ state: "checking", account: run.account, one: true });
     this.clearPhase(run);
-    run.proc.write(`${code}\r`);
-    run.phase = this.timer(this.d.checkMs ?? CHECK_MS, () => this.end(run, "not-read"));
+    run.proc.write(code);
+    run.phase = this.timer(this.d.enterMs ?? ENTER_MS, () => this.enter(run));
     this.log("the code is typed in");
     return this.st;
+  }
+
+  // The Enter after the code, as a write of its own. The time of the check starts here.
+  private enter(run: Run): void {
+    if (this.run !== run || !run.proc || run.storing || this.st.state !== "checking") return;
+    run.proc.write("\r");
+    run.phase = this.timer(this.d.checkMs ?? CHECK_MS, () => this.end(run, "not-read"));
   }
 
   // End a mint that runs (the user closed the form, or the console stops). While the token is
@@ -224,7 +252,10 @@ export class ClaudeMint {
     if (!fits && s === "starting") { run.out.wipe(); fits = run.out.add(d); }
     d.fill(0);
     if (s === "starting") this.findLink(run);
-    else if (s === "checking") { if (!fits) this.end(run, "not-read"); else this.findToken(run); }
+    else if (s === "checking") {
+      if (!fits) this.end(run, "not-read");
+      else if (!this.findToken(run)) this.findRefusal(run);
+    }
   }
 
   private onExit(run: Run, code: number): void {
@@ -248,6 +279,22 @@ export class ClaudeMint {
     this.clearPhase(run);
     this.set({ state: "waiting", account: run.account, url, expiresAt: run.expiresAt, one: true });
     this.log("the sign-in link is on the page");
+    this.sayLimit(run);
+  }
+
+  // The link is there: the shell of CORE_SH is gone and Claude runs with the limit that it got.
+  private sayLimit(run: Run): void {
+    const pid = run.proc?.pid;
+    if (!pid) return;
+    const text = (this.d.limitsOf ?? readLimits)(pid);
+    const core = text && /^Max core file size +(\S+) +(\S+)/m.exec(text);
+    if (core && (core[1] !== "1" || core[2] !== "1")) this.log("runs with no core limit of 1 byte: a crash of Claude now could give the token to another program");
+  }
+
+  // Claude Code does not end after a refused code: it waits for an Enter. So the words end the try.
+  private findRefusal(run: Run): void {
+    const out = run.out.view();
+    if (REFUSALS.some((w) => out.includes(w))) this.end(run, noTokenReason(out, run.code));
   }
 
   // True when the run goes on to the store or has ended.

@@ -10,6 +10,7 @@
 // A leaf module (brand.ts only): bin/ and the browser bundle import it (src/lib/setup.ts). So the
 // import below has no ".js": the bundler of the browser does not map ".js" to a ".ts" file.
 import { CLI_NAME, DISPLAY_NAME, USER_CLI } from "../brand";
+import type { MissionState } from "./mission";
 import type { TourFacts } from "./next";
 
 export const NODE_MIN = 22;
@@ -84,13 +85,20 @@ export type Probes = {
   devices(): Promise<{ pairing: boolean; count: number }>;
   // tickets: the console keeps tickets (the Queue is on), so a pull request can be on record.
   agents(): Promise<{ started: number; running: number; pullRequests: number; tickets: boolean }>;
-  // The workers that a lead started (the tour's step "Your lead starts a helper"), and the pull
-  // requests on record of those workers.
+  // The helpers of the tour's lead (the tour's step "Ask your lead for a page"), and the pull
+  // requests on record of those helpers, by the one rule of the mission (missionFacts.ts).
   // waiting: helpers that wait for a Claude login (no session yet: agents/store.ts waitsLogin).
-  leadAgents(): Promise<{ started: number; running: number; waiting: number; pullRequests: number }>;
+  // tickets: the pin and pull request tickets of the mission (never one of the lead itself) that
+  // are not withdrawn (a merged pull request and an answered ticket stay); pins: the pin tickets
+  // among them.
+  leadAgents(): Promise<{ started: number; running: number; waiting: number; pullRequests: number; tickets: number; pins: number }>;
   merged(): Promise<{ count: number }>;
-  // Pull request tickets of a lead or of a lead's helper that the user answered (or that closed as merged).
+  // The tickets of the mission (the tickets of leadAgents) that the user answered: a pull request
+  // ticket with an answer (or that closed as merged), a pin ticket answered Pin or No.
   answered(): Promise<{ count: number }>;
+  // The state of the mission view (mission.ts MissionStore.view), with its quiet window. Only a
+  // console with a mission store has it: the S8 line follows the card.
+  missionState?(): Promise<MissionState>;
   // account: a Telegram account is connected. tested: a test message went out to it. name: how
   // Telegram names the account. tickets: the ticket cards have a chat (the fleet master chat, or
   // the user's chat with the bot). master: that chat is the fleet master chat.
@@ -146,6 +154,9 @@ export type Step = {
   on: "box" | "console";
   completes: Completes;
   check(p: Probes): Promise<Outcome>;
+  // The tour's last steps: once the tour has ended (runSteps `ended`), the step stays done with
+  // this text when its facts are gone (they expire). Its check's own done text comes first.
+  kept?: string;
 };
 
 const ok = (note: string): Outcome => ({ done: true, note });
@@ -449,9 +460,28 @@ export const LEAD_NEEDS_CLAUDE = "Your lead needs one more approval. Same plan."
 export const HELPER_NONE = "Your lead has not started a helper yet.";
 export const HELPER_WAITS = "Your lead's helper waits for a Claude login.";
 export const HELPER_STOPPED = "Your lead's helper stopped with no ticket.";
-// Done with no helper at work: a pull request of a helper, or of the lead itself, is on record (the
-// lead's prompt does not say who does the work: a lead may do a small task alone). Lead review N2 of #186.
+// A helper of the lead runs and no ticket is there yet: the step stays open.
+export const HELPER_WORKS = "Your lead's helper is at work.";
+// Done: a pin ticket of a helper (the page) is on record.
+export const HELPER_PAGE = "Your page is ready.";
+// Done with a pull request ticket of a helper of the lead (a ticket of the lead itself never
+// counts: missionFacts.ts).
 export const HELPER_PR = "The helper sent its change.";
+// The mission view says stopped: the lead ended its turn with no helper at work and no page.
+export const MISSION_STOPPED = "Your lead stopped with no page.";
+
+// The S8 line of a console with a mission record: the line of the card's state (mission.ts
+// MissionView), so the line never says "stopped" while the card shows a helper at work. null: the
+// checks' own text (no record: ask; a ticket: page).
+export function missionLine(state: MissionState | null): string | null {
+  switch (state) {
+    case "helper": return HELPER_WORKS;
+    case "sent": return HELPER_NONE;
+    case "waits": return HELPER_WAITS;
+    case "stopped": return MISSION_STOPPED;
+    default: return null;
+  }
+}
 
 const TOUR_LEAD: Step = {
   id: "lead",
@@ -478,20 +508,24 @@ const TOUR_LEAD: Step = {
 
 const TOUR_AGENT: Step = {
   id: "agent",
-  title: "Give your lead a first task",
-  why: "Your lead gives the task to a helper.",
+  title: "Ask your lead for a page",
+  why: "A helper of your lead makes the page.",
   needs: ["lead"],
   on: "console",
   completes: { kind: "action", name: "lead-helper", built: false },
-  // Done: a helper that a lead started runs, or a pull request of a helper or of a lead is on
-  // record (probes.ts leadAgents: a lead that does the task alone does not stop the tour). A
-  // helper that waits for a login, or that stopped with no pull request, leaves the step open.
+  kept: HELPER_PR,
+  // Done: a ticket of a helper of the tour's lead is on record: the pin ticket of the page, or a
+  // pull request ticket (the mission of a console from before the page). A helper that only runs
+  // does not end it, so the next step always has a ticket. Open, with a mission record: the line
+  // of the mission view (missionLine); else the facts of the helpers.
   async check(p) {
     const a = await p.leadAgents();
-    if (a.running > 0) return ok(`${count(a.running, "helper")} at work`);
-    if (a.pullRequests >= 1) return ok(HELPER_PR);
-    if (a.started < 1) return no(HELPER_NONE);
+    if (a.tickets >= 1) return ok(a.pins >= 1 ? HELPER_PAGE : HELPER_PR);
+    const line = missionLine(p.missionState ? await p.missionState().catch(() => null) : null);
+    if (line !== null) return no(line);
+    if (a.running > 0) return no(HELPER_WORKS);
     if (a.waiting > 0) return no(HELPER_WAITS);
+    if (a.started < 1) return no(HELPER_NONE);
     return no(HELPER_STOPPED);
   },
 };
@@ -500,17 +534,23 @@ const TOUR_AGENT: Step = {
 const TOUR_CLAUDE: Step = { ...stepOf("claude"), why: "Your lead and your helpers work with your Claude plan." };
 
 export const MERGE_WAITS = "Your first ticket waits for your answer.";
+// The card title when the ticket of the step is a pull request ticket (today's merge card).
+export const MERGE_TITLE_PR = "Answer your first ticket";
+// Done: the person answered the ticket: Pin or No on the pin ticket, or the pull request rules.
+// The end of this step opens every room and ends the tour (tour.ts).
+const MERGE_DONE = "Answered";
 const TOUR_MERGE: Step = {
   id: "merge",
-  title: "Answer your first ticket",
-  why: "Merge your helper's change, or ask for changes.",
+  title: "Pin your first page",
+  why: "Pin the page to keep it in your sidebar.",
   needs: ["agent"],
   on: "console",
   completes: { kind: "action", name: "merge", built: true },
+  kept: MERGE_DONE,
   async check(p) {
     const a = await p.answered();
     if (a.count < 1) return no(MERGE_WAITS);
-    return ok("Answered");
+    return ok(MERGE_DONE);
   },
 };
 
@@ -563,9 +603,11 @@ export function plain(text: string): string {
 
 // Runs every check, in the order of the list. A probe runs one time for all the steps that
 // read it. A check that throws leaves its step open: a step is done only when its check says so.
+// ended: the tour has ended (tour.ts TourStore.ended). The one exception to the rule above: a step
+// with a `kept` text (the tour's S8 and S9) is done then, whatever its facts say now.
 export async function runSteps(
   probes: Partial<Probes>,
-  opts: { steps?: Step[]; onError?: (id: StepId, e: unknown) => void } = {},
+  opts: { steps?: Step[]; onError?: (id: StepId, e: unknown) => void; ended?: boolean } = {},
 ): Promise<StepStatus[]> {
   const memo = new Map<string, Promise<unknown>>();
   const once = new Proxy({} as Probes, {
@@ -592,6 +634,9 @@ export async function runSteps(
       if (!(e instanceof NotChecked)) opts.onError?.(step.id, e);
       outcome = { done: false, reason: e instanceof NotChecked ? NOT_CHECKED : CHECK_FAILED };
     }
+    // The tour has ended: the step keeps its end (its own done text while its facts are there).
+    const keep = opts.ended === true && step.kept !== undefined;
+    if (keep && outcome.done !== true) outcome = ok(step.kept!);
     const base = {
       id: step.id, title: step.title, why: step.why, optional: step.optional === true,
       ...(step.completes.built ? { completes: { kind: step.completes.kind, name: step.completes.name } } : {}),
@@ -599,7 +644,7 @@ export async function runSteps(
     const first = (step.needs ?? []).find((n) => !doneIds.has(n));
     // The tour's list (TOUR_STEPS) goes in order: a step with an open need is never done, also
     // when its own check passes. The list of every other console is as it was.
-    if (first && (inOrder || outcome.done !== true)) {
+    if (first && !keep && (inOrder || outcome.done !== true)) {
       out.push({ ...base, state: "blocked", text: `First: ${titleOf(first)}.`, blockedBy: first });
       continue;
     }

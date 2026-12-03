@@ -282,6 +282,21 @@ describe("sign out: basic protection", () => {
     } finally { await b.a.close(); }
   });
 
+  it("an agent with a sub-agent at work stops the sign-out; an old command does not", async () => {
+    const { a, signOut, terminals } = await basicApp();
+    try {
+      await agent(W, { status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] });
+      terminals.spawn({ id: W });
+      expect(await signOut("default").then((r) => r.json())).toMatchObject({ signedOut: false, working: 1, why: "busy" });
+    } finally { await a.close(); }
+    const b = await basicApp();
+    try {
+      await agent(W2, { status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] });
+      b.terminals.spawn({ id: W2 });
+      expect((await b.signOut("default")).json()).toMatchObject({ working: 0 });
+    } finally { await b.a.close(); }
+  });
+
   it("a move that waits: only an agent whose Claude still runs on THIS login stops the sign-out", async () => {
     let armed: string[] = [];
     const { a, signOut } = await basicApp({ logins: ["default", "work", "spare"], waits: () => armed, relaunch: async () => "waits" });

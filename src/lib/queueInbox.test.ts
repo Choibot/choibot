@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
 import {
-  ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, notMerged, openOrder, rowMeta, whereParts,
+  ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, notMerged, openOrder, rowMeta, serviceFrom, whereParts,
   sizeWords, snoozedRows,
 } from "./queueInbox";
 
@@ -186,6 +186,34 @@ describe("kindChip / agentWord", () => {
     expect(kindChip(item({ id: "q1", status: "answered", answer: ans(NOW) }), NOW)).toEqual({ text: "choice · answered", block: false });
     expect(kindChip(item({ id: "q1", status: "auto", answer: ans(NOW, "master") }), NOW)).toEqual({ text: "choice · answered", block: false });
     expect(kindChip(item({ id: "q1", status: "withdrawn" }), NOW)).toEqual({ text: "choice · closed", block: false });
+  });
+  it("a notice says what made it, with no repo, no area and no lead", () => {
+    const n = item({ id: "q1", kind: "question", blocking: false, agentId: "console", createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", createdAt: NOW - 6 * MIN });
+    const row = [{ text: "notice" }, { text: "from a script of this console" }, { text: "6 min" }];
+    expect(rowMeta(n, NOW)).toEqual(row);
+    expect(rowMeta(n, NOW, true)).toEqual(row);
+    expect(rowMeta({ ...n, status: "snoozed", snoozedUntil: NOW + HOUR }, NOW).map((p) => p.text)).toEqual(["notice", "from a script of this console", "snoozed until 13:00"]);
+    expect(kindChip(n, NOW)).toEqual({ text: "notice", block: false });
+    expect(kindChip({ ...n, status: "answered", answer: { value: "approve", by: "user", via: "tab", at: NOW } }, NOW).text).toBe("notice · answered");
+    expect(kindChip({ ...n, status: "withdrawn" }, NOW).text).toBe("notice · closed");
+    // Another question of the console is as before.
+    expect(rowMeta({ ...n, createdBy: { agentId: "console", kind: "console" }, repo: "rules" }, NOW).map((p) => p.text)).toEqual(["question", "rules", "6 min"]);
+  });
+  it("a service ticket waits for the person, and closes as what happened", () => {
+    const i = item({ id: "q1", kind: "service", blocking: false, repo: "services", createdAt: NOW - 6 * MIN });
+    expect(kindChip(i, NOW)).toEqual({ text: "service · waits for you", block: false });
+    expect(rowMeta(i, NOW)).toEqual([{ text: "service" }, { text: "6 min" }]);
+    expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: started" }, NOW).text).toBe("service · started");
+    expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: updated" }, NOW).text).toBe("service · updated");
+    expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: started again" }, NOW).text).toBe("service · started again");
+    expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: not now" }, NOW).text).toBe("service · closed");
+  });
+  it("the head of a service ticket names the agent that proposed it, as plain text", () => {
+    const of = (agent?: string) => serviceFrom(item({ id: "q1", kind: "service", service: { what: "start", name: "web", ...(agent ? { agent } : {}) } }));
+    expect(of("Price bot")).toEqual(["agent Price bot"]);
+    expect(of("Price\u202e bot\u0007")).toEqual(["agent Price bot"]);
+    expect(of()).toEqual([]);
+    expect(serviceFrom(item({ id: "q1", kind: "choice" }))).toEqual([]);
   });
   it("agent words", () => {
     expect(agentWord("945f47da-179c-44d0-947d-eedc90ce7648")).toBe("agent 945f47da");

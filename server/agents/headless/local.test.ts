@@ -4,8 +4,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
-import { LocalTransport } from "./local.js";
+import { DEFAULT_UNIT_PREFIX, LocalTransport, localUnitPrefix, oneRetry, probeUserScope, type ScopeProbe } from "./local.js";
 
 let tmp: string;
 let t: LocalTransport;
@@ -75,5 +76,64 @@ describe("LocalTransport", () => {
     writeFileSync(run("w1", "err.log"), "x\n");
     chmodSync(run("w1", "err.log"), 0o000);
     await expect(t.errTail("w1")).rejects.toMatchObject({ code: "EACCES" });
+  });
+});
+
+describe("localUnitPrefix: the unit tag of a test instance", () => {
+  it("with CHIEF_TEST=1 and a good tag: agent-headless-<tag>-; the unit of an id has the tag", () => {
+    const prefix = localUnitPrefix({ CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "w3" });
+    expect(prefix).toBe("agent-headless-w3-");
+    expect(new LocalTransport({ runDir: join(tmp, "run"), unitPrefix: prefix }).unit("lead-hello")).toBe("agent-headless-w3-lead-hello.scope");
+  });
+  it("with no CHIEF_TEST=1, no tag or a bad tag: today's names", () => {
+    expect(DEFAULT_UNIT_PREFIX).toBe("agent-headless-");
+    for (const env of [{}, { CHIEF_TEST_UNIT_TAG: "w3" }, { CHIEF_TEST: "0", CHIEF_TEST_UNIT_TAG: "w3" }, { CHIEF_TEST: "1" }, { CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "W3" }, { CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "w3-x" }, { CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "a".repeat(17) }]) {
+      expect(localUnitPrefix(env), JSON.stringify(env)).toBe(DEFAULT_UNIT_PREFIX);
+    }
+    expect(t.unit("lead-hello")).toBe("agent-headless-lead-hello.scope");
+  });
+});
+
+// The probe of basic protection (wiring.ts setupHeadless, settings/noterminal.ts): one real no-op
+// scope of this user. Here only where this user has a systemd user manager.
+function userSystemd(): boolean {
+  try { execFileSync("/usr/bin/systemctl", ["--user", "list-units", "--type=scope", "--no-legend"], { stdio: "ignore" }); return true; } catch { return false; }
+}
+
+describe("the probe's one retry", () => {
+  it("a no is tried once more: the second answer counts; a yes is not tried again", async () => {
+    const tries = (answers: ScopeProbe[]) => { let n = 0; return { f: async () => answers[n++]!, n: () => n }; };
+    const no = (p: ScopeProbe) => !p.ok;
+    const a = tries([{ ok: false, why: "slow" }, { ok: true }]);
+    expect(await oneRetry(a.f, no)).toEqual({ ok: true });
+    expect(a.n()).toBe(2);
+    const b = tries([{ ok: true }]);
+    expect(await oneRetry(b.f, no)).toEqual({ ok: true });
+    expect(b.n()).toBe(1);
+    const c = tries([{ ok: false, why: "first" }, { ok: false, why: "second" }, { ok: true }]);
+    expect(await oneRetry(c.f, no)).toEqual({ ok: false, why: "second" });
+    expect(c.n()).toBe(2);
+  });
+});
+
+describe.skipIf(!userSystemd())("probeUserScope", () => {
+  it("says yes with the user manager of this user", async () => {
+    expect(await probeUserScope()).toEqual({ ok: true });
+  });
+
+  it("says no, with one short line, when systemd-run cannot reach a user manager", async () => {
+    const r = await probeUserScope({ env: { PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: join(tmp, "no-runtime-dir") } });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.why.length).toBeGreaterThan(0);
+    expect(r.why.length).toBeLessThanOrEqual(200);
+    expect(r.why).not.toMatch(/\n/);
+  });
+
+  it("says no in its time limit", async () => {
+    const t0 = Date.now();
+    const r = await probeUserScope({ timeoutMs: 1 });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(r).toEqual({ ok: false, why: "no answer in 1 ms" });
   });
 });

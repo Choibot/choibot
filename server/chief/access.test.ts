@@ -117,6 +117,22 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await allowedFor("lead")).toEqual([...new Set([...NONE_ROUTES, ...keys(LEAD_RULES)])].sort());
   });
 
+  it("the services: a worker proposes and reads, a lead reads, and only the person presses", async () => {
+    const reads = ["GET /api/svc/services", "GET /api/svc/services/:name", "GET /api/svc/services/:name/logs"];
+    const all = API.filter((k) => k.includes("/api/svc/"));
+    const presses = all.filter((k) => !reads.includes(k) && k !== "POST /api/svc/proposals");
+    expect(presses).toEqual([
+      "POST /api/svc/proposals/:id/not-now", "POST /api/svc/proposals/:id/start", "POST /api/svc/services/:name/remove",
+      "POST /api/svc/services/:name/restart", "POST /api/svc/services/:name/start-again", "POST /api/svc/services/:name/stop",
+    ]);
+    const of = async (level: CallerLevel) => (await allowedFor(level)).filter((k) => k.includes("/api/svc/"));
+    expect(await of("agent")).toEqual([...reads, "POST /api/svc/proposals"]);
+    expect(await of("lead")).toEqual(reads);
+    // The Coordinator keeps its own gate: every read, and no write of the services.
+    expect(await of("coordinator")).toEqual(reads);
+    for (const level of ["master", "console", "none"] as const) expect(await of(level), level).toEqual([]);
+  });
+
   it("the fleet master: exactly its list; not the queue's Merge, not POST /api/master", async () => {
     const got = await allowedFor("master");
     expect(got).toEqual([...new Set([...NONE_ROUTES, ...keys(MASTER_RULES)])].sort());
@@ -129,9 +145,9 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await allowedFor("coordinator")).toEqual(want.sort());
   });
 
-  it("the console's own account: the steps for doctor, the pairing start for `brain pair`, nothing else", async () => {
+  it("the console's own account: the steps for doctor, the pairing start for `brain pair`, a notice of a script, nothing else", async () => {
     expect(await allowedFor("console")).toEqual([...new Set([...NONE_ROUTES, ...keys(CONSOLE_RULES)])].sort());
-    expect(keys(CONSOLE_RULES)).toEqual(["GET /api/setup/steps", "POST /api/chief/pair/start"]);
+    expect(keys(CONSOLE_RULES)).toEqual(["GET /api/setup/steps", "POST /api/chief/pair/start", "POST /api/queue/notice"]);
   });
 
   it("the user: every route", async () => {
@@ -139,7 +155,7 @@ describe("the route walk: every registered route, for each caller level (strong 
   });
 
   it("the tour of the rooms (setup/tour.ts): no level but the user changes the user's view; the Coordinator's read stops at the route's own gateUser", async () => {
-    const TOUR = ["GET /api/setup/tour", "POST /api/setup/tour/open-all", "POST /api/setup/tour/seen"];
+    const TOUR = ["GET /api/setup/tour", "POST /api/setup/tour/open-all", "POST /api/setup/tour/seen", "POST /api/setup/mission"];
     for (const k of TOUR) expect(API, k).toContain(k);
     for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
       const got = await allowedFor(level);
@@ -149,6 +165,8 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(coordinator).toContain("GET /api/setup/tour");
     expect(coordinator).not.toContain("POST /api/setup/tour/open-all");
     expect(coordinator).not.toContain("POST /api/setup/tour/seen");
+    // The first mission sends a message to a lead in the user's name: the user alone.
+    expect(coordinator).not.toContain("POST /api/setup/mission");
     expect(await allowedFor("user")).toEqual(expect.arrayContaining(TOUR));
   });
 
@@ -166,6 +184,17 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(coordinator).not.toContain("POST /api/leads/:area/remove");
     expect(coordinator).not.toContain("POST /api/leads/:area/restore");
     expect(await allowedFor("user")).toEqual(expect.arrayContaining(REMOVAL));
+  });
+
+  it("the read of a picture that went to an agent: the user alone; no list names it; the Coordinator's read stops at the route's own check", async () => {
+    const PICTURE = "GET /api/agents/:id/upload/:name";
+    expect(API).toContain(PICTURE);
+    const listed = [...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(WORKER_RULES), ...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(CONSOLE_RULES), ...COORDINATOR_WRITES];
+    expect(listed).not.toContain(PICTURE);
+    for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) expect(await allowedFor(level), level).not.toContain(PICTURE);
+    // Its refusal there is proved in agents/uploadRead.test.ts.
+    expect(await allowedFor("coordinator")).toContain(PICTURE);
+    expect(await allowedFor("user")).toContain(PICTURE);
   });
 
   it("fails closed: a route that no list names is refused for every level but the user", async () => {
@@ -290,7 +319,7 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
   const DEVICE = "d".repeat(43);
   const CONSOLE = "c".repeat(43);
   const records: Record<string, Partial<AgentRecord>> = { w1: { id: "w1", hookToken: "tok-w1" }, w2: { id: "w2", hookToken: "tok-w2" }, "fleet-master": { id: "fleet-master", kind: "fleet-master", hookToken: "tok-fleet-master" }, "lead-a": { id: "lead-a", kind: "lead", hookToken: "tok-lead-a" }, coordinator: { id: "coordinator", kind: "coordinator", hookToken: "tok-coordinator" } };
-  async function build(env: Record<string, string | undefined>) {
+  async function build(env: Record<string, string | undefined>, more: string[] = []) {
     const app = Fastify();
     apps.push(app);
     const agents = { load: async (id: string) => (records[id] ? ({ ...records[id] } as AgentRecord) : null) };
@@ -303,10 +332,11 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
       },
     });
     const on = registerStrongAccess(app, { gate, agents, queue: { get: async () => null }, pageRoute: PAGE_ROUTE, env });
-    for (const [m, p] of [["get", "/api/agents"], ["get", "/api/agents/:id/thread"], ["get", "/api/agents/:id"], ["post", "/api/chief/pair/first"], ["post", "/api/chief/pair/start"], ["get", "/api/setup/steps"], ["post", "/api/gh/pr/merge"], ["post", "/api/agents/:id/hook"], ["post", "/api/agents/:id/merge"], ["post", "/api/queue/:id/answer"], ["post", "/api/queue/:id/merge"], ["post", "/api/queue/:id/recommend"], ["get", "/api/setup/tour"], ["post", "/api/setup/tour/open-all"], ["post", "/api/setup/tour/seen"]] as const) {
+    for (const [m, p] of [["get", "/api/agents"], ["get", "/api/agents/:id/thread"], ["get", "/api/agents/:id"], ["post", "/api/chief/pair/first"], ["post", "/api/chief/pair/start"], ["get", "/api/setup/steps"], ["post", "/api/gh/pr/merge"], ["post", "/api/agents/:id/hook"], ["post", "/api/agents/:id/merge"], ["post", "/api/queue"], ["post", "/api/queue/notice"], ["post", "/api/queue/:id/answer"], ["post", "/api/queue/:id/merge"], ["post", "/api/queue/:id/recommend"], ["get", "/api/setup/tour"], ["post", "/api/setup/tour/open-all"], ["post", "/api/setup/tour/seen"], ["post", "/api/setup/mission"]] as const) {
       app[m](p, async () => ({ ok: true }));
     }
     app.get("/api/version", async () => ({ kind: "release", version: 846 }));
+    for (const [method, url] of more.map((k) => k.split(" ") as ["GET", string])) if (!app.hasRoute({ method, url })) app.route({ method, url, handler: async () => ({ ok: true }) });
     app.all(PAGE_ROUTE, async () => "page");
     await app.ready();
     return { app, on };
@@ -394,7 +424,7 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
 
   it("the tour routes: a worker, a lead, the fleet master and the Coordinator cannot change the view; the paired device passes", async () => {
     const { app } = await build(HARD);
-    for (const [method, url] of [["GET", "/api/setup/tour"], ["POST", "/api/setup/tour/open-all"], ["POST", "/api/setup/tour/seen"]] as const) {
+    for (const [method, url] of [["GET", "/api/setup/tour"], ["POST", "/api/setup/tour/open-all"], ["POST", "/api/setup/tour/seen"], ["POST", "/api/setup/mission"]] as const) {
       const body = method === "POST" ? { payload: { room: "queue" } } : {};
       for (const h of [worker(), worker("lead-a"), worker("fleet-master")]) expect((await app.inject({ method, url, headers: h, ...body })).statusCode, `${method} ${url}`).toBe(403);
       // The Coordinator reads what the page reads: its GET passes this hook and stops at the
@@ -411,16 +441,31 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
     }
   });
 
+  it("a notice: an agent of each level, the Coordinator and a caller with no credential do not reach the route", async () => {
+    const { app } = await build(HARD);
+    const ask = async (headers: Record<string, string>) => (await app.inject({ method: "POST", url: "/api/queue/notice", headers, payload: {} })).statusCode;
+    for (const id of ["w1", "lead-a", "fleet-master", "coordinator"]) {
+      expect(await ask(worker(id)), id).toBe(403);
+      // An agent header with the token of the console is an agent, not the console's account.
+      expect(await ask({ ...worker(id), [CONSOLE_HEADER]: CONSOLE }), id).toBe(403);
+    }
+    expect(await ask({})).toBe(401);
+    expect(await ask({ [CONSOLE_HEADER]: "x".repeat(43) })).toBe(401);
+  });
+
   it("no level's list holds a user-alone route", () => {
     for (const rules of [WORKER_RULES, LEAD_RULES, MASTER_RULES, CONSOLE_RULES]) {
       for (const r of rules) expect(USER_ALONE_ROUTES.has(r.route), r.route).toBe(false);
     }
   });
 
-  it("the console's account: the steps and the pairing start; any other route says how to get the user's rights", async () => {
+  it("the console's account: the steps, the pairing start and a notice; any other route says how to get the user's rights", async () => {
     const { app } = await build(HARD);
     expect((await app.inject({ method: "GET", url: "/api/setup/steps", headers: { [CONSOLE_HEADER]: CONSOLE } })).statusCode).toBe(200);
     expect((await app.inject({ method: "POST", url: "/api/chief/pair/start", headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/api/queue/notice", headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode).toBe(200);
+    // A notice only: not a ticket of an agent.
+    expect((await app.inject({ method: "POST", url: "/api/queue", headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode).toBe(403);
     const r = await app.inject({ method: "GET", url: "/api/agents", headers: { [CONSOLE_HEADER]: CONSOLE } });
     expect(r.statusCode).toBe(403);
     expect(r.json().error).toMatch(/brain pair <label>.*brain claim <url>/);
@@ -429,6 +474,18 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
     expect((await app.inject({ method: "GET", url: "/api/setup/steps", headers: { [CONSOLE_HEADER]: CONSOLE, [USER_HEADER]: "bad" } })).statusCode).toBe(401);
     // Never the user: no merge.
     expect((await app.inject({ method: "POST", url: "/api/gh/pr/merge", headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode).toBe(403);
+  });
+
+  it("the console's account on every registered route: its three answer, those open to each caller on this server too, and no other", async () => {
+    const { app } = await build(HARD, API);
+    const got: string[] = [];
+    for (const k of API) {
+      const [method, route] = k.split(" ");
+      const r = await app.inject({ method: method as "GET", url: route.replace(/:[a-zA-Z]+/g, "x"), headers: { [CONSOLE_HEADER]: CONSOLE } });
+      if (r.statusCode === 200) got.push(k);
+      else expect([k, r.statusCode, r.json()]).toEqual([k, 403, { error: ACCESS_ERR.console }]);
+    }
+    expect(got.sort()).toEqual([...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(CONSOLE_RULES)].sort());
   });
 
   it.each([["no strong protection", { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999" }], ["chief off", {}]])("basic mode (%s): nothing is registered, every route answers as today", async (_n, env) => {
@@ -472,6 +529,7 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "queue recommend": { routes: ["POST /api/queue/:id/recommend"], levels: ["lead", "master", "coordinator"] },
   "queue answer": { routes: ["POST /api/queue/:id/answer"], levels: ["user"] },
   "queue undo": { routes: ["POST /api/queue/:id/undo"], levels: ["master"] },
+  "queue notice": { routes: ["POST /api/queue/notice"], levels: ["console"] },
   "brain claim": { routes: ["POST /api/chief/pair/claim"], levels: ["none"] },
   "brain pair": { routes: ["POST /api/chief/pair/start"], levels: ["console"] },
   "brain devices": { routes: ["GET /api/brain/devices"], levels: ["user"] },
@@ -507,6 +565,11 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "msg send": { routes: ["POST /api/messages"], levels: ["user", "agent", "lead", "master", "coordinator"] },
   "msg peers": { routes: ["GET /api/messages/peers"], levels: ["user", "agent", "lead", "master", "coordinator"] },
   "msg log": { routes: ["GET /api/messages"], levels: ["user", "agent", "lead", "master", "coordinator"] },
+  "service add": { routes: ["POST /api/svc/proposals"], levels: ["agent"] },
+  "service update": { routes: ["POST /api/svc/proposals"], levels: ["agent"] },
+  "service status": { routes: ["GET /api/svc/services/:name"], levels: ["agent", "lead", "coordinator"] },
+  "service logs": { routes: ["GET /api/svc/services/:name/logs"], levels: ["agent", "lead", "coordinator"] },
+  "service list": { routes: ["GET /api/svc/services"], levels: ["agent", "lead", "coordinator"] },
 };
 // Commands that the texts name and that ask the console nothing (they write files): the Recurring
 // tasks of the fleet master go through its spool (bin/lib/cron.ts spoolAddEdit).

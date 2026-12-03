@@ -34,6 +34,10 @@ describe("openCounts", () => {
     const items = [item({ id: "a", agentId: "console", kind: "deploy" }), item({ id: "b", agentId: "console", rule: { id: "r_aaaaa" } })];
     expect(openCounts(items, NOW)).toEqual({ total: 2, byAgent: { "fleet-master": 1, console: 1 } });
   });
+  it("an open notice counts in the total and on no agent's row", () => {
+    const n = item({ agentId: "console", createdBy: { agentId: "console", kind: "script" }, kind: "question" });
+    expect(openCounts([n, { ...n, id: "b", status: "answered" }, { ...n, id: "c", status: "withdrawn" }], NOW)).toEqual({ total: 1, byAgent: { console: 1 } });
+  });
   it("uses the Queue view's Open rule: a snooze that ended counts, a running snooze does not", () => {
     const items = [
       item({ id: "a", status: "snoozed", snoozedUntil: NOW - 1 }),

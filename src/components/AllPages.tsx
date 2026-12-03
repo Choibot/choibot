@@ -3,19 +3,19 @@
 // each widget that is not pinned (newest update first, the server's order). A row opens the page at
 // full size; its one action is Pin or Unpin. With 12 pages Pin is off and one line says why. The
 // Unpin of a page whose agent is deleted asks one time (the widget folder goes with the page).
-import { useEffect, useRef, useState } from "react";
-import { agoText, byLine, FULL_ERR, MAX_PAGES, othersOf, pinPage, unpinPage, updatedAt, type OtherPage, type PageView as Page } from "../lib/pages";
+// The age of each row is live: only the row's line (PageLine) draws again each second, not the list.
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { FULL_ERR, MAX_PAGES, othersOf, pinPage, unpinPage, updatedAt, type OtherPage, type PageView as Page } from "../lib/pages";
 import { usePages } from "../lib/usePages";
+import { PageLine } from "./PageLine";
 import { DeleteAsk } from "./PageView";
 import { PhoneHeader } from "./PhoneHeader";
 import { PageIcon } from "./SideIcons";
 import s from "./AllPages.module.css";
 
-// The ages ("2 min ago") are drawn again at this pace.
-const AGE_TICK_MS = 30_000;
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-type Row = { key: string; title: string; line: string; failed: boolean; open: () => void; act: "Pin" | "Unpin"; run: () => void };
+type Row = { key: string; title: string; line: ReactNode; failed: boolean; open: () => void; act: "Pin" | "Unpin"; run: () => void };
 
 // `list`, `others`: the shared store's lists (lib/usePages). `now`: fixed in tests.
 export function AllPages({ list, others, phone = false, now: fixedNow, onBack, onOpen, onOpenWidget }: {
@@ -23,18 +23,11 @@ export function AllPages({ list, others, phone = false, now: fixedNow, onBack, o
   onOpen: (id: string) => void; onOpenWidget: (agentId: string, widgetId: string) => void;
 }) {
   const pages = usePages();
-  const [tick, setTick] = useState(() => Date.now());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<{ key: string; text: string } | null>(null);
   const [asking, setAsking] = useState<Page | null>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (fixedNow !== undefined) return;
-    const t = setInterval(() => setTick(Date.now()), AGE_TICK_MS);
-    return () => clearInterval(t);
-  }, [fixedNow]);
   useEffect(() => { if (asking) keepRef.current?.focus(); }, [asking]);
-  const now = fixedNow ?? tick;
   const full = list.length >= MAX_PAGES;
   const rest = othersOf(list, others);
 
@@ -50,14 +43,14 @@ export function AllPages({ list, others, phone = false, now: fixedNow, onBack, o
 
   const pinned: Row[] = list.map((p) => ({
     key: p.id, title: p.title, failed: p.widget?.status?.ok === false,
-    line: byLine(p, p.widget ? agoText(updatedAt(p.widget), now) : null),
+    line: <PageLine page={p} lastAt={p.widget ? updatedAt(p.widget) : null} now={fixedNow} />,
     open: () => onOpen(p.id), act: "Unpin", run: () => (p.agentGone ? setAsking(p) : unpin(p)),
   }));
   const notPinned: Row[] = rest.map((o) => {
     const key = `${o.agentId}/${o.widget.id}`;
     return {
       key, title: o.widget.title, failed: o.widget.status?.ok === false,
-      line: byLine({ agentTitle: o.agentTitle, agentGone: false, widget: o.widget }, agoText(updatedAt(o.widget), now)),
+      line: <PageLine page={{ agentTitle: o.agentTitle, agentGone: false, widget: o.widget }} lastAt={updatedAt(o.widget)} now={fixedNow} />,
       open: () => onOpenWidget(o.agentId, o.widget.id), act: "Pin",
       run: () => void act(key, () => pinPage(o.agentId, o.widget.id)),
     };

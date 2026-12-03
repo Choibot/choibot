@@ -15,14 +15,14 @@ vi.mock("../lib/theme", () => ({ useTheme: () => ({ theme: "light", setTheme: ()
 // A frame seen before: the first render draws the frame itself (no "Loading…").
 vi.mock("../lib/viewCache", async (orig) => {
   const real = await orig<typeof import("../lib/viewCache")>();
-  const seen = { html: "<p>sales</p>", data: null, history: [], state: null };
+  const seen = { kind: "html", html: "<p>sales</p>", data: null, history: [], state: null };
   return { ...real, agentMemory: () => ({ get: () => seen, set: () => {}, has: () => true, delete: () => {}, deleteWhere: () => {} }) };
 });
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 (globalThis as { React?: unknown }).React = React;
 
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
-  id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+  id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
   hasRefresh: true, htmlMtime: 1, dataMtime: Date.now() - 2 * 60_000, status: null, ...over,
 });
 const page = (over: Partial<Page> = {}): Page => ({
@@ -44,7 +44,8 @@ describe("the header of a page", () => {
   it("a live agent: the title, the agent's name and the time of the update, ⟳ and ⋯", () => {
     const html = view(page());
     expect(html).toContain(">Sales today<");
-    expect(html).toContain("by agent &quot;Shop numbers&quot; · updated 2 min ago");
+    expect(html).toContain(">Shop numbers · updated 2 min ago<");
+    expect(html).not.toContain("by agent");
     expect(html).toContain('aria-label="Refresh"');
     expect(html).toContain('aria-label="Page menu"');
     expect(html).toContain('sandbox="allow-scripts"');
@@ -56,10 +57,11 @@ describe("the header of a page", () => {
     expect(srcdocOf(view(page())).endsWith("</script><p>sales</p>")).toBe(true);
   });
 
-  it("a deleted agent: (deleted), and no Open the agent in the menu", () => {
+  it("a deleted agent: (deleted) · still updates, and no Open the agent in the menu", () => {
     const p = page({ agentGone: true });
     const html = view(p);
-    expect(html).toContain("by agent &quot;Shop numbers&quot; (deleted) · still updates");
+    expect(html).toContain(">Shop numbers (deleted) · still updates<");
+    expect(view(p, true)).toContain(">Shop numbers (deleted) · still updates<");
     expect(html).not.toContain("updated 2 min ago");
     const m = menu(p);
     expect(m).not.toContain("Open the agent");
@@ -82,7 +84,7 @@ describe("the header of a page", () => {
     const html = view(page(), true);
     expect(html).toContain('aria-label="Back"');
     expect(html).toContain(">Sales today<");
-    expect(html).toContain("by agent &quot;Shop numbers&quot; · updated 2 min ago");
+    expect(html).toContain(">Shop numbers · updated 2 min ago<");
     expect(view(page())).not.toContain('aria-label="Back"');
   });
 });
@@ -129,7 +131,7 @@ describe("a widget that is not pinned (from All pages)", () => {
   it("opens at full size with the page's frame policy and sandbox, and Pin in the header", () => {
     const html = open(other());
     expect(html).toContain("Ad spend");
-    expect(html).toContain('by agent &quot;Ads&quot;');
+    expect(html).toContain(">Ads · updated 2 min ago<");
     expect(html).toMatch(/<button[^>]*>Pin<\/button>/);
     expect(html).not.toContain(FULL_ERR);
     expect(srcdocOf(html)).toContain(POLICY_META);

@@ -3,19 +3,22 @@
 // JSON only (415 otherwise): together with the global origin guard
 // (server/origin.ts) no frame or foreign page can reach them. Agent-mode
 // text is typed only with `confirmed: true`, which only the console's own
-// buttons and confirm bar send.
+// buttons and confirm bar send. An action of a parts widget runs only when parts.json declares it, the
+// call is confirmed and its args check out (partsAction.ts); an html widget's action route is as before.
 //
 // A widget pinned as a page (server/pages) outlives its agent: with no agent record file its routes
 // still answer ("kept"), a script runs in the workspace folder, and nothing is typed (409). A record
 // file that is there but cannot be read is not a deleted agent: its widgets are not kept, and their
 // routes answer 404, as for an unknown agent. A pinned widget is not removed from the strip: the
 // person unpins the page first (409).
+import { statSync } from "node:fs";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../agents/store.js";
 import type { PinStore } from "../pages/store.js";
 import { askMessage, refreshMessage, type AgentTyper } from "./agent.js";
 import { WidgetError } from "./errors.js";
 import { uiFromObject } from "./meta.js";
+import { checkPartsAction, WIDGET_CHANGED } from "./partsAction.js";
 import { isAgentId, isWidgetId } from "./paths.js";
 import type { WidgetInfo, WidgetStore } from "./store.js";
 
@@ -58,9 +61,18 @@ const guard = (fn: Handler): Handler => async (req, reply) => {
 export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): void {
   const { agents, widgets, typer } = deps;
   const json = { preHandler: requireJson };
-  // Same rule as recovery.ts: the record's spawn dir, else worktree/workspace. A kept widget
-  // (no record) runs in the workspace folder: its agent's own folder may be gone.
-  const cwdOf = (rec: AgentRecord | null): string => (rec ? rec.cwd ?? (rec.repo ? rec.worktree : deps.workspaceDir) : deps.workspaceDir);
+  // Same rule as recovery.ts: the record's spawn dir, else worktree/workspace. A kept widget (no
+  // record) runs in the workspace folder, and so does a widget whose record is there but whose
+  // folder is gone (its agent's own folder may be removed).
+  // Gone = no such folder. Another error (a folder that this user cannot read) keeps the folder:
+  // the script may run as another user.
+  const isGone = (p: string): boolean => {
+    try { return !statSync(p).isDirectory(); } catch (e) { const c = (e as NodeJS.ErrnoException).code; return c === "ENOENT" || c === "ENOTDIR"; }
+  };
+  const cwdOf = (rec: AgentRecord | null): string => {
+    const own = rec ? rec.cwd ?? (rec.repo ? rec.worktree : null) : null;
+    return own !== null && !isGone(own) ? own : deps.workspaceDir;
+  };
   const pinned = (id: string, wid: string): Promise<boolean> => deps.pages?.isPinned(id, wid) ?? Promise.resolve(false);
 
   // A worker's live record; "persistent" for a lead, the fleet master or the Coordinator; null for
@@ -122,12 +134,14 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     const w = await widgetOf(req);
     if (!w) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
+    // A parts widget's refresh takes no args (spec widget-parts §4): its script gets {}.
+    const args = w.info.kind === "parts" ? undefined : body.args;
     if (w.info.hasRefresh) {
-      const r = await widgets.refreshScript(w.id, w.wid, cwdOf(w.rec), body.args);
+      const r = await widgets.refreshScript(w.id, w.wid, cwdOf(w.rec), args);
       return { mode: "script", data: r.data, status: r.status };
     }
     if (!w.rec) return reply.code(409).send({ error: AGENT_GONE });
-    const text = refreshMessage(w.wid, widgets.dir(w.id, w.wid), body.args);
+    const text = refreshMessage(w.wid, widgets.dir(w.id, w.wid), args);
     typer.check(w.rec, w.wid);
     if (body.confirmed !== true) return reply.code(428).send({ needsConfirm: true, text });
     await typer.type(w.rec, w.wid, text);
@@ -138,6 +152,18 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     const w = await widgetOf(req);
     if (!w) return reply.code(404).send(NOT_FOUND);
     const body = asObj(req.body);
+    if (w.info.kind === "parts") {
+      // A parts widget runs only a declared, confirmed action with checked args (partsAction.ts).
+      if (!w.rec) return reply.code(409).send({ error: AGENT_GONE });
+      const parts = await widgets.parts(w.id, w.wid);
+      if (!parts) return reply.code(404).send(NOT_FOUND);
+      const c = checkPartsAction({ parts, body });
+      if (!c.ok) return reply.code(c.code).send({ error: c.error });
+      return { result: await widgets.action(w.id, w.wid, c.name, cwdOf(w.rec), c.args) };
+    }
+    // A confirm is a step of a parts view only: a confirmed call to another kind of widget comes from a
+    // view of a widget that changed since, and nothing runs.
+    if ("confirmed" in body) return reply.code(409).send({ error: WIDGET_CHANGED });
     if (!isWidgetId(body.name)) return reply.code(400).send({ error: "bad action name" });
     return { result: await widgets.action(w.id, w.wid, body.name, cwdOf(w.rec), body.args) };
   }));

@@ -468,7 +468,7 @@ export const NO_DEVICE = "No device is paired yet.";
 // locked: it refused because no device is paired yet.
 // With strong protection a loopback request proves nothing (server/chief/access.ts): the console's
 // own account sends the token that only it can read (server/chief/consoletoken.ts). Another
-// account, or a console with no strong protection, has none and sends nothing, as before.
+// account has none and sends nothing. With no strong protection this route does not read it.
 async function askConsole(port: string, doFetch: typeof fetch, consoleToken?: string): Promise<{ answers: boolean; steps: StepStatus[] | null; locked: boolean }> {
   try {
     const res = await doFetch(`http://127.0.0.1:${port}/api/setup/steps`, {

@@ -5,9 +5,16 @@
 .head { margin: 0; text-align: center; font-size: var(--text-lg); font-weight: var(--weight-semibold); letter-spacing: -0.01em; line-height: 1.35; overflow-wrap: anywhere; }
 /* --page-gap: the room around a paged frame (WidgetStrip.module.css .paged); none here. */
 .frame { --page-gap: 0; display: flex; height: 360px; min-height: 0; }
-.phone .frame { height: 60vh; }
+.phone .frame, .phoneFrame { height: 60vh; }
+/* A page of parts (PinFrame data-fit), when its parts are drawn: as high as its content, up to a
+   limit that keeps what is under the frame on the screen. A taller page scrolls in the frame,
+   which ends at a whole row (PinPreview.tsx useWholeRows). Before the parts come, the frame keeps
+   the fixed height: the content under it moves one time only. */
+.fit:has([data-part]) { flex-direction: column; height: auto; max-height: clamp(240px, calc(100vh - 440px), 560px); }
+.fit:has([data-part]) > div { flex: 0 1 auto; height: auto; min-height: 0; }
+.phone .fit:has([data-part]), .phoneFrame.fit:has([data-part]) { height: auto; max-height: 60vh; }
 .wait { flex: 1; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--ink-2); }
-.phone .wait { font-size: var(--text-phone-sm); }
+.phone .wait, .phoneFrame .wait { font-size: var(--text-phone-sm); }
 .summary { display: flex; flex-direction: column; align-items: center; text-align: center; color: var(--ink-1); overflow-wrap: anywhere; }
 .answer { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .btns { justify-content: center; }

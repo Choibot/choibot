@@ -11,25 +11,70 @@
 // frame's refresh, the age of the last update and the failed state.
 // `policy`: the Content-Security-Policy of the frame's document (a page and the pin preview pass
 // PAGE_POLICY). None: the widget's HTML as it is (the strip).
+//
+// A parts widget (kind "parts", widget parts spec §3): the console draws the checked parts.json in
+// React (parts/PartsView) in place of the iframe: no agent HTML, no bootstrap, no frame messages, so
+// no `choibot` frame API and no ask from the widget. Its head always shows (chrome:false is for html
+// only). Cards only on a page (`head`: PageView, PinPreview); the strip box and its large view draw
+// the parts with no card. `agentName`: the head's line starts with it (both kinds; the words of
+// lib/pages headLine, the same as a page head). The line's age ("updated 12 s ago") is live: it draws
+// again each second (parts useNow), only the line. `agentGone`: the agent is deleted (a kept page):
+// the line says "x (deleted) · still updates".
+// The actions of the parts (buttons, form, state acts) are on only with `agentName` (the confirm names
+// the agent) and a live agent; with no name (the pin preview) every control is off. The parent keys
+// each frame by agent and widget, so a frame never sends for another widget.
 "use client";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AGENT_GONE, FULL_ERR, UNPIN_FIRST, agoText, type PinState } from "../lib/pages";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Args, CheckedParts } from "../../server/widgets/parts";
+import { AGENT_GONE, FULL_ERR, UNPIN_FIRST, headParts, updatedAgo, type PinState } from "../lib/pages";
+import type { ActCtx } from "../lib/partsActions";
 import { agentKey, agentMemory } from "../lib/viewCache";
 import { useTheme } from "../lib/theme";
 import {
   ASK_TIMEOUT_MS, acceptFrameMessage, autoRefreshSeconds, bootstrapScript, deleteWidget,
-  formatUpdated, getWidget, handleFrameCall, injectBootstrap, mergeHistory, newNonce,
-  onFrameLoad, refreshWidget, type HistoryEntry, type RefreshReply, type WidgetInfo,
+  getWidget, handleFrameCall, injectBootstrap, mergeHistory, newNonce,
+  onFrameLoad, refreshWidget, widgetAction, type HistoryEntry, type RefreshReply, type WidgetInfo,
 } from "../lib/widgets";
+import { PartsBoundary, PartsView, useNow } from "./parts/PartsView";
 import { MoreIcon, RefreshIcon } from "./SideIcons";
 import s from "./WidgetStrip.module.css";
 
-type Loaded = { html: string; data: unknown; history: HistoryEntry[]; state: unknown };
+type Kind = WidgetInfo["kind"];
+// The look of the payload: the widget's html (kind html) or its checked parts (kind parts).
+type Loaded = ({ kind: "html"; html: string } | { kind: "parts"; parts: CheckedParts }) & { data: unknown; history: HistoryEntry[]; state: unknown };
+// A full GET of a parts widget always has its parts (server/widgets/store); this is only a guard.
+const NO_PARTS: CheckedParts = { ok: false, problem: "The reply has no parts." };
 // The last payload of each widget (lib/viewCache): a strip that opens again shows the frame at
 // once, and keeps it when the fresh payload is the same (no second load of the frame).
 const framesSeen = agentMemory<Loaded>(12);
+const sameLook = (a: Loaded, b: Loaded): boolean => (a.kind === "html"
+  ? b.kind === "html" && a.html === b.html
+  : b.kind === "parts" && JSON.stringify(a.parts) === JSON.stringify(b.parts));
 const samePayload = (a: Loaded, b: Loaded): boolean =>
-  a.html === b.html && JSON.stringify([a.data, a.history, a.state]) === JSON.stringify([b.data, b.history, b.state]);
+  sameLook(a, b) && JSON.stringify([a.data, a.history, a.state]) === JSON.stringify([b.data, b.history, b.state]);
+
+// What the body draws: the payload's kind when it is the widget's kind; else nothing yet (null: the
+// wait line). A folder that got parts.json never draws its old html again, and the reverse.
+export function frameBody(loaded: Kind | null, kind: Kind): Kind | null {
+  return loaded === kind ? kind : null;
+}
+// The time line of the box head. It ticks each second while it shows an age, so the age stays live;
+// only this line draws again, not the frame. The agent's name is its own span: the time gives way
+// first, then the title; the name never takes more than half of the head. A deleted agent's mark
+// "(deleted)" is its own span after the name and never gives way (a phone shows no tooltip). The
+// text is headLine's (headParts); the whole line is the tooltip of each part.
+function HeadTime({ agentName, agentGone, lastAt, asked }: { agentName?: string; agentGone: boolean; lastAt: number | null | undefined; asked: boolean }) {
+  const now = useNow(undefined, !asked && !agentGone && typeof lastAt === "number" && Number.isFinite(lastAt));
+  const p = headParts(agentName, updatedAgo(lastAt, now), asked, agentGone);
+  const line = p.name + p.mark + p.rest;
+  return (
+    <>
+      {p.name && <span className={s.agentName} title={line}>{p.name}</span>}
+      {p.mark && <span className={s.deletedMark} title={line}>{p.mark}</span>}
+      <span className={s.updated} title={line || undefined}>{p.rest}</span>
+    </>
+  );
+}
 // shownAt: Send ignores clicks in the first CONFIRM_ARM_MS, so a widget cannot
 // open the bar under a click it baited and have that click land on Send.
 type Pending = { text: string; resolve: (ok: boolean) => void; shownAt: number };
@@ -39,8 +84,9 @@ type Mount = { key: string; nonce: string; loads: number; navigated: boolean };
 
 // onPin gives the error text, or null when the widget is pinned.
 export type PinProp = { state: PinState; onPin: () => Promise<string | null>; onUnpin: () => Promise<void> };
-// updated: "2 min ago" (null: no update yet). asked: the frame asked the agent and waits for new data.
-export type HeadContext = { refresh: () => void; updated: string | null; failed: boolean; asked: boolean };
+// lastAt: the time of the widget's last update (null: no update yet); the head draws its own age from it
+// (PageLine), so the frame does not draw again for the age. asked: the frame asked the agent and waits for new data.
+export type HeadContext = { refresh: () => void; lastAt: number | null; failed: boolean; asked: boolean };
 
 // The Pin item of the ⋯ menu. "full" still offers Pin: the press shows why not.
 export function PinItem({ state, onPin, onUnpin }: { state: PinState; onPin: () => void; onUnpin: () => void }) {
@@ -61,11 +107,38 @@ export function FrameNotice({ text }: { text: string }) {
   return <div className={s.notice} title={text}>{text}</div>;
 }
 
+// The actions of a parts widget (parts/PartsView). None with no agent name: the confirm names the
+// agent, so the controls are off. `send`: the action route with confirmed: true (the person pressed
+// Run). `after` (one time after a run that went through): with a refresh script, one refresh with no
+// `confirmed`, then the frame's reload. With no `confirmed` the server runs only the script: when the
+// script is gone it answers 428 and never types into the agent's terminal (spec §4: a part never asks
+// the agent). The console's own refresh (⟳, ⋯ → Refresh) is a different path. A failure of this
+// refresh shows no notice, and a failure in `after` stays in it.
+export function partsAct(o: {
+  agentId: string; widgetId: string; hasRefresh: boolean; agentName?: string; agentGone: boolean;
+  reload: () => void;
+}): ActCtx | undefined {
+  if (!o.agentName) return undefined;
+  return {
+    agentName: o.agentName,
+    agentGone: o.agentGone,
+    send: (name: string, args: Args) => widgetAction(o.agentId, o.widgetId, name, args, { confirmed: true }),
+    after: async () => {
+      if (o.hasRefresh) {
+        await refreshWidget(o.agentId, o.widgetId, {}).catch(() => { /* script mode only: a 428 or a failure is quiet */ });
+      }
+      try { o.reload(); } catch { /* the next read of the list shows the change */ }
+    },
+  };
+}
+
 export function WidgetFrame({
-  agentId, info, size, autoActive, onChanged, onOpenLarge, onClose, pin, head, policy,
+  agentId, info, size, autoActive, onChanged, onOpenLarge, onClose, pin, head, policy, agentName, agentGone = false,
 }: {
   agentId: string;
   info: WidgetInfo;
+  agentName?: string;
+  agentGone?: boolean;
   size: "box" | "large";
   autoActive: boolean;
   onChanged: () => void;
@@ -116,13 +189,20 @@ export function WidgetFrame({
     frameRef.current?.contentWindow?.postMessage({ ...msg, choibot: 1 }, "*");
   }, []);
 
-  // Full payload (html included) on mount and on every html change.
+  // A parts widget has no frame: no message goes to it (no data, no theme) and none is taken from it.
+  const isParts = info.kind === "parts";
+
+  // The full payload: the look (the html, or the checked parts), data, history and state. On mount, on
+  // each change of the look file (htmlMtime: widget.html or parts.json) and of the kind.
   useEffect(() => {
     let live = true;
     getWidget(agentId, info.id)
       .then((p) => {
         if (!live) return;
-        const next: Loaded = { html: p.html ?? "", data: p.data, history: p.history, state: p.state };
+        const rest = { data: p.data, history: p.history, state: p.state };
+        const next: Loaded = p.kind === "parts"
+          ? { kind: "parts", parts: p.parts ?? NO_PARTS, ...rest }
+          : { kind: "html", html: p.html ?? "", ...rest };
         framesSeen.set(agentKey(agentId, info.id), next);
         setLoadError(null);
         const cur = loadedRef.current;
@@ -132,7 +212,7 @@ export function WidgetFrame({
       })
       .catch((e: unknown) => { if (live) setLoadError(e instanceof Error ? e.message : String(e)); });
     return () => { live = false; };
-  }, [agentId, info.id, info.htmlMtime]);
+  }, [agentId, info.id, info.htmlMtime, info.kind]);
 
   // New data.json: fetch only the new history entries and post them in.
   // Before the first full fetch returns there is nothing to update: the change
@@ -152,13 +232,13 @@ export function WidgetFrame({
         if (!live) return;
         const history = mergeHistory(loadedRef.current?.history ?? [], p.history);
         setLoaded((l) => (l ? { ...l, data: p.data, history } : l));
-        post({ type: "data", data: p.data, history });
+        if (!isParts) post({ type: "data", data: p.data, history });
       })
       .catch(() => { /* the next data change tries again */ });
     return () => { live = false; };
-  }, [agentId, info.id, info.dataMtime, hasLoaded, post]);
+  }, [agentId, info.id, info.dataMtime, hasLoaded, post, isParts]);
 
-  useEffect(() => { post({ type: "theme", theme }); }, [theme, post]);
+  useEffect(() => { if (!isParts) post({ type: "theme", theme }); }, [theme, post, isParts]);
 
   // "asked agent…" ends when data.json changes (above) or after 5 min.
   useEffect(() => {
@@ -213,8 +293,9 @@ export function WidgetFrame({
   }, []);
 
   // Frame → parent. acceptFrameMessage checks the source window, this mount's
-  // nonce and the navigation guard.
+  // nonce and the navigation guard. A parts widget has no frame: nothing listens.
   useEffect(() => {
+    if (isParts) return;
     const onMessage = (ev: MessageEvent) => {
       const m = mountRef.current;
       if (!m) return;
@@ -241,7 +322,7 @@ export function WidgetFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [agentId, info.id, size, post, askConfirm, onRefreshed]);
+  }, [agentId, info.id, size, post, askConfirm, onRefreshed, isParts]);
 
   // Navigation guard: a second load means the widget navigated away.
   const onLoad = () => {
@@ -280,18 +361,30 @@ export function WidgetFrame({
     };
   }, [menuOpen]);
 
-  // The console's own ⟳ and ⋯ → Refresh: a user action, so agent mode is
-  // sent confirmed with no confirm bar (spec "User-facing behavior" 3).
-  const consoleRefresh = async () => {
-    setMenuOpen(false);
+  // One console refresh: a user action, so agent mode is sent confirmed with
+  // no confirm bar (spec "User-facing behavior" 3). A failure shows as the
+  // notice. True when the refresh went through.
+  const refreshOnce = async (): Promise<boolean> => {
     try {
       const r = await refreshWidget(agentId, info.id, { confirmed: true });
       if (r.mode === "agent") setAskedAt(Date.now());
-      onChanged();
+      return true;
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
+      return false;
     }
   };
+  // The console's own ⟳ and ⋯ → Refresh.
+  const consoleRefresh = async () => {
+    setMenuOpen(false);
+    if (await refreshOnce()) onChanged();
+  };
+  // The actions of the parts: one object while the agent and the widget stay the same (a parent that
+  // draws again keeps it). The reload is read at the time of the run.
+  const act = useMemo(() => partsAct({
+    agentId, widgetId: info.id, hasRefresh: info.hasRefresh, agentName, agentGone,
+    reload: () => onChangedRef.current(),
+  }), [agentId, info.id, info.hasRefresh, agentName, agentGone]);
 
   const remove = async () => {
     setMenuOpen(false);
@@ -339,26 +432,29 @@ export function WidgetFrame({
   );
 
   const lastAt = info.status?.at ?? info.dataMtime;
-  const updated = formatUpdated(lastAt);
   const boxStyle = size === "box"
     ? { width: info.width === "wide" ? "100%" : `${info.width}px`, height: `${info.height}px` }
     : undefined;
-  const srcDoc = loaded ? injectBootstrap(loaded.html, bootstrapScript(mount.nonce), policy) : undefined;
+  const body = frameBody(loaded?.kind ?? null, info.kind);
+  // The bootstrap and the iframe are for html only.
+  const srcDoc = loaded?.kind === "html" && body === "html" ? injectBootstrap(loaded.html, bootstrapScript(mount.nonce), policy) : undefined;
+  // On a page (PageView, PinPreview: they draw their own head): the page look, and the parts as cards.
+  const paged = !!head;
 
   return (
-    <div className={`${s.box} ${size === "large" ? s.large : ""} ${head ? s.paged : ""}`} style={boxStyle}>
+    <div className={`${s.box} ${size === "large" ? s.large : ""} ${paged ? s.paged : ""}`} style={boxStyle}>
       {head ? head({
         refresh: () => void consoleRefresh(),
-        updated: typeof lastAt === "number" && Number.isFinite(lastAt) ? agoText(lastAt, Date.now()) : null,
+        lastAt: lastAt ?? null,
         failed: !!info.status && !info.status.ok,
         asked: askedAt !== null,
-      }) : info.chrome ? (
+      }) : info.chrome || isParts ? (
         <header className={s.boxHead}>
           {info.status && !info.status.ok && (
             <span className={s.dot} title={info.status.error ?? "last refresh failed"} aria-label="last refresh failed" />
           )}
           <span className={s.title} title={info.title}>{info.title}</span>
-          <span className={s.updated}>{askedAt !== null ? "asked agent…" : updated ? `updated ${updated}` : ""}</span>
+          <HeadTime agentName={agentName} agentGone={agentGone} lastAt={lastAt} asked={askedAt !== null} />
           <button type="button" className={s.iconBtn} onClick={() => void consoleRefresh()} title="Refresh" aria-label="Refresh"><RefreshIcon size={12} /></button>
           {menu}
         </header>
@@ -366,9 +462,14 @@ export function WidgetFrame({
         <div className={s.cornerMenu}>{menu}</div>
       )}
       {notice && <FrameNotice text={notice} />}
-      <div className={s.frameWrap}>
+      <div className={isParts ? `${s.frameWrap} ${s.partsWrap}` : s.frameWrap}>
         {loadError ? (
           <div className={s.empty}>{loadError}</div>
+        ) : loaded?.kind === "parts" && body === "parts" ? (
+          // resetKey: htmlGen goes up with each new payload of the full fetch (new parts, a new kind).
+          <PartsBoundary resetKey={`${info.id}:${htmlGen}`} cards={paged}>
+            <PartsView parts={loaded.parts} data={loaded.data} history={loaded.history} cards={paged} act={act} />
+          </PartsBoundary>
         ) : srcDoc === undefined ? (
           <div className={`${s.empty} late`}>Loading…</div>
         ) : (

@@ -54,9 +54,10 @@ export type TgFile = { data: Buffer; filename: string; mime: string };
 
 export type TelegramClient = {
   getUpdates(offset: number, timeoutSec: number, signal?: AbortSignal): Promise<TgUpdate[]>;
-  sendMessage(chatId: number, text: string, opts?: { replyTo?: number; keyboard?: InlineKeyboard; threadId?: number }): Promise<TgMessage>;
+  // `noPreview`: an address in the text opens no preview under the message.
+  sendMessage(chatId: number, text: string, opts?: { replyTo?: number; keyboard?: InlineKeyboard; threadId?: number; noPreview?: boolean }): Promise<TgMessage>;
   // Omitting `keyboard` removes the message's inline keyboard.
-  editMessageText(chatId: number, messageId: number, text: string, keyboard?: InlineKeyboard): Promise<void>;
+  editMessageText(chatId: number, messageId: number, text: string, keyboard?: InlineKeyboard, opts?: { noPreview?: boolean }): Promise<void>;
   // Omitting `keyboard` removes the message's inline keyboard.
   editMessageReplyMarkup(chatId: number, messageId: number, keyboard?: InlineKeyboard): Promise<void>;
   sendPhoto(chatId: number, photo: TgFile, opts?: { threadId?: number }): Promise<TgMessage>;
@@ -117,6 +118,7 @@ export function createTelegramClient(opts: {
     return send<T>(method, { body: form }, true);
   };
 
+  const previewField = (noPreview?: boolean): object => (noPreview ? { link_preview_options: { is_disabled: true } } : {});
   const threadField = (threadId?: number): Record<string, string> => (threadId ? { message_thread_id: String(threadId) } : {});
 
   return {
@@ -130,13 +132,15 @@ export function createTelegramClient(opts: {
         ...(o.replyTo ? { reply_parameters: { message_id: o.replyTo, allow_sending_without_reply: true } } : {}),
         ...(o.keyboard ? { reply_markup: o.keyboard } : {}),
         ...(o.threadId ? { message_thread_id: o.threadId } : {}),
+        ...previewField(o.noPreview),
       }),
 
-    async editMessageText(chatId, messageId, text, keyboard) {
+    async editMessageText(chatId, messageId, text, keyboard, o = {}) {
       try {
         await call("editMessageText", {
           chat_id: chatId, message_id: messageId, text: clip(text),
           ...(keyboard ? { reply_markup: keyboard } : {}),
+          ...previewField(o.noPreview),
         });
       } catch (e) {
         // Re-rendering an unchanged card is normal (double tap, retry).

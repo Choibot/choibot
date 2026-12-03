@@ -21,12 +21,12 @@ import Fastify from "fastify";
 import { runRemind } from "../../bin/lib/remind.js";
 import { fetchReminders, remindersEnabled } from "../../src/lib/reminders.js";
 import { makeChiefCore } from "./boot.js";
-import { chiefFlag } from "./paths.js";
+import { chiefCli, chiefFlag } from "./paths.js";
 import { ReminderDeliverer } from "./remind/deliver.js";
 import { setupReminders, type SetupRemindersDeps } from "./remind/setup.js";
 
 const run = promisify(execFile);
-const golden = (name: string) => readFileSync(join(__dirname, "testdata", "golden", name), "utf8");
+const golden = (name: string) => readFileSync(join(__dirname, "testdata", "golden", name), "utf8").replaceAll("<CLI>", chiefCli(process.cwd()));
 const REC = { id: "11111111-2222-3333-4444-555555555555", repo: "/ws/app-shop" };
 const FLEET = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
 
@@ -59,7 +59,7 @@ describe("flag-off golden fixtures", () => {
   });
   it("claude argv", () => {
     expect({
-      full: buildClaudeArgs({ systemPrompt: "SP" }, { settingsPath: "/s.json", resume: "sid-1", prompt: "go" }),
+      full: buildClaudeArgs({ systemPrompt: "SP" }, { settingsPath: "/s.json", resume: "sid-1", prompt: "go on" }),
       bare: buildClaudeArgs({}, {}),
     }).toEqual(JSON.parse(golden("claude-args.json")));
   });
@@ -70,6 +70,7 @@ describe("flag-off golden fixtures", () => {
 describe("flag-off spawn and resume", () => {
   type Spawned = { id: string; cwd: string; args: string[]; env?: Record<string, string> };
   const flagValue = (a: string[], flag: string) => a[a.indexOf(flag) + 1];
+  const joinedValue = (a: string[], flag: string) => a.find((w) => w.startsWith(`${flag}=`))?.slice(flag.length + 1);
 
   afterEach(() => { vi.unstubAllEnvs(); });
 
@@ -106,7 +107,7 @@ describe("flag-off spawn and resume", () => {
       expect(rec.repo).toBe(withRepo ? repo : "");
       const want = method ? agentPrompt(rec, resolveWidgetsDataDir(), undefined, undefined, true) : agentPrompt(rec, resolveWidgetsDataDir());
       expect(want.includes("## Build method")).toBe(method);
-      expect(flagValue(spawned[0].args, "--append-system-prompt")).toBe(want);
+      expect(joinedValue(spawned[0].args, "--append-system-prompt")).toBe(want);
       expect(spawned[0].args).not.toContain("--system-prompt-snapshot");
       expect(spawned[0].env).toBeUndefined();
 
@@ -119,7 +120,7 @@ describe("flag-off spawn and resume", () => {
         terminals: { has: () => false, reattach: async () => null, spawn: (o: Spawned) => { resumed.push(o); } },
       } as unknown as RecoveryCtx;
       await resumeAgent(rec, ctx);
-      expect(flagValue(resumed[0].args, "--append-system-prompt")).toBe(want);
+      expect(joinedValue(resumed[0].args, "--append-system-prompt")).toBe(want);
       expect(resumed[0].args).not.toContain("--system-prompt-snapshot");
       expect(resumed[0].env).toBeUndefined();
     } finally {
@@ -154,7 +155,7 @@ describe("resumed master presets (async masterPreset)", () => {
     } as unknown as RecoveryCtx;
     await resumeAgent(rec, ctx);
     const a = spawned[0].args;
-    return a[a.indexOf("--append-system-prompt") + 1];
+    return a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length) ?? "";
   };
   const pin = () => {
     vi.spyOn(process, "cwd").mockReturnValue("/repo");

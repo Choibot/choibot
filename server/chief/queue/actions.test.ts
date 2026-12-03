@@ -467,6 +467,20 @@ describe("withdraw", () => {
     expect(await f.actions.withdraw(w, USER)).toEqual({ code: 409, body: { error: "item is not open", item: await get(f, w) } });
     expect((await f.actions.withdraw("q00000000", USER)).code).toBe(404);
   });
+
+  it("the start ticket of a service closes only with its own buttons; its failed ticket can be withdrawn", async () => {
+    const f = setup();
+    const svc = (what: "start" | "failed"): NewItem => ({
+      kind: "service", agentId: "console", createdBy: { agentId: "console", kind: "console" }, repo: "services", area: "services",
+      title: "web", body: "", blocking: false, service: { what, name: "web" },
+    });
+    const start = (await f.store.add(svc("start"))).id;
+    const before = raw(f, start);
+    expect(await f.actions.withdraw(start, USER)).toMatchObject({ code: 409, body: { error: "use Start or Not now on this ticket" } });
+    expect(raw(f, start)).toBe(before);
+    const failed = (await f.store.add(svc("failed"))).id;
+    expect(ok(await f.actions.withdraw(failed, USER)).status).toBe("withdrawn");
+  });
 });
 
 // Overview decision 60: the user merges; a pr item is never answered `approve`.

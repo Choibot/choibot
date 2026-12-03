@@ -147,6 +147,15 @@ describe("latestUndoable", () => {
   });
 });
 
+describe("latestUndoable and a notice", () => {
+  it("leaves the undo bar to the last answer that has an undo", () => {
+    const a = item({ id: "qa", status: "answered", answer: ans(NOW - 5 * MIN) });
+    const n = item({ id: "qn", kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" }, status: "answered", answer: ans(NOW - MIN) });
+    expect(latestUndoable([a, n], NOW, 10 * MIN)?.id).toBe("qa");
+    expect(latestUndoable([n], NOW, 10 * MIN)).toBeNull();
+  });
+});
+
 describe("auto section and previews", () => {
   const U = 10 * MIN;
   it("latestUndoable returns an auto item inside the window", () => {

@@ -11,6 +11,7 @@
 // reopens it), and the TTL runs from its last reminder's end if that is later.
 import { isPersistentKind, type AgentRecord, type SessionStore } from "./store.js";
 import type { AgentEvent } from "../events.js";
+import { claudePromptProblem, claudeTextProblem } from "./runtimes/claude-commands.js";
 
 export const CLOSED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -75,12 +76,24 @@ export const WAIT_PROMPT_MAX_BYTES = 100_000;
 // to take the line. The line goes after its first task, and the agent reopens, so it starts with
 // both when a login is back. The caller says "kept", not "sent". A line that would make the first
 // task too large is not kept: false.
+// "starting": the line is one that Claude can read as a command or an option (one small word, an
+// address, a leading "-": runtimes/claude-commands.ts). It is never an argument of claude: the
+// session starts with no prompt, and the caller gives the line to it as to any agent that starts
+// (the composer page keeps the line and sends it again; a Telegram reply waits for the screen).
+// { refused }: a terminal Claude agent, and the line holds a control character other than LF and
+// TAB or is longer than one argv word (runtimes/claude-commands.ts claudeTextProblem). Nothing
+// starts, nothing is kept, and nothing is typed: the caller shows `refused`, the user's line.
+export type ResumeClosedResult = boolean | "kept" | "starting" | { refused: string };
 export async function resumeClosedWithPrompt(
   deps: ResumeClosedDeps, id: string, prompt: string,
-): Promise<boolean | "kept"> {
+): Promise<ResumeClosedResult> {
   const rec = await deps.store.load(id);
   if (!rec || rec.closedAt === undefined || isPersistentKind(rec.kind)) return false;
   if (await deps.isLive(id)) return false;
+  const terminalClaude = (rec.runtime ?? "claude") === "claude" && rec.host !== "headless";
+  // Also for a worker that waits for a login: its kept lines are the prompt of its start.
+  const textProblem = terminalClaude ? claudeTextProblem(prompt) : null;
+  if (textProblem) return { refused: textProblem.line };
   if (rec.waitsLogin) {
     const first = rec.waitsLogin.prompt;
     const kept = first.trim() ? `${first}\n\n${prompt}` : prompt;
@@ -89,13 +102,14 @@ export async function resumeClosedWithPrompt(
     await reopenIfClosed(deps, id);
     return "kept";
   }
-  const outcome = await deps.resume(rec, { prompt });
+  const typed = terminalClaude && claudePromptProblem(prompt) !== null;
+  const outcome = await deps.resume(rec, typed ? {} : { prompt });
   await reopenIfClosed(deps, id);
   // A worker whose start found no Claude sign-in (recovery.ts "waits"): its hold keeps the line for
   // the start after the sign-in, and its status stays "done".
   if (outcome === "waits") return "kept";
   deps.emit({ type: "agent-status", agentId: id, status: "idle" });
-  return true;
+  return typed ? "starting" : true;
 }
 
 export type PurgeDeps = {

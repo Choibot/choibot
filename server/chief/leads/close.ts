@@ -12,6 +12,7 @@
 // owner rule (ownerRefusal), without the close's running and open-item checks.
 import { isMasterKind, type AgentRecord } from "../../agents/store.js";
 import type { Caller } from "../auth.js";
+import { subsWork } from "../../../src/lib/bgWork.js";
 import type { QueueItem } from "../queue/types.js";
 
 export type CloseRefusal = { code: 403 | 404 | 409; error: string };
@@ -69,6 +70,10 @@ export async function closeRefusal(
   if (owner || !caller.agentHeaders || (caller.agentId && isMasterKind(caller.kind)) || !target) return owner;
   if (target.status === "running") {
     return { code: 409, error: `refused: ${id} is running; close it when its task is done` };
+  }
+  // Sub-agents or a workflow at work: the agent only looks idle, its task is not done.
+  if (subsWork(target)) {
+    return { code: 409, error: `refused: ${id} has sub-agents at work; close it when its task is done` };
   }
   const item = await openItem(id);
   if (item) {

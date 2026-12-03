@@ -27,6 +27,36 @@ describe("mergeAgent refusal sentences", () => {
   });
 });
 
+describe("setAgentModel", () => {
+  const pick = async (answer: () => Promise<Response>) => {
+    vi.resetModules();
+    const asks: { url: string; init?: RequestInit }[] = [];
+    vi.doMock("./chief", async () => ({
+      ...(await vi.importActual<typeof import("./chief")>("./chief")),
+      chiefFetch: async (url: string, init?: RequestInit) => { asks.push({ url, init }); return answer(); },
+    }));
+    const m = await import("./agents");
+    return { why: await m.setAgentModel("a1", "haiku"), asks };
+  };
+  it("asks the server; a good answer is null", async () => {
+    const { why, asks } = await pick(async () => res(200, { id: "a1", model: "haiku" }));
+    expect(why).toBeNull();
+    expect(asks[0].url).toBe("/api/agents/a1/model");
+    expect(asks[0].init?.method).toBe("POST");
+    expect(JSON.parse(String(asks[0].init?.body))).toEqual({ model: "haiku" });
+  });
+  it("a refusal is the server's line; a browser that is not paired gets the pairing sentence", async () => {
+    expect((await pick(async () => res(409, { error: "The agent works now. Try again when it is idle." }))).why).toBe("The agent works now. Try again when it is idle.");
+    expect((await pick(async () => res(403, { error: "pair-required", userAuth: "telegram" }))).why).toMatch(/^Changing the model needs a paired device/);
+  });
+  it("no line of the console (a crash, a server of before this route, no network): one plain sentence", async () => {
+    const plain = "The model did not change. Try again.";
+    expect((await pick(async () => res(500, { statusCode: 500, error: "Internal Server Error", message: "x" }))).why).toBe(plain);
+    expect((await pick(async () => new Response("<html>", { status: 502 }))).why).toBe(plain);
+    expect((await pick(async () => { throw new Error("offline"); })).why).toBe(plain);
+  });
+});
+
 describe("the model tag of a row and a header", () => {
   it("uses the model of the last start, else the record's model, else none", async () => {
     const { agentModel } = await import("./agents");

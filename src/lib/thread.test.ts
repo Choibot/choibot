@@ -78,6 +78,18 @@ describe("toBlocks", () => {
     const blocks = toBlocks([step("a", T0, T0 + 1), { kind: "note", id: "n", ts: T0 + 2, text: "Interrupted" }, step("b", T0 + 3, T0 + 4)], sameDay);
     expect(blocks.map((b) => b.type)).toEqual(["steps", "note", "steps"]);
   });
+  it("draws a change of the model as one quiet note; the item keeps its kind and its text", () => {
+    const item: Shown = { kind: "user", id: "c1", ts: T0 + 1, text: "/model haiku", via: "command" };
+    const blocks = toBlocks([user("u1", T0), step("a", T0 + 1, T0 + 1), item, say("a1", T0 + 2)], sameDay);
+    expect(blocks.map((b) => b.type)).toEqual(["msg", "steps", "note", "msg"]);
+    expect(blocks[2]).toEqual({ type: "note", key: "n:c1", item: { kind: "note", id: "c1", ts: T0 + 1, text: "Model: Haiku" } });
+    expect(item).toEqual({ kind: "user", id: "c1", ts: T0 + 1, text: "/model haiku", via: "command" });
+  });
+  it("another command, another model and a typed text with the same words stay a message", () => {
+    const cmd = (id: string, text: string): Shown => ({ kind: "user", id, ts: T0, text, via: "command" });
+    const items = [cmd("c1", "/model"), cmd("c2", "/model claude-opus-4-8"), cmd("c3", "/compact"), cmd("c4", "/model haiku now"), user("u1", T0, "/model haiku")];
+    expect(toBlocks(items, sameDay).map((b) => b.type)).toEqual(["msg", "msg", "msg", "msg", "msg"]);
+  });
   it("adds a day line where the date changes, not before the first item", () => {
     const dayOf = (ts: number): string => (ts < T0 + 100 ? "mon" : "tue");
     const blocks = toBlocks([user("u1", T0), say("a1", T0 + 50), user("u2", T0 + 200), step("a", T0 + 300)], dayOf);
@@ -91,8 +103,8 @@ describe("liveStep", () => {
     expect(liveStep([user("u1", T0)], "done")).toBeNull();
   });
   it("names the newest step with no result", () => {
-    const items = [user("u1", T0), step("a", T0 + 1, T0 + 2), step("b", T0 + 3, undefined, "Review the change (subagent)"), step("c", T0 + 4, T0 + 5)];
-    expect(liveStep(items, "running")).toEqual({ label: "Review the change (subagent)", since: T0 + 3 });
+    const items = [user("u1", T0), step("a", T0 + 1, T0 + 2), step("b", T0 + 3, undefined, "Review the change (sub-agent)"), step("c", T0 + 4, T0 + 5)];
+    expect(liveStep(items, "running")).toEqual({ label: "Review the change (sub-agent)", since: T0 + 3 });
   });
   it("has no step while the model writes, and counts from the last item", () => {
     expect(liveStep([user("u1", T0), step("a", T0 + 1, T0 + 2)], "running")).toEqual({ label: null, since: T0 + 2 });

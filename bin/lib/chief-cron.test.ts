@@ -26,21 +26,21 @@ describe("chief-cron", () => {
   });
   it("flag on, no brain files: merge rule args only", async () => {
     const env = { CHIEF_ENABLED: "1", CHIEF_DATA_DIR: await tmp() };
-    expect(chiefCronArgs(env)).toEqual(["--append-system-prompt", NO_MERGE_RULE]);
+    expect(chiefCronArgs(env)).toEqual([`--append-system-prompt=${NO_MERGE_RULE}`]);
   });
   it("flag on, unreadable brain (rules.jsonl is a directory): merge rule only, no throw", async () => {
     const d = await tmp();
     await mkdir(join(d, "brain", "rules.jsonl"), { recursive: true });
-    expect(chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d })).toEqual(["--append-system-prompt", NO_MERGE_RULE]);
+    expect(chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d })).toEqual([`--append-system-prompt=${NO_MERGE_RULE}`]);
   });
   it("flag on with brain files: rule + head + Always section", async () => {
     const d = await tmp();
     await mkdir(join(d, "brain"), { recursive: true });
     await writeFile(join(d, "brain", "rules.jsonl"), RULES_FIXTURE);
     await writeFile(join(d, "brain", "BRAIN.md"), BRAIN_FIXTURE);
-    const [flag, text] = chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d });
-    expect(flag).toBe("--append-system-prompt");
-    expect(text).toBe(NO_MERGE_RULE + "\n\n" + BRAIN_PROMPT_HEAD + "## Always\n- always keep it short [r_aaaaa]\n- edited text [r_eeeee]");
+    const args = chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d });
+    expect(args).toHaveLength(1);
+    expect(args[0]).toBe("--append-system-prompt=" + NO_MERGE_RULE + "\n\n" + BRAIN_PROMPT_HEAD + "## Always\n- always keep it short [r_aaaaa]\n- edited text [r_eeeee]");
   });
   it("flag off: argv unchanged even with brain files", async () => {
     const d = await tmp();
@@ -80,8 +80,13 @@ describe("chief-cron", () => {
       { id: "r_1", text: "a\n## x", scope: { area: "*" } }, { id: "r_2", text: "b", scope: { area: "always" } },
       { id: "r_3", text: "c", scope: { area: "a b" } }, { id: "r_4", text: " ", scope: { area: "*" } },
       { id: "r_5", text: "d", scope: { area: "*", audience: "master" as const } },
+      { id: "r_6", text: "use \x1b[31m red\x07\x7f now\r\n", scope: { area: "*" } }, { id: "r_7", text: "\x00\x1b", scope: { area: "*" } },
     ];
     expect(alwaysSection(odd)).toBe(renderRules(odd, "always"));
+    // eslint-disable-next-line no-control-regex
+    expect(alwaysSection(odd)).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/);
+    expect(alwaysSection(odd)).toContain("- use [31m red now [r_6]");
+    expect(alwaysSection(odd)).not.toContain("[r_7]");
     expect(alwaysSection([])).toBe("");
   });
   it("parity: a brain over 4000 chars is cut on a line boundary as TS readBrain does", async () => {
@@ -97,8 +102,8 @@ describe("chief-cron", () => {
     const ts = await readBrain(d, "always");
     expect(ts.length).toBeLessThanOrEqual(4000);
     expect(ts.length).toBeGreaterThan(3000);
-    const [, text] = chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d });
-    expect(text).toBe(NO_MERGE_RULE + "\n\n" + BRAIN_PROMPT_HEAD + ts);
+    const args = chiefCronArgs({ CHIEF_ENABLED: "1", CHIEF_DATA_DIR: d });
+    expect(args).toEqual(["--append-system-prompt=" + NO_MERGE_RULE + "\n\n" + BRAIN_PROMPT_HEAD + ts]);
   });
   it("flag on: agent id set, user token removed, input untouched", () => {
     const e = { CHIEF_ENABLED: "1", CHOIBOT_USER_TOKEN: "u", X: "y" };

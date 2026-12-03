@@ -61,6 +61,8 @@ async function build(): Promise<void> {
   app.post(VERSION_ROUTE, async () => ({ posted: true }));
   app.post("/api/chief/pair/start", async () => ({ url: "x" }));
   app.post("/api/agents/:id/hook", async () => ({ hook: true }));
+  app.post("/api/queue/notice", async () => ({ route: "notice" }));
+  app.post("/api/queue/:id/answer", async () => ({ route: "answer" }));
   app.get("/api/sock", { websocket: true }, (socket) => { socket.send("hi"); });
   app.all("/*", async (req) => ({ page: req.raw.url }));
   await app.ready();
@@ -256,6 +258,14 @@ describe("the lock of a console with no paired device", () => {
   it("lets the console's own agents work: the hook route, and a caller with the secret of an agent", async () => {
     expect((await app.inject({ method: "POST", url: "/api/agents/fleet-master/hook?token=x", payload: {} })).json()).toEqual({ hook: true });
     expect((await app.inject({ method: "GET", url: "/api/agents", headers: agent(MASTER.id, MASTER.hookToken) })).statusCode).toBe(200);
+  });
+
+  it("lets the notice of a script pass to its route, which refuses it itself (queue/api.ts); no other route of the Queue", async () => {
+    expect((await app.inject({ method: "POST", url: "/api/queue/notice", payload: {} })).json()).toEqual({ route: "notice" });
+    for (const [method, url] of [["GET", "/api/queue/notice"], ["POST", "/api/queue/notice/answer"], ["POST", "/api/queue"]] as const) {
+      const res = await app.inject({ method, url });
+      expect([method, url, res.statusCode, res.json()]).toEqual([method, url, 403, LOCKED]);
+    }
   });
 
   it("refuses agent headers that do not authenticate", async () => {

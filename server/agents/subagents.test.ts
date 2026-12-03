@@ -47,7 +47,7 @@ describe("parseSessionLine: subagents", () => {
       ...parseSessionLine(main(launched("u2", "toolu_1", A1), 1)),
     ]);
     expect(items).toEqual([
-      { kind: "step", id: "toolu_1", ts: T0, tool: "Agent", label: "Review the spec (subagent)", end: T0 + 1000, agent: A1, bg: true },
+      { kind: "step", id: "toolu_1", ts: T0, tool: "Agent", label: "Review the spec (sub-agent)", end: T0 + 1000, agent: A1, bg: true },
     ]);
   });
 
@@ -179,6 +179,21 @@ describe("subagentStates", () => {
     // Nothing of a tool's input or output, and nothing of the brief.
     expect(JSON.stringify(got)).not.toContain("SECRET");
     expect(JSON.stringify(got)).not.toContain("cat .env");
+  });
+
+  it("gives the model as the meta file shows it, and none when it is not there or not text", async () => {
+    await write(A1, running, { model: "Opus 5.5" });
+    await write(A2, running, { model: 7 });
+    const got = await subagentStates(session, [A1, A2], live);
+    expect(got[A1]?.model).toBe("Opus 5.5");
+    expect(got[A2]).not.toHaveProperty("model");
+  });
+
+  it("a `max` option lifts the cap of one request", async () => {
+    const ids = Array.from({ length: MAX_SUBAGENTS + 2 }, (_, i) => `c${String(i).padStart(7, "0")}`);
+    for (const id of ids) await write(id, done);
+    expect(Object.keys(await subagentStates(session, ids, live))).toHaveLength(MAX_SUBAGENTS);
+    expect(Object.keys(await subagentStates(session, ids, live, undefined, { max: ids.length }))).toHaveLength(ids.length);
   });
 
   it("tells a finished subagent, with the time of its last line", async () => {

@@ -13,7 +13,8 @@ export const HEALTH_POLL_MS = 15_000;
 // The dot of the sidebar row changes slowly (a warning needs minutes to come).
 export const LEVEL_POLL_MS = 60_000;
 
-function usePoll(on: boolean, ms: number, read: () => Promise<void>): void {
+// Reads at once, when the page comes back on screen, and each `ms` while it is on screen.
+export function usePoll(on: boolean, ms: number, read: () => Promise<void>): void {
   useEffect(() => {
     if (!on) return;
     void read();

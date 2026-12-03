@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { accountsStatus, actionError, areaNameError, areaNameFrom, AREA_RE, LEFT_NAME_ERR, REMOVED_NAME_ERR, newLeadStart, leadsStatus, leadWord, reposStatus, sameRepos, toggleRepo } from "./settings";
 import { AREA_RE as SERVER_AREA_RE, LEFT_NAME_ERR as SERVER_LEFT_NAME_ERR, REMOVED_NAME_ERR as SERVER_REMOVED_NAME_ERR } from "../../server/chief/leads/areas";
-import { daysAgo, githubStatusLine, rateLine, targetIds, targetState, targetWhere, telegramStatus, usedFrom, type TelegramView } from "./settings";
+import { daysAgo, githubStatusLine, rateLine, targetIds, targetState, targetWhere, telegramStatus, usedFrom, waitForRestart, type TelegramView } from "./settings";
 import { telegramConfig } from "../../server/settings/telegram";
 
 const lead = (area: string, status: string | null, repos = ["app"]) => ({ area, repos, leadId: `lead-${area}`, status, reportAt: null });
@@ -48,6 +48,15 @@ describe("leadWord", () => {
     for (const x of ["idle", "done", "error", null]) expect(leadWord(x, true, true)).toBe("Waits for your Claude sign-in");
     expect(["running", "idle", "done", "error", null].map((x) => leadWord(x, false, true))).toEqual(["Working", "Waiting", "Stopped", "Error", "Not started"]);
     expect(leadWord("idle", true, false)).toBe("Waits for its sign-in");
+  });
+});
+
+describe("leadWord with background work", () => {
+  const bg = [{ id: "s", kind: "sub" as const, at: 1_800_000_000_000 }];
+  it("an idle lead with work at work is Working; a wait for sign-in still wins", () => {
+    expect(leadWord("idle", false, false, bg, 1_800_000_001_000)).toBe("Working");
+    expect(leadWord("idle", false, false, [], 1_800_000_001_000)).toBe("Waiting");
+    expect(leadWord("idle", true, false, bg, 1_800_000_001_000)).toBe("Waits for its sign-in");
   });
 });
 
@@ -244,5 +253,37 @@ describe("the Claude accounts status with the second sign-in", () => {
     const second = { id: "persistent", label: "persistent", email: null, loggedIn: false, isDefault: false, persistent: true as const };
     expect(accountsStatus({ rows: [first, { ...second, waits: [] }] }, "default")).toEqual({ tone: "ok", text: "Connected · 2 logins" });
     expect(accountsStatus({ rows: [first, { ...second, waits: ["fleet-master"] }] }, "default")).toEqual({ tone: "warn", text: "Connected · 2 logins · 1 not logged in yet" });
+  });
+});
+
+describe("waitForRestart (the Telegram form, Agents with no terminal)", () => {
+  // A clock that moves 2 s with each sleep.
+  const clock = () => { let t = 0; return { now: () => t, sleep: async (ms: number) => { t += ms; } }; };
+
+  it("is true once the start time is a new value", async () => {
+    const answers = [{ bootAt: 100 }, null, { bootAt: 200 }];
+    let n = 0;
+    const read = async () => { const a = answers[n++]; if (!a) throw new Error("away"); return a; };
+    expect(await waitForRestart(100, () => true, { ...clock(), read })).toBe(true);
+    expect(n).toBe(3);
+  });
+
+  it("is false after 90 s with no new start time, and at once when the page went away", async () => {
+    let n = 0;
+    const read = async () => { n++; return { bootAt: 100 }; };
+    expect(await waitForRestart(100, () => true, { ...clock(), read })).toBe(false);
+    expect(n).toBe(45);
+    expect(await waitForRestart(100, () => false, { ...clock(), read })).toBe(false);
+    expect(n).toBe(45);
+  });
+
+  it("refuses a null base: false at once, no read", async () => {
+    let n = 0;
+    const read = async () => { n++; return { bootAt: 200 }; };
+    expect(await waitForRestart(null, () => true, { ...clock(), read })).toBe(false);
+    expect(n).toBe(0);
+    // The Telegram form's base for a null start time (0): any start time ends the wait, as before.
+    expect(await waitForRestart(0, () => true, { ...clock(), read })).toBe(true);
+    expect(n).toBe(1);
   });
 });

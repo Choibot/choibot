@@ -11,9 +11,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { applyPage, fetchThread, quietSince, runningSubIds, type ThreadState } from "./thread";
 import { useEvents, type ConsoleEvent } from "./useEvents";
 import { agentMemory } from "./viewCache";
+import { bgOfEvent, type BgTask } from "./bgWork";
 
 // What a pane showed of an agent's thread the last time.
-type Remembered = { state: ThreadState | null; available: boolean | null; status: string | null; skew: number; lastEntryAt: number | null };
+type Remembered = { state: ThreadState | null; available: boolean | null; status: string | null; skew: number; lastEntryAt: number | null; bg?: BgTask[]; subsTotal?: number };
 const threads = agentMemory<Remembered>();
 const prefetching = new Map<string, Promise<void>>();
 
@@ -28,7 +29,7 @@ export function prefetchThread(agentId: string): Promise<void> {
   const p = fetchThread(agentId, {}).then((res) => {
     if (threads.has(agentId) || !res.ok) return; // a pane read it meanwhile, or nothing to keep
     threads.set(agentId, {
-      state: applyPage(null, res, "tail"), available: true, status: res.status, skew: res.now - Date.now(), lastEntryAt: res.lastEntryAt ?? null,
+      state: applyPage(null, res, "tail"), available: true, status: res.status, skew: res.now - Date.now(), lastEntryAt: res.lastEntryAt ?? null, ...(res.bg ? { bg: res.bg } : {}),
     });
   }, () => { /* the pane reads it itself */ }).finally(() => { prefetching.delete(agentId); });
   prefetching.set(agentId, p);
@@ -62,6 +63,10 @@ export type ThreadHandle = {
   // file's last line, or the start of this run when that is later. Null with
   // no session time. See quietMs in thread.ts.
   quietSince: number | null;
+  // The background work of the agent (src/lib/bgWork.ts); undefined = not known.
+  bg: BgTask[] | undefined;
+  // How many sub-agents the session has (0 = none or not known yet).
+  subsTotal: number;
   loadingOlder: boolean;
   loadOlder: () => void;
   // Read the thread now (the user sent a message: the file has it in a moment).
@@ -81,6 +86,8 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
   const [status, setStatus] = useState<string | null>(seen?.status ?? null);
   const [skew, setSkew] = useState(seen?.skew ?? 0);
   const [lastEntryAt, setLastEntryAt] = useState<number | null>(seen?.lastEntryAt ?? null);
+  const [bg, setBg] = useState<BgTask[] | undefined>(seen?.bg);
+  const [subsTotal, setSubsTotal] = useState(seen?.subsTotal ?? 0);
   const [runningSince, setRunningSince] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const skewRef = useRef(seen?.skew ?? 0);
@@ -121,7 +128,7 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
     stateRef.current = m?.state ?? null;
     statusRef.current = m?.status ?? null;
     setState(m?.state ?? null); setAvailable(m?.available ?? null); setStatus(m?.status ?? null); setLoadingOlder(false);
-    setLastEntryAt(m?.lastEntryAt ?? null); setRunningSince(null);
+    setLastEntryAt(m?.lastEntryAt ?? null); setBg(m?.bg); setSubsTotal(m?.subsTotal ?? 0); setRunningSince(null);
     olderBusy.current = false;
     dropHeld();
 
@@ -148,7 +155,7 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
             stateRef.current = m.state;
             statusRef.current = m.status;
             skewRef.current = m.skew;
-            setState(m.state); setAvailable(m.available); setStatus(m.status); setSkew(m.skew); setLastEntryAt(m.lastEntryAt);
+            setState(m.state); setAvailable(m.available); setStatus(m.status); setSkew(m.skew); setLastEntryAt(m.lastEntryAt); setBg(m.bg); setSubsTotal(m.subsTotal ?? 0);
           }
         }
         const cur = stateRef.current;
@@ -158,6 +165,9 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
         if (dead) return;
         skewRef.current = res.now - Date.now();
         setSkew(skewRef.current);
+        setBg(res.bg);
+        const total = "subsTotal" in res ? res.subsTotal ?? 0 : 0;
+        setSubsTotal(total);
         // A read that began before the turn ended can still say "running": the held status stays.
         const held0 = heldStatus.current;
         if (held0 && res.status === "running") { /* the next read brings both */ }
@@ -167,7 +177,7 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
           setState(null);
           setAvailable(false);
           setLastEntryAt(null);
-          threads.set(agentId, { state: null, available: false, status: res.status, skew: skewRef.current, lastEntryAt: null });
+          threads.set(agentId, { state: null, available: false, status: res.status, skew: skewRef.current, lastEntryAt: null, ...(res.bg ? { bg: res.bg } : {}), ...(total ? { subsTotal: total } : {}) });
         } else {
           // The same number again (a poll with no change) does not re-render.
           setLastEntryAt(res.lastEntryAt ?? null);
@@ -177,7 +187,7 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
           // A poll that brought nothing moves only the cursor: no re-render.
           if (!held || res.reset || res.items.length > 0 || held.sessionId !== next.sessionId || held.subs !== next.subs) setState(next);
           setAvailable(true);
-          threads.set(agentId, { state: next, available: true, status: res.status, skew: skewRef.current, lastEntryAt: res.lastEntryAt ?? null });
+          threads.set(agentId, { state: next, available: true, status: res.status, skew: skewRef.current, lastEntryAt: res.lastEntryAt ?? null, ...(res.bg ? { bg: res.bg } : {}), ...(total ? { subsTotal: total } : {}) });
         }
       } catch {
         /* a failed poll keeps what is shown; the next one tries again */
@@ -207,6 +217,8 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
   useEvents((e) => {
     tapRef.current?.onEvent?.(e);
     if (!("agentId" in e) || e.agentId !== agentId) return;
+    // The event carries the list: the chip changes with the status, with no frame in between.
+    if (e.type === "agent-bg" || e.type === "agent-status") setBg((had) => bgOfEvent(e, had));
     if (e.type === "agent-status") {
       const at = Date.now() + skewRef.current;
       dropHeld();
@@ -220,7 +232,7 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
         heldStatus.current = { status: e.status, at, timer };
       } else seeStatus(e.status, at);
     }
-    if (e.type === "agent-status" || e.type === "agent-hook" || e.type === "agent-turn-end") {
+    if (e.type === "agent-status" || e.type === "agent-bg" || e.type === "agent-hook" || e.type === "agent-turn-end") {
       kickRef.current();
       setTimeout(() => { if (agentRef.current === agentId) kickRef.current(); }, 800);
     }
@@ -257,5 +269,5 @@ export function useThread(agentId: string, live: boolean, tap?: EventTap): Threa
   }, [agentId]);
 
   const kick = useCallback(() => kickRef.current(), []);
-  return { state, available, status, skew, quietSince: quietSince(lastEntryAt, runningSince), loadingOlder, loadOlder, kick };
+  return { state, available, status, skew, quietSince: quietSince(lastEntryAt, runningSince), bg, subsTotal, loadingOlder, loadOlder, kick };
 }

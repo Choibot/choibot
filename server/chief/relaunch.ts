@@ -19,6 +19,7 @@ import { isAgentId } from "../widgets/paths.js";
 import { gateUser, type ChiefGate } from "./gate.js";
 import { withAreaLock } from "./leads/arealock.js";
 import { chiefCurrent, sessionAccount, type ChiefAs } from "./chiefaccount.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
 
 export const INPUT_QUIET_MS = 5_000, OUTPUT_QUIET_MS = 10_000;
 
@@ -95,6 +96,8 @@ export async function relaunchForChief(
     if (!rec) return { outcome: "gone" };
     if (!force && chiefCurrent(rec)) return { outcome: "not-needed" };
     if (!force && rec.status !== "idle") return { outcome: "retry-on-idle" };
+    // Sub-agents, a workflow or a command at work: the session is not quiet (a force goes on).
+    if (!force && bgWorks(rec)) return { outcome: "retry-on-idle" };
     if (busyNow(rec, ctx)) return { outcome: "retry-on-idle" };
     if (!force && !(await canResume(rec, ctx))) {
       const now = (ctx.account ?? sessionAccount)(id);
@@ -313,8 +316,8 @@ export class RelaunchRetry {
 
 // The boot relaunch (spec §5.2): of the records reconcileAgents found alive
 // (a reattached session), those that are not current (chiefaccount.ts chiefCurrent: a chiefRev
-// missing, older, or newer after a rollback, or another account), the fleet master first, one by
-// one. Each such start gets a new hook token (recovery.ts resumeAgent). A dead record was resumed
+// missing, older, or newer after a rollback, or another account) and those that wait for a new
+// model, the fleet master first, one by one. Each such start gets a new hook token (recovery.ts resumeAgent). A dead record was resumed
 // with the env and is not here; a second boot finds every record current and relaunches nothing.
 // At boot the first try of each id answers "retry-on-idle" (the reattach counts as output), so
 // the retry starts it once it is quiet. A session of an earlier account that cannot be resumed
@@ -326,15 +329,18 @@ export async function bootRelaunch(aliveIds: string[], d: {
   retry: Pick<RelaunchRetry, "arm">;
 }): Promise<string[]> {
   const ids: string[] = [];
+  const picked = new Set<string>(); // a new model waits for it (store.ts modelWaits): forced, as at the press
   for (const id of aliveIds) {
     const rec = await d.store.load(id);
-    if (rec && !chiefCurrent(rec)) ids.push(id);
+    if (rec?.modelWaits) picked.add(id);
+    if (rec && (rec.modelWaits || !chiefCurrent(rec))) ids.push(id);
   }
   const order = [...ids.filter((id) => id === FLEET_MASTER_ID), ...ids.filter((id) => id !== FLEET_MASTER_ID)];
   for (const id of order) {
     try {
-      const r = await d.relaunch(id);
-      if (r.outcome === "retry-on-idle") d.retry.arm(id);
+      const force = picked.has(id) ? [{ force: true }] : [];
+      const r = await d.relaunch(id, ...force);
+      if (r.outcome === "retry-on-idle") d.retry.arm(id, ...force);
       // relaunchForChief does not log: a kill with no resume must leave a line.
       if (r.outcome === "failed") console.warn(`[chief] boot relaunch ${id} failed:`, r.error ?? "relaunch failed");
     } catch (e) {

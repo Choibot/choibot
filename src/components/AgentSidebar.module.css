@@ -350,12 +350,29 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   text-align: left;
   cursor: pointer;
   border-radius: var(--radius-sm);
+  overflow: hidden;   /* the last limit: nothing of it goes under the clock, the count or the actions */
 }
 .pick:focus-visible, .fold:focus-visible, .act:focus-visible, .closedH:focus-visible {
   outline: 1.5px solid var(--ink-2);
   outline-offset: -1.5px;
 }
 .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* An agent's name and its words (the model, a state). The room goes first to 8 characters of the
+   name (or all of a shorter one), then to the words, then to the rest of the name. A word gets
+   shorter (with …) down to 3 characters. With less room it wraps to a second line, which does not
+   show, and the name has the line alone. */
+.line {
+  flex: 1;
+  min-width: 0;
+  height: 1lh;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  column-gap: inherit;
+  overflow: hidden;
+}
+.line .nm { flex: 1 1 8ch; max-width: max-content; margin-right: auto; }
 .mt {
   flex: none;
   font-size: var(--text-xs);
@@ -364,7 +381,18 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   white-space: nowrap;
   padding-right: 4px;
 }
-.tag { flex: none; font-size: var(--text-xs); color: var(--ink-2); white-space: nowrap; }
+.tag {
+  flex: 9999 1 3ch;
+  min-width: 0;
+  max-width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--ink-2);
+}
+/* The state words get shorter before the model does. */
+.tag[data-limit] { flex-grow: 99; }
 /* New output since the row was last opened: the name in the bright ink, no count. */
 .nmNew { color: var(--ink-0); font-weight: var(--weight-medium); }
 .srOnly {

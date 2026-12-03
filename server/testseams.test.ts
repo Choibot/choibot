@@ -5,7 +5,7 @@ import { join } from "node:path";
 import Fastify from "fastify";
 import websocket from "@fastify/websocket";
 import { describe, expect, it } from "vitest";
-import { collectRoutes, readTestSeams, writeRouteDump } from "./testseams.js";
+import { collectRoutes, readTestSeams, testUnitTag, writeRouteDump } from "./testseams.js";
 
 describe("the test settings of the route walk", () => {
   it("are off when not set, and refused without CHIEF_TEST=1", () => {
@@ -73,5 +73,17 @@ describe("the test settings of the route walk", () => {
       if (!existsSync(f)) continue;
       expect(readFileSync(f, "utf8"), f).not.toMatch(/CONSOLE_ROUTE_DUMP|CONSOLE_PROXY_TEST_ADDRESS/);
     }
+  });
+});
+
+describe("the unit tag of a test instance (CHIEF_TEST_UNIT_TAG)", () => {
+  it("is read only with CHIEF_TEST=1 and a tag of 1 to 16 small letters or digits; else null, never a refusal", () => {
+    expect(testUnitTag({ CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "w3" })).toBe("w3");
+    expect(testUnitTag({ CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "a".repeat(16) })).toBe("a".repeat(16));
+    for (const gate of [undefined, "0", "true", " 1", "yes"]) expect(testUnitTag({ CHIEF_TEST: gate, CHIEF_TEST_UNIT_TAG: "w3" }), String(gate)).toBeNull();
+    for (const bad of ["", "W3", "w-3", "w_3", "w.3", "../x", " w3", "w3\n", "a".repeat(17), "é"]) expect(testUnitTag({ CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: bad }), JSON.stringify(bad)).toBeNull();
+    expect(testUnitTag({ CHIEF_TEST: "1" })).toBeNull();
+    // The start check of the route walk does not know it: no refusal with or without the gate.
+    expect(readTestSeams({ CHIEF_TEST_UNIT_TAG: "w3" })).toEqual({ routeDump: null, proxyTest: null, updateDir: null });
   });
 });

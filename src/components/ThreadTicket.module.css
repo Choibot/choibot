@@ -22,6 +22,46 @@
   background: var(--bg-1);
   font-family: var(--font-sans);
 }
+/* The answer part (options, buttons, the reply). In the card its rows are rows of the card. */
+.answer { display: contents; }
+
+/* The same ticket in the panel above the message box: the panel is the frame. */
+.bare { min-width: 0; display: flex; flex-direction: column; gap: 10px; font-family: var(--font-sans); }
+.bare:focus { outline: none; }
+/* The room under the buttons is in the answer part, so the buttons have it at the panel's edge too. */
+.bare .answer { position: relative; display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
+.bare .answer[data-stick] { position: sticky; bottom: 0; background: var(--bg-1); }
+/* The text goes out under the buttons. */
+.bare .answer[data-stick]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 12px;
+  background: linear-gradient(transparent, var(--bg-1));
+  pointer-events: none;
+}
+
+/* An open ticket at its place in the thread, when it is not the full card: the dot and the title. */
+.small {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  font: var(--weight-medium) var(--text-sm)/1.45 var(--font-sans);
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+}
+.small > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (hover: hover) { .small:hover { color: var(--ink-0); } }
 .kd {
   display: flex;
   flex-wrap: wrap;
@@ -112,7 +152,7 @@
 }
 @media (hover: hover) { .option:hover:not(:disabled) { background: var(--bg-3); } }
 .option:disabled { cursor: default; color: var(--ink-1); }
-.option:focus-visible, .b:focus-visible, .undo:focus-visible, .lineMain:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+.option:focus-visible, .b:focus-visible, .undo:focus-visible, .lineMain:focus-visible, .small:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 .optKey {
   flex: none;
   align-self: center;
@@ -265,28 +305,6 @@
   border-top: 1px solid var(--line);
 }
 
-/* Open tickets above the visible part of the thread: one pill, a press goes to the nearest. */
-.above {
-  position: absolute;
-  left: 50%;
-  top: 10px;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 12px;
-  font: var(--weight-medium) var(--text-xs) var(--font-sans);
-  color: var(--ink-0);
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  white-space: nowrap;
-  cursor: pointer;
-  box-shadow: var(--shadow-pop);
-}
-@media (hover: hover) { .above:hover { background: var(--bg-3); } }
-.aboveDot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--turn); }
-
 /* Phone: controls are finger size; the reply does not zoom the page. */
 @media (max-width: 768px) {
   .card { padding: 11px 12px 12px; gap: 9px; }
@@ -300,7 +318,8 @@
   .more { padding: 6px 0; }
   .lineWrap { padding: 10px 12px; }
   .undo { height: 30px; padding: 0 10px; }
-  .above { padding: 8px 14px; font-size: var(--text-xs); touch-action: manipulation; }
+  .bare, .bare .answer { gap: 9px; }
+  .small { min-height: 44px; touch-action: manipulation; }
 }
 @media (hover: none) {
   .b:hover:not(:disabled) { background: none; }

@@ -1,9 +1,10 @@
 // bin/lib/queue.ts — `pnpm choibot queue <sub>`: the decision queue over the console API.
 // JSON on stdout; errors on stderr with exit 1.
-import { createConsoleClient, msg, CliError, defaultIo, readStdinJson, type CliEnv } from "./client.js";
+import { consoleTokenOf, createConsoleClient, msg, CliError, defaultIo, readStdinJson, type CliEnv } from "./client.js";
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import { envKey, envRead } from "../../server/names.mjs";
+import { oneLine } from "../../server/text.js";
 
 const HELP = `${CLI_NAME} queue — the decision queue
 
@@ -14,6 +15,8 @@ const HELP = `${CLI_NAME} queue — the decision queue
   recommend <id>    set your recommendation; JSON on stdin
   answer <id>       master: answer an item by rule; JSON on stdin (a downgrade reason goes to stderr)
   undo <id>         master: undo your own auto answer
+  notice            a script of the console's own account adds a plain ticket; JSON on stdin:
+                    {"title": one line, "body": at most 6 lines}; prints {id}; nobody waits for it
 
   A lead keeps the work of an answered item in its work list: \`${CLI_NAME} work\`.`;
 
@@ -103,12 +106,26 @@ export async function runQueue(sub: string | undefined, rest: string[], override
         print(await createConsoleClient(d).call("POST", `/api/queue/${id}/undo`));
         return 0;
       }
+      case "notice": {
+        // The shell of an agent and a call in the name of one: an agent has `add`.
+        if (envRead(d.env, "AGENT_ID") !== undefined || d.flags.agent !== undefined) {
+          throw new CliError("queue notice is for a script of the console's own account. An agent uses `queue add`.");
+        }
+        const token = consoleTokenOf(d.env);
+        if (!token) throw new CliError("the token of the console is not readable: run this as the console's own account, with the console started");
+        const body = await stdinJson();
+        const r = await createConsoleClient({ ...d, consoleToken: () => token }).callBare("POST", "/api/queue/notice", body);
+        if (!ITEM_ID_RE.test(String(r.id))) throw new CliError("the console gave no ticket id");
+        d.out(JSON.stringify({ id: r.id }));
+        return 0;
+      }
       default:
         d.out(HELP);
         return 2;
     }
   } catch (e) {
-    d.err(msg(e));
+    // A script keeps the one line of a failure (a parse error can hold line ends).
+    d.err(sub === "notice" ? oneLine(msg(e)) : msg(e));
     return 1;
   }
 }

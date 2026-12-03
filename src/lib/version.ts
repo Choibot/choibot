@@ -74,6 +74,14 @@ export function updateWords(u: UpdateView | null, now: number): string | null {
   return Number.isFinite(at) ? `Version ${u.running}, checked ${ageText(now - at)} ago` : `Version ${u.running}, not checked yet`;
 }
 
+// Root's word on a security update, as a line of its own; null for each other answer.
+export function attentionWords(u: UpdateView | null): string | null {
+  if (!u?.on) return null;
+  if (u.attention === "security-blocked") return "A security update could not be installed. Ask the person who runs your server.";
+  if (u.attention === "root-busy") return "A security update waits. Stop your agents, then update in the Queue.";
+  return null;
+}
+
 // The date and time of a release's build, in the browser's own words; "" when it is not one.
 export function builtWords(iso: string | null): string {
   if (!iso) return "";

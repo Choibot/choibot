@@ -14,7 +14,8 @@
 // asked, running, then the end. At the boot after the update, `updated` with root's `installed`
 // equal to this console's own version closes the ticket as updated. failed-back and
 // failed-stuck close it as update-failed (shown, as a deployed ticket, for an hour). A refusal
-// before any change leaves it open with its line, and the same release can be asked again.
+// before any change (failed-back at the stop too: agents did not stop) leaves it open with its
+// line, and the same release can be asked again.
 import type { QueueStore } from "../chief/queue/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import {
@@ -23,7 +24,7 @@ import {
 } from "../chief/deploy/ticket.js";
 import type { DeployStatus, StartResult } from "../chief/deploy/service.js";
 import type { VersionInfo } from "../release.js";
-import { askPending, makeAsk, readUpdateStatus, type UpdatePaths, type UpdateStatus } from "./status.js";
+import { askPending, makeAsk, readUpdateStatus, type AttentionWord, type UpdatePaths, type UpdateStatus } from "./status.js";
 
 export const CHECK_MS = 60_000;
 // After this long with the ask file still there, root did not take the press.
@@ -110,10 +111,13 @@ export function nextRun(u: UpdateRun, s: UpdateStatus, c: NextCtx): Next {
     switch (s.result) {
       // Root runs it ("running" with tried null: it has not read the index yet).
       case "running": next = ofThis ? set("running", s.step) : { t: "keep" }; break;
-      // A failure of this release or a newer one ends the ticket.
+      // A failure of this release or a newer one ends the ticket. But not at the stop: nothing was
+      // changed or marked bad there, and root offers the same release again.
       case "failed-back":
       case "failed-stuck":
-        next = ofThis ? { t: "close", why: DEPLOY_CLOSED.updateFailed, run: { ...u, state: s.result, ...(s.step ? { step: s.step } : {}), endedAt: c.now } } : { t: "keep" };
+        next = !ofThis ? { t: "keep" }
+          : s.result === "failed-back" && s.step === "stop" ? set("refused", s.step)
+          : { t: "close", why: DEPLOY_CLOSED.updateFailed, run: { ...u, state: s.result, ...(s.step ? { step: s.step } : {}), endedAt: c.now } };
         break;
       // Root updated, and this console does not run that version yet: the restart comes.
       case "updated": next = { t: "keep" }; break;
@@ -149,6 +153,9 @@ export class UpdateService {
     this.now = d.now ?? Date.now;
     this.log = d.log ?? ((s) => console.warn(s));
     this.runningVersion = d.running.version ?? 0;
+    // The word is there from the first answer of the private listener: the first check comes only
+    // after the agents are back, and a reader takes "no header" for "not known" until its next read.
+    try { this.status = this.read(); } catch { /* the first check reads again */ }
   }
 
   // ---- reads ----
@@ -177,13 +184,22 @@ export class UpdateService {
     return (await this.d.store.list()).filter(isUpdateTicket);
   }
 
-  // What Settings shows: the version that runs, root's last check, the last result.
-  view(): { on: boolean; running: number; checkedAt: string | null; result: string | null; tried: number | null; installed: number | null; step: string | null } {
+  // What Settings shows: the version that runs, root's last check, the last result, root's word on
+  // a security update.
+  view(): { on: boolean; running: number; checkedAt: string | null; result: string | null; tried: number | null; installed: number | null; step: string | null; attention: AttentionWord | null } {
     const s = this.status;
     return {
       on: s !== null, running: this.runningVersion, checkedAt: s?.checkedAt ?? null, result: s?.result ?? null,
       tried: s?.tried?.version ?? null, installed: s?.installed?.version ?? null, step: s?.step ?? null,
+      attention: s?.attention ?? null,
     };
+  }
+
+  // The same word for the door (server/release.ts UPDATE_HEADER), of the last check: "none" when
+  // root says that nothing needs attention. null, so no header: no status, or a word not known.
+  doorWord(): AttentionWord | "none" | null {
+    const a = this.status?.attention;
+    return a === null ? "none" : a ?? null;
   }
 
   async statusNow(): Promise<DeployStatus & { update: ReturnType<UpdateService["view"]>; press: UpdateRun | null }> {
@@ -209,6 +225,8 @@ export class UpdateService {
   }
 
   private async runCheck(): Promise<void> {
+    // First none: a read that throws leaves no word of an earlier one.
+    this.status = null;
     const s = this.read();
     this.status = s;
     if (!s) return;

@@ -20,9 +20,9 @@ export type WorkFile = {
 export type Facts = { leadId: string; now: number; tickets: QueueItem[]; agents: AgentRecord[] };
 // A pull request of an item: the state comes from its pr ticket ("unknown" with none).
 export type PrMark = { url: string; number: number | null; state: "open" | "merged" | "closed" | "unknown" };
-// A ticket line under an item or a worker. turn: open, or a snooze that is due. snoozed: not due
+// A ticket line under an item or a worker. at = the ticket's createdAt; prNumber only on a pr ticket (null with no number). turn: open, or a snooze that is due. snoozed: not due
 // before `until`. answered: an answer of the last 24 h, `word` = the queue's words (closedText).
-export type Strip = { id: string; title: string; kind: "turn" | "snoozed" | "answered"; until?: number; word?: string };
+export type Strip = { id: string; title: string; kind: "turn" | "snoozed" | "answered"; at: number; prNumber?: number | null; until?: number; word?: string };
 // A linked worker as the user's page shows it: only the dot, its word and held (a limit or a wait
 // for a login) of the record, never its stop text or login.
 export type NestWorker = { id: string; label: string; open: boolean; dot: Dot; word: string; held: boolean; pr?: PrMark; tickets: Strip[] };

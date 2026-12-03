@@ -1,6 +1,8 @@
-# packages: Hard links are protected (no account can link a file it does not own), and the tools of this set-up: access lists (acl) and sudo.
+# packages: Hard links are protected (no account can link a file it does not own), and the tools of this set-up: access lists (acl) and sudo, which must know the option rlimit_core.
 sh -c 'test "$(sysctl -n fs.protected_hardlinks)" = 1'
+sh -c 'if IFS= read -r p < /proc/sys/kernel/core_pattern; then case "$p" in "@"*) exit 1 ;; esac; fi'
 sh -c 'command -v setfacl && command -v visudo' >/dev/null 2>&1 || apt-get install -y --no-install-recommends acl sudo
+sh -c 'printf "%s\n" "$1" | visudo -cf - >/dev/null 2>&1' sh 'Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1'
 
 # accounts: The agents' own account (choibot-agent, no sudo) and the group it shares with choibot. The second account (choibot-chief, no sudo) for the fleet master, the leads and the Coordinator: its own group, which choibot is in and choibot-agent is not.
 getent group choibot-shared >/dev/null 2>&1 || groupadd --system choibot-shared
@@ -59,18 +61,21 @@ test '!' -L /srv/choibot/agent-homes
 install -d -o root -g choibot-shared -m 2750 /srv/choibot/agent-homes
 chown root:choibot-shared /srv/choibot/agent-homes
 chmod 2750 /srv/choibot/agent-homes
-move out of /srv/choibot/agent-homes: each entry that the set-up does not make, or that is not a real folder of its owner (root, or choibot), into a new folder of root (/srv/choibot/agent-homes-moved-<UTC time>, 0700); nothing is removed
+move out of /srv/choibot/agent-homes: each entry that the set-up does not make, or that is not a real folder of its owner (root, choibot, or choibot-agent for .headless), into a new folder of root (/srv/choibot/agent-homes-moved-<UTC time>, 0700); nothing is removed
 folder /srv/choibot/agent-homes/clones (root:choibot-shared 3770): mkdir, or a real folder of root that is there; owner and mode set on the open folder
 folder /srv/choibot/agent-homes/uploads (choibot:choibot-shared 2750): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
 folder /srv/choibot/agent-homes/settings (choibot:choibot-shared 2750): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
 folder /srv/choibot/agent-homes/cron-spool (choibot:choibot-shared 2770): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
+folder /srv/choibot/agent-homes/.headless (choibot-agent:choibot-agent 0700): mkdir, or a real folder of root or choibot-agent that is there; owner and mode set on the open folder; then it must be exactly that, with no access list (ACL), or the plan stops
 write /etc/tmpfiles.d/choibot-dtach.conf (root:root 0644):
     d /run/choibot-dtach 3770 choibot choibot-shared -
 systemd-tmpfiles --create /etc/tmpfiles.d/choibot-dtach.conf
 folder /srv/choibot/agent-homes/chief (root:choibot-chief 3770): mkdir, or a real folder of root that is there; owner and mode set on the open folder
+folder /srv/choibot/agent-homes/chief/.headless (choibot-chief:choibot-chief 0700): mkdir, or a real folder of root or choibot-chief that is there; owner and mode set on the open folder; then it must be exactly that, with no access list (ACL), or the plan stops
 write /etc/tmpfiles.d/choibot-dtach-chief.conf (root:root 0644):
     d /run/choibot-dtach-chief 3770 choibot choibot-chief -
 systemd-tmpfiles --create /etc/tmpfiles.d/choibot-dtach-chief.conf
+folder /srv/choibot/services (choibot:choibot-shared 2750): mkdir, or a real folder of root or choibot that is there; owner and mode set on the open folder
 runuser -u choibot -- install -d -m 2770 /opt/choibot/widgets
 runuser -u choibot -- chgrp choibot-shared /opt/choibot/widgets
 runuser -u choibot -- chmod 2770 /opt/choibot/widgets
@@ -79,7 +84,7 @@ runuser -u choibot -- test -d /srv/choibot/workspace -a -O /srv/choibot/workspac
 runuser -u choibot -- chgrp choibot-shared /srv/choibot/workspace
 runuser -u choibot -- chmod 2750 /srv/choibot/workspace
 
-# helper: The exec helper (/usr/local/bin/choibot-agent-exec): the one way the console starts a process as choibot-agent.
+# helper: The exec helper (/usr/local/bin/choibot-agent-exec): the one way the console starts a process as choibot-agent. A crash of an agent gives its memory to no program and no file (a limit of the helper only; the crash reporter of this server stays as it is).
 write /etc/choibot-agent-exec.conf (root:root 0644):
     # /etc/choibot-agent-exec.conf — written by `strong-setup` of ChoiBot (see deploy/choibot-agent-exec.conf.example).
     DTACH_DIR=/run/choibot-dtach
@@ -87,12 +92,15 @@ write /etc/choibot-agent-exec.conf (root:root 0644):
     WORKTREE_ROOT=/srv/choibot/workspace
     WORKSPACE_DIR=/srv/choibot/workspace
     AGENT_HOME_ROOT=/srv/choibot/agent-homes
+    SERVICES_DIR=/srv/choibot/services
     AGENT_PATH=/usr/local/lib/choibot/bin:/usr/local/lib/choibot/node/bin:/usr/local/bin:/usr/bin:/bin
     AGENT_UID=<uid of the agent account>
     CHIEF_UID=<uid of the second account>
     CHIEF_DTACH_DIR=/run/choibot-dtach-chief
     CHIEF_TMP_DIR=/home/choibot-chief/.tmp
     CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json
+    HEADLESS_DIR=/srv/choibot/agent-homes/.headless
+    CHIEF_HEADLESS_DIR=/srv/choibot/agent-homes/chief/.headless
 runuser -u choibot-chief -- install -d -m 0700 /home/choibot-chief/.tmp
 runuser -u choibot-chief -- test '!' -L /home/choibot-chief/.tmp
 runuser -u choibot-chief -- chmod 0700 /home/choibot-chief/.tmp
@@ -111,6 +119,9 @@ write /etc/sudoers.d/choibot-agent-exec (root:root 0440, checked by visudo -cf):
     # The second account: the fleet master, the leads and the Coordinator.
     choibot ALL=(choibot-chief) NOPASSWD: /usr/local/bin/choibot-agent-exec
     Defaults!/usr/local/bin/choibot-agent-exec env_keep += "CHOIBOT_AGENT_ID CHOIBOT_AGENT_PASS PORT CLAUDE_CONFIG_DIR CODEX_HOME TERM LANG CHOIBOT_WIDGET_DIR CHOIBOT_CRON_SPOOL CRON_DATA_DIR TZ CHOIBOT_AGENT_ID CHOIBOT_AGENT_PASS CHOIBOT_WIDGET_DIR CHOIBOT_CRON_SPOOL"
+    Defaults!/usr/local/bin/choibot-agent-exec !log_input, !log_output
+    # A core limit of 1 byte: the memory of an agent that crashes goes to no program and no file.
+    Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1
 
 # agent-git: The git settings of choibot-agent: the repos belong to choibot, and an automatic clean-up would write where agents cannot.
 runuser -u choibot-agent -- git config --global --replace-all safe.directory '*'
@@ -286,7 +297,8 @@ else
   if [ -f "$f" ]; then
     keep || exit 1
     k=$(mktemp -- "$d/.strong-old-XXXXXX") || { echo "No second name for $f can be made in $d (mktemp). $f is as it was."; exit 1; }
-    ln -f -T -- "$f" "$k" || { rm -f -- "$k"; echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }
+    rm -f -- "$k" || { echo "No second name for $f can be made in $d (rm). $f is as it was."; exit 1; }
+    ln -T -- "$f" "$k" || { echo "No second name for $f can be made in $d (ln). $f is as it was."; exit 1; }
     kept=$k
   fi
   echo "A change to a system file outside the console'\''s folders: $f gets only the line $want"
@@ -319,7 +331,7 @@ fi
 echo "The result: sshd denies $1 and $2 (sshd -T for each, a login from localhost), and no DenyUsers line comes after a Match line in $m and the files it includes. Not covered: an sshd started with -f and another file or with -o options (SSHD_OPTS), or a second sshd."' sh choibot-agent choibot-chief /etc/ssh/sshd_config.d/choibot-agents.conf '/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin' /etc/ssh/sshd_config /run/sshd /var/backups/choibot-agents-sshd.conf.old
 
 # settings: The console's settings for strong protection (choibot writes them). They take effect at its start (the next step).
-settings, as choibot: CHIEF_AGENT_UID=<uid of the agent account> AGENT_HOME_ROOT=/srv/choibot/agent-homes AGENT_CLAUDE_CONFIG_DIR=/home/choibot-agent/.claude AGENT_DTACH_DIR=/run/choibot-dtach AGENT_DTACH_BIN=/usr/local/lib/choibot/bin/dtach CLAUDE_CODE_EXECUTABLE=/usr/local/lib/choibot/bin/claude AGENT_EXEC_HELPER=/usr/local/bin/choibot-agent-exec CHIEF_PERSISTENT_UID=<uid of the second account> AGENT_CHIEF_CLAUDE_CONFIG_DIR=/home/choibot-chief/.claude AGENT_CHIEF_DTACH_DIR=/run/choibot-dtach-chief
+settings, as choibot: CHIEF_AGENT_UID=<uid of the agent account> AGENT_HOME_ROOT=/srv/choibot/agent-homes SERVICES_DIR=/srv/choibot/services AGENT_CLAUDE_CONFIG_DIR=/home/choibot-agent/.claude AGENT_DTACH_DIR=/run/choibot-dtach AGENT_DTACH_BIN=/usr/local/lib/choibot/bin/dtach CLAUDE_CODE_EXECUTABLE=/usr/local/lib/choibot/bin/claude AGENT_EXEC_HELPER=/usr/local/bin/choibot-agent-exec CHIEF_PERSISTENT_UID=<uid of the second account> AGENT_CHIEF_CLAUDE_CONFIG_DIR=/home/choibot-chief/.claude AGENT_CHIEF_DTACH_DIR=/run/choibot-dtach-chief
 
 # restart: The console starts again ONLY when this run changed its settings or the groups of choibot, when the user manager of choibot lacks the group choibot-chief (a group reaches a process only at its start), when the console does not run, or when the settings file is newer than the console's process. Then the user manager of choibot starts again, and before it starts again every agent that runs stops (the console starts them again). Else: no restart. Where it does not run (an image build), its first start does it.
 sh -c 'if ! systemctl is-active --quiet "user@$1.service"; then echo "The user manager of $2 does not run: its first start gives the console its group and its settings."; exit 0; fi
@@ -345,9 +357,11 @@ if [ -z "$why" ]; then echo "The console already runs with these settings and th
 echo "A restart: $why. Every agent that runs stops now, and the console starts it again."
 systemctl restart "user@$1.service" && echo "The console of $2 started again."' sh 1000 choibot '<changed in this run>' choibot-chief /proc /opt/choibot/console.env choibot.service /sys/fs/cgroup
 
-# check: Check, after the start: choibot can start the helper as both accounts; the folders of the second account; a file of choibot in its homes is for it and not for choibot-agent; the layout of the homes folder; the console's process has the group.
+# check: Check, after the start: choibot can start the helper as both accounts; a crash of a program of either account gives its memory to no program and no file; the folders of the second account; a file of choibot in its homes is for it and not for choibot-agent; the layout of the homes folder; the console's process has the group.
 runuser -u choibot -- sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe
 runuser -u choibot -- sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe
+runuser -u choibot -- sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec core-check
+runuser -u choibot -- sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec core-check
 sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /srv/choibot/agent-homes 'root:choibot-shared 2750'
 sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /srv/choibot/agent-homes/chief 'root:choibot-chief 3770'
 sh -c 'test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2"' sh /run/choibot-dtach-chief 'choibot:choibot-chief 3770'
@@ -375,5 +389,5 @@ done
 grep "^Groups:" "$5/$pid/status" | tr -s " \t" "\n" | grep -qx -- "$gid" || { echo "The console (pid $pid) does not have the group $3 (gid $gid)."; exit 1; }
 echo "The console (pid $pid) has the group $3."' sh 1000 choibot.service choibot-chief /sys/fs/cgroup /proc
 
-# sessions: A session of choibot-chief that runs keeps the TMPDIR and TSX_TSCONFIG_PATH of its start: when this run changed the helper or its config, one line says to start the fleet master, the leads and the Coordinator again. After a restart above, the console already started every agent again.
-sh -c 'if [ "$1" = 1 ]; then printf "%s\n" "$2"; else echo "This run did not change the helper or its config."; fi' sh '<helper changed in this run>' 'Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start.'
+# sessions: A session of choibot-chief that runs keeps the TMPDIR, the TSX_TSCONFIG_PATH and the core limit of its start: when this run changed the helper, its config or its sudoers file, one line says to start the fleet master, the leads and the Coordinator again. After a restart above, the console already started every agent again.
+sh -c 'if [ "$1" = 1 ]; then printf "%s\n" "$2"; else echo "This run did not change the helper, its config or its sudoers file."; fi' sh '<helper changed in this run>' 'Start the fleet master, the leads and the Coordinator again: this run changed the helper, its config or its sudoers file, and a session that runs keeps the temp folder, the tsconfig and the core limit of its start. A worker that runs gets the core limit at its next start.'

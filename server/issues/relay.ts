@@ -73,7 +73,7 @@ export class IssueRelay {
         await this.d.actions.postInQueue(issueId, text);
         return;
       }
-      // step 4: running or needs-input with no PR
+      // step 4: running or needs-input with no PR.
       await this.d.store.mutate(issueId, (i) => ({ ...i, status: "needs-input" }));
       await this.d.actions.postInQueue(issueId, text);
     });

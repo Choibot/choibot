@@ -6,9 +6,11 @@
 // The hosts per account (setupHeadless, at boot): basic protection has one local transport for
 // every id. Strong protection has the helper (HelperTransport) of each account whose caps has the
 // h-verbs: the workers' account, and the second account (the persistent agents) when it is set.
-// An account with no such helper has no transport: its agents start in a terminal, and the Server
-// page shows one warning (health/warn.ts HEADLESS_HELPER_OLD). hostFor() routes an id to the host
-// of its account.
+// An account whose helper is too old (or has no h-verbs) has no transport: its agents start in a
+// terminal, and the Server page shows one warning (health/warn.ts HEADLESS_HELPER_OLD). A helper
+// that does not answer its caps (two tries) keeps its transport, and the hold "noAnswer" sends new
+// starts to a terminal (HEADLESS_HELPER_NO_ANSWER; HEADLESS_HELPER_OTHER_FORM for an answer in a
+// form that this console cannot read). hostFor() routes an id to the host of its account.
 //
 // With a switch on:
 //   - a new agent that eligible() takes (Claude, not terminal:true, a worker with AGENT_HEADLESS=1
@@ -20,7 +22,8 @@
 //     Stop: spike P3). An interrupted turn has no Stop hook, and -p has no Notification: at a
 //     `result` the console posts a Notification hook itself when the record still says running.
 //   - at boot, reattach() of EACH worker that the host owns, also when hasSession() is false:
-//     the last lines and the exit code of a program that ended while the console was down.
+//     the last lines and the exit code of a program that ended while the console was down. With
+//     the hold "noAnswer", this walk does not hold up the boot (startHeadless).
 //   - the stream check: after a send to a live worker that is not in a turn, an init and an ack
 //     must come within 30 s. Else one log line (with Claude's version), and new workers start in
 //     a terminal until the console restarts.
@@ -39,15 +42,19 @@ import { join } from "node:path";
 import { addHost, TOO_LARGE_TEXT, type AgentHost, type HostSendResult } from "../host.js";
 import { HeadlessHost, SHELL_CODE_ENV, cleanLogLine, type HeadlessOpts, type RemoveResult } from "./host.js";
 import { HelperTransport } from "./helper.js";
-import { DEFAULT_UNIT_PREFIX, LocalTransport } from "./local.js";
+import { DEFAULT_UNIT_PREFIX, LocalTransport, localUnitPrefix, oneRetry, probeUserScope, type ScopeProbe } from "./local.js";
 import type { HolderTransport } from "./transport.js";
 import type { StreamEvent } from "./stream.js";
-import { helperLaunchOf, STREAM_FLAGS } from "../launch.js";
+import { helperLaunchOf, STREAM_FLAGS, STREAM_MIN_CLAUDE, streamClaudeOld } from "../launch.js";
 import { oneSignInMode, oneSignInSwitch } from "../onesignin.js";
-import { helperCaps, type AgentExec, type Caps } from "../terminal.js";
+import { headlessLeadsOn, headlessWorkersOn } from "../switches.mjs";
+import { CAPS_OTHER_FORM, helperCaps, type AgentExec, type Caps } from "../terminal.js";
 import { kindRunsAsChief, runsAsChief } from "../../chief/chiefaccount.js";
 import { hardenedDeployment } from "../../chief/hardened.js";
-import { HEADLESS_HELPER_OLD, type Warning } from "../../health/warn.js";
+import {
+  HEADLESS_HELPER_NO_ANSWER, HEADLESS_HELPER_OLD, HEADLESS_HELPER_OTHER_FORM, HEADLESS_NO_SCOPE, HEADLESS_OLD_CLAUDE, type Warning,
+} from "../../health/warn.js";
+import { modelWord, type AgentModel } from "../models.js";
 import type { AgentRecord, SessionStore } from "../store.js";
 import { writeFileNoFollow } from "../nofollow.js";
 import { resolveAppDataDir } from "../../defaults.js";
@@ -58,14 +65,14 @@ import { classifyStop } from "../stopwhy.js";
 
 type Env = Record<string, string | undefined>;
 
-// The switch of the workers: exactly "1". Anything else (absent, "0", "true") is off.
+// The switch of the workers (AGENT_HEADLESS) and of the leads (AGENT_HEADLESS_LEADS): the one rule of
+// switches.mjs (the value, trimmed, is "1"). Anything else is off: those agents keep their terminal.
 export function headlessWanted(env: Env = process.env): boolean {
-  return env.AGENT_HEADLESS === "1";
+  return headlessWorkersOn(env);
 }
 
-// The switch of the leads: "1" (spaces trimmed). Anything else is off: the leads keep their terminal.
 export function leadsHeadlessWanted(env: Env = process.env): boolean {
-  return env.AGENT_HEADLESS_LEADS?.trim() === "1";
+  return headlessLeadsOn(env);
 }
 
 // The hosts' folders: AGENT_HEADLESS_DIR, else <the console's data dir>/headless. The second
@@ -139,7 +146,18 @@ export type WiringDeps = {
   accounts: HeadlessAccounts;
   workers: boolean;               // AGENT_HEADLESS=1: new workers start headless
   leads: boolean;                 // AGENT_HEADLESS_LEADS=1: new leads start headless
-  env?: Env;                      // the env of the account checks (runsAsChief); default process.env
+  // What the boot found that holds new starts (setupHeadless); a live scope goes on.
+  //   noScope: basic protection, the probe of a systemd user scope said no; new starts on the
+  //            local transport go to a terminal.
+  //   oldClaude: the Claude of the launch is below STREAM_MIN_CLAUDE (launch.ts); new starts on
+  //            both transports go to a terminal.
+  //   noAnswer: strong protection, the helper of an account did not answer its caps (two tries);
+  //            new starts of both accounts go to a terminal.
+  hold?: WiringHold;
+  // The hold "noAnswer" only: "otherForm" when each helper that failed answered in a form that
+  // this console cannot read (terminal.ts CAPS_OTHER_FORM). It changes only the sentence (holdWhy).
+  holdCause?: "otherForm";
+  env?: Env;                     // the env of the account checks (runsAsChief); default process.env
   host?: Partial<HeadlessOpts>;    // tests: tick, folders, unit prefix
   chiefStateDir?: string;         // tests: the second account's state folder
   settleMs?: number;              // a `result` with no new turn this long → idle (1 s)
@@ -150,6 +168,9 @@ export type WiringDeps = {
   leadStop?: (id: string, stop: { why: "limit" | "model"; text: string }) => Promise<void>;
   // Sign-out words before any init: the LoginHold of index.ts holds the lead on its login.
   holdLogin?: (id: string, login: string) => Promise<void>;
+  // The agent's program runs on another model than the record says: the record and the page get
+  // the word (runModel, the agent-model event).
+  runsOn?: (id: string, model: AgentModel) => Promise<void>;
 };
 
 type State = {
@@ -157,6 +178,7 @@ type State = {
   busy: boolean;           // in a turn (init or ack since the last result)
   sessionId: string | null;
   version: string | null;  // Claude's version, from its last init
+  model?: AgentModel;      // the newest model of its stream (an init, or the answer to a set_model)
   lastSend: number;
   settle?: NodeJS.Timeout;
   watch?: { timer: NodeJS.Timeout; init: boolean; ack: boolean };
@@ -178,8 +200,11 @@ const SETTLE_MS = 1000;
 const CHECK_MS = 30_000;
 const GO_ON_GUARD_MS = 60_000;     // a go-on of the console in this window: no second one
 const AUTO_RETRY_MS = 10 * 60_000; // the auto-continue tries one worker again after this long
+const WALK_MS = 30_000;            // the hold "noAnswer": the most time that hasSession skips the helper
 
 export type LaunchOpts = { cwd: string; command: string; args: string[]; env?: Record<string, string>; settingsPath?: string };
+
+export type WiringHold = "noScope" | "oldClaude" | "noAnswer";
 
 // The transport of each account: the workers' account always; the second account (strong
 // protection, CHIEF_PERSISTENT_UID) only with its own helper.
@@ -194,6 +219,10 @@ export const WHY_TERMINAL = {
   leadsOff: "New leads start in a terminal (the switch of headless leads is off).",
   kind: "The fleet master and the Coordinator keep their terminal.",
   noHelper: "This server's helper cannot run the agents of this account with no terminal.",
+  noScope: "This server cannot start agents with no terminal: the console cannot start a systemd user scope.",
+  oldClaude: "Claude on this server is too old for agents with no terminal. Update Claude, then restart the console.",
+  noAnswer: "This server's helper did not answer at the start of the console. A restart of the console checks again.",
+  otherForm: "This server's helper answered in a form that this console does not know. Update the helper, then restart the console.",
   clone: "An agent with its own clone runs with no terminal only through the helper of strong protection.",
   secondAccount: "Leads of the second account keep their terminal for now.",
   needsOneSignIn: "This lead keeps its terminal until you sign in to Claude once for your lead and your helpers.",
@@ -201,12 +230,12 @@ export const WHY_TERMINAL = {
 
 // A lead of the second account on a helper runs with no terminal only with the one sign-in active:
 // that helper starts Claude for its account only through `hspawn-claude` (the piece H contract),
-// and launch.ts gives that verb only while the one sign-in is active. The reason: main's text with
-// the switch CLAUDE_ONE_SIGN_IN off (no sign-in to offer), the sign-in text with it on. This rule
-// ends when the one sign-in is the only mode.
-export function leadNeedsOneSignIn(chief: boolean, t: Pick<HolderTransport, "kind">, mode: { switchOn: boolean; active: boolean }): string | null {
+// and launch.ts gives that verb only while the one sign-in is active. The reason: the sign-in text
+// only when the user can sign in (the switch CLAUDE_ONE_SIGN_IN on and the gate says available),
+// else main's text. This rule ends when the one sign-in is the only mode.
+export function leadNeedsOneSignIn(chief: boolean, t: Pick<HolderTransport, "kind">, mode: { canSignIn: boolean; active: boolean }): string | null {
   if (!chief || t.kind !== "helper" || mode.active) return null;
-  return mode.switchOn ? WHY_TERMINAL.needsOneSignIn : WHY_TERMINAL.secondAccount;
+  return mode.canSignIn ? WHY_TERMINAL.needsOneSignIn : WHY_TERMINAL.secondAccount;
 }
 
 export class HeadlessWiring {
@@ -227,6 +256,9 @@ export class HeadlessWiring {
   // M3). An id stays here after a "no-sign-in" launch until held() reads it.
   private opened = new Map<string, boolean>();
   private loop: NodeJS.Timeout | null = null;
+  // The ids of the boot walk with all folders at the same time (boot(), together) that it has not
+  // taken back yet, for WALK_MS at most.
+  private walking = new Set<string>();
   private log: (line: string) => void;
 
   constructor(private d: WiringDeps) {
@@ -251,15 +283,21 @@ export class HeadlessWiring {
     this.chiefSeam = this.chiefHost ? this.seamOf(this.chiefHost) : null;
   }
 
+  // hasSession of an id in the boot walk (walking): only a run that this console holds counts, with
+  // no helper call, so no step of the boot waits for a helper that did not answer (index.ts
+  // reconcile, lead.ts ensureLeadRuntimes). The answer starts nothing: each start asks reattach()
+  // first (it waits for the walk of that id), and a worker that it does not take back starts in a
+  // terminal only after its left run stopped (recovery.ts workerOut).
   private seamOf(h: HeadlessHost): AgentHost {
     return {
       owns: (id) => h.owns(id),
       has: (id) => h.has(id),
-      hasSession: (id) => h.hasSession(id),
+      hasSession: (id) => (this.walking.has(id) ? Promise.resolve(h.has(id)) : h.hasSession(id)),
       reattach: (id) => h.reattach(id),
       inputReady: (id) => h.inputReady(id),
       kill: (id) => h.kill(id),
       interrupt: (id) => h.interrupt(id),
+      setModel: (id, model) => h.setModel(id, model),
       send: (id, text, msgId) => this.send(id, text, msgId),
       hasLine: (id, msgId) => this.hostFor(id).hasMsgId(id, msgId),
     };
@@ -295,9 +333,10 @@ export class HeadlessWiring {
   // that tells the user read this one answer. Not after a failed stream check; Claude only; never
   // terminal:true; a worker (no kind, or "issue") with the workers' switch, a lead with the leads'
   // switch (the fleet master and the coordinator keep their terminal); its account has a
-  // transport; a lead of the second account on a helper only with the one sign-in active
-  // (leadNeedsOneSignIn); an own clone only through a helper (the local transport has no clone
-  // launcher).
+  // transport; no hold of the boot (the local transport only when the probe found a user scope;
+  // no new start with a Claude below the floor or a helper that did not answer); a lead of the
+  // second account on a helper only with the one sign-in active (leadNeedsOneSignIn); an own
+  // clone only through a helper (the local transport has no clone launcher).
   whyTerminal(rec: Pick<AgentRecord, "runtime" | "kind" | "clone" | "terminal">): string | null {
     if (this.failed) return WHY_TERMINAL.checkFailed;
     if ((rec.runtime ?? "claude") !== "claude") return WHY_TERMINAL.notClaude;
@@ -309,7 +348,10 @@ export class HeadlessWiring {
     const chief = kindRunsAsChief(rec.kind, this.d.env);
     const t = chief ? this.d.accounts.chief : this.d.accounts.agent;
     if (!t) return WHY_TERMINAL.noHelper;
-    const needs = leadNeedsOneSignIn(chief, t, { switchOn: oneSignInSwitch(this.d.env ?? process.env), active: oneSignInMode().active });
+    if (t.kind === "local" && this.hold === "noScope") return WHY_TERMINAL.noScope;
+    if (this.hold === "oldClaude" || this.hold === "noAnswer") return this.holdWhy();
+    const mode = oneSignInMode();
+    const needs = leadNeedsOneSignIn(chief, t, { canSignIn: oneSignInSwitch(this.d.env ?? process.env) && mode.available, active: mode.active });
     if (needs) return needs;
     if (rec.clone && t.kind !== "helper") return WHY_TERMINAL.clone;
     return null;
@@ -321,6 +363,16 @@ export class HeadlessWiring {
 
   // The switch of the leads of this wiring (AGENT_HEADLESS_LEADS at its setup).
   get leadsOn(): boolean { return this.d.leads; }
+
+  // What the boot found that holds new starts (WiringDeps.hold), or null: a new start goes to a
+  // terminal (whyTerminal; recovery.ts for an agent that ran with no terminal), a live scope goes on.
+  get hold(): WiringHold | null { return this.d.hold ?? null; }
+
+  // The sentence of the hold, or null with no hold (whyTerminal; the Settings page).
+  holdWhy(): string | null {
+    if (this.hold === "noAnswer") return this.d.holdCause === "otherForm" ? WHY_TERMINAL.otherForm : WHY_TERMINAL.noAnswer;
+    return this.hold ? WHY_TERMINAL[this.hold] : null;
+  }
 
   streamCheckFailed(): boolean { return this.failed !== null; }
 
@@ -444,6 +496,7 @@ export class HeadlessWiring {
       if (e.sessionId) s.sessionId = e.sessionId;
       if (e.version) { s.version = e.version; this.lastVersion = e.version; }
       if (s.watch) s.watch.init = true;
+      this.checkModel(id, s, e.model);
     } else if (e.kind === "ack" && !e.local) {
       s.busy = true;
       if (s.watch) s.watch.ack = true;
@@ -454,9 +507,30 @@ export class HeadlessWiring {
       if (e.sessionId) s.sessionId = e.sessionId;
       this.settle(id, s, this.now());
       return;
+    } else if (e.kind === "control") {
+      // Only noted: the route that asked writes the record (api.ts, POST /api/agents/:id/model).
+      if (e.model !== undefined) s.model = modelWord(e.model) ?? undefined;
+      return;
     } else return;
     if (s.settle) { clearTimeout(s.settle); s.settle = undefined; }
     if (s.watch?.init && s.watch.ack) this.endWatch(s);
+  }
+
+  // The program says its model before each turn. The record can have another word: the answer to a
+  // set_model came too late, or a session went on on the model that it was saved on. Then the word
+  // of the program counts. A model with none of the console's words changes nothing.
+  private checkModel(id: string, s: State, name: string | null): void {
+    const word = name === null ? null : modelWord(name);
+    s.model = word ?? undefined;
+    // No live program: the last lines of one that ended, read at the next start. They say nothing
+    // of that start.
+    if (!word || !this.d.runsOn || !this.hostFor(id).has(id)) return;
+    void (async () => {
+      const rec = await this.d.load(id);
+      // A newer word came during the read, or the program ended: this one is old.
+      if (!rec || rec.runModel === word || s.model !== word || this.states.get(id) !== s) return;
+      await this.d.runsOn?.(id, word);
+    })().catch((err: unknown) => this.log(`[headless] ${id}: the model was not written: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   // The turn ended. Claude's Stop hook says idle; an interrupted turn has none: when the record
@@ -535,20 +609,33 @@ export class HeadlessWiring {
 
   // At boot, before the console checks its records: each worker that the host owns is taken back
   // (also one whose program ended: its last lines and exit code come). A folder with no record
-  // (deleted while the console was down) goes.
-  async boot(store: Pick<SessionStore, "exists">): Promise<void> {
-    for (const h of this.hosts()) {
-      for (const id of h.owned()) {
-        // Only a record file that is gone (ENOENT): one that cannot be read now (cut by a crash,
-        // EMFILE) keeps its worker.
-        if (!(await store.exists(id))) {
-          const r = await h.remove(id);
-          this.log(`[headless] ${id}: no record; its worker folder: ${r}`);
-          continue;
-        }
-        this.state(id).known = false;
-        await h.reattach(id);
+  // (deleted while the console was down) goes. One folder after the other; all at the same time
+  // with `together` (the hold "noAnswer": each call of a quiet helper waits for its time limit).
+  async boot(store: Pick<SessionStore, "exists">, together = false): Promise<void> {
+    const one = async (h: HeadlessHost, id: string): Promise<void> => {
+      // Only a record file that is gone (ENOENT): one that cannot be read now (cut by a crash,
+      // EMFILE) keeps its worker.
+      if (!(await store.exists(id))) {
+        const r = await h.remove(id);
+        this.log(`[headless] ${id}: no record; its worker folder: ${r}`);
+        return;
       }
+      this.state(id).known = false;
+      await h.reattach(id);
+    };
+    const all = this.hosts().flatMap((h) => h.owned().map((id) => [h, id] as const));
+    if (!together) {
+      for (const [h, id] of all) await one(h, id);
+      return;
+    }
+    for (const [, id] of all) this.walking.add(id);
+    const limit = setTimeout(() => this.walking.clear(), WALK_MS);
+    limit.unref?.();
+    try {
+      await Promise.all(all.map(([h, id]) => one(h, id).finally(() => this.walking.delete(id))));
+    } finally {
+      clearTimeout(limit);
+      this.walking.clear();
     }
   }
 
@@ -623,10 +710,20 @@ export async function removeHeadless(w: Pick<HeadlessWiring, "remove">, id: stri
 
 let current: HeadlessWiring | null = null;
 let unhost: (() => void) | null = null;
+// Why setupHeadless made no wiring with a switch on (WHY_TERMINAL.noHelper), else null.
+let offWhy: string | null = null;
 
 // The wiring of this console, or null: both switches are off (or the workers' account has no
 // transport).
 export function headless(): HeadlessWiring | null { return current; }
+
+// A switch on and no wiring: why its agents start in a terminal (recovery.ts noTerminalOffer). Null
+// with a wiring, with both switches off, or before setupHeadless.
+export function headlessOffWhy(): string | null { return offWhy; }
+
+// Why new agents start in a terminal although the switches are on (index.ts: the Settings page):
+// the sentence of the wiring's hold (null with no hold), or with no wiring headlessOffWhy.
+export function headlessHoldWhy(): string | null { return current ? current.holdWhy() : offWhy; }
 
 // Once per console (setupHeadless): the seams of both hosts are added.
 export function initHeadless(d: WiringDeps): HeadlessWiring {
@@ -640,18 +737,38 @@ export function initHeadless(d: WiringDeps): HeadlessWiring {
 
 // Index.ts at boot: with a switch on, the transport of each account, then the wiring. Basic
 // protection: one local transport for every id. Strong protection: the helper of each account
-// (caps once per account) whose caps has the h-verbs; any other caps (old, failed, a bad conf) is
-// one log line, no transport for that account (its agents start in a terminal) and the warning
-// of the Server page. No transport of the workers' account: no wiring. Also with both switches
-// off: the hosts of the switches off (hostOff) get the same transports and folders.
+// (caps once per account; a caps with no answer is tried once more) whose caps has the h-verbs.
+// An old helper or a bad conf is one log line, no transport for that account (its agents start
+// in a terminal) and the warning of the Server page (HEADLESS_HELPER_OLD). A caps with no answer
+// twice is one log line; that account keeps its transport (a live scope is attached again), and
+// the wiring gets the hold "noAnswer" and its own warning (HEADLESS_HELPER_NO_ANSWER; it holds
+// every new start, so it comes before the helper's warning; "oldClaude" comes before it). A caps
+// that answered twice in a form that this console cannot read (terminal.ts CAPS_OTHER_FORM) is the
+// same hold, with the cause "otherForm" and HEADLESS_HELPER_OTHER_FORM in place of the no-answer
+// warning, only when no account was quiet by a time-out or another fault. Basic
+// protection always gets its wiring (the agents that live in a scope are reconnected) and probes
+// a systemd user scope (local.ts probeUserScope): no scope (or a probe that throws) is one log
+// line, its own warning and the wiring's noScope (new agents start in a terminal; no live scope
+// stops for it). No transport of the workers' account: no wiring. Also
+// with both switches off: the hosts of the switches off (hostOff) get the same transports and
+// folders. The two warnings never come together: the probe is basic protection only, the
+// helper's warning strong protection only.
+// Both protections: the version of the launch's Claude (claudeVersion, read at the same time as
+// the probe or the caps). Below STREAM_MIN_CLAUDE (launch.ts): the hold "oldClaude", one log line
+// and its own warning (it holds every new start, so it comes before the helper's warning; the
+// no-scope hold comes first). Not known (null): no hold, the stream check stays the guard.
 export async function setupHeadless(o: {
   env?: Env;
   agentExec?: AgentExec;
   chiefExec?: AgentExec;
-  deps: Omit<WiringDeps, "accounts" | "workers" | "leads" | "env">;
+  deps: Omit<WiringDeps, "accounts" | "workers" | "leads" | "env" | "hold" | "holdCause">;
   capsTimeoutMs?: number;         // tests
   helperUnitPrefix?: string;      // tests: the helper's scope names (they end in "headless-")
+  scopeProbe?: () => Promise<ScopeProbe>; // tests; default probeUserScope
+  // The version of the launch's Claude (index.ts: launch.ts streamClaudeVersion). None: not read.
+  claudeVersion?: () => Promise<string | null>;
 }): Promise<{ wiring: HeadlessWiring | null; warning: Warning | null }> {
+  offWhy = null;
   const env = o.env ?? process.env;
   const unitPrefix = o.helperUnitPrefix ?? DEFAULT_UNIT_PREFIX;
   setHeadlessOff({
@@ -663,32 +780,67 @@ export async function setupHeadless(o: {
   if (!workers && !leads) return { wiring: null, warning: null };
   const log = o.deps.log ?? ((l: string) => console.warn(l));
   const dirs = headlessDirs(env);
+  // Read now, used after the probe or the caps: the boot waits for the longer of the two only.
+  const version = o.claudeVersion ? o.claudeVersion().catch(() => null) : Promise.resolve(null);
+  const oldClaude = async (): Promise<boolean> => {
+    const v = await version;
+    if (!streamClaudeOld(v)) return false;
+    log(`[headless] Claude ${v} is below ${STREAM_MIN_CLAUDE}, the version of the stream path. Agents start in a terminal; an agent that runs with no terminal now goes on.`);
+    return true;
+  };
   let accounts: Partial<HeadlessAccounts> = {};
-  let bad = 0; // accounts whose caps has no h-verbs
-  if (!hardenedDeployment(env)) accounts.agent = new LocalTransport({ runDir: o.deps.host?.runDir ?? dirs.runDir, unitPrefix: o.deps.host?.unitPrefix });
-  else {
+  let bad = 0; // accounts whose helper is too old or has no h-verbs
+  let quiet = 0; // accounts whose helper did not answer its caps (two tries)
+  let otherForm = 0; // accounts whose helper answered its caps in a form that this console cannot read (two tries)
+  if (!hardenedDeployment(env)) {
+    let probe: ScopeProbe;
+    try { probe = await (o.scopeProbe ?? probeUserScope)(); } catch (e) { probe = { ok: false, why: e instanceof Error ? e.message : String(e) }; }
+    const agent = new LocalTransport({ runDir: o.deps.host?.runDir ?? dirs.runDir, unitPrefix: o.deps.host?.unitPrefix ?? localUnitPrefix(env) });
+    if (!probe.ok) {
+      log(`[headless] the console's account: no systemd user scope (${probe.why}). Agents start in a terminal; an agent that runs with no terminal now goes on.`);
+      return { wiring: initHeadless({ ...o.deps, env, workers, leads, hold: "noScope", accounts: { agent } }), warning: HEADLESS_NO_SCOPE };
+    }
+    accounts.agent = agent;
+  } else {
     const helperOf = async (who: string, x: AgentExec | undefined, stateDir: string): Promise<HolderTransport | undefined> => {
       if (!x) return undefined;
-      const caps: Caps = await helperCaps(x, o.capsTimeoutMs);
-      if (caps.hverbs) return new HelperTransport({ exec: x, stateDir, unitPrefix, onData: () => {}, log });
-      const why = "old" in caps ? "the helper is too old (no caps verb)" : "failed" in caps ? `caps failed: ${caps.failed}` : "the helper's conf has no h-verbs";
+      const caps: Caps = await oneRetry(() => helperCaps(x, o.capsTimeoutMs), (c) => "failed" in c);
+      const transport = () => new HelperTransport({ exec: x, stateDir, unitPrefix, onData: () => {}, log });
+      if (caps.hverbs) return transport();
+      if ("failed" in caps) {
+        log(`[headless] ${who}: caps failed twice (${caps.failed}). Agents start in a terminal; an agent that runs with no terminal now goes on.`);
+        if (caps.failed === CAPS_OTHER_FORM) otherForm += 1;
+        else quiet += 1;
+        return transport();
+      }
+      const why = "old" in caps ? "the helper is too old (no caps verb)" : "the helper's conf has no h-verbs";
       log(`[headless] ${who}: ${why}. Its agents start in a terminal.`);
       bad += 1;
       return undefined;
     };
     // The same state folders as the hosts' (helper.ts: the host's lock and the run mark per id).
     // The second account runs only leads here: no caps of it (no warning) while their switch is off.
-    accounts = {
-      agent: await helperOf("the workers' account", o.agentExec, o.deps.host?.stateDir ?? dirs.stateDir),
-      chief: leads ? await helperOf("the second account", o.chiefExec, o.deps.chiefStateDir ?? dirs.chiefStateDir) : undefined,
-    };
+    // The caps of the two accounts run at the same time: the boot waits for the longer one only.
+    const [agent, chief] = await Promise.all([
+      helperOf("the workers' account", o.agentExec, o.deps.host?.stateDir ?? dirs.stateDir),
+      leads ? helperOf("the second account", o.chiefExec, o.deps.chiefStateDir ?? dirs.chiefStateDir) : undefined,
+    ]);
+    accounts = { agent, chief };
   }
-  const warning = bad > 0 ? HEADLESS_HELPER_OLD : null;
+  const helperWarning = bad > 0 ? HEADLESS_HELPER_OLD : null;
   if (!accounts.agent) {
-    if (!warning) log("[headless] the workers' account has no helper: agents start in a terminal");
-    return { wiring: null, warning };
+    if (!helperWarning) log("[headless] the workers' account has no helper: agents start in a terminal");
+    offWhy = WHY_TERMINAL.noHelper;
+    return { wiring: null, warning: helperWarning };
   }
-  const wiring = initHeadless({ ...o.deps, env, workers, leads, accounts: { agent: accounts.agent, ...(accounts.chief ? { chief: accounts.chief } : {}) } });
+  const both = { agent: accounts.agent, ...(accounts.chief ? { chief: accounts.chief } : {}) };
+  if (await oldClaude()) return { wiring: initHeadless({ ...o.deps, env, workers, leads, hold: "oldClaude", accounts: both }), warning: HEADLESS_OLD_CLAUDE };
+  if (quiet > 0) return { wiring: initHeadless({ ...o.deps, env, workers, leads, hold: "noAnswer", accounts: both }), warning: HEADLESS_HELPER_NO_ANSWER };
+  if (otherForm > 0) {
+    return { wiring: initHeadless({ ...o.deps, env, workers, leads, hold: "noAnswer", holdCause: "otherForm", accounts: both }), warning: HEADLESS_HELPER_OTHER_FORM };
+  }
+  const warning = helperWarning;
+  const wiring = initHeadless({ ...o.deps, env, workers, leads, accounts: both });
   // The leads' line comes from the answer that the page reads (whyTerminal).
   const leadWhy = leads ? wiring.whyTerminal({ kind: "lead" }) : null;
   const on = [workers ? "workers" : null, leads && !leadWhy ? "leads" : null].filter(Boolean);
@@ -700,6 +852,12 @@ export async function setupHeadless(o: {
 // Index.ts, once its routes are there: with the flag on, the boot first (each worker is live again
 // before the first tick of the auto-continue), then the auto-continue; its stop, or null when the
 // boot failed. With no wiring (switches off, or no helper): one log line when headless workers are left, and null.
+// The hold "noAnswer": the boot does not wait for the walk (all folders at the same time, boot());
+// the auto-continue starts at once, its first tick after everyMs, and a failed walk stops it. A
+// folder that the walk has not taken back yet has no run here (seamOf hasSession, WALK_MS at
+// most): the check of the records at boot shows a running one as idle. A resume of it, or a line
+// to it, waits for that folder's reattach (host.ts: one call per id at a time), then follows the
+// rule of recovery.ts workerOut (a terminal only after the left run stopped; no stop, no start).
 export async function startHeadless(
   store: Pick<SessionStore, "exists" | "list">,
   ops: Parameters<HeadlessWiring["startAutoContinue"]>[0],
@@ -711,6 +869,14 @@ export async function startHeadless(
     const left = (await store.list().catch(() => [])).filter((r) => r.host === "headless" && r.closedAt === undefined).length;
     if (left > 0) log(`[headless] ${left} headless worker(s) and no headless host (a switch is off or the helper is too old): the console does not resume them (stop, close and delete still end them)`);
     return null;
+  }
+  if (w.hold === "noAnswer") {
+    const stop = w.startAutoContinue(ops, everyMs);
+    void w.boot(store, true).catch((e: unknown) => {
+      stop();
+      log(`[headless] boot skipped: ${e instanceof Error ? e.message : String(e)}`);
+    });
+    return stop;
   }
   try {
     await w.boot(store);
@@ -736,6 +902,7 @@ export function endHeadless(): void {
   unhost?.();
   current = null;
   unhost = null;
+  offWhy = null;
   endOffHosts();
   offSetup = null;
   offOpts = {};
@@ -768,7 +935,7 @@ function hostOff(id: string): HeadlessHost | null {
   const which = !hardenedDeployment(env) ? "local" : runsAsChief(id, env) ? "chief" : "agent";
   if (offHosts.has(which)) return offHosts.get(which) ?? null;
   let h: HeadlessHost | null = null;
-  if (which === "local") h = new HeadlessHost({ ...dirs, ...opts });
+  if (which === "local") h = new HeadlessHost({ ...dirs, unitPrefix: localUnitPrefix(env), ...opts });
   else {
     const exec = which === "chief" ? s?.chiefExec : s?.agentExec;
     const stateDir = which === "chief" ? (s?.chiefStateDir ?? dirs.chiefStateDir) : (opts.stateDir ?? dirs.stateDir);

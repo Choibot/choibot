@@ -11,8 +11,10 @@
 //   FAKE_LOG_DIR         the tool gets FAKE_LOG=<dir>/<id>.fake.log (the fake claude's log)
 //   CALL_LOG             one JSON line per call: the verb, its args, its cgroup, its env key names
 //   FAULTS               a folder: each call of <verb> takes the first line of FAULTS/<verb>:
-//                        caps "sleep" (no answer); hspawn "4" or "5"; hstream "bad" (a bad header);
-//                        halive "bad" (a line that is not JSON); hkill "fail" (exit 1, no kill);
+//                        caps "sleep" (no answer) or "bad" (exit 0, a line in another form);
+//                        hspawn "4" or "5"; hstream "bad" (a bad header);
+//                        halive "bad" (a line that is not JSON) or "sleep" (no answer);
+//                        hkill "fail" (exit 1, no kill);
 //                        hread "fail" (exit 1, no bytes)
 //   FAKE_HELPER_OLD=1    a helper with no h-verbs: each one exits 2 "unknown verb: <verb>"
 //   FAKE_HELPER_NO_TOKEN=1  hspawn-claude exits 78 before a start
@@ -162,7 +164,9 @@ function commandOf(command) {
 
 function caps() {
   count(0);
-  if (takeFault("caps") === "sleep") sleepSync(60_000);
+  const fault = takeFault("caps");
+  if (fault === "sleep") sleepSync(60_000);
+  if (fault === "bad") { out("hverbs=1 tools=claude more=1\n"); process.exit(0); }
   let ok = false;
   try {
     const d = conf.HEADLESS_DIR;
@@ -380,7 +384,9 @@ function halive() {
   count(1);
   const [id] = args;
   checkId(id);
-  if (takeFault("halive") === "bad") { out("not json\n"); process.exit(0); }
+  const fault = takeFault("halive");
+  if (fault === "bad") { out("not json\n"); process.exit(0); }
+  if (fault === "sleep") sleepSync(60_000);
   const sd = sessionDir(id);
   if (!sd) { out(`${JSON.stringify({ holder: false, tool: false, gen: null, exit: null })}\n`); process.exit(0); }
   let exit = null;

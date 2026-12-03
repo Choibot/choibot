@@ -11,8 +11,9 @@ import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER } from "../chief/auth.js"
 import { CHIEF_ERR, makeGate } from "../chief/gate.js";
 import { NEEDS_PAIRING } from "./actions.js";
 import { registerSetupApi } from "./api.js";
-import { STEPS, TOUR_STEPS, runSteps, type Probes, type StepId, type StepState, type StepStatus } from "./steps.js";
-import { HINTS, ROOMS, TOUR_LIVE, TourStore, registerTourApi, tourEligible, watchTour, type RoomId, type TourRecord } from "./tour.js";
+import { HELPER_PR, STEPS, TOUR_STEPS, runSteps, type Probes, type StepId, type StepState, type StepStatus } from "./steps.js";
+import type { AgentRecord } from "../agents/store.js";
+import { HINTS, ROOMS, TOUR_LIVE, TourStore, helperCard, leadCard, registerTourApi, tourEligible, watchTour, type HelperCard, type LeadCard, type RoomId, type TourRecord } from "./tour.js";
 
 let dir: string;
 let file: string;
@@ -21,13 +22,14 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const onDisk = (): TourRecord => JSON.parse(readFileSync(file, "utf8")) as TourRecord;
 
-function store(o: { eligible?: boolean; existing?: () => Promise<boolean>; prWaits?: () => Promise<boolean> } = {}) {
+function store(o: { eligible?: boolean; existing?: () => Promise<boolean>; ticketWaits?: () => Promise<boolean>; helperExists?: () => Promise<boolean> } = {}) {
   const changes: number[] = [];
   const logs: string[] = [];
   const s = new TourStore({
     file, eligible: o.eligible ?? true,
     existing: o.existing ?? (async () => false),
-    prWaits: o.prWaits ?? (async () => false),
+    ticketWaits: o.ticketWaits ?? (async () => false),
+    helperExists: o.helperExists ?? (async () => false),
     now: () => 1_000, log: (l) => logs.push(l), onChange: () => changes.push(1),
   });
   return { s, changes, logs };
@@ -142,9 +144,28 @@ describe("a step opens its rooms (design C2)", () => {
     expect((await s.view()).rooms).toEqual(["setup", "usage", "github", "leads", "agents"]);
   });
 
-  it("the Queue: when the merge is the turn and a pull request waits; not for the merge turn alone", async () => {
+  it("Agents: when the lead is done and a helper of a lead exists, with S8 still to do; not before the lead", async () => {
+    let helper = false;
+    const { s } = store({ helperExists: async () => helper });
+    await s.observe(rows({ claude: "done", github: "done", lead: "done" }));
+    expect((await s.view()).rooms).not.toContain("agents");
+    helper = true;
+    await s.observe(rows({ claude: "done", github: "done" }));
+    expect((await s.view()).rooms).not.toContain("agents");
+    await s.observe(rows({ claude: "done", github: "done", lead: "done", agent: "todo" }));
+    expect((await s.view()).rooms).toContain("agents");
+  });
+
+  it("a failed read of the helpers opens nothing and writes a log line", async () => {
+    const { s, logs } = store({ helperExists: async () => { throw new Error("disk"); } });
+    await s.observe(rows({ claude: "done", github: "done", lead: "done" }));
+    expect((await s.view()).rooms).not.toContain("agents");
+    expect(logs.join("\n")).toContain("disk");
+  });
+
+  it("the Queue: when the pin step is the turn and a ticket waits (a pin or a pull request ticket); not for the turn alone", async () => {
     let waits = false;
-    const { s } = store({ prWaits: async () => waits });
+    const { s } = store({ ticketWaits: async () => waits });
     const turn = rows({ claude: "done", github: "done", lead: "done", agent: "done", merge: "todo" });
     await s.observe(turn);
     expect((await s.view()).rooms).not.toContain("queue");
@@ -155,7 +176,7 @@ describe("a step opens its rooms (design C2)", () => {
     expect((await s.view()).rooms).toContain("queue");
   });
 
-  it("the merge: every room (the end of the tour)", async () => {
+  it("the end of S9 (a pin ticket answered Pin or No, or the merge): every room", async () => {
     const { s } = store();
     await s.observe(rows({ merge: "done" }));
     expect(await s.view()).toMatchObject({ tour: true, allOpen: false, rooms: [...ROOMS] });
@@ -186,6 +207,63 @@ describe("a step opens its rooms (design C2)", () => {
     await up.s.observe(rows({ claude: "done", merge: "done" }));
     expect(readFileSync(file, "utf8")).toBe(before);
     expect(up.changes.length).toBe(0);
+  });
+});
+
+// The facts of S8 and S9 expire (a closed ticket is deleted after 30 days, a closed helper record
+// after 7, a lead can be removed): the end of the tour is on record, written one time.
+describe("the end of the tour is kept in tour.json", () => {
+  it("the end of S9 writes `ended` one time; a later read writes nothing, and an open S9 does not take it away", async () => {
+    const { s, changes } = store();
+    expect(await s.ended()).toBe(false);
+    await s.observe(rows({ merge: "done" }));
+    expect(onDisk()).toMatchObject({ v: 1, ended: 1_000 });
+    expect(await s.ended()).toBe(true);
+    const once = readFileSync(file, "utf8");
+    await s.observe(rows({ merge: "done" }));
+    await s.observe(rows({ merge: "todo" }));
+    expect(readFileSync(file, "utf8")).toBe(once);
+    expect(changes.length).toBe(1);
+    expect(await s.ended()).toBe(true);
+  });
+
+  it("an old tour.json with no `ended` reads as not ended; the next read with S9 done writes it, also when no room opens", async () => {
+    writeFileSync(file, JSON.stringify({ v: 1, startedAt: 5, opened: [...ROOMS], seen: [], allOpen: false }));
+    const { s, changes } = store();
+    expect(await s.view()).toMatchObject({ tour: true, rooms: [...ROOMS] });
+    expect(await s.ended()).toBe(false);
+    await s.observe(rows({ merge: "todo" }));
+    expect(changes.length).toBe(0);
+    await s.observe(rows({ merge: "done" }));
+    expect(onDisk()).toEqual({ v: 1, startedAt: 5, opened: [...ROOMS], seen: [], allOpen: false, ended: 1_000 });
+    expect(changes.length).toBe(1);
+  });
+
+  it("after Open all rooms (Skip), the end of S9 still writes it", async () => {
+    const { s } = store();
+    await s.openAll();
+    await s.observe(rows({ merge: "done" }));
+    expect(onDisk()).toMatchObject({ allOpen: true, ended: 1_000 });
+    expect(await s.ended()).toBe(true);
+  });
+
+  it("a restart (a new store on the same file) keeps the end", async () => {
+    await store().s.observe(rows({ merge: "done" }));
+    const again = store({ existing: async () => true }).s;
+    expect(await again.ended()).toBe(true);
+    expect(await again.order()).toBe(true);
+  });
+
+  it("no end with no tour: the upgrade record never gets one; an `ended` that is not a time is no record", async () => {
+    const up = store({ existing: async () => true });
+    await up.s.observe(rows({ merge: "done" }));
+    expect(onDisk().ended).toBeUndefined();
+    expect(await up.s.ended()).toBe(false);
+    expect(await store({ eligible: false }).s.ended()).toBe(false);
+    writeFileSync(file, JSON.stringify({ v: 1, startedAt: 5, opened: ["setup"], seen: [], allOpen: false, ended: "yes" }));
+    const bad = store().s;
+    expect(await bad.view()).toMatchObject({ tour: false, allOpen: true });
+    expect(await bad.ended()).toBe(false);
   });
 });
 
@@ -244,7 +322,7 @@ const PROBES: Partial<Probes> = {
   repos: async () => ({ onBox: 1, canPush: "shop", local: 0, firstLocal: null }),
   devices: async () => ({ pairing: true, count: 2 }),
   agents: async () => ({ started: 1, running: 0, pullRequests: 1, tickets: true }),
-  leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0 }),
+  leadAgents: async () => ({ started: 0, running: 0, waiting: 0, pullRequests: 0, tickets: 0, pins: 0 }),
   merged: async () => ({ count: 0 }),
   leads: async () => ({ on: true, live: 0 }),
 };
@@ -286,6 +364,53 @@ describe("an existing console at the upgrade: the list as it was (hard rule)", (
     expect(r.statusCode).toBe(200);
     expect(logs.join("\n")).toMatch(/disk full/);
     await app.close();
+  });
+});
+
+describe("the tour keeps its end when its facts expire (the list, the home and a restart)", () => {
+  // A tour console at its end: a lead, the pin ticket of its helper, the person's answer.
+  const AT_END: Partial<Probes> = {
+    ...PROBES, leads: async () => ({ on: true, live: 1 }), answered: async () => ({ count: 1 }),
+    leadAgents: async () => ({ started: 1, running: 0, waiting: 0, pullRequests: 0, tickets: 1, pins: 1 }),
+  };
+  // Later: the ticket and the helper record are deleted, and the lead is removed. Nothing merged.
+  const GONE: Partial<Probes> = { ...PROBES, leads: async () => ({ on: true, live: 0 }), answered: async () => ({ count: 0 }) };
+  async function setupApp(s: TourStore, probes: Partial<Probes>) {
+    const app = Fastify();
+    registerSetupApi(app, { probes: () => probes, newInstall: true, tour: () => s.order(), ended: () => s.ended(), onSteps: (st) => s.observe(st), log: () => {} });
+    await app.ready();
+    return {
+      home: async () => ((await app.inject({ method: "GET", url: "/api/setup/home" })).json() as { home: boolean }).home,
+      list: async () => (await app.inject({ method: "GET", url: "/api/setup/steps" })).json() as { steps: StepStatus[]; home: boolean },
+      close: () => app.close(),
+    };
+  }
+  const row = (steps: StepStatus[], id: StepId) => steps.find((r) => r.id === id)!;
+
+  it("the end is written at the read that sees S9 done; after a restart with the facts gone, S8 and S9 stay done and the home stays false", async () => {
+    const first = await setupApp(store().s, AT_END);
+    const end = await first.list();
+    expect(row(end.steps, "merge").state).toBe("done");
+    expect(end.home).toBe(false);
+    expect(onDisk().ended).toBe(1_000);
+    await first.close();
+    // A restart: a new store on the same file.
+    const later = await setupApp(store({ existing: async () => true }).s, GONE);
+    expect(await later.home()).toBe(false);
+    const list = await later.list();
+    expect(row(list.steps, "agent")).toMatchObject({ state: "done", text: HELPER_PR });
+    expect(row(list.steps, "merge")).toMatchObject({ state: "done", text: "Answered" });
+    expect(list.home).toBe(false);
+    expect(onDisk().ended).toBe(1_000);
+    await later.close();
+  });
+
+  it("an old tour.json with no end, and S9 done by its facts: the next read writes the end", async () => {
+    writeFileSync(file, JSON.stringify({ v: 1, startedAt: 5, opened: [...ROOMS], seen: [], allOpen: true }));
+    const a = await setupApp(store().s, AT_END);
+    expect((await a.list()).home).toBe(false);
+    expect(onDisk()).toEqual({ v: 1, startedAt: 5, opened: [...ROOMS], seen: [], allOpen: true, ended: 1_000 });
+    await a.close();
   });
 });
 
@@ -441,17 +566,17 @@ describe("the routes: the paired user's alone (an agent cannot change the user's
 // poll of the page. One read of the steps per burst of events, at most one per gap.
 describe("the watch: an event that can open the next room reads the steps once", () => {
   const HELPER = "w-helper";
-  function watched(o: { start?: Partial<Record<StepId, StepState>>; next?: StepStatus[]; prWaits?: boolean; eligible?: boolean; gapMs?: number } = {}) {
-    // The pull request ticket comes after the start (set pr()).
+  function watched(o: { start?: Partial<Record<StepId, StepState>>; next?: StepStatus[]; ticketWaits?: boolean; eligible?: boolean; gapMs?: number } = {}) {
+    // The ticket comes after the start (set pr()).
     let pr = false;
-    const t = store({ eligible: o.eligible ?? true, prWaits: async () => pr && o.prWaits === true });
+    const t = store({ eligible: o.eligible ?? true, ticketWaits: async () => pr && o.ticketWaits === true });
     let kept: { steps: StepStatus[] } | null = null;
     let next = o.next ?? rows({ claude: "done", github: "done", lead: "done", agent: "done" });
     const at: number[] = [];
     let emits = 0;
     const on = watchTour({
       store: t.s,
-      helper: async (id) => id === HELPER,
+      helper: async (id) => (id === HELPER ? { status: "running", closed: false, removed: false, waits: false } : null),
       forget: () => { kept = null; },
       read: async () => { at.push(Date.now()); await t.s.observe(next); kept = { steps: next }; return kept; },
       last: () => kept,
@@ -515,7 +640,7 @@ describe("the watch: an event that can open the next room reads the steps once",
   });
 
   it("a pull request ticket while a room is closed: one read, and the Queue opens", async () => {
-    const w = watched({ start: { claude: "done", github: "done", lead: "done", agent: "done" }, next: rows({ claude: "done", github: "done", lead: "done", agent: "done" }), prWaits: true });
+    const w = watched({ start: { claude: "done", github: "done", lead: "done", agent: "done" }, next: rows({ claude: "done", github: "done", lead: "done", agent: "done" }), ticketWaits: true });
     await w.ready();
     expect((await w.s.view()).rooms).not.toContain("queue");
     w.pr();
@@ -526,6 +651,24 @@ describe("the watch: an event that can open the next room reads the steps once",
     w.on({ type: "queue", item: { kind: "question" } });
     await settle();
     expect(w.reads()).toBe(1);
+  });
+
+  it("a pin ticket while a room is closed: one read, and the Queue opens", async () => {
+    const w = watched({ start: { claude: "done", github: "done", lead: "done", agent: "done" }, next: rows({ claude: "done", github: "done", lead: "done", agent: "done" }), ticketWaits: true });
+    await w.ready();
+    w.pr();
+    w.on({ type: "queue", item: { kind: "question", pin: { widget: "w" } } });
+    await vi.waitFor(async () => expect((await w.s.view()).rooms).toContain("queue"));
+    expect(w.reads()).toBe(1);
+  });
+
+  it("Agents is open but S8 is still to do (no ticket yet): a helper's event reads the steps, so the card stays true", async () => {
+    const w = watched({ start: { claude: "done", github: "done", lead: "done" } });
+    await w.ready();
+    await w.s.seen("agents");
+    expect((await w.s.view()).rooms).toContain("agents");
+    w.on(status(HELPER));
+    await vi.waitFor(() => expect(w.reads()).toBe(1));
   });
 
   it("once Agents is open, a helper's event reads nothing (a helper flips its state on each turn)", async () => {
@@ -549,9 +692,205 @@ describe("the watch: an event that can open the next room reads the steps once",
     expect(all.reads() + off.reads()).toBe(0);
   });
 
-  it("the server watches the hub with the helper rule of the step (setup/probes.ts isLeadHelper)", () => {
+  it("the server watches the hub with the helper rule of the step (setup/probes.ts isLeadHelper) and the card of the helper", () => {
     const index = readFileSync(join(fileURLToPath(new URL("..", import.meta.url)), "index.ts"), "utf8");
     expect(index).toContain("hub.subscribe(watchTour({");
-    expect(index).toMatch(/helper: async \(id\) => \{ const r = await store\.load\(id\); return !!r && isLeadHelper\(r\); \}/);
+    expect(index).toMatch(/helper: async \(id\) => \{ const r = await store\.load\(id\); return r && isLeadHelper\(r\) \? helperCard\(r\) : null; \}/);
+  });
+});
+
+// Review E: once the Agents room is open (S8 still to do), only an event that changes what the S8
+// card shows reads the steps: a helper made, closed or removed, its status, its login wait. Not
+// each turn or hook event (the hook sends agent-status on each prompt, stop and notification).
+describe("the watch with the Agents room open: a change of the helper's card reads, a repeat does not", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  function hubWatch(o: { rooms?: RoomId[] } = {}) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    // A fake hub: what index.ts does with the real one.
+    type Ev = { type: string; agentId?: string; status?: string };
+    const subs: ((e: Ev) => void)[] = [];
+    const hub = { subscribe: (f: (e: Ev) => void) => { subs.push(f); }, emitEvent: (e: Ev) => { for (const f of subs) f(e); } };
+    const cards = new Map<string, HelperCard>([["h1", { status: "running", closed: false, removed: false, waits: false }]]);
+    let reads = 0;
+    const kept = { steps: rows({ claude: "done", github: "done", lead: "done" }) };
+    const view = { tour: true, allOpen: false, rooms: o.rooms ?? ["agents"] };
+    hub.subscribe(watchTour({
+      store: { view: async () => view } as unknown as TourStore,
+      helper: async (id) => cards.get(id) ?? null,
+      forget: () => {}, read: async () => { reads++; return kept; }, last: () => kept, emit: () => {},
+      delayMs: 5, gapMs: 10, log: () => {},
+    }));
+    // One event, then the watch's own timer (no real wait).
+    const event = async (e: Ev): Promise<void> => {
+      hub.emitEvent(e);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+    };
+    const card = (id: string, c: Partial<HelperCard>) => { cards.set(id, { ...cards.get(id)!, ...c }); };
+    return { event, card, cards, reads: () => reads };
+  }
+  const st = (agentId: string, status = "running") => ({ type: "agent-status", agentId, status });
+
+  it("a first sight reads; the same card again (each turn, each hook event) reads nothing", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    expect(w.reads()).toBe(1);
+    for (let n = 0; n < 4; n++) await w.event(st("h1"));
+    expect(w.reads()).toBe(1);
+  });
+
+  it("a change of the status reads", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    w.card("h1", { status: "idle" });
+    await w.event(st("h1", "idle"));
+    expect(w.reads()).toBe(2);
+    await w.event(st("h1", "idle"));
+    expect(w.reads()).toBe(2);
+  });
+
+  it("the end of a helper's background work reads (the event agent-bg)", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    w.card("h1", { status: "idle" });
+    await w.event({ type: "agent-bg", agentId: "h1" });
+    expect(w.reads()).toBe(2);
+    await w.event({ type: "agent-bg", agentId: "h1" });
+    expect(w.reads()).toBe(2);
+  });
+
+  it("a change of the login wait reads", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    w.card("h1", { waits: true });
+    await w.event(st("h1"));
+    expect(w.reads()).toBe(2);
+    w.card("h1", { waits: false });
+    await w.event(st("h1"));
+    expect(w.reads()).toBe(3);
+  });
+
+  it("a helper closed, removed, or its record gone reads once each", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    w.card("h1", { closed: true });
+    await w.event({ type: "agent-closed", agentId: "h1" });
+    expect(w.reads()).toBe(2);
+    w.card("h1", { removed: true });
+    await w.event({ type: "agent-closed", agentId: "h1" });
+    expect(w.reads()).toBe(3);
+    // The record is gone: one read, then the id is no helper any more.
+    w.cards.delete("h1");
+    await w.event({ type: "agent-closed", agentId: "h1" });
+    expect(w.reads()).toBe(4);
+    await w.event({ type: "agent-closed", agentId: "h1" });
+    expect(w.reads()).toBe(4);
+  });
+
+  it("a second helper made reads; an agent that is no helper never does", async () => {
+    const w = hubWatch();
+    await w.event(st("h1"));
+    w.cards.set("h2", { status: "running", closed: false, removed: false, waits: false });
+    await w.event(st("h2"));
+    expect(w.reads()).toBe(2);
+    await w.event(st("lead-shop"));
+    await w.event(st("w-user"));
+    expect(w.reads()).toBe(2);
+  });
+
+  it("while the Agents room is closed: each helper event reads, as before", async () => {
+    const w = hubWatch({ rooms: [] });
+    await w.event(st("h1"));
+    await w.event(st("h1"));
+    expect(w.reads()).toBe(2);
+  });
+
+  it("the card of a record: status, closed, removed, login wait", () => {
+    const r = { id: "h1", kind: "worker", status: "idle", spawnedBy: "lead-shop" } as unknown as AgentRecord;
+    expect(helperCard(r)).toEqual({ status: "idle", closed: false, removed: false, waits: false });
+    expect(helperCard({ ...r, bg: [{ id: "s", kind: "sub", at: Date.now() }] }).status).toBe("running");
+    expect(helperCard({ ...r, closedAt: 5, removedAt: 6, waitsLogin: { until: null, prompt: "" } })).toEqual({ status: "idle", closed: true, removed: true, waits: true });
+  });
+});
+
+// Lead review 4: no event comes when the mission lead's own turn ends. A change of the status or
+// the turn of the lead of a first mission in state "sent" reads the steps: that read starts the
+// mission's quiet window (setup/mission.ts), and its timer moves the card to "stopped".
+describe("the watch: a change of the first mission's lead (state \"sent\") reads, a repeat does not", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  function leadWatch(o: { rooms?: RoomId[] } = {}) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    // A fake hub: what index.ts does with the real one.
+    type Ev = { type: string; agentId?: string; status?: string };
+    const subs: ((e: Ev) => void)[] = [];
+    const hub = { subscribe: (f: (e: Ev) => void) => { subs.push(f); }, emitEvent: (e: Ev) => { for (const f of subs) f(e); } };
+    // The card of the mission's lead while the mission is "sent" (index.ts missionLead), else null.
+    let lead: LeadCard | null = { status: "running", turnAt: null };
+    let reads = 0;
+    const kept = { steps: rows({ claude: "done", github: "done", lead: "done" }) };
+    const view = { tour: true, allOpen: false, rooms: o.rooms ?? [] };
+    hub.subscribe(watchTour({
+      store: { view: async () => view } as unknown as TourStore,
+      helper: async () => null,
+      missionLead: async (id) => (id === "lead-shop" ? lead : null),
+      forget: () => {}, read: async () => { reads++; return kept; }, last: () => kept, emit: () => {},
+      delayMs: 5, gapMs: 10, log: () => {},
+    }));
+    // One event, then the watch's own timer (no real wait).
+    const event = async (e: Ev): Promise<void> => {
+      hub.emitEvent(e);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+    };
+    return { event, set: (c: LeadCard | null) => { lead = c; }, reads: () => reads };
+  }
+  const st = (agentId: string, status = "running") => ({ type: "agent-status", agentId, status });
+
+  for (const rooms of [[], ["agents"]] as RoomId[][]) {
+    it(`the lead's turn ends, a new turn, a new turn time: one read each; a repeat reads nothing (rooms: ${rooms.join() || "none"})`, async () => {
+      const w = leadWatch({ rooms });
+      await w.event(st("lead-shop"));
+      expect(w.reads()).toBe(1);
+      await w.event(st("lead-shop"));
+      expect(w.reads()).toBe(1);
+      w.set({ status: "idle", turnAt: 5 });
+      await w.event(st("lead-shop", "idle"));
+      expect(w.reads()).toBe(2);
+      for (let n = 0; n < 3; n++) await w.event(st("lead-shop", "idle"));
+      expect(w.reads()).toBe(2);
+      w.set({ status: "running", turnAt: 5 });
+      await w.event(st("lead-shop"));
+      expect(w.reads()).toBe(3);
+      w.set({ status: "running", turnAt: 9 });
+      await w.event(st("lead-shop"));
+      expect(w.reads()).toBe(4);
+    });
+  }
+
+  it("a lead whose mission is not \"sent\", or another agent: no read", async () => {
+    const w = leadWatch();
+    w.set(null);
+    await w.event(st("lead-shop", "idle"));
+    await w.event(st("w-user"));
+    await w.event(st("lead-other"));
+    expect(w.reads()).toBe(0);
+  });
+
+  it("the card of a lead record: its status and its turn time", () => {
+    const r = { id: "lead-shop", kind: "lead", status: "idle" } as unknown as AgentRecord;
+    expect(leadCard(r)).toEqual({ status: "idle", turnAt: null });
+    expect(leadCard({ ...r, status: "running", turnAt: 7 })).toEqual({ status: "running", turnAt: 7 });
+  });
+
+  it("the server gives the watch the lead's card only for the lead of a mission in state \"sent\"", () => {
+    const index = readFileSync(join(fileURLToPath(new URL("..", import.meta.url)), "index.ts"), "utf8");
+    const at = index.indexOf("hub.subscribe(watchTour({");
+    const part = index.slice(at, index.indexOf("}));", at));
+    expect(part).toMatch(/missionLead: async \(id\) => \{/);
+    expect(part).toContain('mission?.lastState() === "sent" ? await mission.current() : null');
+    expect(part).toContain("rec?.leadId !== id");
+    expect(part).toContain("leadCard(r)");
   });
 });

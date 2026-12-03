@@ -2,7 +2,7 @@
 // says what the user does now, on every page but the Set-up stage. One press goes to the place of
 // the action (page.tsx `go`). The state (what shows, the 2 s / 3 s flashes, the re-reads) is
 // useNextStepState; page.tsx mounts the line once on a desktop and PhoneHeader mounts it on a
-// phone. Later views read the line with useNextStep() (the example task card, the helper's view).
+// phone. Other views read the line with useNextStep() (the repo of the card that makes the lead).
 "use client";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { NextLine, NextTarget } from "../../../server/setup/next";

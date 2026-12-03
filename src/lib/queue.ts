@@ -3,6 +3,7 @@
 // All item text is untrusted: callers render it as plain text.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
 import { sortOpen } from "../../server/chief/queue/priority";
+import { isNotice } from "../../server/chief/queue/notice";
 import { isGone, isRecentAuto, isUndelivered } from "../../server/chief/queue/sections";
 import type { LocalMergeView, MergeBlock, MergeView } from "../../server/chief/queue/merge"; // type-only
 import { chiefFetch, refusalSentence } from "./chief";
@@ -49,10 +50,11 @@ export function sections(items: QueueItem[], now: number): { open: QueueItem[]; 
   };
 }
 
+// A notice has no undo, so it does not take the place of an answer that has one.
 export function latestUndoable(items: QueueItem[], now: number, undoMs: number): QueueItem | null {
   let best: QueueItem | null = null;
   for (const i of items) {
-    if ((i.status !== "answered" && i.status !== "auto") || !i.answer) continue;
+    if ((i.status !== "answered" && i.status !== "auto") || !i.answer || isNotice(i)) continue;
     if (now - i.answer.at > undoMs) continue;
     if (!best || i.answer.at > (best.answer?.at ?? 0)) best = i;
   }

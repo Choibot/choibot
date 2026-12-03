@@ -9,9 +9,10 @@ import {
   type LimitPress,
 } from "../limit/ticket.js";
 import { COORDINATOR_ID } from "../../coordinator/paths.js";
+import { isNotice, NOTICE_DONE, NOTICE_FROM, NOTICE_WORD } from "./notice.js";
 import { hasImages, type QueueItem } from "./types.js";
 
-export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷" };
+export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆" };
 
 const flat = (s: string): string => s.replace(/[\r\n\u2028\u2029\u0085]+/g, " ");
 // A line of agent text that starts (after blanks or invisible format
@@ -102,7 +103,9 @@ function limitNote(item: QueueItem, o: TextOpts): string {
 function parts(item: QueueItem, o: TextOpts): Parts {
   // The console's own items (the deploy ticket, a rule suggestion) have no agent: the head names none.
   const who = item.agentId === CONSOLE_AGENT_ID ? "" : item.agentId === COORDINATOR_ID ? " · Coordinator" : ` · agent-${item.agentId.slice(0, 8)}`;
-  const head = `${QUEUE_GLYPH[item.kind]} ${item.kind} · ${flat(item.repo)}${who} · ${cardAge(o.now - item.createdAt)}\n${unmark(flat(item.title))}`;
+  // A notice is of no repo, area or agent: the head says what made it.
+  const from = isNotice(item) ? `${NOTICE_WORD} · ${NOTICE_FROM}` : `${item.kind} · ${flat(item.repo)}${who}`;
+  const head = `${QUEUE_GLYPH[item.kind]} ${from} · ${cardAge(o.now - item.createdAt)}\n${unmark(flat(item.title))}`;
   const rec = recommended(item);
   let star = "";
   if (rec) {
@@ -140,6 +143,7 @@ function hhmm(at: number, tz?: string, zone = false): string {
 function valueWord(item: QueueItem, value: string): string {
   if (value === "reply") return "replied";
   if (item.pin) return value === "pin" ? "pinned" : value;
+  if (isNotice(item)) return value === NOTICE_DONE.value ? NOTICE_DONE.label.toLowerCase() : value;
   if (item.kind === "pr") return value === "approve" ? "approved" : value === "changes" ? "changes" : value;
   if (item.kind === "preview" || item.kind === "doc") return value === "approve" ? "looks good" : value === "changes" ? "changes" : value;
   return value;
@@ -204,7 +208,10 @@ export function queueCardKeyboard(item: QueueItem, consoleUrl: string): InlineKe
       break;
     }
     // A pin ticket: no answer button (only the console answers it).
-    case "question": if (!item.pin) rows.push([cb("Reply…", `q:r:${id}`)]); break;
+    case "question":
+      if (isNotice(item)) rows.push([cb(NOTICE_DONE.label, `q:a:${id}`)]);
+      if (!item.pin) rows.push([cb("Reply…", `q:r:${id}`)]);
+      break;
     case "doc": rows.push([cb("Looks good", `q:a:${id}`), cb("Changes…", `q:c:${id}`)]); break;
     case "deploy":
       // A run that goes shows no button: a second press does nothing (spec §5.7).

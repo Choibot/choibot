@@ -198,6 +198,27 @@ describe("validateUserAnswer", () => {
   });
 });
 
+describe("validateUserAnswer of a notice", () => {
+  const notice: QueueItem = { ...item("question"), agentId: "console", createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", blocking: false };
+  it("takes Done with no text, or a text; nothing else", () => {
+    expect(validateUserAnswer(notice, { value: "approve" })).toEqual({ ok: true, value: "approve" });
+    expect(validateUserAnswer(notice, { value: "approve", text: " " })).toEqual({ ok: true, value: "approve" });
+    expect(validateUserAnswer(notice, { value: "reply", text: "I freed 5 GB." })).toEqual({ ok: true, value: "reply", text: "I freed 5 GB." });
+    expect(validateUserAnswer(notice, { value: "approve", text: "x" })).toEqual({ ok: false, error: "approve takes no text: send a text as reply" });
+    expect(validateUserAnswer(notice, { value: "reply" })).toEqual({ ok: false, error: "reply needs text" });
+    for (const value of ["changes", "A", "pin", "no", ""]) {
+      expect(validateUserAnswer(notice, { value }), value).toEqual({ ok: false, error: "value must be approve or reply" });
+    }
+    for (const value of ["approve", "reply"]) {
+      expect(validateUserAnswer(notice, { value, text: "x", images: ["d-0123456789abcdef.png"] }), value).toEqual({ ok: false, error: "a notice takes no images" });
+    }
+  });
+  it("a question of an agent still takes only a reply", () => {
+    expect(validateUserAnswer(item("question"), { value: "approve" })).toEqual({ ok: false, error: "value must be reply" });
+    expect(validateUserAnswer({ ...notice, createdBy: { agentId: "console", kind: "console" } }, { value: "approve" })).toEqual({ ok: false, error: "value must be reply" });
+  });
+});
+
 describe("parseRecommend", () => {
   it("validates choice and question", () => {
     expect(parseRecommend(item("choice"), { value: "A", why: "w", ruleIds: ["r_abc12"] }).ok).toBe(true);

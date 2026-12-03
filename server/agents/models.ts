@@ -7,6 +7,11 @@ export type AgentModel = (typeof AGENT_MODELS)[number];
 export const isAgentModel = (v: unknown): v is AgentModel =>
   typeof v === "string" && (AGENT_MODELS as readonly string[]).includes(v);
 
+// The word of a model's full name ("claude-sonnet-5-5" → "sonnet", "claude-opus-5-5[1m]" → "opus"),
+// as the program gives it in its stream. Null: a name with none of the words.
+export const modelWord = (name: string): AgentModel | null =>
+  AGENT_MODELS.find((m) => name.toLowerCase().split(/[^a-z0-9]+/).includes(m)) ?? null;
+
 export const MODEL_REFUSAL = `model must be one of ${AGENT_MODELS.join(", ")}`;
 
 // The console's setting for the model of an agent that has none of its own (owner's answer on

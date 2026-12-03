@@ -15,6 +15,7 @@ import { NAME_RE as CRON_NAME_RE } from "../../bin/lib/cronspec.js";
 import { COORDINATOR_ID } from "../coordinator/paths.js";
 import { FLEET_MASTER_ID } from "./paths.js";
 import { BLOCKED_ALERT_MS, masterMayAnswer, type QuietPolicy } from "./quiet.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
 
 // `lead-removed` and `lead-back`: the user removed a lead or brought it back (chief/leads/remove.ts).
 export type LeadEventKind = "lead-report" | "lead-errored" | "lead-removed" | "lead-back";
@@ -291,11 +292,13 @@ export class EventQueue {
 
   // A due held line passes when the agent still exists (one deleted with no status event had
   // no live PTY) and, in a lead's queue, its wait is not explained. A read that fails passes.
-  private async heldPasses(agentId: string): Promise<boolean> {
+  // "hold": background work is running now (a held waiting is not due then); it is read again.
+  private async heldPasses(agentId: string, h: Held): Promise<"pass" | "drop" | "hold"> {
     const rec = await this.d.agents.load(agentId).catch(() => undefined);
-    if (rec === null) return false;
+    if (rec === null) return "drop";
+    if (rec && h.ev.kind === "waiting" && bgWorks(rec)) return "hold";
     const lead = this.d.quiet?.lead;
-    return !lead || !(await lead.explained(agentId).catch(() => false));
+    return !lead || !(await lead.explained(agentId).catch(() => false)) ? "pass" : "drop";
   }
 
   // Moves the due held lines into the digest and forgets the ones that are over.
@@ -312,11 +315,13 @@ export class EventQueue {
         this.add(h.ev);
       } else if (h.checked === undefined) {
         h.checked = "pending";
-        const settle = (pass: boolean): void => {
+        const settle = (r: "pass" | "drop" | "hold"): void => {
           if (this.held.get(agentId) !== h) return;
-          if (pass) h.checked = "ok"; else this.held.delete(agentId);
+          if (r === "pass") h.checked = "ok";
+          else if (r === "hold") h.checked = undefined;
+          else this.held.delete(agentId);
         };
-        void this.heldPasses(agentId).then(settle, () => settle(true));
+        void this.heldPasses(agentId, h).then(settle, () => settle("pass"));
       }
     }
   }

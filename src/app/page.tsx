@@ -24,7 +24,7 @@ import { QueueView } from "../components/QueueView";
 import { ServerPage } from "../components/server/ServerPage";
 import { AllPages } from "../components/AllPages";
 import { PageView } from "../components/PageView";
-import { allCount, MAX_PAGES, shownOf, type PageSel } from "../lib/pages";
+import { allCount, MAX_PAGES, pageOf, shownOf, type PageSel } from "../lib/pages";
 import { usePages } from "../lib/usePages";
 import { useServerLevel } from "../lib/useServer";
 import { PairCard } from "../components/PairCard";
@@ -40,7 +40,6 @@ import { SHELL_HOLD_MS, SHELL_WAIT_ATTR, leadComposerHint, leadToOpen, runMove, 
 const flushSync = flushNow as (f: () => void) => void;
 import { fetchLeadsState, useLeadsOn } from "../lib/leads";
 import { leadHeadless, useLiveLead } from "../lib/useLiveLead";
-import { ExampleTask } from "../components/setup/ExampleTask";
 import { SettingsGear, SettingsHomeRow, SettingsPage } from "../components/settings/SettingsPage";
 import { applyHashRoute, deviceCodeForward } from "../lib/hashRoute";
 import { markPhoneBack, setupBackWay } from "../lib/phoneBack";
@@ -125,8 +124,12 @@ export default function Page() {
   const onAgentDeleted = (id: string) => { dropAgentTerminal(id); forgetAgent(id); if (id === agentId) selectAgent(null); };
   // The record shown is always the selected agent's: its last fetched record, else its row in the
   // agents list, then the fresh fetch. Never the previous agent's (so "Open in editor" cannot
-  // briefly target its worktree), and no frame with no name in the header.
-  const knownAgent = (id: string): AgentSession | null => agentRecords.get(id) ?? listedAgent(id) ?? null;
+  // briefly target its worktree), and no frame with no name in the header. The model is the one of
+  // the list, which reads the agents again after a change (the event "agent-model").
+  const knownAgent = (id: string): AgentSession | null => {
+    const a = agentRecords.get(id), row = listedAgent(id);
+    return a && row ? { ...a, model: row.model, runModel: row.runModel } : a ?? row ?? null;
+  };
   const selectedAgent = !agentId ? null : agentRecord?.id === agentId ? agentRecord : knownAgent(agentId);
   // A worker's new title (its pane's Rename, or a rename from elsewhere): the remembered record and
   // the shown one take it, so a later open shows no old name first. The list updates itself.
@@ -229,8 +232,7 @@ export default function Page() {
         : leadSel.waits ? <WaitsForSignIn who="Your lead" login={leadSel.waitsLogin === true} onBack={onBack} />
         : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />} work={{ area: leadSel.area, openAgent: openTicketAgent, openTicket: (id) => { queue.dispatch({ t: "focus", id }); openQueue(); } }}
                 headless={leadHeadless(leadSel)} leadHost={leadSel.noTerminal ? { noTerminal: leadSel.noTerminal } : {}}
-                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id, leadSel.host === "headless")}
-                aboveComposer={<ExampleTask area={leadSel.area} />} />}
+                composerHint={leadComposerHint(setupRows(setup.answer), leadSel.id)} />}
     </div></div>
   );
   // "Open agent" on a ticket: the thread of its agent (a worker, a lead or the fleet master).
@@ -244,7 +246,14 @@ export default function Page() {
   // The Server page: the dot of its sidebar row, and "open its thread" on an agent's row.
   const serverLevel = useServerLevel();
   const openFromServer = (id: string) => { setTab("agents"); openTicketAgent(id); };
-  // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #page=, #setup=phone,
+  // A service's ticket opens in the Queue. #service=<name>: kept until the Server page showed it.
+  const openServiceTicket = (id: string) => { setTab("agents"); if (id) queue.dispatch({ t: "focus", id }); openQueue(); };
+  const [serviceToOpen, setServiceToOpen] = useState<string | null>(null);
+  const serverPage = (onBack?: () => void) => (
+    <ServerPage onBack={onBack} onOpenAgent={openFromServer} onOpenExplorer={openInEditor} onOpenTicket={openServiceTicket}
+      service={serviceToOpen} onServiceShown={() => setServiceToOpen(null)} />
+  );
+  // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #service=, #page=, #setup=phone,
   // #settings=devices, #brain=diff): act, then clear the hash.
   useEffect(() => {
     const apply = () => void applyHashRoute(location.hash, {
@@ -258,6 +267,7 @@ export default function Page() {
       pr: seePr,
       // The link of a run's Telegram message: the task's page (a name not in the list shows the list's own "not in the list" state).
       recurring: (name) => { setRecurringTask(name); setTab("recurring"); },
+      service: (name) => { setServiceToOpen(name); setTab("server"); },
       page: setPendingPage,
       // The way back from the account page of "Add your phone" (lib/phoneBack): the place the
       // person left. The set-up step waits for the answer on the set-up home (below: phoneWay).
@@ -289,6 +299,8 @@ export default function Page() {
   // (the SSE `agent-status` event can be raced/dropped), then selects it.
   const [agentReload, setAgentReload] = useState(0);
   const onSpawned = (id: string) => { setAgentReload((n) => n + 1); selectAgent(id); };
+  // Another model: the word in the agent's row.
+  useEvents((e) => { if (e.type === "agent-model") setAgentReload((n) => n + 1); });
   // Desktop: the New agent form is a dialog opened by the sidebar's "+".
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [leadDialogOpen, setLeadDialogOpen] = useState(false);
@@ -358,11 +370,19 @@ export default function Page() {
     // The agent with no session file: its pane shows the terminal (lib/thread shownMode).
     onOpenTerminal: (id) => { setTab("agents"); selectAgent(id); },
     onLeave: leaveSetup,
+    // The tour's pinned page: its page in Pages, or the widget while the list does not have it yet.
+    onOpenPage: (agentId, widgetId) => {
+      const p = pageOf(pages.list, agentId, widgetId);
+      if (p) selectPage(p.id); else selectWidget(agentId, widgetId);
+    },
   };
   // The account line, not signed in: the stage card of the Claude step (the current step) on a
   // console with the tour; Settings > Claude accounts after.
   const onSignIn = () => { if (setupHome) { setTab("agents"); selectAgent(null); setSetupLeft(false); } else openSettings("accounts"); };
   const soloNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll } : setupNav;
+  // The stage with the sidebar: its foot has "Open all rooms", so the stage line has only the
+  // tour cards' "Skip" (the same press; lib/mission stageLink).
+  const sideNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll, skipOnly: true } : setupNav;
   // T4 (design C7): on a desktop, the stage of the tour is the whole page (no sidebar) until the
   // lead is made. When the Leads room opens on the Set-up screen, the stage moves into its sidebar
   // row (lib/stageMove: one view transition, 300 ms) and the main area shows the lead's thread.
@@ -519,7 +539,7 @@ export default function Page() {
           {deprecatedTab}
           {tab === "cockpit" && <CockpitPanel focus={cockpitFocus} />}
           {tab === "recurring" && <RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} />}
-          {tab === "server" && <ServerPage onOpenAgent={openFromServer} onOpenExplorer={openInEditor} />}
+          {tab === "server" && serverPage()}
           {tab === "settings" && <SettingsPage section={settingsAt} onSection={setSettingsAt} chief={queue.view} onOpenAgent={openFromServer} />}
           {shownPage?.kind === "all" && <AllPages list={pages.list} others={pages.others} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} />}
           {/* One element for a page and a widget: a widget pinned here keeps its frame as it turns into a page. */}
@@ -558,7 +578,7 @@ export default function Page() {
               ) : center === "master" ? (
                 <div className={s.agentCenter}><MasterView queue={queue} onSetup={() => { setTab("agents"); selectAgent(null); }} /></div>
               ) : setupHome ? (
-                <div className={s.agentCenter}><SetupPage setup={setup} nav={setupNav} /></div>
+                <div className={s.agentCenter}><SetupPage setup={setup} nav={sideNav} /></div>
               ) : <div className={s.placeholder}>Select or start an agent.</div>}
             </div>
           )}
@@ -622,7 +642,7 @@ export default function Page() {
           </div>
         )}
         {screen === "recurring" && <div className={s.screen}><RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} onBack={goHome} /></div>}
-        {screen === "server" && <div className={s.screen}><ServerPage onBack={goHome} onOpenAgent={openFromServer} onOpenExplorer={openInEditor} /></div>}
+        {screen === "server" && <div className={s.screen}>{serverPage(goHome)}</div>}
         {screen === "page" && shownPage?.kind === "all" && (
           <div className={s.screen}><AllPages phone list={pages.list} others={pages.others} onBack={goHome} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} /></div>
         )}

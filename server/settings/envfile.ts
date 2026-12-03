@@ -9,6 +9,7 @@
 // `choibot setup` (bin/lib/env.ts writeEnvFile) stays the writer a human runs on the box.
 import { randomBytes } from "node:crypto";
 import { SPEC_FIRST_KEY } from "../agents/method.js";
+import { NO_TERMINAL_KEYS } from "../agents/switches.mjs";
 import { constants } from "node:fs";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -31,6 +32,8 @@ export const WRITABLE_KEYS = [
   "AGENT_MODEL",
   // The build method switch (server/settings/method.ts): "1" or "0".
   SPEC_FIRST_KEY,
+  // The three switches of the agents with no terminal (server/settings/noterminal.ts): "1" only.
+  ...NO_TERMINAL_KEYS,
 ] as const;
 export type WritableKey = (typeof WRITABLE_KEYS)[number];
 
@@ -44,8 +47,12 @@ const VALUE_RE_OF: Partial<Record<WritableKey, RegExp>> = {
   FILES_REFUSED_EXTRA: /^(?=.{1,4000}$)\/[A-Za-z0-9._\/-]*(:\/[A-Za-z0-9._\/-]*)*$/,
   // One absolute path: letters, digits, ".", "_", "-" and "/", no empty, "." or ".." part, max 500.
   SHARE_TOOL: SHARE_TOOL_RE,
+  // The switches of the agents with no terminal: the server only turns them on.
+  ...Object.fromEntries(NO_TERMINAL_KEYS.map((k) => [k, /^1$/])),
 };
 const validValue = (k: string, v: string): boolean => (VALUE_RE_OF[k as WritableKey] ?? VALUE_RE).test(v);
+// The server never removes a switch of the agents with no terminal (no turn-off in this version).
+const NO_TERMINAL: ReadonlySet<string> = new Set(NO_TERMINAL_KEYS);
 
 export class EnvWriteError extends Error {}
 
@@ -62,6 +69,7 @@ export function patchEnvText(text: string, changes: EnvChanges): string {
   for (const [k, v] of Object.entries(changes)) {
     if (!(WRITABLE_KEYS as readonly string[]).includes(k)) throw new EnvWriteError(`not a writable key: ${k}`);
     if (v !== null && v !== undefined && !validValue(k, v)) throw new EnvWriteError(`not a valid value for ${k}`);
+    if (v === null && NO_TERMINAL.has(k)) throw new EnvWriteError(`not removable: ${k}`);
   }
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   // Split keeping each line's own end, so an untouched line comes back byte for byte.
@@ -197,6 +205,9 @@ export function envFilePath(env: Record<string, string | undefined>, cwd: string
   return t.startsWith("/") ? t : settingsFile(cwd);
 }
 
+// The switches of the agents with no terminal: the test file sets them only when it holds them. A
+// test file without them keeps the instance's own (chief-instance.sh gives AGENT_HEADLESS=1 in the
+// unit's env, and the runner of the Recurring jobs reads the instance's settings file).
 export async function loadTestEnvFile(env: Record<string, string | undefined>): Promise<void> {
   const t = env.CHIEF_TEST === "1" ? (env.CHIEF_TEST_ENV_FILE ?? "").trim() : "";
   if (!t.startsWith("/")) return;
@@ -204,6 +215,6 @@ export async function loadTestEnvFile(env: Record<string, string | undefined>): 
   if (!keys) return;
   for (const k of WRITABLE_KEYS) {
     if (keys[k] !== undefined) env[k] = keys[k];
-    else delete env[k];
+    else if (!NO_TERMINAL.has(k)) delete env[k];
   }
 }

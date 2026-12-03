@@ -1091,6 +1091,16 @@ describe("/queue", () => {
     return { chief, fake };
   }
 
+  it("opens no preview of an address when a notice is in the list", async () => {
+    const q = withQueue([
+      item("q00000001", "pr"),
+      item("q00000002", "question", { agentId: "console", createdBy: { agentId: "console", kind: "script" }, title: "See https://example.com" }),
+    ]);
+    q.chief.route(topic("/queue"));
+    await q.chief.idle();
+    expect(q.fake.sent[0].opts).toEqual({ threadId: CFG.threadId, noPreview: true });
+  });
+
   it("sends one plain message, one line per open item in score order", async () => {
     const q = withQueue([
       item("q00000001", "preview"),

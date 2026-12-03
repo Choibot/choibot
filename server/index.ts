@@ -2,7 +2,7 @@
 import Fastify from "fastify";
 import next from "next";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir, totalmem } from "node:os";
 import { readFileSync } from "node:fs";
 import { parseMounts } from "./health/sys.js";
 import websocket from "@fastify/websocket";
@@ -19,6 +19,9 @@ import {
   AGENT_DTACH_DIR_RESOLVED, agentSessionName, endConsoleChiefSessionsAtBoot, TerminalManager, helperAgentEnv, probedAgentExec, scrollbackDirFor, type AgentExec,
 } from "./agents/terminal.js";
 import { registerAgentApi, makeRecoveryCtx } from "./agents/api.js";
+import { SubList, settleBg } from "./agents/sublist.js";
+import { subagentStates } from "./agents/subagents.js";
+import { sessionFileFor } from "./agents/threadfile.js";
 import { WidgetStore } from "./widgets/store.js";
 import { AgentTyper } from "./widgets/agent.js";
 import { registerWidgetsApi } from "./widgets/api.js";
@@ -28,13 +31,16 @@ import { pinAnswer, pinAskCheck } from "./pages/pin.js";
 import { registerPagesApi } from "./pages/api.js";
 import { noTerminalLeadsOn, noTerminalOffer, reconcileAgents, resumeAgent, type RecoveryCtx } from "./agents/recovery.js";
 import { startDeadAgentSweep } from "./agents/sweep.js";
+import { startUploadSweep } from "./agents/uploadSweep.js";
 import { hostOf } from "./agents/host.js";
 import { agentExitHandler } from "./agents/exit.js";
 import { bootOneSignIn, reattachSignCheck, startHeldOne } from "./agents/onesignin-wiring.js";
-import { headless, hookPoster, setupHeadless, startHeadless } from "./agents/headless/wiring.js";
+import { headless, headlessHoldWhy, hookPoster, setupHeadless, startHeadless } from "./agents/headless/wiring.js";
+import { streamClaudeVersion } from "./agents/launch.js";
 import { reopenIfClosed, resumeClosedWithPrompt, startClosedPurge } from "./agents/closed.js";
 import { localBranchView, mergeLocalBranch } from "./agents/localrepo.js";
 import { getUsage, peekUsage, registerUsageApi, usageWithin } from "./usage.js";
+import { coreCheckOf, coreGuard } from "./health/core.js";
 import { fixedPlaces, makeHealth, registerHealthApi } from "./health/api.js";
 import { registerBrowseApi } from "./files/browse.js";
 import { auditGit, auditTmpDirs, liveUse, livePid, registerAuditApi, systemMarks, systemMeasure, systemMeasureChildren } from "./audit/api.js";
@@ -72,12 +78,14 @@ import { listRepos as listGhRepos } from "./gh/repos.js";
 import { registerSettingsApi } from "./settings/api.js";
 import { registerShareSettings, shareToolFromEnv } from "./settings/share.js";
 import { registerMethodSettings } from "./settings/method.js";
+import { noTerminalReady, registerNoTerminalSettings } from "./settings/noterminal.js";
 import { registerModelSettings, wrongModelLine } from "./settings/model.js";
 import { registerVersionApi, registerVersionHeader, versionInfo } from "./release.js";
 import { commandFileAtBoot } from "./commandfile.js";
 import { BotCheck, testTelegramApi } from "./settings/telegram.js";
 import { consoleStepProbes, makesStale, registerSetupApi } from "./setup/api.js";
-import { TOUR_LIVE, TourStore, registerTourApi, tourEligible, watchTour } from "./setup/tour.js";
+import { TOUR_LIVE, TourStore, helperCard, leadCard, registerTourApi, tourEligible, watchTour } from "./setup/tour.js";
+import { MissionStore, registerMissionApi } from "./setup/mission.js";
 import { registerSetupActions, type SetupLogin } from "./setup/actions.js";
 import { FirstAgent } from "./setup/firstagent.js";
 import { GithubLogin } from "./setup/ghlogin.js";
@@ -122,7 +130,7 @@ import { registerMasterApi } from "./master/api.js";
 import { ensureFleetMaster, ensureFleetMasterAtBoot, FLEET_MASTER_ID } from "./master/master.js";
 import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe, leadHomeRemoveVia, signinHold } from "./agents/agentlogin.js";
 import { shareCommitName } from "./setup/commitname.js";
-import { isClone, setCloneExec } from "./agents/agentclone.js";
+import { cloneFolders, isClone, setCloneExec } from "./agents/agentclone.js";
 import { setTranscriptReaders } from "./agents/sessionread.js";
 import { masterPaths, resolveMasterDataDir } from "./master/paths.js";
 import { registerCoordinatorApi } from "./coordinator/api.js";
@@ -142,8 +150,9 @@ import { registerWorkApi } from "./chief/work/api.js";
 import { startWorkSweep } from "./chief/work/sweep.js";
 import { checkItemOfLead, linkOnCreate, startWorkWatch } from "./chief/work/watch.js";
 import { WorkStore } from "./chief/work/store.js";
+import { oneLineTitle } from "./chief/messages/lines.js";
 import { openItemOf } from "./chief/leads/close.js";
-import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, LeadRuntimes, masterAccept, type LeadDeps } from "./chief/leads/lead.js";
+import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, leadMaking, LeadRuntimes, masterAccept, type LeadDeps } from "./chief/leads/lead.js";
 import { purgeRemovedLeads } from "./chief/leads/purge.js";
 import { registerChiefApi } from "./chief/api.js";
 import { BoxCodes, firstRunOn, newInstall, registerFirstRun } from "./chief/firstrun.js";
@@ -151,6 +160,12 @@ import { ClaimLinks } from "./chief/claimlink.js";
 import { addDeviceOn, registerAddDevice } from "./chief/adddevice.js";
 import { registerDeployApi } from "./chief/deploy/api.js";
 import { registerLimitApi } from "./chief/limit/api.js";
+import { registerSvcApi } from "./svc/api.js";
+import { SvcCtl } from "./svc/control.js";
+import { makeSvcHelper } from "./svc/helper.js";
+import { SvcManager } from "./svc/manager.js";
+import { SvcStore } from "./svc/store.js";
+import { strongOf, svcWiring, systemRun } from "./svc/wire.js";
 import { LimitTicket } from "./chief/limit/service.js";
 import { makeDeployService } from "./chief/deploy/boot.js";
 import type { DeployService } from "./chief/deploy/service.js";
@@ -164,7 +179,7 @@ import { CardIndex } from "./chief/cards.js";
 import { claudeRuntime } from "./agents/runtimes/claude.js";
 import { bootRelaunch, busyNow, registerRelaunchRoute, relaunchForChief, restartSession, RelaunchRetry, type ChiefRelaunchCtx } from "./chief/relaunch.js";
 import { ChiefTelegram } from "./chief/telegram.js";
-import { HardenedMonitor, codeRouteGate, hardenedDeployment, helperSpawn, parseAgentUid, setAgentHelper } from "./chief/hardened.js";
+import { AGENT_EXEC_DEFAULTS, HardenedMonitor, codeRouteGate, hardenedDeployment, helperSpawn, parseAgentUid, setAgentHelper } from "./chief/hardened.js";
 import { accountUnmanagedLine, chiefAccount, chiefFacts, chiefMisconfigured, chiefWanted, chiefTestSwitch } from "./chief/chiefaccount.js";
 import { ChiefWait, leadGone, startWaited } from "./chief/chiefwait.js";
 import { filesGuard, registerCodeRouteGate } from "./chief/coderoutes.js";
@@ -216,6 +231,7 @@ async function main() {
 
   const hub = new EventHub();
   const store = new SessionStore(agentDataDir(process.env, process.cwd()));
+  const subList = new SubList(join(agentDataDir(process.env, process.cwd()), "subs"));
   // The default login that the user picked on the page (Settings, Claude accounts): read before
   // any agent starts. The agent routes write the same file.
   await loadDefaultLogin(join(resolveAppDataDir(), "default-login.json"));
@@ -264,8 +280,8 @@ async function main() {
   let helperProbeFailed = false;
   if (execUid !== null) {
     agentExec = await probedAgentExec({
-      sudo: process.env.AGENT_SUDO_BIN ?? "/usr/bin/sudo",
-      helper: process.env.AGENT_EXEC_HELPER ?? "/usr/local/bin/choibot-agent-exec",
+      sudo: process.env.AGENT_SUDO_BIN ?? AGENT_EXEC_DEFAULTS.sudo,
+      helper: process.env.AGENT_EXEC_HELPER ?? AGENT_EXEC_DEFAULTS.helper,
       uid: execUid,
     });
     setAgentHelper(agentExec !== undefined);
@@ -401,6 +417,8 @@ async function main() {
   // start in a terminal, with one log line and a warning of the Server page.
   const { warning: headlessWarning } = await setupHeadless({
     agentExec, chiefExec,
+    // The Claude of the launch: below the floor of the stream path, new starts keep a terminal.
+    claudeVersion: () => streamClaudeVersion(process.env),
     deps: {
       agentEnv: (id, extra) => terminals.agentEnvOf(id, extra),
       onExit: exitHandler,
@@ -415,6 +433,11 @@ async function main() {
         hub.emitEvent({ type: "agent-stop", agentId: id, why: stop.why });
       },
       holdLogin: (id, login) => loginHold.hold([id], login),
+      // Only what it runs on: the pick (`model`) stays the model of the next start.
+      runsOn: async (id, model) => {
+        await store.patch(id, { runModel: model });
+        hub.emitEvent({ type: "agent-model", agentId: id, model });
+      },
     },
   });
   // The move of a live lead to its other host: the relaunch of the chief of staff (its inbox is
@@ -432,8 +455,10 @@ async function main() {
   // console's own settings. Only a paired device gets it ("Add a device").
   const door = behindChoiBotDoor(process.env);
   registerProxyHeaderStrip(app);
-  // The version for the door, on the private listener's answers only (server/release.ts).
-  registerVersionHeader(app, ownVersion);
+  // The version and the updater's word for the door, on the private listener's answers only
+  // (server/release.ts). The service comes with the chief's routes, below.
+  let updateService: UpdateService | undefined;
+  registerVersionHeader(app, ownVersion, () => updateService?.doorWord() ?? null);
   // Echo the first offered subprotocol, in every mode (ruling P7): a browser
   // fails the handshake otherwise, and a paired browser offers its user token.
   // None offered → no Sec-WebSocket-Protocol header, as before.
@@ -516,7 +541,7 @@ async function main() {
     link: (lead: string, item: string, ref: string) => linkOnCreate({ store: workStore, agents: store }, lead, item, ref),
   } : undefined;
   const agentApi = registerAgentApi(app, {
-    terminals, store, hub, acted, widgets,
+    terminals, store, hub, acted, widgets, subs: subList,
     ...(workItems ? { work: workItems } : {}),
     // The pane's Interrupt of a headless worker counts as the user's Esc (onWebInput is set below).
     onTyped: (id, data) => onWebInput(id, data),
@@ -546,7 +571,7 @@ async function main() {
       if (!chiefRelaunch) return "failed";
       const r = await relaunchForChief(id, chiefRelaunch.ctx, { force: true });
       if (r.outcome === "retry-on-idle") { chiefRelaunch.retry.arm(id, { force: true }); return "waits"; }
-      if (r.outcome !== "relaunched" && r.outcome !== "gone") console.warn(`[accounts] relaunch of ${id} after a login move: ${r.outcome}${r.error ? ` (${r.error})` : ""}`);
+      if (r.outcome !== "relaunched" && r.outcome !== "gone") console.warn(`[accounts] relaunch of ${id} after a change of its login or model: ${r.outcome}${r.error ? ` (${r.error})` : ""}`);
       return r.outcome === "relaunched" ? "relaunched" : r.outcome === "gone" ? "gone" : "failed";
     },
     relaunchLead,
@@ -657,6 +682,12 @@ async function main() {
   // warning of the Server page with each sample.
   const homesAtBoot = homesLayoutNow();
   if (homesAtBoot) console.warn(`[chief] the agents' homes folder needs a set-up step: ${homesAtBoot.path} (${homesAtBoot.why}); see deploy/RUNBOOK.md, "Close the agents' homes folder"`);
+  // A crash of Claude and its memory (health/core.ts): only with strong protection on, as each
+  // account that has a probed helper. The first check starts now and is never awaited.
+  const coreWarn = agentExec
+    ? coreGuard({ check: coreCheckOf([agentExec, ...(chiefExec ? [chiefExec] : [])]), oneAccount: !chiefWanted() })
+    : null;
+  coreWarn?.warning();
   // The Server page (health/api.ts): the state of the server, read only, for the paired user.
   registerHealthApi(app, {
     gate: chief?.gate,
@@ -667,7 +698,7 @@ async function main() {
       worktreeDir: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
       fixed: fixedPlaces({ env: process.env, checkout: process.cwd(), dataDirs: [resolveAppDataDir(), AGENT_DTACH_DIR_RESOLVED] }),
       homes: () => homesLayoutNow(),
-      extraWarnings: () => (headlessWarning ? [headlessWarning] : []),
+      extraWarnings: () => [headlessWarning, coreWarn?.warning() ?? null].filter((w) => w !== null),
       pages: async () => (await pages.list()).map((p) => widgetDir(widgets.root, p.agentId, p.widgetId)),
     }),
   });
@@ -776,6 +807,11 @@ async function main() {
     app.addHook("onClose", async () => githubApp.stop());
     console.warn("[github] GITHUB_APP_LOGIN=1: the console's own GitHub calls use the ChoiBot app's token once it is connected");
   }
+  // The one restarter of the Settings saves (the Telegram form, the agents with no terminal):
+  // each route sees a restart that the other one scheduled.
+  const settingsRestarter = systemdRestarter(deployUnit(process.env));
+  // When this console started: both Settings routes give it, so the page sees a restart.
+  const bootAt = Date.now() - Math.round(process.uptime() * 1000);
   // The Settings page's add-on status (Telegram, GitHub) and its test message (USER only).
   // `setupSteps` is declared just below: a link action comes only after listen.
   const settings = registerSettingsApi(app, {
@@ -788,8 +824,8 @@ async function main() {
     ghRepos: () => listGhRepos(issuesWorkspace),
     ...(githubApp ? { githubApp: async () => appTokenView(await githubApp.tokenState(), Date.now()) } : {}),
     envFile: envFilePath(process.env, process.cwd()),
-    restarter: systemdRestarter(deployUnit(process.env)),
-    bootAt: Date.now() - Math.round(process.uptime() * 1000),
+    restarter: settingsRestarter,
+    bootAt,
   });
   // "Share outside" (an add-on): the share tool the user sets in Settings, used by the queue's
   // share routes below. Off until set; a save applies at once.
@@ -799,12 +835,35 @@ async function main() {
   registerModelSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
   // The build method switch (agents/method.ts): a save applies at once.
   registerMethodSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
+  // The one button of an install from before: the three switches of the agents with no terminal
+  // (agents/switches.mjs), after the same machine check as the boot, then the restart.
+  registerNoTerminalSettings(app, {
+    envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate,
+    ready: noTerminalReady({ env: process.env, agentExec, chiefExec, claudeVersion: () => streamClaudeVersion(process.env) }),
+    restarter: settingsRestarter, bootAt,
+    holdWhy: headlessHoldWhy,
+  });
   const wrongModel = wrongModelLine();
   if (wrongModel) console.warn(wrongModel);
   // Which version runs (Settings, "Version"; the updater's check after a start): read once, now.
   registerVersionApi(app, ownVersion);
   // The login of the Set-up step: the app's, or gh's own (below).
   const stepLogin = (): SetupLogin => (githubApp ? { state: () => githubApp.loginState(), start: (o) => githubApp.start(o) } : setupLogin);
+  // The tour's first mission (setup/mission.ts): the person asks a lead for a page. The server
+  // sends the text to the lead one time; its view rides on the step list of a tour, and
+  // the step checks of the tour read its record (setup/missionFacts.ts: one rule for both).
+  const mission = chief && areas ? new MissionStore({
+    file: join(resolveAppDataDir(), "mission.json"),
+    workspaceDir: resolveWorkspaceDir(),
+    agents: store,
+    tickets: () => chief.queue.list(),
+    areas: () => areas.read(),
+    send: (id, msgId, text) => composerGate.input(id, { msgId, text }),
+    onChange: () => hub.emitEvent({ type: "tour" }),
+    // A lead that waits for its login takes no line; one that starts has not lost the line.
+    leadWaits: waitsForLogin,
+    leadStarting: (id) => composerGate.starting(id),
+  }) : undefined;
   // The set-up steps and their state (setup/steps.ts): the list `doctor` prints, for the browser.
   const setupBot = new BotCheck({ apiBase: tgApiBase });
   const stepProbes = () => consoleStepProbes({
@@ -814,6 +873,7 @@ async function main() {
     chief: chief && { problem: chief.misconfigured, devices: chief.devices, queue: chief.queue },
     areas, bot: (token) => setupBot.info(token), leadWaits: waitsForLogin,
     link: settings.link ? async () => (await settings.link!.view()).account : undefined,
+    ...(mission ? { mission } : {}),
     ...oneSign.setup,
   });
   // The tour of the rooms (setup/tour.ts, design C2–C5): a new install where leads run, once the
@@ -822,7 +882,8 @@ async function main() {
     file: join(resolveAppDataDir(), "tour.json"),
     eligible: tourEligible({ live: TOUR_LIVE, newInstall: newInstall(), chiefOk: !!chief && chief.misconfigured === null, leadsRun: !!areas }),
     existing: async () => (await store.list()).length > 0 || ((await stepProbes().merged?.())?.count ?? 0) > 0,
-    prWaits: async () => !!chief && (await chief.queue.list()).some((i) => i.kind === "pr" && i.status === "open"),
+    ticketWaits: async () => !!chief && (await chief.queue.list()).some((i) => i.status === "open" && (i.kind === "pr" || i.pin !== undefined)),
+    helperExists: async () => (await store.list()).some(isLeadHelper),
     onChange: () => hub.emitEvent({ type: "tour" }),
   });
   // Decided now, before any agent of this run can make a record (the fleet master, the Coordinator,
@@ -834,17 +895,34 @@ async function main() {
     ...(githubAppOn ? { githubApp: true } : {}),
     strong: () => chief?.hardened() === true,
     tour: () => tour.order(),
+    ended: () => tour.ended(),
     onSteps: (steps) => tour.observe(steps),
     probes: stepProbes,
+    ...(mission ? { mission: () => mission.view() } : {}),
+    // The making state of the tour's area only (a lead of another area changes nothing here).
+    making: async () => {
+      const area = await mission?.area();
+      return area ? leadMaking(area) : { busy: false, failed: false };
+    },
   });
   registerTourApi(app, { ...(chief ? { gate: chief.gate } : {}), store: tour, steps: () => setupSteps.read() });
-  // A pull request ticket changed: the next read of the list checks again (setup/api.ts makesStale).
+  if (mission) registerMissionApi(app, { ...(chief ? { gate: chief.gate } : {}), store: mission, forget: () => setupSteps.forget() });
+  // A pull request ticket or a pin ticket changed: the next read of the list checks again (setup/api.ts
+  // makesStale).
   hub.subscribe((e) => { if (makesStale(e)) setupSteps.forget(); });
   // The room of the next step opens on the event that makes it (a lead's helper starts, waits for
-  // the login, stops; a pull request ticket comes), not on a poll of the page (lead review F4 of #186).
+  // the login, stops; a pull request or pin ticket comes), not on a poll of the page (lead review F4 of
+  // #186).
   hub.subscribe(watchTour({
     store: tour,
-    helper: async (id) => { const r = await store.load(id); return !!r && isLeadHelper(r); },
+    helper: async (id) => { const r = await store.load(id); return r && isLeadHelper(r) ? helperCard(r) : null; },
+    // The lead of a first mission in state "sent": no event comes at the end of its turn.
+    missionLead: async (id) => {
+      const rec = mission?.lastState() === "sent" ? await mission.current() : null;
+      if (rec?.leadId !== id) return null;
+      const r = await store.load(id);
+      return r && leadCard(r);
+    },
     forget: () => setupSteps.forget(),
     read: () => setupSteps.read(),
     last: () => setupSteps.last(),
@@ -886,6 +964,8 @@ async function main() {
   const agentIdentity = agentAuth ? (name: string, email: string) => agentGitIdentity(agentAuth, name, email) : undefined;
   registerSetupActions(app, {
     gate: chief?.gate, login: stepLogin(), repos: setupRepos, first: setupFirst, changed: () => setupSteps.forget(),
+    // The tour's first mission is the page (setup/mission.ts): the old first task refuses.
+    tour: () => tour.order(),
     // "Make a repo on your server" (a set-up with no GitHub) makes it in this folder.
     workspaceDir: issuesWorkspace,
     ...(githubAppOn ? { githubApp: { appUrl: githubAppOn.appUrl } } : {}),
@@ -1106,6 +1186,8 @@ async function main() {
   // limit blocks. It starts after the boot, with the deploy watch.
   let limitTicket: LimitTicket | undefined;
   let stopLimit: (() => void) | undefined;
+  // The services (server/svc): programs that the person approved, run by this account's user manager.
+  let svcManager: SvcManager | undefined;
   if (chief) {
     // The queue Deliverer (spec §5.4). runChiefBoot starts it, after its boot
     // scan; until then an answer's kick only marks the item.
@@ -1145,13 +1227,42 @@ async function main() {
     const kind = ownVersion.kind;
     const updates = kind !== "checkout" || seams.updateDir !== null ? updatePaths(kind, seams.updateDir) : null;
     if (updates) console.warn(`[update] the Update ticket of root's updater (${kind}${updates.test ? ", a test folder" : ""}): it waits for root's status file; no Deploy here`);
-    const deployService = updates
-      ? new UpdateService({ store: chief.queue, paths: updates, running: ownVersion })
-      : await makeDeployService(chief, { dev });
+    if (updates) updateService = new UpdateService({ store: chief.queue, paths: updates, running: ownVersion });
+    const deployService = updateService ?? await makeDeployService(chief, { dev });
     deploy = deployService;
     registerDeployApi(app, { gate: chief.gate, deploy: deployService });
     limitTicket = new LimitTicket({ store: chief.queue, agents: agentApi.limitOps });
     registerLimitApi(app, { gate: chief.gate, limit: limitTicket });
+    // The services: an agent proposes, the person starts, stops and removes (svc/api.ts). The
+    // folders, the helper and the limits for this kind of protection: svc/wire.ts.
+    const svcStrong = strongOf(execUid, agentExec, process.env);
+    let passwd = "";
+    try {
+      if (svcStrong) passwd = readFileSync("/etc/passwd", "utf8");
+    } catch {
+      // No home of the agents' account: the services say "needs an update" (svcWiring).
+    }
+    const svc = svcWiring({
+      strong: svcStrong, servicesDir: process.env.SERVICES_DIR, passwd, home: homedir(),
+      dataDir: agentDataDir(process.env, process.cwd()), node: process.execPath, repoDir: process.cwd(),
+      totalMem: totalmem(), cpus: availableParallelism(), helperOf: makeSvcHelper,
+    });
+    const services = new SvcManager({
+      store: new SvcStore(svc.root),
+      ctl: new SvcCtl({ run: systemRun, unitDir: join(homedir(), ".config/systemd/user"), cgroupRoot: "/sys/fs/cgroup", n: namesDecision().names }),
+      queue: chief.queue, helper: svc.helper, units: svc.units, slice: svc.slice, dataRoot: svc.dataRoot,
+      agentTitle: async (id) => oneLineTitle((await store.load(id))?.label ?? ""),
+    });
+    svcManager = services;
+    registerSvcApi(app, {
+      gate: chief.gate, manager: services,
+      // Basic protection: the console reads the folder of a proposal, so it must be in the agent's own work folder.
+      workDir: svcStrong ? null : async (id) => {
+        const rec = await store.load(id);
+        return rec ? rec.cwd ?? (rec.repo ? rec.worktree : resolveWorkspaceDir()) : null;
+      },
+    });
+    app.addHook("onClose", async () => services.close());
     let poster: CardPoster | undefined;
     // The chat of the ticket cards: the fleet master chat (as before). With a connected account
     // and no fleet master chat: the user's private chat with the bot, so tickets reach the phone
@@ -1271,6 +1382,7 @@ async function main() {
       events: fleetEvents, agents: store,
       weekMetrics: () => weekCounts(chief), hardened: () => chief.hardened(), prWatch,
       previewEnabled: true, ...(workItems ? { work: workItems } : {}),
+      notice: { devices: chief.devices, token: () => chief.noticeToken },
     });
     // The lead routes (spec §13), whenever chief is set (as the queue's): a
     // misconfigured core answers 503 before any dep below is touched, so
@@ -1284,6 +1396,7 @@ async function main() {
       areas: leadDeps?.areas ?? { read: unreachable, setRole: unreachable, setRepos: unreachable, setAvatar: unreachable, nameError: unreachable },
       runtimes: leads ?? { ensure: unreachable },
       ensureLead: (area) => (leadDeps ? ensureLead(leadDeps, area) : unreachable()),
+      changed: () => setupSteps.forget(),
       // Remove and restore a lead (chief/leads/remove.ts); absent: those routes answer 503.
       ...(leadDeps && leads ? {
         removal: {
@@ -1404,6 +1517,17 @@ async function main() {
         hub.emitEvent({ type: "agent-status", agentId: rec.id, status: "idle" });
       }
     }
+    // The work lists of agents that cannot have work any more (session gone, or sub-agents that
+    // ended while the console was down).
+    await settleBg({
+      list: () => store.list(),
+      alive: (id) => (hostOf(id) ?? terminals).hasSession(id),
+      states: async (rec, ids) => {
+        const file = await sessionFileFor(rec, { workspaceDir: resolveWorkspaceDir() });
+        return file.ok ? subagentStates(file.path, ids, { alive: true, now: Date.now() }) : {};
+      },
+      setBg: (id, bg) => store.patch(id, { bg }),
+    });
     // The owner's price services left the repo: drop their records once their scripts are gone.
     await retirePriceServices({ store: serviceStore, alive: (id) => terminals.hasSession(svcTermId(id)) })
       .catch((e) => console.warn("[services] retire skipped:", e));
@@ -1411,6 +1535,8 @@ async function main() {
   } catch (e) {
     console.warn("[server] agent/session reconcile skipped:", e);
   }
+  // The user's files for the agents go after 7 days. A timer: the start does not wait for it.
+  const stopUploadSweep = startUploadSweep({ agents: store, workspaceDir: resolveWorkspaceDir(), clones: cloneFolders(), now: Date.now });
 
   // The inbox takes the master's turn state from its record: by now a dead
   // `running` record has been demoted to idle above.
@@ -1480,6 +1606,7 @@ async function main() {
     try { stopPrWatch?.(); } catch { /* best effort */ }
     try { stopWorkWatch?.(); } catch { /* best effort */ }
     try { stopWorkSweep?.(); } catch { /* best effort */ }
+    try { stopUploadSweep(); } catch { /* best effort */ }
     try { stopDeployWatch?.(); } catch { /* best effort */ }
     try { stopLimit?.(); } catch { /* best effort */ }
     try { stopCardPoster?.(); } catch { /* best effort */ }
@@ -1501,7 +1628,12 @@ async function main() {
   startCodeServer();
   const HOST = process.env.HOST ?? "0.0.0.0";
   await app.listen({ port: PORT, host: HOST });
+  chief?.writeConsoleToken();
   console.log(`${DISPLAY_NAME} on http://${HOST}:${PORT}`);
+  // The services: the units of the records, the stopped ones off, then the watcher. Its folders
+  // are there before the first request (the first steps are not async). A failure is one line,
+  // and the console serves.
+  void svcManager?.boot().catch((e: unknown) => console.warn(`[services] the start of the services failed: ${e instanceof Error ? e.message : String(e)}`));
   // The front proxy's private listener: only with its settings, only on this server's one address
   // in the proxy's network. Any problem: it stays off (the console is then reachable on loopback
   // only), with one line that names the problem.

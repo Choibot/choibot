@@ -284,22 +284,28 @@ const errCode = (e: unknown): string => {
   return typeof code === "string" ? code : String(e);
 };
 
+// Group or world write with no sticky bit.
+const sharedNotSticky = (mode: number): boolean => (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
+
 // Checklist C1 in one repo: what keeps an agent with group write on the repo
 // from changing the config or hooks the user's own git runs (and the drivers
-// no override covers). Problems, in a fixed order; empty when none:
+// no override covers). "Sticky when shared": the sticky bit is asked for only
+// on a folder with group or world write; it has no effect where only the
+// owner can write (a plain clone of the console). Problems, in a fixed order;
+// empty when none:
 // - the top dir not group- or world-writable, or sticky (ruling 2c-6-c: with
 //   write on it an agent renames .git itself and puts its own in place);
 // - .git/config a regular file (not a symlink), owned by consoleUid, 0644;
 // - .git/ owned by consoleUid, not group- or world-writable (ruling F4: the
 //   console's git writes MERGE_MSG, SQUASH_MSG, gc.log … there by path, so
-//   a planted symlink would aim it at any console file), with the sticky bit;
+//   a planted symlink would aim it at any console file), sticky when shared;
 // - .git/hooks/ owned by consoleUid, not group- or world-writable (ruling
-//   2c-6-c: no new hook), with the sticky bit;
+//   2c-6-c: no new hook), sticky when shared;
 // - .git/info/, when there is one, a directory not group- or world-writable
 //   (info/exclude, info/attributes);
 // - no .git/commondir (ruling 2c-6-d: a main repo has none; one moves the
 //   config the user's own git reads);
-// - .git/worktrees/ owned by consoleUid with the sticky bit, and each
+// - .git/worktrees/ owned by consoleUid, sticky when shared, and each
 //   .git/worktrees/<x>/ a directory owned by consoleUid. Not sticky: the
 //   agent's own git replaces HEAD and index there (a rename over the
 //   console-made files), which a sticky bit forbids;
@@ -307,8 +313,8 @@ const errCode = (e: unknown): string => {
 //   owned by consoleUid, not group- or world-writable (else an agent swaps
 //   logs/HEAD for a symlink the console's reflog line follows); .git/logs/HEAD
 //   a regular file owned by consoleUid; .git/logs/refs/ and
-//   .git/logs/refs/heads/ directories owned by consoleUid with the sticky bit
-//   (group-writable: the agent's git logs its own branches there);
+//   .git/logs/refs/heads/ directories owned by consoleUid, sticky when shared
+//   (in a shared repo the agent's git logs its own branches there);
 // - .git/objects/info/, when there is one (ruling H1-a), a directory owned by
 //   consoleUid, not group- or world-writable (git writes commit-graph and
 //   alternates there by path).
@@ -345,7 +351,7 @@ export function checkRepoProtection(repo: string, consoleUid: number): string[] 
       const mode = st.mode & 0o7777;
       if (st.uid !== consoleUid) problems.push(`${label} owner uid ${st.uid}, want ${consoleUid}`);
       if ((mode & 0o022) !== 0) problems.push(`${label} is group- or world-writable (mode ${octal4(mode)})`);
-      if ((mode & 0o1000) === 0) problems.push(`${label} has no sticky bit`);
+      if (sharedNotSticky(mode)) problems.push(`${label} has no sticky bit`);
     } catch (e) {
       problems.push(`${label} unreadable (${errCode(e)})`);
     }
@@ -371,7 +377,7 @@ export function checkRepoProtection(repo: string, consoleUid: number): string[] 
     if (!st.isDirectory()) problems.push(".git/worktrees/ is not a directory");
     else {
       if (st.uid !== consoleUid) problems.push(`.git/worktrees/ owner uid ${st.uid}, want ${consoleUid}`);
-      if ((st.mode & 0o1000) === 0) problems.push(".git/worktrees/ has no sticky bit");
+      if (sharedNotSticky(st.mode)) problems.push(".git/worktrees/ has no sticky bit");
       names = readdirSync(worktrees).sort();
     }
   } catch (e) {
@@ -423,7 +429,7 @@ export function checkRepoProtection(repo: string, consoleUid: number): string[] 
         break;
       }
       if (st.uid !== consoleUid) problems.push(`${label} owner uid ${st.uid}, want ${consoleUid}`);
-      if ((st.mode & 0o1000) === 0) problems.push(`${label} has no sticky bit`);
+      if (sharedNotSticky(st.mode)) problems.push(`${label} has no sticky bit`);
     }
   }
   try {

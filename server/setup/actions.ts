@@ -14,7 +14,9 @@
 //   GET  /api/setup/first          the first agent and its pull request ticket, as states
 //   POST /api/setup/first          start the first agent with its fixed task ({ again: true }: a
 //                                  new one, after the first one stopped with no pull request;
-//                                  { repo }: the name of one repo of the server's own list)
+//                                  { repo }: the name of one repo of the server's own list).
+//                                  A console on the tour gets 409: its first mission is the
+//                                  page (mission.ts), never this fixed task.
 // Every route is for the paired user only (gateUser): an agent, a lead and the fleet master
 // are refused, the reads too (a login code and the names of private repos are in them). A
 // console with no device pairing has no user, so no route here answers.
@@ -60,6 +62,9 @@ export function registerSetupActions(app: FastifyInstance, d: {
   repos: RepoPick;
   // Absent: this console cannot start the first agent from the page (the routes answer 404).
   first?: FirstAgent;
+  // This console has a tour (the tour store): POST /api/setup/first refuses. Absent, false or a
+  // throw (logged): no tour.
+  tour?: () => boolean | Promise<boolean>;
   commitName?: CommitNameDeps;
   // Strong protection: give the commit name to the agents' account too (agentGitIdentity).
   agentIdentity?: (name: string, email: string) => Promise<boolean>;
@@ -213,8 +218,17 @@ export function registerSetupActions(app: FastifyInstance, d: {
     return d.first.view();
   });
 
+  const onTour = async (): Promise<boolean> => {
+    if (!d.tour) return false;
+    try { return (await d.tour()) === true; } catch (e) {
+      log(`[setup] the tour store did not answer: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  };
+
   app.post("/api/setup/first", async (req, reply) => {
     if (!(await user(req, reply))) return reply;
+    if (await onTour()) return reply.code(409).send({ error: "tour" });
     if (!d.first) return reply.code(404).send({ error: "not found" });
     const body = req.body as { again?: unknown; repo?: unknown } | null;
     const again = body?.again === true;

@@ -196,8 +196,14 @@ describe("IssueActions", () => {
     const t = await setup({ dispatch: async () => { await gate; return "agent-1"; } });
     const agents = new SessionStore(await mkdtemp(join(tmpdir(), "issues-agents-")));
     await t.store.create(makeIssue({ repo: null, cardMessageId: 1000, chatMessageIds: [100, 1000] }));
+    // Each call waits until the one before has queued its store update: the order is fixed,
+    // not left to the event loop under load.
+    const updates = vi.spyOn(t.store, "update");
+    const queued = (n: number) => vi.waitFor(() => expect(updates.mock.calls.length).toBeGreaterThanOrEqual(n));
     const losing = t.actions.fix("t100"); // CAS queued first, loses: no repo yet
+    await queued(1);
     void t.actions.setRepo("t100", "app-shop");
+    await queued(2);
     const winning = t.actions.fix("t100"); // CAS queued after the repo is set
     expect(await losing).toEqual({ ok: false, code: 409, error: "pick a repo first" });
     await vi.waitFor(() => expect(t.dispatched).toHaveLength(1));

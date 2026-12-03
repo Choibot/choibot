@@ -89,17 +89,43 @@ export function planSetup(input: SetupInput, env: Env, current: Partial<Record<W
 // the console's own unit a few seconds later, after the answer went out. It runs outside the
 // console's unit, so the restart does not kill it, and the agents keep running (their own scopes).
 // Armed only when the console is the main process of that unit (the deploy ticket's check).
-export type Restarter = { armed(): Promise<Armed>; schedule(): Promise<void> };
+// pending: a restart is being scheduled or is scheduled. Index.ts gives one restarter to every
+// Settings route that restarts (the Telegram form, the agents with no terminal), so each one sees
+// the other's restart. It is set before systemd-run is called: a second save in that time does not
+// schedule a second restart (the one that comes applies its file too): that save gets the promise
+// of the running schedule, so it also sees a schedule that fails. It clears itself after
+// PENDING_MS when the restart did not come, so the page can try again.
+export type Restarter = { armed(): Promise<Armed>; schedule(): Promise<void>; pending?(): boolean };
 
-export function systemdRestarter(unit: string): Restarter {
+type Run = (file: string, args: string[], o: { timeout: number }) => Promise<unknown>;
+
+export const PENDING_MS = 60_000;
+
+export function systemdRestarter(unit: string, run: Run = execFileP, now: () => number = Date.now): Restarter {
   const name = `${unit.replace(/\.service$/, "")}-settings-restart`;
+  let since: number | null = null;
+  // The last schedule: while pending, a second call gets it (its success or its failure).
+  let last: Promise<void> = Promise.resolve();
+  const pending = (): boolean => since !== null && now() - since < PENDING_MS;
   return {
     armed: () => ownUnit(unit),
-    async schedule() {
-      await execFileP("systemd-run", [
-        "--user", "--collect", "--quiet", `--unit=${name}`, "--on-active=3", "--timer-property=AccuracySec=500ms",
-        "--description=ChoiBot restart after a Settings save", "systemctl", "--user", "restart", unit,
-      ], { timeout: 15_000 });
+    schedule() {
+      if (pending()) return last;
+      const at = now();
+      since = at;
+      last = (async () => {
+        try {
+          await run("systemd-run", [
+            "--user", "--collect", "--quiet", `--unit=${name}`, "--on-active=3", "--timer-property=AccuracySec=500ms",
+            "--description=ChoiBot restart after a Settings save", "systemctl", "--user", "restart", unit,
+          ], { timeout: 15_000 });
+        } catch (err) {
+          if (since === at) since = null;
+          throw err;
+        }
+      })();
+      return last;
     },
+    pending,
   };
 }

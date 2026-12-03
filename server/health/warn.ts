@@ -24,8 +24,9 @@ export type Top = { name: string; amount: string } | null;
 // The set-up step of the homes folder (bin/lib/strong-root.ts --homes; deploy/RUNBOOK.md).
 export const HOMES_TODO = "As root on your server, run the homes step of the set-up from a root copy: strong-root.ts --homes --user <console user> --app <its running code folder> (deploy/RUNBOOK.md, \"Close the agents' homes folder\").";
 
-// The helper of strong protection has no h-verbs (or its caps failed) while a switch of the agents
-// with no terminal is on (agents/headless/wiring.ts setupHeadless): those agents start in a terminal.
+// The helper of strong protection is too old (no caps verb) or has no h-verbs while a switch of
+// the agents with no terminal is on (agents/headless/wiring.ts setupHeadless): those agents start
+// in a terminal. Never for a caps with no answer: that is HEADLESS_HELPER_NO_ANSWER.
 export const HEADLESS_HELPER_OLD: Warning = {
   id: "headless-helper-old",
   level: "warn",
@@ -33,6 +34,70 @@ export const HEADLESS_HELPER_OLD: Warning = {
   text: "Agents start in a terminal until it is updated.",
   todo: "Update your server's helper, then restart the console.",
 };
+
+// Strong protection: a switch of the agents with no terminal is on, and the helper of an account
+// did not answer its caps at boot (two tries; agents/headless/wiring.ts hold "noAnswer"). New
+// agents start in a terminal; an agent that runs with no terminal goes on. When HEADLESS_OLD_CLAUDE
+// holds the starts, that one is shown instead.
+export const HEADLESS_HELPER_NO_ANSWER: Warning = {
+  id: "headless-helper-no-answer",
+  level: "warn",
+  title: "This server's helper did not answer.",
+  text: "The console could not check the helper at the start of the console. New agents start in a terminal.",
+  todo: "Restart the console to check again.",
+};
+
+// The same hold "noAnswer", when each helper that failed its caps at boot answered both tries in
+// a form that this console cannot read (agents/terminal.ts CAPS_OTHER_FORM), and no helper was
+// quiet by a time-out or another fault (then HEADLESS_HELPER_NO_ANSWER is shown instead). When
+// HEADLESS_OLD_CLAUDE holds the starts, that one is shown instead.
+export const HEADLESS_HELPER_OTHER_FORM: Warning = {
+  id: "headless-helper-other-form",
+  level: "warn",
+  title: "This server's helper gave an answer that the console cannot read.",
+  text: "The helper answered in a form that this console does not know. New agents start in a terminal.",
+  todo: "Update your server's helper, then restart the console.",
+};
+
+// Basic protection: a switch of the agents with no terminal is on, and the console cannot start a
+// systemd user scope (agents/headless/local.ts probeUserScope). Those agents start in a terminal.
+// Never shown with HEADLESS_HELPER_OLD: that one is for strong protection only.
+export const HEADLESS_NO_SCOPE: Warning = {
+  id: "headless-no-scope",
+  level: "warn",
+  title: "This server cannot start agents with no terminal.",
+  text: "The console cannot start a systemd user scope. Agents start in a terminal.",
+  todo: "Run the console as a service of its user's systemd (the install does this), then restart the console. If the console is already a service, restart the console to check again.",
+};
+
+// A switch of the agents with no terminal is on, and the Claude of the launch is below the floor
+// of the stream path (agents/launch.ts STREAM_MIN_CLAUDE). Both protections. New agents start in a
+// terminal; an agent that runs with no terminal goes on. When HEADLESS_NO_SCOPE holds the starts,
+// that one is shown instead.
+export const HEADLESS_OLD_CLAUDE: Warning = {
+  id: "headless-old-claude",
+  level: "warn",
+  title: "Claude on your server is too old for agents with no terminal.",
+  text: "Agents start in a terminal.",
+  todo: "Update Claude, then restart the console.",
+};
+
+// A crash of Claude can give its memory to the crash reporter: the helper is too old, or its sudoers
+// file has no core limit of 1 byte (server/health/core.ts). A new helper with no such line starts no
+// Claude: the text says it, because a start again of an agent shows no reason of its own. A repair by
+// hand stops no agent, and the line goes when the helper passes: so the repair names the new start (an
+// update with a root part stops every agent itself).
+const START_AGAIN = "Then start each agent again: an agent that runs keeps its old limit.";
+export const CORE_NOT_SAFE: Warning = {
+  id: "core-limit",
+  level: "warn",
+  title: "A crash of Claude can leave its sign-in on your server.",
+  text: "When a program crashes, your server gives its memory to the crash reporter. The helper of the agents does not prevent that for Claude. If an agent does not start, or a sign-in is not saved, this can be the reason.",
+  todo: `${HOMES_TODO} ${START_AGAIN}`,
+};
+// The same on a server with one account for all agents (the homes step refuses it), and for a socket.
+export const CORE_NOT_SAFE_ONE: Warning = { ...CORE_NOT_SAFE, todo: `As root on your server, add the core limit to the helper's sudoers file, then copy the new helper (deploy/RUNBOOK.md, "Strong protection on a new server"). ${START_AGAIN}` };
+export const CORE_NOT_SAFE_SOCKET: Warning = { ...CORE_NOT_SAFE, todo: "As root on your server, change kernel.core_pattern: it starts with \"@\", and no limit of the helper stops that." };
 
 export function warningsOf(s: {
   disks: Disk[];

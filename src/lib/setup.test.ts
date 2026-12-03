@@ -228,7 +228,8 @@ describe("the list of a console with a tour", () => {
     const rows = setupRows({ ...answer(steps), tour: true });
     expect(rows.map((r) => r.id)).toEqual(TOUR_STEPS.map((s) => s.id));
     expect(rows.find((r) => r.id === "lead")).toMatchObject({ title: "Make your lead", optional: false, state: "turn" });
-    expect(rows.find((r) => r.id === "agent")).toMatchObject({ title: "Give your lead a first task" });
+    expect(rows.find((r) => r.id === "agent")).toMatchObject({ title: "Ask your lead for a page" });
+    expect(rows.find((r) => r.id === "merge")).toMatchObject({ title: "Pin your first page" });
     expect(progress(rows).total).toBe(9);
     // No tour (every console before it, and an older server): the old list, as it was.
     const old = setupRows(answer(steps));
@@ -257,5 +258,36 @@ describe("the list of a console with a tour", () => {
     expect((await of({ tour: true, next: null })).next).toBeNull();
     expect((await of({ tour: true, next: "junk" })).next).toBeNull();
     expect("next" in (await of({}))).toBe(false);
+  });
+
+  it("the stage line of a tour row is the count only (its card has the title); the old list keeps the title", () => {
+    const tour = TOUR_STEPS.map((s) => step(s.id, ["lead", "agent", "merge", "phone", "telegram"].includes(s.id) ? (s.id === "lead" ? "done" : "todo") : "done", "x"));
+    const rows = setupRows({ ...answer(tour), tour: true });
+    expect(headline(rows)).toBe("Step 8 of 9");
+    expect(headline(setupRows(HALF))).toBe("Step 5 of 8 · Connect GitHub");
+  });
+
+  it("the mission goes to the rows agent and merge (the same object), the making state to the row lead; only with a tour", () => {
+    const mission = { state: "sent", area: "shop", repo: "shop", ask: "Make a page", tries: 1, ticket: null } as const;
+    const making = { busy: true, failed: false };
+    const steps = TOUR_STEPS.map((s) => step(s.id, "todo", "x"));
+    const rows = setupRows({ ...answer(steps), tour: true, mission, making });
+    expect(rows.find((r) => r.id === "agent")?.mission).toBe(mission);
+    expect(rows.find((r) => r.id === "merge")?.mission).toBe(mission);
+    expect(rows.find((r) => r.id === "lead")?.making).toEqual(making);
+    expect(rows.filter((r) => r.mission).map((r) => r.id)).toEqual(["agent", "merge"]);
+    expect(rows.filter((r) => r.making).map((r) => r.id)).toEqual(["lead"]);
+    const old = setupRows({ ...answer(steps), mission, making });
+    expect(old.some((r) => r.mission || r.making)).toBe(false);
+  });
+
+  it("fetchSetup keeps a mission with a known state and the making state as two yes/no", async () => {
+    const of = async (extra: object) => fetchSetup({ fetch: (async () => json(200, { steps: [], checkedAt: 1, home: true, ...extra })) as never });
+    const mission = { state: "helper", area: "shop", repo: "shop", ask: "a", tries: 1, ticket: null };
+    expect((await of({ mission })).mission).toEqual(mission);
+    expect(await of({ mission: { state: "junk" } })).not.toHaveProperty("mission");
+    expect(await of({ mission: "x" })).not.toHaveProperty("mission");
+    expect((await of({ making: { busy: true, failed: "yes" } })).making).toEqual({ busy: true, failed: false });
+    expect(await of({})).not.toHaveProperty("making");
   });
 });

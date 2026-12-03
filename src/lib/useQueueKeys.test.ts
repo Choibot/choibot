@@ -26,6 +26,14 @@ describe("key table", () => {
     expect(act("c", { focused: item({ kind: "pr" }) })).toEqual({ t: "changes" });
     expect(act("c", { focused: item({ kind: "choice" }) })).toBeNull();
   });
+  it("a notice: a is Done, r opens the reply, c and Enter do nothing; another question has no a", () => {
+    const n = item({ kind: "question", choice: undefined, agentId: "console", createdBy: { agentId: "console", kind: "script" } });
+    expect(act("a", { focused: n })).toEqual({ t: "approve" });
+    expect(act("r", { focused: n })).toEqual({ t: "reply" });
+    expect(act("c", { focused: n })).toBeNull();
+    expect(act("Enter", { focused: n })).toBeNull();
+    expect(act("a", { focused: item({ kind: "question", choice: undefined }) })).toBeNull();
+  });
   it("a doc: a approves, c asks for changes, r and m do nothing", () => {
     const d = item({ kind: "doc", choice: undefined });
     expect(act("a", { focused: d })).toEqual({ t: "approve" });

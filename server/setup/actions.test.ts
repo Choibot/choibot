@@ -38,7 +38,7 @@ let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "setup-actions-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<string, string>; gitFails?: boolean; first?: { ok: false; why: string } | null; agentIdentity?: (n: string, e: string) => Promise<boolean>; gitVersion?: string } = {}) {
+function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<string, string>; gitFails?: boolean; first?: { ok: false; why: string } | null; agentIdentity?: (n: string, e: string) => Promise<boolean>; gitVersion?: string; tour?: () => boolean | Promise<boolean> } = {}) {
   const a = Fastify();
   const did: string[] = [];
   const agents = { load: async (id: string) => (["w1", "lead-app", "fleet-master"].includes(id)
@@ -86,6 +86,7 @@ function app(o: { gate?: boolean; misconfigured?: string | null; git?: Record<st
     ...(o.agentIdentity ? { agentIdentity: o.agentIdentity } : {}),
     workspaceDir: dir,
     ...(o.gitVersion !== undefined ? { gitVersion: async () => o.gitVersion! } : {}),
+    ...(o.tour ? { tour: o.tour } : {}),
     now: () => 2,
     log: (s: string) => { logs.push(s); },
   });
@@ -351,6 +352,23 @@ describe("the first agent, as the user", () => {
     // A path under another key is not read at all.
     expect((await call("POST", "/api/setup/first", user, { path: "/ws/api", cwd: "/tmp" })).statusCode).toBe(200);
     expect(did).toEqual(["first start in api", "first start in /ws/api", "first start in ../api", "first start in other", "first start"]);
+  });
+
+  it("a console in the tour order: the POST answers 409 and starts nothing; the GET reads as before; off the tour, the POST starts", async () => {
+    const on = app({ tour: async () => true });
+    const res = await on.call("POST", "/api/setup/first", user);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "tour" });
+    expect((await on.call("POST", "/api/setup/first", user, { again: true })).statusCode).toBe(409);
+    expect((await on.call("GET", "/api/setup/first", user)).statusCode).toBe(200);
+    expect(on.did).toEqual(["first view"]);
+    const off = app({ tour: () => false });
+    expect((await off.call("POST", "/api/setup/first", user)).statusCode).toBe(200);
+    expect(off.did).toEqual(["first start"]);
+    // A tour store that does not answer: the list as it was (no tour), and a line in the log.
+    const bad = app({ tour: () => { throw new Error("disk"); } });
+    expect((await bad.call("POST", "/api/setup/first", user)).statusCode).toBe(200);
+    expect(bad.logs.join("\n")).toMatch(/tour store did not answer: disk/);
   });
 
   it("answers 404 on a console that cannot start it", async () => {

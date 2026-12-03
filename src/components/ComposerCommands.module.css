@@ -1,0 +1,44 @@
+/* src/components/ComposerCommands.module.css — the list of commands over the chat, above the message
+   box. The look of the model's menu (ModelPick.module.css). Its place is from .field (Composer.module.css). */
+.list {
+  position: absolute;
+  left: -1px;
+  bottom: calc(100% + 7px);
+  z-index: 20;
+  min-width: 280px;
+  max-width: calc(100% + 2px);
+  padding: 4px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow), var(--shadow-pop);
+  font-family: var(--font-sans);
+  transform-origin: bottom left;
+  animation: listIn 0.12s ease-out both;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font: var(--weight-regular) var(--text-sm) var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.row[aria-selected="true"], .row:active { background: var(--bg-2); }
+/* One column for the names. */
+.name { flex: none; min-width: 5em; color: var(--ink-0); }
+.what { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+
+@keyframes listIn {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) { .list { animation: none; } }
+
+@media (max-width: 768px) {
+  .list { min-width: 0; width: calc(100% + 2px); }
+  .row { min-height: 44px; font-size: var(--text-phone); touch-action: manipulation; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; user-select: none; }
+}

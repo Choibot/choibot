@@ -20,23 +20,39 @@ import { names } from "../../names.mjs";
 import { CLONE_NO_HELPER, cloneFolders, isClone, ownClonePath, ownFolderProblem } from "../agentclone.js";
 import { ensureSessionAsAgent } from "../sessionread.js";
 import { readPlanAsAgent } from "../tasksread.js";
+import { claudeSafeText, claudeStartProblem } from "./claude-commands.js";
 
 // Build the argv for an interactive `claude` PTY session from a preset.
 // Interactive mode (no -p) starts the TUI; a trailing positional prompt is
 // submitted as the first user turn. (If a future CLI version stops
 // auto-submitting the positional in interactive mode, the fallback is to spawn
 // without it and write `prompt + "\r"` to the PTY once ready — see terminal.ts.)
+// A prompt that claude can take as something other than the first user turn (one word of the
+// form of a command name, an address scheme://…, a leading "-": claude-commands.ts) throws, with
+// the same words as the helper's refusal; spawnAgent refuses it first, with a line for the user.
+// The prompt goes after "--", and the text of --append-system-prompt and the id of --resume go
+// in the same argv word as their option (--x=<value>): claude scans its argv for some option
+// words, and a value of its own word could be one of them.
+// The text rule of an argv word (claude-commands.ts claudeTextProblem: a control character other
+// than LF and TAB, more than 131071 bytes) comes first, as in the helper; the start entries refuse
+// such a prompt first, with a line for the user. The system prompt is console-made (rules, role
+// prompts, chief files): each refused control character in it becomes a space (claudeSafeText), here
+// because this one place covers every source of it, so a start never fails on a rule text.
 export function buildClaudeArgs(preset: Preset, opts: ArgOpts = {}): string[] {
   const args: string[] = [];
   if (preset.model) args.push("--model", preset.model);
   if (preset.effort) args.push("--effort", preset.effort);
-  if (preset.systemPrompt) args.push("--append-system-prompt", preset.systemPrompt);
+  if (preset.systemPrompt) args.push(`--append-system-prompt=${claudeSafeText(preset.systemPrompt)}`);
   args.push("--dangerously-skip-permissions");
   if (opts.promptSnapshotOff) args.push("--system-prompt-snapshot", "off");
   if (opts.projectSourcesOff) args.push("--setting-sources", "user");
   if (opts.settingsPath) args.push("--settings", opts.settingsPath);
-  if (opts.resume) args.push("--resume", opts.resume);
-  if (opts.prompt && opts.prompt.trim()) args.push(opts.prompt);
+  if (opts.resume) args.push(`--resume=${opts.resume}`);
+  if (opts.prompt && opts.prompt.trim()) {
+    const problem = claudeStartProblem(opts.prompt);
+    if (problem) throw new Error(problem.reason);
+    args.push("--", opts.prompt);
+  }
   return args;
 }
 

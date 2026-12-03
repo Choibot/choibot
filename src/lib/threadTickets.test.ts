@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
+import { SERVICE_CLOSED } from "../../server/svc/ticket";
 import type { Shown } from "./thread";
-import { agentTickets, canUndo, closedAt, closedText, kindWord, threadRows, ticketPhase, type Row } from "./threadTickets";
+import { agentTickets, canUndo, closedAt, closedMark, closedText, kindWord, threadRows, ticketPhase, type Row } from "./threadTickets";
 
 const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
 const min = (n: number): number => T0 + n * 60_000;
@@ -20,7 +21,7 @@ const answered = (id: string, at: number, answerAt: number, p: Partial<QueueItem
   ticket(id, at, { status: "answered", answer: { value: "A", by: "user", via: "tab", at: answerAt }, ...p });
 
 const shape = (rows: Row[]): string[] => rows.map((r) =>
-  r.type === "ticket" ? `ticket:${r.item.id}:${r.phase}${r.moved ? ":moved" : ""}`
+  r.type === "ticket" ? `ticket:${r.item.id}:${r.phase}`
     : r.type === "steps" ? `steps:${r.steps.map((s) => s.id).join("+")}`
     : r.type === "day" ? "day" : `${r.type}:${r.item.id}`);
 
@@ -45,66 +46,62 @@ describe("agentTickets", () => {
 
 describe("threadRows", () => {
   it("is the plain block list with no tickets", () => {
-    expect(shape(threadRows([user("u1", min(0)), agent("a1", min(1))], [], min(5), 0, day))).toEqual(["msg:u1", "msg:a1"]);
+    expect(shape(threadRows([user("u1", min(0)), agent("a1", min(1))], [], min(5), day))).toEqual(["msg:u1", "msg:a1"]);
   });
 
   it("puts a ticket where the agent asked", () => {
     const items = [user("u1", min(0)), agent("a1", min(2)), agent("a2", min(6))];
-    expect(shape(threadRows(items, [ticket("q1", min(3))], min(9), 0, day))).toEqual(["msg:u1", "msg:a1", "ticket:q1:open", "msg:a2"]);
+    expect(shape(threadRows(items, [ticket("q1", min(3))], min(9), day))).toEqual(["msg:u1", "msg:a1", "ticket:q1:open", "msg:a2"]);
   });
 
   it("puts a ticket after the last block when nothing came later", () => {
     const items = [user("u1", min(0)), agent("a1", min(2))];
-    expect(shape(threadRows(items, [ticket("q1", min(3))], min(9), 0, day))).toEqual(["msg:u1", "msg:a1", "ticket:q1:open"]);
+    expect(shape(threadRows(items, [ticket("q1", min(3))], min(9), day))).toEqual(["msg:u1", "msg:a1", "ticket:q1:open"]);
   });
 
   it("does not split a run of steps: the ticket follows the run it was made in", () => {
     const items = [user("u1", min(0)), step("s1", min(1), min(2)), step("s2", min(3), min(4)), step("s3", min(5), min(6)), agent("a1", min(7))];
-    expect(shape(threadRows(items, [ticket("q1", min(4))], min(9), 0, day))).toEqual(["msg:u1", "steps:s1+s2+s3", "ticket:q1:open", "msg:a1"]);
+    expect(shape(threadRows(items, [ticket("q1", min(4))], min(9), day))).toEqual(["msg:u1", "steps:s1+s2+s3", "ticket:q1:open", "msg:a1"]);
   });
 
   it("keeps two tickets of one moment in the order they were made", () => {
     const items = [user("u1", min(0)), step("s1", min(1), min(2)), agent("a1", min(7))];
-    const rows = threadRows(items, [ticket("q1", min(3), { kind: "pr" }), ticket("q2", min(4), { kind: "preview" })], min(9), 0, day);
+    const rows = threadRows(items, [ticket("q1", min(3), { kind: "pr" }), ticket("q2", min(4), { kind: "preview" })], min(9), day);
     expect(shape(rows)).toEqual(["msg:u1", "steps:s1", "ticket:q1:open", "ticket:q2:open", "msg:a1"]);
   });
 
-  it("shows an open ticket from before the loaded range at the bottom", () => {
+  it("gives no row to a ticket from before the loaded range, open or closed", () => {
     const items = [user("u1", min(10)), agent("a1", min(11))];
-    const rows = threadRows(items, [ticket("q1", min(3)), ticket("q2", min(12))], min(20), 0, day);
-    expect(shape(rows)).toEqual(["msg:u1", "msg:a1", "ticket:q2:open", "ticket:q1:open:moved"]);
+    const rows = threadRows(items, [ticket("q1", min(3)), ticket("q2", min(12))], min(20), day);
+    expect(shape(rows)).toEqual(["msg:u1", "msg:a1", "ticket:q2:open"]);
   });
 
   it("hides a closed or snoozed ticket from before the loaded range until its page loads", () => {
     const old = [answered("q1", min(3), min(4)), ticket("q2", min(3), { status: "withdrawn" }), ticket("q3", min(3), { status: "snoozed", snoozedUntil: min(90) })];
     const items = [user("u1", min(10)), agent("a1", min(11))];
-    expect(shape(threadRows(items, old, min(20), 0, day))).toEqual(["msg:u1", "msg:a1"]);
+    expect(shape(threadRows(items, old, min(20), day))).toEqual(["msg:u1", "msg:a1"]);
     const withOlder = [agent("a0", min(1)), ...items];
-    expect(shape(threadRows(withOlder, old, min(20), 0, day))).toEqual([
+    expect(shape(threadRows(withOlder, old, min(20), day))).toEqual([
       "msg:a0", "ticket:q1:answered", "ticket:q2:withdrawn", "ticket:q3:snoozed", "msg:u1", "msg:a1",
     ]);
   });
 
-  it("keeps a ticket that was answered at the bottom there, as a line, while the undo window is open", () => {
+  it("shows the session line of an answer whose ticket is out of range, and drops it when the page loads", () => {
     const items = [user("u1", min(10)), user("u2", min(21), "choice: A", { via: "queue", ref: "q1" })];
     const t = answered("q1", min(3), min(20));
-    const tenMin = 10 * 60_000;
-    expect(shape(threadRows(items, [t], min(22), tenMin, day))).toEqual(["msg:u1", "ticket:q1:answered:moved"]);
-    // The window passed: the line goes (it shows in its own place when that page loads), the session line stays.
-    expect(shape(threadRows(items, [t], min(31), tenMin, day))).toEqual(["msg:u1", "msg:u2"]);
-    // A ticket withdrawn there has no undo: it goes at once.
-    expect(shape(threadRows(items, [ticket("q1", min(3), { status: "withdrawn" })], min(22), tenMin, day))).toEqual(["msg:u1", "msg:u2"]);
+    expect(shape(threadRows(items, [t], min(22), day))).toEqual(["msg:u1", "msg:u2"]);
+    const withOlder = [agent("a0", min(1)), ...items];
+    expect(shape(threadRows(withOlder, [t], min(22), day))).toEqual(["msg:a0", "ticket:q1:answered", "msg:u1"]);
   });
 
-  it("shows a snoozed ticket again as open at the bottom when its snooze ended", () => {
+  it("gives no row to a snoozed ticket whose snooze ended while its place is out of range", () => {
     const items = [user("u1", min(10))];
     const t = ticket("q1", min(3), { status: "snoozed", snoozedUntil: min(30) });
-    expect(shape(threadRows(items, [t], min(20), 0, day))).toEqual(["msg:u1"]);
-    expect(shape(threadRows(items, [t], min(31), 0, day))).toEqual(["msg:u1", "ticket:q1:open:moved"]);
+    expect(shape(threadRows(items, [t], min(31), day))).toEqual(["msg:u1"]);
   });
 
-  it("shows an open ticket of a thread with no messages", () => {
-    expect(shape(threadRows([], [ticket("q1", min(3))], min(9), 0, day))).toEqual(["ticket:q1:open:moved"]);
+  it("gives no row to an open ticket of a thread with no messages", () => {
+    expect(shape(threadRows([], [ticket("q1", min(3))], min(9), day))).toEqual([]);
   });
 
   it("shows the answer one time: the session line of a shown, answered ticket is left out", () => {
@@ -112,7 +109,7 @@ describe("threadRows", () => {
       user("u1", min(0)), agent("a1", min(2)),
       user("u2", min(5), "choice: A (first)", { via: "queue", ref: "q1" }), agent("a2", min(6)),
     ];
-    const rows = threadRows(items, [answered("q1", min(3), min(5) - 400)], min(9), 0, day);
+    const rows = threadRows(items, [answered("q1", min(3), min(5) - 400)], min(9), day);
     expect(shape(rows)).toEqual(["msg:u1", "msg:a1", "ticket:q1:answered", "msg:a2"]);
   });
 
@@ -124,26 +121,26 @@ describe("threadRows", () => {
       user("u4", min(8), "choice: B (second)", { via: "queue", ref: "q1" }),
     ];
     const open = ticket("q1", min(3), { history: [{ value: "A", by: "user", via: "tab", at: min(5) }] });
-    expect(shape(threadRows(items, [open], min(7), 0, day))).toEqual(["msg:a1", "ticket:q1:open", "msg:u2", "msg:u3", "msg:u4"]);
+    expect(shape(threadRows(items, [open], min(7), day))).toEqual(["msg:a1", "ticket:q1:open", "msg:u2", "msg:u3", "msg:u4"]);
     const again = answered("q1", min(3), min(8) - 300);
-    expect(shape(threadRows(items, [again], min(9), 0, day))).toEqual(["msg:a1", "ticket:q1:answered", "msg:u2", "msg:u3"]);
+    expect(shape(threadRows(items, [again], min(9), day))).toEqual(["msg:a1", "ticket:q1:answered", "msg:u2", "msg:u3"]);
   });
 
   it("keeps the session line when its ticket is not shown, and a line of another ticket", () => {
     const items = [user("u1", min(10)), user("u2", min(11), "pr: approved", { via: "queue", ref: "q1" }), user("u3", min(12), "x", { via: "queue", ref: "q9" })];
-    const rows = threadRows(items, [answered("q1", min(3), min(11) - 200), answered("q2", min(10) + 5, min(13))], min(20), 0, day);
+    const rows = threadRows(items, [answered("q1", min(3), min(11) - 200), answered("q2", min(10) + 5, min(13))], min(20), day);
     expect(shape(rows)).toEqual(["msg:u1", "ticket:q2:answered", "msg:u2", "msg:u3"]);
   });
 
   it("keeps the session line of a withdrawn ticket's earlier answer", () => {
     const items = [agent("a1", min(2)), user("u2", min(5), "choice: A", { via: "queue", ref: "q1" })];
     const t = ticket("q1", min(3), { status: "withdrawn", closedAt: min(8) });
-    expect(shape(threadRows(items, [t], min(9), 0, day))).toEqual(["msg:a1", "ticket:q1:withdrawn", "msg:u2"]);
+    expect(shape(threadRows(items, [t], min(9), day))).toEqual(["msg:a1", "ticket:q1:withdrawn", "msg:u2"]);
   });
 
   it("ignores an item with no time when it places a ticket", () => {
     const items = [user("u0", 0), user("u1", min(1)), agent("a1", min(4))];
-    expect(shape(threadRows(items, [ticket("q1", min(2))], min(9), 0, day))).toEqual(["msg:u0", "msg:u1", "ticket:q1:open", "msg:a1"]);
+    expect(shape(threadRows(items, [ticket("q1", min(2))], min(9), day))).toEqual(["msg:u0", "msg:u1", "ticket:q1:open", "msg:a1"]);
   });
 });
 
@@ -195,6 +192,34 @@ describe("closedText", () => {
     expect(closedText(ticket("q1", T0, { kind: "pr", pr: branch, status: "withdrawn", lastError: "merged" }))).toBe("Branch merged");
     expect(closedText(ticket("q1", T0, { status: "withdrawn", lastError: "closed" }))).toBe("PR closed");
     expect(closedText(ticket("q1", T0, { status: "withdrawn", lastError: "agent-gone" }))).toBe("Agent gone");
+  });
+  it("a notice closes as Done or as the typed text, with no undo, and is in no thread", () => {
+    const n = ticket("q1", T0, { kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" } });
+    const said = (a: Partial<NonNullable<QueueItem["answer"]>>) => closedText({ ...n, status: "answered", answer: { value: "reply", by: "user", via: "tab", at: T0, ...a } });
+    expect(kindWord(n)).toBe("Notice");
+    expect(kindWord({ ...n, createdBy: { agentId: "console", kind: "console" } })).toBe("Question");
+    expect(said({ value: "approve" })).toBe("Done");
+    expect(said({ text: "I look at it" })).toBe("I look at it");
+    const done: QueueItem = { ...n, status: "answered", answer: { value: "approve", by: "user", via: "tab", at: T0 }, closedAt: T0 };
+    const gone: QueueItem = { ...n, status: "withdrawn", closedAt: T0 };
+    expect([closedMark(done), closedMark(gone), closedText(gone)]).toEqual(["✓", "×", "Withdrawn"]);
+    expect(canUndo(done, T0, min(10) - T0, false)).toBe(false);
+    for (const i of [n, done, gone]) for (const a of ["a1", "fleet-master", "coordinator", "lead-x"]) expect(agentTickets([i], a), `${i.status} ${a}`).toEqual([]);
+  });
+  it("a service ticket closes in the words of what happened, with a tick for work that was done", () => {
+    const at = (lastError?: string) => ticket("q1", T0, { kind: "service", status: "withdrawn", ...(lastError ? { lastError } : {}) });
+    const said = (lastError?: string) => `${closedMark(at(lastError))} ${closedText(at(lastError))}`;
+    expect(said(SERVICE_CLOSED.started)).toBe("✓ Started");
+    expect(said(SERVICE_CLOSED.updated)).toBe("✓ Updated");
+    expect(said(SERVICE_CLOSED.again)).toBe("✓ Started again");
+    expect(said(SERVICE_CLOSED.installed)).toBe("× Installed, not started");
+    expect(said(SERVICE_CLOSED.unfinished)).toBe("× Update not complete");
+    expect(said(SERVICE_CLOSED.notNow)).toBe("× Not now");
+    expect(said(SERVICE_CLOSED.replaced)).toBe("× Closed: a newer proposal replaced it");
+    expect(said(SERVICE_CLOSED.stopped)).toBe("× Stopped by you");
+    expect(said(SERVICE_CLOSED.removed)).toBe("× Removed");
+    expect(said(SERVICE_CLOSED.gone)).toBe("× Closed: it is no longer open");
+    expect(said()).toBe("× Dismissed");
   });
 });
 

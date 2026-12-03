@@ -310,11 +310,14 @@ describe("build.sh: index v2 flags, checked before the build", () => {
     const last = text.trimEnd().split("\n").at(-1);
     const script = `set -euo pipefail\nsay() { :; }\ndie() { echo "$*" >&2; exit 1; }\nUPDATER_WARNING="warning: one before"\n${text.slice(a, b)}echo "the build"\n${last}\n`;
     writeFileSync(join(dir, "run.sh"), script);
-    const r = spawnSync("bash", [join(dir, "run.sh")], { encoding: "utf8", env: { ...env, UNMERGED: "0", UPDATER_FROM: other, UPDATER_COMMIT: good } });
+    const at = (main: string) => spawnSync("bash", [join(dir, "run.sh")], { encoding: "utf8", env: { ...env, UNMERGED: "0", UPDATER_FROM: other, UPDATER_COMMIT: good, UPD_MAIN: main } });
+    const r = at(git("rev-parse", "HEAD"));
     const WARNING = `warning: origin/main of ${other} has later commits that change the updater (listed above); give the newest, or agree on the older one`;
     expect(r.status).toBe(0);
     expect(r.stdout).toBe("the build\n");
     expect(r.stderr).toBe(`${WARNING}\nwarning: one before\n${WARNING}\n`);
+    // The list is of the main that the ancestor check read (UPD_MAIN), not of a later fetch.
+    expect(at(good).stderr).toBe("warning: one before\n");
   });
 
   it("a checkout with no origin/main is refused, also with --unmerged", () => {
@@ -355,6 +358,24 @@ describe("build.sh: index v2 flags, checked before the build", () => {
   it("good flags go on to the build (here: the commit is looked at next)", () => {
     expect(build("--updater-from", other, "--updater-commit", good, "--root-floor", "4", "--revoke", "3,5,9").err).toMatch(PAST);
     expect(build().err).toMatch(PAST);
+  });
+
+  it("--security has no value; it goes to index-v2 only, and only when given", () => {
+    expect(build("--security").err).toMatch(PAST);
+    expect(build("--security", "true").err).toContain("unknown argument: true");
+    // No test here reaches the end of a build: the lines of its step run with a stand-in for release.mjs.
+    const text = readFileSync(BUILD, "utf8");
+    const from = text.indexOf('step "index.json"');
+    const to = text.indexOf("# No half release:");
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const stage = join(dir, "stage");
+    mkdirSync(join(stage, "node", "bin"), { recursive: true });
+    writeFileSync(join(stage, "node", "bin", "node"), '#!/bin/sh\nshift\necho "$@"\n', { mode: 0o755 });
+    const calls = (security: string) => execFileSync("bash", ["-c", `set -euo pipefail; step() { :; }; HERE=h REL=r FACTS=f STAGE=$1 ROOT_FLOOR=4 REVOKE=3 UPDATER_COMMIT= TRUST= ${security}\n${text.slice(from, to)}`, "x", stage], { encoding: "utf8", env }).trim().split("\n");
+    expect(text).toMatch(/^UPDATER_FROM=.* SECURITY=0$/m);
+    expect(calls("SECURITY=0")).toEqual([`index r f ${stage}`, `index-v2 r f ${stage} --root-floor 4 --revoke 3`]);
+    expect(calls("SECURITY=1")).toEqual([`index r f ${stage}`, `index-v2 r f ${stage} --root-floor 4 --revoke 3 --security`]);
   });
 
   it("the updater step ends with a regular file of mode 0755 whatever the umask, and the later chmod keeps it", () => {

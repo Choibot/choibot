@@ -230,7 +230,7 @@ echo "Couldn't log in: That code wasn't accepted."; exit 1
     try {
       await mkdir(join(base, "ws"), { recursive: true });
       await store.save({ id: "11111111-1111-4111-8111-111111111111", repo: "", worktree: join(base, "ws"), cwd: join(base, "ws"), branch: "", baseBranch: "", sessionId: null,
-        hookToken: "tok", status: "idle", createdAt: 1, waitsLogin: { until: Date.now() + 60_000, prompt: "x" } } as AgentRecord);
+        hookToken: "tok", status: "idle", createdAt: 1, waitsLogin: { until: Date.now() + 60_000, prompt: "x y" } } as AgentRecord);
       await a.inject({ method: "POST", url: "/api/accounts/default/login", payload: {} });
       await a.inject({ method: "POST", url: "/api/accounts/login/code", payload: { code: GOOD } });
       await until("done");
@@ -345,12 +345,12 @@ describe("accounts api: a login at its limit", () => {
 
   it("a new agent that names no login starts on a login with room", async () => {
     const { a, terminals } = await setUp();
-    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } });
     expect(res.statusCode).toBe(202);
     expect((await store.load(res.json().id))?.account).toBe("work");
     expect(terminals.spawned[0].env?.CLAUDE_CONFIG_DIR).toBe(join(paths.root, "work"));
     // A login that the request names is kept, also at its limit.
-    const named = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi", account: "default" } });
+    const named = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there", account: "default" } });
     expect((await store.load(named.json().id))?.account).toBeUndefined();
     await a.close();
   });
@@ -530,6 +530,20 @@ describe("accounts api: a login at its limit", () => {
     expect((await store.load(quiet))?.account).toBeUndefined();
     await a.close();
   });
+
+  it("“Move all agents”: an agent with a sub-agent at work stays; one with an old command, or no bg, moves", async () => {
+    const { a, terminals } = await setUp();
+    const sub = "11111111-1111-4111-8111-111111111111", cmd = "22222222-2222-4222-8222-222222222222", none = "33333333-3333-4333-8333-333333333333";
+    await worker(sub, "work", { status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] });
+    await worker(cmd, "work", { status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] });
+    await worker(none, "work", { status: "idle" });
+    for (const id of [sub, cmd, none]) terminals.spawn({ id, cwd: "/", args: [] });
+    terminals.spawned.length = 0;
+    const res = await a.inject({ method: "POST", url: "/api/accounts/work/move", payload: { to: "default" } });
+    expect(res.json()).toEqual({ moved: 2, waits: 0, failed: 0, working: 1 });
+    expect((await store.load(sub))?.account).toBe("work");
+    await a.close();
+  });
 });
 
 // A limit cuts an agent (the lead's order of 2026-11-20): the reason in plain facts, "go on"
@@ -553,7 +567,11 @@ describe("an agent and a Claude login at its limit", () => {
       spawn(o: SpawnCall) { live.add(o.id); this.spawned.push(o); },
       kill(id: string) { this.killed.push(id); setTimeout(() => live.delete(id), 10); },
       has(id: string) { return live.has(id); },
-      inputReady(id: string) { return live.has(id); },
+      // A screen that does not take a paste (a start whose screen is not ready in time).
+      notReady: new Set<string>(),
+      inputReady(id: string) { return live.has(id) && !this.notReady.has(id); },
+      // The session of `id` ended at once (no wait of kill).
+      end(id: string) { live.delete(id); },
       hasSession: async () => false, reattach: async () => null,
       write(id: string, data: string) { this.typed.push({ id, data }); },
       resize() {}, attach() { return null; },
@@ -782,7 +800,7 @@ describe("an agent and a Claude login at its limit", () => {
 
   it("a new agent with no login named, the default one at its limit: it starts on the login with room, and the record says why", async () => {
     const { a, t } = await setUp();
-    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } });
     expect(res.statusCode).toBe(202);
     expect(res.json().startedOn.from).toBe("me@x.io");
     const rec = await store.load(res.json().id);
@@ -794,9 +812,92 @@ describe("an agent and a Claude login at its limit", () => {
     await a.close();
   });
 
+  // Second read N1: a waiting worker with no first task got one word kept for its start
+  // (agents/closed.ts). The start has no prompt argument, and the line is typed in one time.
+  it("a waiting worker whose kept line is one word starts with no prompt, then the line is typed in", async () => {
+    const { a, t, api, state } = await setUp({ usage: ALL_FULL });
+    for (const [id, line] of [["w-ok", "ok"], ["w-dash", "-x"], ["w-url", "cc://x"]] as const) {
+      await worker(id, { sessionId: null, waitsLogin: { until: Date.now() + 60_000, prompt: line } });
+    }
+    state.usage = ONE_FULL;
+    await api.checkWaiting();
+    expect(t.spawned.map((x) => x.id).sort()).toEqual(["w-dash", "w-ok", "w-url"]);
+    for (const s of t.spawned) expect(s.args.filter((w) => ["ok", "-x", "cc://x", "--"].includes(w))).toEqual([]);
+    for (let i = 0; i < 100 && t.typed.length < 6; i++) await new Promise((r) => setTimeout(r, 5));
+    const pastes = t.typed.filter((x) => x.data !== "\r").map((x) => [x.id, x.data]).sort();
+    expect(pastes).toEqual([["w-dash", "\x1b[200~-x\x1b[201~"], ["w-ok", "\x1b[200~ok\x1b[201~"], ["w-url", "\x1b[200~cc://x\x1b[201~"]]);
+    for (const id of ["w-ok", "w-dash", "w-url"]) expect((await store.load(id))?.waitsLogin).toBeUndefined();
+    await a.close();
+  });
+
+  // Review item 1c: a waiting worker's kept line that no Claude argv word can hold (a control
+  // character other than LF and TAB, more than 131071 bytes; a record from before that rule): the
+  // start goes on without it. No prompt word, nothing typed, no kept line after, status idle, and
+  // the log line names the id only.
+  it("a waiting worker whose kept line has a control character or is too long starts with no prompt; nothing is typed", async () => {
+    const { a, t, api, state } = await setUp({ usage: ALL_FULL });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const lines = { "w-esc": "fix \u001b[31mthe secret bug", "w-cr": "two secret\rwords", "w-long": "é".repeat(65536) } as const;
+      for (const [id, line] of Object.entries(lines)) await worker(id, { sessionId: null, waitsLogin: { until: Date.now() + 60_000, prompt: line } });
+      state.usage = ONE_FULL;
+      await api.checkWaiting();
+      expect(t.spawned.map((x) => x.id).sort()).toEqual(["w-cr", "w-esc", "w-long"]);
+      for (const sp of t.spawned) expect(sp.args.filter((w) => w === "--" || w === lines[sp.id as keyof typeof lines])).toEqual([]);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(t.typed).toEqual([]);
+      for (const id of Object.keys(lines)) {
+        const r = await store.load(id);
+        expect([id, r?.waitsLogin, r?.firstPrompt, r?.status]).toEqual([id, undefined, undefined, "idle"]);
+        expect(warn.mock.calls.map((c) => c.join(" "))).toContain(`[accounts] ${id}: its kept first message cannot go to Claude (a control character or too long); the start goes on without it`);
+      }
+      expect(warn.mock.calls.flat().join(" ")).not.toContain("secret");
+    } finally { warn.mockRestore(); }
+    await a.close();
+  });
+
+  // The lead's word on N1 (2026-11-30): a kept line is never dropped in silence. The screen is not
+  // ready at the start: the line stays kept. The next start types it in one time, with no prompt
+  // word in the argument list. The hook of the typed line clears it, and a later start types
+  // nothing.
+  it("a kept one-word line whose screen was not ready: the next start types it in once, a start after it types nothing", async () => {
+    const { a, t, api, state } = await setUp({ usage: ALL_FULL });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missed = () => warn.mock.calls.some((c) => String(c[0]).includes("w-late: its kept first message was not typed in (starting)"));
+    try {
+      await worker("w-late", { sessionId: null, waitsLogin: { until: Date.now() + 60_000, prompt: "continue" } });
+      t.notReady.add("w-late");
+      state.usage = ONE_FULL;
+      await api.checkWaiting();
+      for (let i = 0; i < 100 && !missed(); i++) await new Promise((r) => setTimeout(r, 5));
+      expect(missed()).toBe(true);
+      expect(t.typed).toEqual([]);
+      expect((await store.load("w-late"))?.firstPrompt).toBe("continue");
+
+      t.end("w-late");
+      t.notReady.delete("w-late");
+      expect((await a.inject({ method: "POST", url: "/api/agents/w-late/resume" })).statusCode).toBe(202);
+      for (let i = 0; i < 100 && t.typed.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      expect(t.typed).toEqual([{ id: "w-late", data: "\x1b[200~continue\x1b[201~" }, { id: "w-late", data: "\r" }]);
+
+      // Claude takes the line in: its UserPromptSubmit hook clears the kept line (api.ts).
+      expect((await hook(a, "w-late", "UserPromptSubmit")).statusCode).toBeLessThan(300);
+      expect((await store.load("w-late"))?.firstPrompt).toBeUndefined();
+      t.end("w-late");
+      expect((await a.inject({ method: "POST", url: "/api/agents/w-late/resume" })).statusCode).toBe(202);
+      await settle();
+      expect(t.spawned.map((x) => x.id)).toEqual(["w-late", "w-late", "w-late"]);
+      for (const s of t.spawned) expect(s.args.filter((w) => w === "continue" || w === "--")).toEqual([]);
+      expect(t.typed).toHaveLength(2);
+    } finally {
+      warn.mockRestore();
+      await a.close();
+    }
+  });
+
   it("the console has no usage numbers yet (a start a moment ago): the pick waits for a new read", async () => {
     const { a } = await setUp({ usage: () => null, usageNow: async () => ONE_FULL() });
-    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } });
     expect((await store.load(res.json().id))?.account).toBe("work");
     await a.close();
   });
@@ -842,11 +943,11 @@ describe("an agent and a Claude login at its limit", () => {
     expect((await a.inject({ method: "GET", url: `/api/agents/${id}` })).json().waitsLogin).toEqual({ until: null, signin: true });
     // A read with no answer is not a sign-out: a new worker starts.
     login.read = { loggedIn: false, email: null, plan: null, unknown: true };
-    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } })).json().waitsLogin).toBeUndefined();
+    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } })).json().waitsLogin).toBeUndefined();
     expect(t.spawned).toHaveLength(1);
     // A named login is not held.
     login.read = { loggedIn: false, email: null, plan: null };
-    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi", account: "work" } })).json().waitsLogin).toBeUndefined();
+    expect((await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there", account: "work" } })).json().waitsLogin).toBeUndefined();
     expect(t.spawned).toHaveLength(2);
     // Still signed out: the check starts nothing. Signed in again: the waiting worker starts.
     await api.checkWaiting();
@@ -903,12 +1004,12 @@ describe("an agent and a Claude login at its limit", () => {
     const login: { read: LoginRead } = { read: { loggedIn: true, email: null, plan: null } };
     const state = { usage: ALL_FULL };
     const { a, api } = await setUp({ usage: () => state.usage(), agentStatus: new AgentLoginStatus(async () => login.read, { keepMs: 0 }) });
-    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x y" } })).json().id as string;
     expect((await store.load(id))?.waitsLogin?.signin).toBeUndefined();
     state.usage = NONE_FULL;
     login.read = { loggedIn: false, email: null, plan: null };
     await api.checkWaiting();
-    expect((await store.load(id))?.waitsLogin).toMatchObject({ until: null, signin: true, prompt: "x" });
+    expect((await store.load(id))?.waitsLogin).toMatchObject({ until: null, signin: true, prompt: "x y" });
     await a.close();
   });
 
@@ -1006,7 +1107,7 @@ describe("an agent and a Claude login at its limit", () => {
 
   it("two checks at the same time start a waiting worker once: the second reads the record again", async () => {
     const { a, t, api, state, events } = await setUp({ usage: ALL_FULL });
-    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x y" } })).json().id as string;
     state.usage = ONE_FULL;
     const starts = () => events.filter((e) => e.type === "agent-status" && e.agentId === id && e.status === "running").length;
     // The first check reads the list, then waits; the second check starts the worker meanwhile.
@@ -1032,7 +1133,7 @@ describe("an agent and a Claude login at its limit", () => {
   it("strong: the hold of a new worker reads the sign-in with a cap; no answer in time is not known, and the worker starts", async () => {
     const { a, t } = await setUp({ usage: NONE_FULL, agentStatus: new AgentLoginStatus(() => new Promise<LoginRead>(() => {}), { keepMs: 0 }), holdReadMs: 30 });
     const t0 = Date.now();
-    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } });
     expect(Date.now() - t0).toBeLessThan(2_000);
     expect(res.json().waitsLogin).toBeUndefined();
     expect(t.spawned).toHaveLength(1);
@@ -1041,10 +1142,10 @@ describe("an agent and a Claude login at its limit", () => {
 
   it("a worker that waits for room: Resume starts no session", async () => {
     const { a, t } = await setUp({ usage: ALL_FULL });
-    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x" } })).json().id as string;
+    const id = (await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "x y" } })).json().id as string;
     expect((await a.inject({ method: "POST", url: `/api/agents/${id}/resume` })).json()).toMatchObject({ outcome: "waits" });
     expect(t.spawned).toEqual([]);
-    expect((await store.load(id))?.waitsLogin?.prompt).toBe("x");
+    expect((await store.load(id))?.waitsLogin?.prompt).toBe("x y");
     await a.close();
   });
 
@@ -1135,7 +1236,7 @@ describe("an agent and a Claude login at its limit", () => {
 
   it("each login has room: a new agent starts on the default login with no note", async () => {
     const { a } = await setUp({ usage: NONE_FULL });
-    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi" } });
+    const res = await a.inject({ method: "POST", url: "/api/agents", payload: { prompt: "hi there" } });
     const rec = await store.load(res.json().id);
     expect(rec?.account).toBeUndefined();
     expect(rec?.startedOn).toBeUndefined();

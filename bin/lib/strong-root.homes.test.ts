@@ -13,10 +13,10 @@ import { SSHD_DIRS, SSHD_DROPIN } from "./agentjobs.js";
 import {
   COPY_DIRS, COPY_FILES, FIXED_PATH, HELPER_SESSIONS_LINE, HELPER_SESSIONS_SH, HOMES_DONE, HOMES_ENTRIES, HOMES_FILE_CHECK, JOBS_DENY, LOADED_NAMES, SSH_DENY,
   RESTART_SESSIONS_LINE, SESSIONS_MARK, STRONG_DEFAULTS, USER_RE,
-  applyPlan, chiefGroupProblem, chiefHomes, chiefTmpDir, confWithKeys, findOldHomes, findStrays, homesLayoutProblem, homesPlan, homesRefusal,
-  homesRootMode, homesRootWant, layoutNow, movedDir, moveStrays, noTrailingSlash, planText, runRootCopy, strongPlan,
+  CORE_COMMENT, CORE_KNOWN_SH, CORE_SOCKET_SH, applyPlan, chiefGroupProblem, chiefHomes, chiefTmpDir, confWithKeys, helperConfText, findOldHomes, findStrays, homesLayoutProblem, homesPlan, homesRefusal,
+  homesRootMode, homesRootWant, layoutNow, movedDir, moveStrays, noTrailingSlash, planText, runRootCopy, strongPlan, sudoersWithCore,
   type Action, type CopyFs, type DirAction, type Exec, type HomesFs, type LayoutAction, type LayoutFs, type LayoutStat, type Proc, type Step,
-  type StraysAction, type StraysFs, type StrongFacts,
+  type StrayIds, type StraysAction, type StraysFs, type StrongFacts,
 } from "./strong-root.js";
 
 // ---- fixtures (copied from strong-root.test.ts: they are not exported there)
@@ -97,6 +97,8 @@ function world(over: Record<string, Node | null> = {}): Record<string, Node> {
     [`${H}/uploads`]: { kind: "dir", uid: IDS.consoleUid, gid: GID.shared, mode: 0o2750 },
     [`${H}/settings`]: { kind: "dir", uid: IDS.consoleUid, gid: GID.shared, mode: 0o2750 },
     [`${H}/cron-spool`]: { kind: "dir", uid: IDS.consoleUid, gid: GID.shared, mode: 0o2770 },
+    [`${H}/.headless`]: { kind: "dir", uid: IDS.workerUid, gid: 1001, mode: 0o700 },
+    [`${CHIEF_DIR}/.headless`]: { kind: "dir", uid: IDS.chiefUid, gid: GID.chief, mode: 0o700 },
     ...over,
   };
   return Object.fromEntries(Object.entries(w).filter((e): e is [string, Node] => e[1] !== null));
@@ -221,8 +223,24 @@ describe("the full plan: the homes folder", () => {
       { dir: `${H}/uploads`, owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: `${H}/settings`, owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: `${H}/cron-spool`, owner: "choibot", group: "choibot-shared", mode: 0o2770 },
+      { dir: `${H}/.headless`, owner: "choibot-agent", group: "choibot-agent", mode: 0o700, exact: true },
       { dir: CHIEF_DIR, owner: "root", group: "choibot-chief", mode: 0o3770 },
+      { dir: `${CHIEF_DIR}/.headless`, owner: "choibot-chief", group: "choibot-chief", mode: 0o700, exact: true },
+      { dir: "/srv/choibot/services", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
     ]);
+  });
+
+  it("the folders of the agents with no terminal: each of its account, 0700, and the helper's config names both", () => {
+    for (const plan of [full, fromCopy]) {
+      const dirs = actions(plan).filter((a): a is DirAction => "dir" in a && a.dir.endsWith("/.headless"));
+      expect(dirs.map((d) => [d.dir, d.owner, d.mode])).toEqual([[`${H}/.headless`, "choibot-agent", 0o700], [`${CHIEF_DIR}/.headless`, "choibot-chief", 0o700]]);
+      // The second account's folder comes after its homes folder.
+      const acts = actions(plan);
+      expect(acts.findIndex((a) => "dir" in a && a.dir === `${CHIEF_DIR}/.headless`)).toBe(acts.findIndex((a) => "dir" in a && a.dir === CHIEF_DIR) + 1);
+    }
+    const conf = helperConfText(FACTS, STRONG_DEFAULTS).split("\n");
+    expect(conf).toContain(`HEADLESS_DIR=${H}/.headless`);
+    expect(conf).toContain(`CHIEF_HEADLESS_DIR=${CHIEF_DIR}/.headless`);
   });
 
   it("the strays step comes after the chmod of the homes folder and before the folder actions", () => {
@@ -234,7 +252,7 @@ describe("the full plan: the homes folder", () => {
       expect(chmod).toBeGreaterThan(-1);
       expect(strays).toBe(chmod + 1);
       expect(firstDir).toBe(strays + 1);
-      expect(acts[strays]).toEqual({ strays: H, owner: "choibot" });
+      expect(acts[strays]).toEqual({ strays: H, owner: "choibot", agent: "choibot-agent" });
       expect(actions(plan).filter((a) => "strays" in a)).toHaveLength(1);
     }
   });
@@ -288,6 +306,8 @@ const latin1 = (b: Buffer[]): string[] => b.map((n) => n.toString("latin1"));
 
 describe("findStrays and moveStrays on a real folder", () => {
   const uid = process.getuid?.() ?? -1;
+  // The console's uid, and a workers' uid that owns no entry here (a real folder is of this user).
+  const ids = (consoleUid: number, agentUid: number | null = uid + 7): StrayIds => ({ consoleUid, agentUid });
   let base = "";
   let homes = "";
   let nonUtf8 = false;
@@ -338,21 +358,38 @@ describe("findStrays and moveStrays on a real folder", () => {
 
   it("finds each entry that the set-up does not make, and each folder of the set-up that is a link or of another owner, sorted by bytes", () => {
     // As the console user: uploads and settings are its own; clones is not root's here.
-    expect(latin1(findStrays(homes, uid))).toEqual(all());
+    expect(latin1(findStrays(homes, ids(uid)))).toEqual(all());
     // As root sees clones (root's): it stays.
-    expect(latin1(findStrays(homes, uid, seam(["clones"])))).toEqual(all().filter((n) => n !== "clones"));
+    expect(latin1(findStrays(homes, ids(uid), seam(["clones"])))).toEqual(all().filter((n) => n !== "clones"));
     // Another console uid: uploads and settings are not of the console.
-    expect(latin1(findStrays(homes, uid + 1, seam(["clones"])))).toEqual(
+    expect(latin1(findStrays(homes, ids(uid + 1), seam(["clones"])))).toEqual(
       [...all().filter((n) => n !== "clones"), "settings", "uploads"].sort((a, b) => Buffer.compare(Buffer.from(a, "latin1"), Buffer.from(b, "latin1"))),
     );
     // A folder of the console's that is root's is not of its owner either.
-    expect(latin1(findStrays(homes, uid, seam(["clones", "uploads"])))).toContain("uploads");
+    expect(latin1(findStrays(homes, ids(uid), seam(["clones", "uploads"])))).toContain("uploads");
+  });
+
+  it(".headless stays only as a real folder of the workers' account", () => {
+    mkdirSync(join(homes, ".headless"), { mode: 0o700 });
+    // Of the workers' uid: it stays (uploads and settings stay as the console's).
+    expect(latin1(findStrays(homes, ids(uid, uid), seam(["clones"])))).toEqual(all().filter((n) => n !== "clones"));
+    // Of another uid than the workers' (the console's here), with no workers' uid known, or root's: it moves.
+    expect(latin1(findStrays(homes, ids(uid), seam(["clones"])))).toContain(".headless");
+    expect(latin1(findStrays(homes, ids(uid, null), seam(["clones"])))).toContain(".headless");
+    expect(latin1(findStrays(homes, ids(uid, uid), seam(["clones", ".headless"])))).toContain(".headless");
+    // A link or a file of that name moves.
+    rmSync(join(homes, ".headless"), { recursive: true });
+    symlinkSync(join(base, "outside"), join(homes, ".headless"));
+    expect(latin1(findStrays(homes, ids(uid, uid), seam(["clones"])))).toContain(".headless");
+    rmSync(join(homes, ".headless"));
+    writeFileSync(join(homes, ".headless"), "");
+    expect(latin1(findStrays(homes, ids(uid, uid), seam(["clones"])))).toContain(".headless");
   });
 
   it("a name that only looks like one of the set-up is a stray", () => {
     mkdirSync(join(homes, "Uploads"));
     mkdirSync(join(homes, "uploads "));
-    const s = latin1(findStrays(homes, uid, seam(["clones"])));
+    const s = latin1(findStrays(homes, ids(uid), seam(["clones"])));
     expect(s).toContain("Uploads");
     expect(s).toContain("uploads ");
     expect(s).not.toContain("uploads");
@@ -366,7 +403,7 @@ describe("findStrays and moveStrays on a real folder", () => {
 
   it.skipIf(uid === 0)("the real mkdir makes the new folder 0700; it is not root's here, so nothing moves", () => {
     const before = readdirSync(homes, { encoding: "buffer" }).length;
-    const r = moveStrays({ strays: homes, owner: "choibot" }, uid, AT);
+    const r = moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT);
     expect(r).toEqual({ lines: [], stuck: [], why: `${moved} is not a real folder of root with mode 0700. Nothing was moved.` });
     const st = statSync(moved);
     expect(st.isDirectory()).toBe(true);
@@ -378,10 +415,10 @@ describe("findStrays and moveStrays on a real folder", () => {
   it("an existing folder of that name: the real mkdir fails with EEXIST (no recursive mkdir), and nothing moves", () => {
     mkdirSync(moved);
     writeFileSync(join(moved, "earlier"), "e\n");
-    const r = moveStrays({ strays: homes, owner: "choibot" }, uid, AT);
+    const r = moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT);
     expect(r).toEqual({ lines: [], stuck: [], why: `${moved} cannot be made (EEXIST). Nothing was moved.` });
     expect(readdirSync(moved)).toEqual(["earlier"]);
-    expect(latin1(findStrays(homes, uid))).toEqual(all());
+    expect(latin1(findStrays(homes, ids(uid)))).toEqual(all());
   });
 
   it("the real mkdir of the strays has no recursive option (the source text)", () => {
@@ -390,14 +427,14 @@ describe("findStrays and moveStrays on a real folder", () => {
 
   it("a homes folder that cannot be read: why, and nothing is made", () => {
     const none = join(base, "none");
-    expect(moveStrays({ strays: none, owner: "choibot" }, uid, AT)).toEqual({ lines: [], stuck: [], why: `${none} cannot be read (ENOENT).` });
+    expect(moveStrays({ strays: none, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT)).toEqual({ lines: [], stuck: [], why: `${none} cannot be read (ENOENT).` });
     expect(readdirSync(base).sort()).toEqual(["agent-homes", "outside", "spool-target"]);
   });
 
   it("a new folder that cannot be read after its mkdir: one line, and nothing moves", () => {
     const base0 = seam([]);
     const fsx = seam([], { lstat: (x) => { if (x === moved) throw Object.assign(new Error("gone"), { code: "EIO" }); return base0.lstat(x); } });
-    expect(moveStrays({ strays: homes, owner: "choibot" }, uid, AT, fsx)).toEqual({ lines: [], stuck: [], why: `${moved} cannot be read (EIO). Nothing was moved.` });
+    expect(moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT, fsx)).toEqual({ lines: [], stuck: [], why: `${moved} cannot be read (EIO). Nothing was moved.` });
     expect(readdirSync(moved)).toEqual([]);
   });
 
@@ -405,13 +442,13 @@ describe("findStrays and moveStrays on a real folder", () => {
     const clean = join(base, "clean");
     mkdirSync(clean);
     for (const d of ["uploads", "settings", "cron-spool"]) mkdirSync(join(clean, d));
-    expect(moveStrays({ strays: clean, owner: "choibot" }, uid, AT)).toEqual({ lines: [`${clean} holds only the folders of the set-up.`], stuck: [], why: null });
+    expect(moveStrays({ strays: clean, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT)).toEqual({ lines: [`${clean} holds only the folders of the set-up.`], stuck: [], why: null });
     expect(readdirSync(base).filter((n) => n.includes("-moved-"))).toEqual([]);
   });
 
   it("with a new folder of root: each stray moves by a rename; links move as links; nothing is followed or removed; the folders of the right owner stay", () => {
     const fsx = seam(["clones"]);
-    const r = moveStrays({ strays: homes, owner: "choibot" }, uid, AT, fsx);
+    const r = moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT, fsx);
     expect(fsx.mkdirs).toEqual([[moved, 0o700]]);
     expect(r.why).toBeNull();
     expect(r.stuck).toEqual([]);
@@ -441,7 +478,7 @@ describe("findStrays and moveStrays on a real folder", () => {
         renameSync(a, b);
       },
     });
-    const r = moveStrays({ strays: homes, owner: "choibot" }, uid, AT, fsx);
+    const r = moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT, fsx);
     expect(r.why).toBeNull();
     expect(r.stuck).toEqual([`"old" stays in ${homes} (EXDEV): move it out of that folder, then run the set-up again.`]);
     expect(r.lines).not.toContain(RESTART_SESSIONS_LINE);
@@ -450,7 +487,7 @@ describe("findStrays and moveStrays on a real folder", () => {
 
   it("a new folder of root with another mode: nothing moves", () => {
     const fsx = seam(["clones"], { mkdir: (d) => { mkdirSync(d, { mode: 0o750 }); } });
-    const r = moveStrays({ strays: homes, owner: "choibot" }, uid, AT, fsx);
+    const r = moveStrays({ strays: homes, owner: "choibot", agent: "choibot-agent" }, ids(uid), AT, fsx);
     expect(r.why).toBe(`${moved} is not a real folder of root with mode 0700. Nothing was moved.`);
     expect(readdirSync(moved)).toEqual([]);
   });
@@ -785,9 +822,13 @@ describe("SSH_DENY, with a fake sshd and a fake systemctl", () => {
     // stat: the test's own uid and gid read as root's (STAT_REAL=1: as they are).
     writeFileSync(join(bin, "stat"), '#!/bin/sh\n[ -n "$STAT_REAL" ] && exec /usr/bin/stat "$@"\n/usr/bin/stat "$@" | sed "s/^$(id -u):$(id -g) /0:0 /"\n', { mode: 0o755 });
     // mktemp fails for the second name of an old file (MKTEMP_FAIL=old) or for the new file (new);
-    // ln -f fails with LN_FAIL.
+    // ln fails for the second name of an old file with LN_FAIL, and with LN_TAKEN because another
+    // process made that name first. LN_LS: what the folder of that name
+    // holds when ln starts, and its arguments, go into ln.log.
     writeFileSync(join(bin, "mktemp"), '#!/bin/sh\ncase "$2" in */.strong-old-XXXXXX) [ "$MKTEMP_FAIL" = old ] && exit 1;; */.strong-XXXXXX) [ "$MKTEMP_FAIL" = new ] && exit 1;; esac\nexec /usr/bin/mktemp "$@"\n', { mode: 0o755 });
-    writeFileSync(join(bin, "ln"), '#!/bin/sh\n[ -n "$LN_FAIL" ] && [ "$1" = -f ] && exit 1\nexec /usr/bin/ln "$@"\n', { mode: 0o755 });
+    writeFileSync(join(bin, "ln"), '#!/bin/sh\nfor last; do :; done\ncase "$last" in */.strong-old-*) [ -n "$LN_FAIL" ] && exit 1; [ -n "$LN_TAKEN" ] && { echo other > "$last"; exit 1; }; [ -n "$LN_LS" ] && { ls -A "${last%/*}"; printf "%s\\n" "ln $1 $2"; } >> "$T/ln.log";; esac\nexec /usr/bin/ln "$@"\n', { mode: 0o755 });
+    // rm fails for the empty temp file of that name with RM_FAIL.
+    writeFileSync(join(bin, "rm"), '#!/bin/sh\nfor last; do :; done\ncase "$last" in */.strong-old-*) [ -n "$RM_FAIL" ] && exit 1;; esac\nexec /usr/bin/rm "$@"\n', { mode: 0o755 });
   });
   afterEach(() => { rmSync(t, { recursive: true, force: true }); });
 
@@ -1076,6 +1117,23 @@ describe("SSH_DENY, with a fake sshd and a fake systemctl", () => {
     expect(entries()).toEqual([]);
   });
 
+  it("a second name that fails: the line names the true step, and a name that another process made stays", () => {
+    writeFileSync(drop, "PasswordAuthentication no\n");
+    const others = () => entries().filter((e) => e.startsWith(".strong-old-"));
+    expect(run({ LN_TAKEN: "1" })).toEqual({ code: 1, lines: [keptIn(bk), `No second name for ${drop} can be made in ${dropDir} (ln).${asItWas()}`] });
+    expect(others().map((e) => readFileSync(join(dropDir, e), "utf8"))).toEqual(["other\n"]);
+    for (const e of others()) rmSync(join(dropDir, e));
+    expect(run({ RM_FAIL: "1" })).toEqual({ code: 1, lines: [keptIn(bk), `No second name for ${drop} can be made in ${dropDir} (rm).${asItWas()}`] });
+    expect(readFileSync(drop, "utf8")).toBe("PasswordAuthentication no\n");
+  });
+
+  it("the second name is made by a plain link to a free name: no ln -f, whose own temp name (Cu*) a stop can leave in the folder", () => {
+    writeFileSync(drop, "PasswordAuthentication no\n");
+    expect(run({ LN_LS: "1" }).code).toBe(0);
+    expect(log("ln.log")).toEqual(["choibot-agents.conf", "ln -T --"]);
+    expect(entries()).toEqual(["choibot-agents.conf"]);
+  });
+
   it("files of an earlier run that was stopped: one line for each at the start; the step removes none", () => {
     writeFileSync(join(dropDir, ".strong-old-AbC123"), "PasswordAuthentication no\n");
     writeFileSync(join(dropDir, ".strong-XyZ789"), WANT);
@@ -1225,12 +1283,13 @@ describe("confWithKeys", () => {
     expect(confWithKeys("A=1\r\nK=1\r\n", { K: "v" })).toBe("A=1\r\nK=v\n");
   });
 
-  it("homesPlan writes CHIEF_TMP_DIR and CHIEF_TSCONFIG into the helper's config by it", () => {
-    const conf = "DTACH_DIR=/run/choibot-dtach\n# a note\nCHIEF_TMP_DIR=/tmp/old\nAGENT_HOME_ROOT=/srv/choibot/agent-homes\n";
-    const w = stepOf(homesPlan(STRONG_DEFAULTS, "/opt/choibot/app", "choibot", COPY, conf), "helper-config").actions[0];
+  it("homesPlan writes CHIEF_TMP_DIR, CHIEF_TSCONFIG, HEADLESS_DIR and CHIEF_HEADLESS_DIR into the helper's config by it", () => {
+    const conf = "DTACH_DIR=/run/choibot-dtach\n# a note\nCHIEF_TMP_DIR=/tmp/old\nHEADLESS_DIR=/tmp/h\nAGENT_HOME_ROOT=/srv/choibot/agent-homes\n";
+    const w = stepOf(homesPlan(STRONG_DEFAULTS, "/opt/choibot/app", "choibot", COPY, conf, ""), "helper-config").actions[0];
     expect(w).toEqual({
       write: "/etc/choibot-agent-exec.conf", mode: 0o644, owner: "root", group: "root", sessions: true,
-      text: "DTACH_DIR=/run/choibot-dtach\n# a note\nCHIEF_TMP_DIR=/home/choibot-chief/.tmp\nAGENT_HOME_ROOT=/srv/choibot/agent-homes\nCHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json\n",
+      text: "DTACH_DIR=/run/choibot-dtach\n# a note\nCHIEF_TMP_DIR=/home/choibot-chief/.tmp\nHEADLESS_DIR=/srv/choibot/agent-homes/.headless\nAGENT_HOME_ROOT=/srv/choibot/agent-homes\n"
+        + "CHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json\nCHIEF_HEADLESS_DIR=/srv/choibot/agent-homes/chief/.headless\n",
     });
   });
 });
@@ -1284,7 +1343,7 @@ describe("the copy of the console's layout check", () => {
       const lstat = (x: string): LayoutStat => { const n = w[x]; if (!n) throw err("ENOENT", x); const s = fakeStat(n); return { uid: s.uid, gid: s.gid, mode: s.mode, link: s.isSymbolicLink(), dir: s.isDirectory() }; };
       const o = {
         root: H, real: H, chiefDir: CHIEF_DIR, lstat,
-        entries: { readdir: (x: string) => childrenOf(w, x), consoleUid: IDS.consoleUid },
+        entries: { readdir: (x: string) => childrenOf(w, x), consoleUid: IDS.consoleUid, agentUid: IDS.workerUid },
         accounts: { files: { passwd: PASSWD, group: GROUP }, chiefUid: IDS.chiefUid, workerUid: IDS.workerUid },
       };
       expect(homesLayoutProblem(o)).toEqual(Console.homesLayoutProblem(o));
@@ -1314,6 +1373,13 @@ const LAYOUT_CASES: [string, Record<string, Node | null>, string | null][] = [
   ["settings is a file", { [`${H}/settings`]: { kind: "file", uid: IDS.consoleUid } }, `${H}/settings: not a folder`],
   ["clones of the console", { [`${H}/clones`]: { kind: "dir", uid: IDS.consoleUid, gid: GID.shared, mode: 0o3770 } }, `${H}/clones: owner uid 1000, want root`],
   ["cron-spool of the workers' account", { [`${H}/cron-spool`]: { kind: "dir", uid: IDS.workerUid, gid: GID.shared, mode: 0o2770 } }, `${H}/cron-spool: owner uid 1001, want the console (uid 1000)`],
+  [".headless of the console", { [`${H}/.headless`]: { kind: "dir", uid: IDS.consoleUid, mode: 0o700 } }, `${H}/.headless: owner uid 1000, want the workers' account (uid 1001)`],
+  [".headless of root", { [`${H}/.headless`]: { kind: "dir", mode: 0o700 } }, `${H}/.headless: owner uid 0, want the workers' account (uid 1001)`],
+  [".headless of the second account", { [`${H}/.headless`]: { kind: "dir", uid: IDS.chiefUid, mode: 0o700 } }, `${H}/.headless: owner uid 1002, want the workers' account (uid 1001)`],
+  [".headless is a link", { [`${H}/.headless`]: { kind: "link", uid: IDS.workerUid } }, `${H}/.headless: a link`],
+  [".headless is a file", { [`${H}/.headless`]: { kind: "file", uid: IDS.workerUid } }, `${H}/.headless: not a folder`],
+  ["no .headless (an older set-up)", { [`${H}/.headless`]: null }, null],
+  ["a name that only looks like .headless", { [`${H}/.Headless`]: { kind: "dir", uid: IDS.workerUid, mode: 0o700 } }, `${H}/.Headless: an entry that the set-up does not make`],
   ["the second account's folder with the workers' group", { [CHIEF_DIR]: { kind: "dir", gid: GID.shared, mode: 0o3770 } }, `${CHIEF_DIR}: the workers' group (gid 3000)`],
   ["the second account's folder in a group that is not its own", { [CHIEF_DIR]: { kind: "dir", gid: 3003, mode: 0o3770 } }, `${CHIEF_DIR}: group gid 3003, want the group of the second account (gid 3001)`],
   ["the second account's folder of the console", { [CHIEF_DIR]: { kind: "dir", uid: IDS.consoleUid, gid: GID.chief, mode: 0o3770 } }, `${CHIEF_DIR}: owner uid 1000, want root`],
@@ -1379,6 +1445,22 @@ describe("layoutNow and homesLayoutProblem", () => {
 const APP = "/opt/choibot/app";
 const CONF = "DTACH_DIR=/run/choibot-dtach\nAGENT_HOME_ROOT=/srv/choibot/agent-homes\n";
 const WHO = { user: "choibot", uid: 1000, home: "/home/choibot" };
+// The sudoers file of an older set-up, with lines of the server's owner, and the two lines that
+// --homes adds.
+const SUDO_FILE = "/etc/sudoers.d/choibot-agent-exec";
+const SUDOERS = [
+  "# the owner's line: it stays", "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec", "",
+  "choibot ALL=(choibot-chief) NOPASSWD: /usr/local/bin/choibot-agent-exec", "Defaults!/usr/local/bin/choibot-agent-exec !log_input, !log_output  ", "",
+].join("\n");
+const CORE_LINE = "Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1";
+const CORE_LINES = `${CORE_COMMENT}\n${CORE_LINE}\n`;
+// The check that sudo knows the option, then the same check of the whole new file: visudo reads a
+// text on stdin. Before them: is the crash setting a socket? These are the only commands of the refusals that are no account lookup.
+const CORE_KNOWN = ["sh", "-c", CORE_KNOWN_SH, "sh", CORE_LINE];
+const NO_SOCKET = ["sh", "-c", CORE_SOCKET_SH];
+const onlyLookups = (calls: string[][]): void => {
+  for (const c of calls) if (c[0] !== "id" && c[0] !== "getent" && c[2] !== CORE_SOCKET_SH) expect([...c.slice(0, 4), c[4].endsWith(CORE_LINE) || c[4].endsWith(CORE_LINES), c.length]).toEqual([...CORE_KNOWN.slice(0, 4), true, 5]);
+};
 
 // A server for `--homes`: the layout of the set-up (the homes folder still 3770 of an older
 // set-up), the helper's config, and the console's tsconfig.json.
@@ -1386,21 +1468,25 @@ function homesFs(over: Record<string, Node | null> = {}, more: Partial<HomesFs> 
   const w = world({
     [H]: { kind: "dir", gid: GID.shared, mode: 0o3770 },
     "/etc": { kind: "dir" }, "/etc/choibot-agent-exec.conf": { kind: "file" },
+    "/etc/sudoers.d": { kind: "dir", mode: 0o750 }, [SUDO_FILE]: { kind: "file", mode: 0o440 },
     "/opt": { kind: "dir" }, "/opt/choibot": { kind: "dir", uid: 1000 }, [APP]: { kind: "dir", uid: 1000 }, [`${APP}/tsconfig.json`]: { kind: "file", uid: 1000 },
     ...over,
   });
   return {
     lstat: (x) => { const n = w[x]; if (!n) throw err("ENOENT", x); return fakeStat(n); },
     realpath: (x) => { if (!w[x]) throw err("ENOENT", x); return x; },
-    readFile: (x) => { if (x === "/etc/choibot-agent-exec.conf") return CONF; throw err("ENOENT", x); },
+    readFile: (x) => { if (x === "/etc/choibot-agent-exec.conf") return CONF; if (x === SUDO_FILE) return SUDOERS; throw err("ENOENT", x); },
     ...more,
   };
 }
 // Root's lookups of a server with both accounts; every other command passes. `calls` holds each one.
-function homesExec(o: { chief?: boolean; group?: boolean; consoleId?: boolean } = {}): { exec: Exec; calls: string[][] } {
+function homesExec(o: { chief?: boolean; group?: boolean; consoleId?: boolean; oldSudo?: boolean; badSudoers?: boolean; socket?: boolean } = {}): { exec: Exec; calls: string[][] } {
   const calls: string[][] = [];
   const exec: Exec = (argv, x = {}) => {
     calls.push(x.as ? [`as ${x.as}`, ...argv] : argv);
+    if (o.socket && argv[2] === CORE_SOCKET_SH) return { code: 1, out: "" };
+    if (o.oldSudo && argv[2] === CORE_KNOWN_SH) return { code: 1, out: "" };
+    if (o.badSudoers && argv[2] === CORE_KNOWN_SH && argv[4] !== CORE_LINE) return { code: 1, out: "" };
     if (argv[0] === "getent" && argv[1] === "passwd") return { code: 0, out: "choibot:x:1000:1000:,,,:/home/choibot:/bin/bash\n" };
     if (argv[0] === "getent" && argv[1] === "group") return o.group === false ? { code: 2, out: "" } : { code: 0, out: "choibot-shared:x:3000:choibot,choibot-agent\n" };
     if (argv[0] === "id" && argv[1] === "-u") {
@@ -1417,28 +1503,34 @@ const NO_GROUP = "There is no group choibot-shared. Nothing was changed.";
 const HOMES_NOT = "/srv/choibot/agent-homes is not a real folder of root:choibot-shared. Nothing was changed.";
 const ABOVE = (d: string) => `${d} (above the homes folder) is not a real folder of root that only root can write. Nothing was changed.`;
 const CONF_NOT = "/etc/choibot-agent-exec.conf is not a file of root that only root can write: run the full set-up (strong-setup). Nothing was changed.";
+const SUDO_NOT = `${SUDO_FILE} is not a file of root that only root can write: run the full set-up (strong-setup). Nothing was changed.`;
+const SUDO_BYTES = `${SUDO_FILE} cannot be read as UTF-8 text: run the full set-up (strong-setup). Nothing was changed.`;
+const SUDO_BAD = `visudo does not accept ${SUDO_FILE} with the core limit of the helper: run visudo -cf ${SUDO_FILE} and repair that file first. Nothing was changed.`;
+const SOCKET = 'kernel.core_pattern starts with "@": an agent that crashes would give its memory to a socket, and no limit stops that. Change kernel.core_pattern first. Nothing was changed.';
+const OLD_SUDO = "visudo did not take the option rlimit_core: sudo is older than 1.9.9, or visudo is not on the PATH of root (look in /usr/sbin). Without it, an agent that crashes could give its memory to another program. Nothing was changed.";
 const TS_NOT = "/opt/choibot/app/tsconfig.json is not a file at its own real path: is --app the running code folder of choibot? Nothing was changed.";
 
 describe("homesPlan (--homes)", () => {
-  const plan = homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, CONF);
+  const plan = homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, CONF, SUDOERS);
 
   it("its steps, in this order", () => {
-    expect(plan.map((s) => s.id)).toEqual(["jobs", "ssh", "helper-config", "chief-tmp", "helper", "homes", "check", "sessions"]);
+    expect(plan.map((s) => s.id)).toEqual(["jobs", "ssh", "helper-config", "chief-tmp", "sudoers", "helper", "homes", "check", "sessions"]);
   });
 
   it("the two account names are plain user names (USER_RE) before any step is planned; another name stops the plan", () => {
     for (const n of [STRONG_DEFAULTS.agentUser, STRONG_DEFAULTS.chiefUser, "choibot-agent", "choibot-chief", "choibot-agent", "choibot-chief"]) expect(USER_RE.test(n)).toBe(true);
     for (const bad of ["a b", "agent*", "Agent", "", "x".repeat(33)]) {
       for (const k of ["agentUser", "chiefUser"] as const) {
-        expect(() => homesPlan({ ...STRONG_DEFAULTS, [k]: bad }, APP, "choibot", COPY, CONF)).toThrow(`The account name ${JSON.stringify(bad)} is not a plain user name. Nothing was changed.`);
+        expect(() => homesPlan({ ...STRONG_DEFAULTS, [k]: bad }, APP, "choibot", COPY, CONF, SUDOERS)).toThrow(`The account name ${JSON.stringify(bad)} is not a plain user name. Nothing was changed.`);
       }
     }
   });
 
-  it("the helper's config gets CHIEF_TMP_DIR and CHIEF_TSCONFIG; its other lines stay", () => {
+  it("the helper's config gets CHIEF_TMP_DIR, CHIEF_TSCONFIG, HEADLESS_DIR and CHIEF_HEADLESS_DIR; its other lines stay", () => {
     expect(stepOf(plan, "helper-config").actions).toEqual([{
       write: "/etc/choibot-agent-exec.conf", mode: 0o644, owner: "root", group: "root", sessions: true,
-      text: `${CONF}CHIEF_TMP_DIR=/home/choibot-chief/.tmp\nCHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json\n`,
+      text: `${CONF}CHIEF_TMP_DIR=/home/choibot-chief/.tmp\nCHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json\n`
+        + `HEADLESS_DIR=${H}/.headless\nCHIEF_HEADLESS_DIR=${CHIEF_DIR}/.headless\n`,
     }]);
   });
 
@@ -1456,6 +1548,17 @@ describe("homesPlan (--homes)", () => {
     expect(helper.slice(1, 5)).toEqual(acts);
   });
 
+  it("the sudoers file gets the core limit of the helper before the new helper is in place; its other bytes stay", () => {
+    expect(stepOf(plan, "sudoers").actions).toEqual([
+      { write: SUDO_FILE, text: `${SUDOERS}${CORE_LINES}`, mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"], sessions: true },
+    ]);
+    const w = (text: string): string => (stepOf(homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, CONF, text), "sudoers").actions[0] as { text: string }).text;
+    // A second run: the same bytes. A file with no last new line gets one before the two lines.
+    expect(w(`${SUDOERS}${CORE_LINES}`)).toBe(`${SUDOERS}${CORE_LINES}`);
+    expect(w(SUDOERS.slice(0, -1))).toBe(`${SUDOERS}${CORE_LINES}`);
+    expect(w(`${CORE_LINE}\n# a later line of the owner`)).toBe(`${CORE_LINE}\n# a later line of the owner`);
+  });
+
   it("the helper comes from the copy", () => {
     const runs = (stepOf(plan, "helper").actions as Run[]).map((a) => a.run);
     expect(runs[0]).toEqual(["install", "-o", "root", "-g", "root", "-m", "0755", "-T", "--", `${COPY}/app/deploy/choibot-agent-exec`, "/usr/local/bin/choibot-agent-exec.new"]);
@@ -1467,31 +1570,35 @@ describe("homesPlan (--homes)", () => {
     expect((acts[0] as Run).run.slice(-2)).toEqual([H, "root:choibot-shared"]);
     expect(acts.slice(1)).toEqual([
       { run: ["chmod", "2750", H] },
-      { strays: H, owner: "choibot" },
+      { strays: H, owner: "choibot", agent: "choibot-agent" },
       { dir: `${H}/clones`, owner: "root", group: "choibot-shared", mode: 0o3770 },
       { dir: `${H}/uploads`, owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: `${H}/settings`, owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: `${H}/cron-spool`, owner: "choibot", group: "choibot-shared", mode: 0o2770 },
+      { dir: `${H}/.headless`, owner: "choibot-agent", group: "choibot-agent", mode: 0o700, exact: true },
       { dir: CHIEF_DIR, owner: "root", group: "choibot-chief", mode: 0o3770 },
+      { dir: `${CHIEF_DIR}/.headless`, owner: "choibot-chief", group: "choibot-chief", mode: 0o700, exact: true },
     ]);
     expect(chainProblems(plan, CHAIN, "choibot-shared").problems).toEqual([]);
   });
 
-  it("the jobs, ssh and check steps: the deny script; sshd's drop-in; the two probes as the console; the layout", () => {
+  it("the jobs, ssh and check steps: the deny script; sshd's drop-in; the two probes and the two core checks as the console; the layout", () => {
     expect(stepOf(plan, "jobs")).toEqual(stepOf(strongPlan(FACTS), "jobs"));
     expect(stepOf(plan, "ssh")).toEqual(stepOf(strongPlan(FACTS), "ssh"));
     const check = stepOf(plan, "check").actions;
-    expect(check.slice(0, 2).map((a) => [(a as Run).as, ...(a as Run).run])).toEqual([
+    expect(check.slice(0, 4).map((a) => [(a as Run).as, ...(a as Run).run])).toEqual([
       ["choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "core-check"],
     ]);
-    expect(check[2]).toEqual(LAYOUT);
+    expect(check.slice(4)).toEqual([LAYOUT]);
   });
 
-  it("nothing else: no package, account, group, sudoers, settings file or restart of the console (sshd's reload is in the ssh script)", () => {
+  it("nothing else: no package, account, group, settings file or restart of the console (sshd's reload is in the ssh script)", () => {
     for (const a of actions(plan)) {
       expect("env" in a || "settingsCheck" in a).toBe(false);
-      if ("write" in a) expect(a.write).toBe("/etc/choibot-agent-exec.conf");
+      if ("write" in a) expect(["/etc/choibot-agent-exec.conf", SUDO_FILE]).toContain(a.write);
       if ("run" in a) expect(["apt-get", "useradd", "groupadd", "usermod", "gpasswd", "systemctl", "loginctl", "visudo"]).not.toContain(a.run[0]);
     }
   });
@@ -1510,7 +1617,7 @@ describe("homesPlan (--homes)", () => {
     });
     expect(code).toBe(0);
     expect(log.at(-1)).toBe(HOMES_DONE);
-    expect(log.filter((l) => l.startsWith("→ ")).map((l) => l.slice(2, l.indexOf(":")))).toEqual(["jobs", "ssh", "helper-config", "chief-tmp", "helper", "homes", "check", "sessions"]);
+    expect(log.filter((l) => l.startsWith("→ ")).map((l) => l.slice(2, l.indexOf(":")))).toEqual(["jobs", "ssh", "helper-config", "chief-tmp", "sudoers", "helper", "homes", "check", "sessions"]);
     expect(log).toContain(`    moved "x" to ${H}-moved-x`);
     // The jobs step first, then sshd's drop-in, then the helper's config.
     expect(events.slice(0, 3)).toEqual([
@@ -1519,6 +1626,14 @@ describe("homesPlan (--homes)", () => {
       "write /etc/choibot-agent-exec.conf.tmp-strong",
     ]);
     const at = (e: string) => events.indexOf(e);
+    // The sudoers file: a new name, visudo on it, then its place, before the new helper is in place.
+    const sudoers = at(`write ${SUDO_FILE}.tmp-strong`);
+    expect(events.slice(sudoers, sudoers + 6)).toEqual([
+      `write ${SUDO_FILE}.tmp-strong`, `run visudo -cf ${SUDO_FILE}.tmp-strong`, `run cmp -s -- ${SUDO_FILE}.tmp-strong ${SUDO_FILE}`,
+      `run chown root:root ${SUDO_FILE}.tmp-strong`, `run chmod 440 ${SUDO_FILE}.tmp-strong`, `run mv -f ${SUDO_FILE}.tmp-strong ${SUDO_FILE}`,
+    ]);
+    // (The first command of the helper step names the helper of the copy.)
+    expect(sudoers + 5).toBeLessThan(events.findIndex((e) => e.includes(`${COPY}/app/deploy/choibot-agent-exec`)));
     expect(at(`run chmod 2750 ${H}`)).toBeLessThan(at(`strays ${H}`));
     expect(at(`strays ${H}`)).toBeLessThan(at(`dir ${H}/clones`));
     expect(events.at(-2)).toBe(`layout ${H}`);
@@ -1526,9 +1641,9 @@ describe("homesPlan (--homes)", () => {
     expect(events.at(-1)).toBe(`run sh -c ${HELPER_SESSIONS_SH} sh 0 ${HELPER_SESSIONS_LINE}`);
   });
 
-  // A run of a plan with the fake exec: confSame answers the config write's cmp, helperSame the
-  // helper's "same file" check; stopAt makes the strays of the homes step fail.
-  const runPlan = (p: Step[], o: { helperSame: boolean; confSame: boolean; stopAt?: "homes" | "jobs" }): { code: number; log: string[] } => {
+  // A run of a plan with the fake exec: confSame answers the config write's cmp, sudoSame the
+  // sudoers write's (as confSame when not given), helperSame the helper's "same file" check; stopAt makes the strays of the homes step fail.
+  const runPlan = (p: Step[], o: { helperSame: boolean; confSame: boolean; sudoSame?: boolean; stopAt?: "homes" | "jobs" }): { code: number; log: string[] } => {
     const log: string[] = [];
     const { exec } = homesExec();
     const code = applyPlan(p, {
@@ -1537,7 +1652,7 @@ describe("homesPlan (--homes)", () => {
           const r = spawnSync(argv[0], argv.slice(1), { encoding: "utf8" });
           return { code: r.status ?? 1, out: r.stdout };
         }
-        if (argv[0] === "cmp") return { code: o.confSame ? 0 : 1, out: "" };
+        if (argv[0] === "cmp") return { code: (argv.at(-1) === SUDO_FILE ? o.sudoSame ?? o.confSame : o.confSame) ? 0 : 1, out: "" };
         if (argv[0] === "sh" && argv[2]?.includes('cmp -s -- "$1" "$2"')) return { code: o.helperSame ? 0 : 1, out: "" };
         if (o.stopAt === "jobs" && argv[2] === JOBS_DENY) return { code: 1, out: "The deny lines are in place; this step changed nothing else.\n" };
         return exec(argv, x);
@@ -1553,19 +1668,22 @@ describe("homesPlan (--homes)", () => {
     expect(stepOf(plan, "sessions").actions).toEqual([{ run: ["sh", "-c", HELPER_SESSIONS_SH, "sh", SESSIONS_MARK, HELPER_SESSIONS_LINE], say: true }]);
     // The config's write and the helper's rename mark a change; the run decides by the bytes (cmp).
     const keys = `${CONF}CHIEF_TMP_DIR=/home/choibot-chief/.tmp\nCHIEF_TSCONFIG=/opt/choibot/app/tsconfig.json\n`;
-    const same = homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, keys);
+    const same = homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, keys, sudoersWithCore(SUDOERS, STRONG_DEFAULTS));
     const mv = (p: Step[]) => (stepOf(p, "helper").actions as Run[]).filter((a) => "run" in a && a.run[0] === "mv");
     for (const p of [plan, same]) {
       expect(stepOf(p, "helper-config").actions[0]).toMatchObject({ write: "/etc/choibot-agent-exec.conf", sessions: true });
       expect(mv(p)).toEqual([expect.objectContaining({ sessions: true })]);
     }
-    // The full plan marks the same two (strong-setup asks for the new starts too).
+    // The full plan marks the same three (strong-setup asks for the new starts too).
     const fullHelper = stepOf(strongPlan(FACTS, STRONG_DEFAULTS, { oldHomes: [] }, { copy: COPY }), "helper").actions;
     expect(fullHelper[0]).toMatchObject({ write: "/etc/choibot-agent-exec.conf", sessions: true });
     expect(mv([{ id: "helper", why: "", actions: fullHelper }])).toEqual([expect.objectContaining({ sessions: true })]);
-    const NO_CHANGE = "    This run did not change the helper or its config.";
+    expect(fullHelper.filter((a) => "write" in a && a.write === SUDO_FILE)).toEqual([expect.objectContaining({ sessions: true })]);
+    const NO_CHANGE = "    This run did not change the helper, its config or its sudoers file.";
     expect(runPlan(plan, { helperSame: true, confSame: false }).log).toContain(`    ${HELPER_SESSIONS_LINE}`);
     expect(runPlan(same, { helperSame: false, confSame: true }).log).toContain(`    ${HELPER_SESSIONS_LINE}`);
+    // A new sudoers line asks too: a session that runs keeps the limits of its start.
+    expect(runPlan(plan, { helperSame: true, confSame: true, sudoSame: false }).log).toContain(`    ${HELPER_SESSIONS_LINE}`);
     const quiet = runPlan(same, { helperSame: true, confSame: true });
     expect(quiet.code).toBe(0);
     expect(quiet.log).toContain(NO_CHANGE);
@@ -1618,12 +1736,77 @@ describe("homesPlan (--homes)", () => {
   });
 });
 
+// The sudoers step on a real file in a temp folder: the real write, cmp, chmod, mv and rm (chown to
+// root is not for this account), with a fake visudo that answers `visudo` for the new text.
+describe("the sudoers step of --homes on a real file", () => {
+  const withFile = (f: (p: string, run: (visudo: (tmp: string) => { code: number; out: string }) => { code: number; log: string[]; calls: string[] }) => void): void => {
+    const dir = mkdtempSync(join(tmpdir(), "strong-sudoers-"));
+    const p = join(dir, "choibot-agent-exec");
+    try {
+      f(p, (visudo) => {
+        const o = { ...STRONG_DEFAULTS, sudoers: p };
+        const log: string[] = [];
+        const calls: string[] = [];
+        const steps = homesPlan(o, APP, "choibot", COPY, CONF, readFileSync(p, "utf8")).filter((x) => x.id === "sudoers" || x.id === "sessions");
+        const code = applyPlan(steps, {
+          exec: (argv) => {
+            calls.push(argv[0]);
+            if (argv[0] === "visudo") return visudo(argv.at(-1)!);
+            if (argv[0] === "chown") return { code: 0, out: "" };
+            const x = spawnSync(argv[0], argv.slice(1), { encoding: "utf8" });
+            return { code: x.status ?? 1, out: `${x.stdout}${x.stderr}` };
+          },
+          envFile: "", log: (l) => log.push(l), opts: o, done: HOMES_DONE,
+        });
+        return { code, log, calls };
+      });
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("the file comes back byte for byte plus the two lines, 0440; visudo read the whole new text before; a second run leaves the same bytes and asks for nothing", () => {
+    withFile((p, run) => {
+      writeFileSync(p, SUDOERS, { mode: 0o440 });
+      let seen = "";
+      const pass = (tmp: string) => { seen = readFileSync(tmp, "utf8"); return { code: 0, out: "" }; };
+      const a = run(pass);
+      expect(a.code).toBe(0);
+      expect(seen).toBe(`${SUDOERS}${CORE_LINES}`);
+      expect(readFileSync(p, "utf8")).toBe(`${SUDOERS}${CORE_LINES}`);
+      expect(statSync(p).mode & 0o7777).toBe(0o440);
+      expect(a.log).toContain(`    ${HELPER_SESSIONS_LINE}`);
+      const b = run(pass);
+      expect(b.code).toBe(0);
+      expect(readFileSync(p, "utf8")).toBe(`${SUDOERS}${CORE_LINES}`);
+      expect(b.log).toContain("    This run did not change the helper, its config or its sudoers file.");
+      expect(readdirSync(dirname(p))).toEqual(["choibot-agent-exec"]);
+    });
+  });
+
+  it("visudo refuses the new text: the old file stays (the same file, bytes and mode), no temp file stays, and the run stops with visudo's line", () => {
+    withFile((p, run) => {
+      writeFileSync(p, SUDOERS, { mode: 0o440 });
+      const before = statSync(p);
+      const r = run((tmp) => ({ code: 1, out: `${tmp}:8:53: unknown defaults entry\n` }));
+      expect(r.code).toBe(1);
+      expect(r.calls).toEqual(["visudo", "rm"]);
+      expect(r.log.at(-1)).toBe(`✖ sudoers: visudo -cf ${p}.tmp-strong\n    ${p}.tmp-strong:8:53: unknown defaults entry`);
+      expect(readFileSync(p, "utf8")).toBe(SUDOERS);
+      const after = statSync(p);
+      expect([after.ino, after.mode, after.mtimeMs]).toEqual([before.ino, before.mode, before.mtimeMs]);
+      expect(readdirSync(dirname(p))).toEqual(["choibot-agent-exec"]);
+    });
+  });
+});
+
 describe("homesRefusal and findOldHomes", () => {
   const refuse = (fsx: HomesFs, o: Parameters<typeof homesExec>[0] = {}, oldHomes: string[] = []) => {
     const { exec, calls } = homesExec(o);
     const why = homesRefusal(STRONG_DEFAULTS, APP, WHO, exec, fsx, oldHomes);
     // Each check only reads.
-    for (const c of calls) expect(["id", "getent"]).toContain(c[0]);
+    onlyLookups(calls);
     return why;
   };
 
@@ -1676,6 +1859,39 @@ describe("homesRefusal and findOldHomes", () => {
     }
   });
 
+  it("a sudoers file that is missing, a link, not a file, not root's, or that others or its group can write", () => {
+    for (const n of [null, { kind: "link" }, { kind: "dir" }, { kind: "file", uid: 1000 }, { kind: "file", mode: 0o460 }, { kind: "file", mode: 0o442 }] as (Node | null)[]) {
+      expect(refuse(homesFs({ [SUDO_FILE]: n }))).toBe(SUDO_NOT);
+    }
+  });
+
+  it("a sudoers file that cannot be read, or whose bytes are no UTF-8 (the write could not keep them)", () => {
+    const text = (f: () => string) => homesFs({}, { readFile: (x) => (x === SUDO_FILE ? f() : CONF) });
+    expect(refuse(text(() => { throw err("EIO", SUDO_FILE); }))).toBe(SUDO_BYTES);
+    expect(refuse(text(() => Buffer.from([0x23, 0x20, 0xe9, 0x0a]).toString("utf8")))).toBe(SUDO_BYTES);
+    expect(refuse(text(() => "# é\n"))).toBeNull();
+  });
+
+  it("a sudoers file with a line that visudo refuses: the whole new text is read before any change", () => {
+    expect(refuse(homesFs(), { badSudoers: true })).toBe(SUDO_BAD);
+    const { exec, calls } = homesExec();
+    expect(homesRefusal(STRONG_DEFAULTS, APP, WHO, exec, homesFs(), [])).toBeNull();
+    expect(calls.at(-1)).toEqual(["sh", "-c", CORE_KNOWN_SH, "sh", `${SUDOERS}${CORE_LINES}`]);
+  });
+
+  it("a sudo that does not know the option: the same command as the full set-up, before the whole file", () => {
+    expect(refuse(homesFs(), { oldSudo: true })).toBe(OLD_SUDO);
+    expect(refuse(homesFs({ [SUDO_FILE]: null }), { oldSudo: true })).toBe(SUDO_NOT);
+    expect(refuse(homesFs({ [`${APP}/tsconfig.json`]: null }), { oldSudo: true })).toBe(TS_NOT);
+    const { exec, calls } = homesExec();
+    expect(homesRefusal(STRONG_DEFAULTS, APP, WHO, exec, homesFs(), [])).toBeNull();
+    expect(calls.slice(-3, -1)).toEqual([NO_SOCKET, CORE_KNOWN]);
+  });
+
+  it("a crash setting that is a socket: no limit stops it, so nothing is changed", () => {
+    expect(refuse(homesFs(), { socket: true, oldSudo: true })).toBe(SOCKET);
+  });
+
   it("a tsconfig.json that is not at its own real path, missing, or not a file", () => {
     const ts = `${APP}/tsconfig.json`;
     expect(refuse(homesFs({}, { realpath: (x) => (x === ts ? "/opt/other/tsconfig.json" : x) }))).toBe(TS_NOT);
@@ -1716,8 +1932,8 @@ describe("runRootCopy --homes", () => {
     expect(s.err).toEqual([]);
     expect(code).toBe(0);
     expect(s.out.at(-1)).toBe(HOMES_DONE);
-    expect(s.writes).toEqual(["/etc/choibot-agent-exec.conf.tmp-strong"]);
-    expect(s.dirs).toEqual([`${H}/clones`, `${H}/uploads`, `${H}/settings`, `${H}/cron-spool`, CHIEF_DIR]);
+    expect(s.writes).toEqual(["/etc/choibot-agent-exec.conf.tmp-strong", `${SUDO_FILE}.tmp-strong`]);
+    expect(s.dirs).toEqual([`${H}/clones`, `${H}/uploads`, `${H}/settings`, `${H}/cron-spool`, `${H}/.headless`, CHIEF_DIR, `${CHIEF_DIR}/.headless`]);
     expect([s.strays, s.layouts]).toEqual([1, 1]);
   });
 
@@ -1726,7 +1942,20 @@ describe("runRootCopy --homes", () => {
     expect(code).toBe(1);
     expect(s.err).toEqual([`✖ The fleet master, a lead or the Coordinator ran on this server as the workers' account (the folder ${H}/coordinator). The move of these agents to their own account is not built yet, so this set-up stops here. Nothing was changed.`]);
     expect([s.writes, s.dirs, s.strays, s.layouts]).toEqual([[], [], 0, 0]);
-    for (const c of s.calls) expect(["id", "getent"]).toContain(c[0]);
+    onlyLookups(s.calls);
+  });
+
+  it("a sudoers file that this step cannot keep, or an old sudo: one line, and no write", async () => {
+    for (const [o, want] of [
+      [{ fsx: homesFs({ [SUDO_FILE]: null }) }, SUDO_NOT], [{ fsx: homesFs({ [SUDO_FILE]: { kind: "link" } }) }, SUDO_NOT],
+      [{ fsx: homesFs({ [SUDO_FILE]: { kind: "file", uid: 1000 } }) }, SUDO_NOT], [{ fsx: homesFs({ [SUDO_FILE]: { kind: "file", mode: 0o464 } }) }, SUDO_NOT],
+      [{ exec: { socket: true } }, SOCKET], [{ exec: { oldSudo: true } }, OLD_SUDO], [{ exec: { badSudoers: true } }, SUDO_BAD],
+    ] as [Parameters<typeof start>[1], string][]) {
+      const [code, s] = await start(ARGS, o);
+      expect([code, s.err]).toEqual([1, [`✖ ${want}`]]);
+      expect([s.out, s.writes, s.dirs, s.strays, s.layouts]).toEqual([[], [], [], 0, 0]);
+      onlyLookups(s.calls);
+    }
   });
 
   it("the root copy refusals apply first: the process and the copy, before any command", async () => {
@@ -1748,9 +1977,9 @@ describe("runRootCopy --homes", () => {
   it("the dry run prints the plan and the strays, and changes nothing", async () => {
     const [code, s] = await start([...ARGS, "--dry-run"]);
     expect(code).toBe(0);
-    expect(s.out).toEqual([`${planText(homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, CONF))}\nStrays: none.`]);
+    expect(s.out).toEqual([`${planText(homesPlan(STRONG_DEFAULTS, APP, "choibot", COPY, CONF, SUDOERS))}\nStrays: none.`]);
     expect([s.writes, s.dirs, s.strays, s.layouts]).toEqual([[], [], 0, 0]);
-    for (const c of s.calls) expect(["id", "getent"]).toContain(c[0]);
+    onlyLookups(s.calls);
   });
 
   // The dry run lists the strays of the real homes folder (findStrays with the real file system,

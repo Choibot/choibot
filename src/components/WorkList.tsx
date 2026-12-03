@@ -1,17 +1,22 @@
-// src/components/WorkList.tsx — the Work tab of a lead: the lead's work list for the user (Waits for
-// you, To sort, In work, Next, Done this week, and a closed fold of tickets the lead called not
-// work). Titles, lines and worker labels are written by agents: they show as plain text only.
-// An item in "Waits for you" or "In work" shows its nest at all times: its own ticket strips, then
-// each worker (state dot, label, state word, PR mark) with its strips, then the hand-linked PRs.
-// A tap on any other row opens its links in place. The row menu has Change, Move to top, Drop (Bring back on
-// a done row). The grip drags a row inside its group; a release sends the whole open order.
+// src/components/WorkList.tsx — the work list of a lead for the user: a column of cards. The Work tab
+// and the quick view beside the chat (`quick`) show the same list: first a card for each item whose
+// tickets wait for the user, then a card for each item in work, then closed stacks: "To sort",
+// "Later" (the items that come next), "Done this week" and (Work tab only) "Not work".
+// A closed card is the title and at most one more line (cardFace, src/lib/workRow.ts): the ticket
+// that waits, the snooze, the open workers with their state dots and the pull request number, or
+// the server line. A press on the card opens it in place: the tickets, the workers, the pull
+// requests, the note, the late mark, the answers of today and Change, Move to top, Drop (Bring back
+// on a done row). The ticket line is its own button beside the title button: a press opens that
+// ticket, never the card. An open stack has one row for each item; a press on a row opens it in place.
+// Titles, notes, lines and worker labels are written by agents: they show as plain text only.
+// The grip drags a card (or a row of the open "Later" stack) inside its group; a release sends the
+// whole open order.
 "use client";
-import { Fragment, useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
-import type { Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkRow, WorkView } from "../../server/chief/work/types";
-import { clockText } from "../lib/accounts";
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactElement, type ReactNode } from "react";
+import type { NotWorkRow, PrMark, SortRow, WorkRow, WorkView } from "../../server/chief/work/types";
 import { addWork, backWork, dropWork, lateWord, makeItem, moveId, orderWork, renameWork, settledOrder, shownIds, sortWord, topWork, type WriteResult } from "../lib/work";
-import { CheckIcon, ChevronIcon, GripIcon, InboxIcon, MinusIcon, MoreIcon, PlusIcon } from "./SideIcons";
-import { StatusDot } from "./StatusDot";
+import { answeredStrips, cardFace, laterOpen, nestPrs, stripLine, waitingStrips, workerWord, type CardFace } from "../lib/workRow";
+import { ArrowRightIcon, CheckIcon, ChevronIcon, ExternalIcon, GripIcon, MinusIcon, PlusIcon } from "./SideIcons";
 import s from "./WorkList.module.css";
 
 export type WorkActions = { area: string; openAgent: (id: string) => void; openTicket: (id: string) => void };
@@ -20,9 +25,32 @@ const TITLE_MAX = 120;
 const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 type OpenGroup = "waits" | "work" | "next";
 const OPEN_GROUPS: OpenGroup[] = ["waits", "work", "next"];
+type Act = { key: string; label: string; onSelect: () => void };
+type StackKind = "sort" | "later" | "done" | "notwork";
+const STACK_MARK: Record<StackKind, string> = {
+  sort: "data-sort-fold", later: "data-next-fold", done: "data-done-fold", notwork: "data-notwork-fold",
+};
 
-// The line of a row: the lead's words, then the late part in the warn colour.
+// A state dot. The colour is not the only sign: each dot has a name for a screen reader.
+export type DotWord = "turn" | "snoozed" | "runs" | "held" | "idle" | "error" | "done";
+const DOT_NAME: Record<DotWord, string> = {
+  turn: "Waits for you", snoozed: "Snoozed", runs: "Runs", held: "Held", idle: "Idle", error: "Error", done: "Done",
+};
+export function StateDot({ dot }: { dot: DotWord | null }) {
+  if (!dot) return <span className={s.dot} aria-hidden />;
+  return <span className={s.dot} data-dot={dot} role="img" aria-label={DOT_NAME[dot]} />;
+}
+
+// The mark of a row in "Done this week": a check for a done item, a grey dash for a dropped one.
+export function DoneMark({ dropped }: { dropped: boolean }) {
+  return dropped
+    ? <span className={s.check} data-dropped="" aria-hidden><MinusIcon size={14} /></span>
+    : <span className={s.check} aria-hidden><CheckIcon size={14} /></span>;
+}
+
+// The line of a sort row or a "Not work" ticket: the words, then the late part in the warn colour.
 function Line({ text, late }: { text: string; late: string }) {
+  if (!text && !late) return null;
   return <span className={s.line}>{text}{late && <>{text ? " · " : ""}<span className={s.late}>{late}</span></>}</span>;
 }
 
@@ -63,171 +91,197 @@ function ItemForm({ initial = "", label, onSubmit, onCancel }: {
   );
 }
 
-// The mark before a row: the group's dot; in "Done this week" a check for a done item and a grey
-// dash for a dropped one. `nest`: the state of an "In work" item's workers (a ring while one runs,
-// amber when every open worker is held).
-export function RowMark({ group, dropped, nest }: { group: WorkRow["group"]; dropped: boolean; nest?: Nest["state"] }) {
-  if (group !== "done") return <span className={s.dot} data-g={group} data-nest={nest} aria-hidden />;
-  return dropped
-    ? <span className={s.check} data-dropped="" aria-hidden><MinusIcon size={14} /></span>
-    : <span className={s.check} aria-hidden><CheckIcon size={14} /></span>;
-}
-
 // A ticket in "Not work". The ticket's title is a worker's words: it shows only as the quote in the
 // row title, and "Make it an item" opens an EMPTY field, so the item holds the user's own words.
 export function NotWorkEntry({ row: r, making, onMake, onCancel, onSubmit }: {
   row: NotWorkRow; making: boolean; onMake: () => void; onCancel: () => void; onSubmit: (title: string) => Promise<WriteResult>;
 }) {
   return (
-    <div className={`${s.row} ${s.plain}`}>
-      <div className={s.tx}>
-        <b className={s.title}>Ticket “{r.title}”</b>
-        <Line text={r.line} late="" />
-        {making ? (
-          <ItemForm label="Add" onCancel={onCancel} onSubmit={onSubmit} />
-        ) : (
-          <div className={s.acts}><button type="button" className={s.mini} onClick={onMake}>Make it an item</button></div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// The mark of a pull request: "#7 open", "#7 merged", "#7 closed"; "#7" alone with no pr ticket;
-// the state word alone when the url has no number ("" when there is neither).
-export function prMarkText(p: PrMark): string {
-  const num = p.number !== null ? `#${p.number}` : "";
-  const state = p.state === "unknown" ? "" : p.state;
-  return num && state ? `${num} ${state}` : num || state;
-}
-
-// A link only for a GitHub pull request url; any other url is plain text.
-function PrTag({ pr, text }: { pr: PrMark; text: string }) {
-  return PR_URL.test(pr.url)
-    ? <a className={s.prMark} href={pr.url} target="_blank" rel="noopener noreferrer">{text}</a>
-    : <span className={s.prMark}>{text}</span>;
-}
-
-// The pull request icon, on the grid of SideIcons (16 px, 1.5 stroke, currentColor).
-function PrIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="12.5" r="1.5" />
-      <path d="M4.5 5v6M11.5 11V6.5a2 2 0 0 0-2-2H7.5M9 3 7.5 4.5 9 6" />
-    </svg>
-  );
-}
-
-// The pill of a strip: "Your turn"; "Snoozed until 14:00" (the queue's words); the answer word.
-function stripWord(t: Strip, now: number): string {
-  if (t.kind === "turn") return "Your turn";
-  if (t.kind === "snoozed") return t.until !== undefined ? `Snoozed until ${clockText(t.until, now)}` : "Snoozed";
-  return t.word || "Answered";
-}
-
-// One ticket under an item or a worker. A tap opens the ticket.
-function StripButton({ strip: t, now, onOpen }: { strip: Strip; now: number; onOpen: (id: string) => void }) {
-  const word = stripWord(t, now);
-  return (
-    <button type="button" className={s.strip} data-strip="" data-kind={t.kind} aria-label={`Open ticket ${t.title}, ${word}`} onClick={() => onOpen(t.id)}>
-      <span className={s.stripIcon}>{t.kind === "answered" ? <CheckIcon size={16} /> : <InboxIcon />}</span>
-      <span className={s.stripTitle}>{t.title}</span>
-      <span className={s.pill}>{word}</span>
-    </button>
-  );
-}
-
-// A worker: the button (its state dot, label, state word) opens the agent, as a sidebar row; the PR
-// mark is its sibling, never inside it.
-function WorkerLine({ w, onOpen }: { w: NestWorker; onOpen: (id: string) => void }) {
-  const mark = w.pr ? prMarkText(w.pr) : "";
-  return (
-    <div className={s.worker} data-worker={w.id}>
-      <button type="button" className={s.wBtn} aria-label={`Open ${w.label}, ${w.word}`} onClick={() => onOpen(w.id)}>
-        <StatusDot status={{ dot: w.dot, word: w.word }} />
-        <span className={s.wText}>
-          <span className={s.wLabel}>{w.label}</span>
-          <span className={w.held ? `${s.wWord} ${s.held}` : s.wWord}>{w.word}</span>
-        </span>
-      </button>
-      {w.pr && mark && <PrTag pr={w.pr} text={mark} />}
-    </div>
-  );
-}
-
-// A hand-linked pull request that no shown worker carries: "Pull request #7" and its state.
-function PrLine({ pr }: { pr: PrMark }) {
-  const state = pr.state === "unknown" ? "" : pr.state;
-  const body = (
-    <>
-      <span className={s.prIcon}><PrIcon /></span>
-      <span className={s.prText}>{pr.number !== null ? `Pull request #${pr.number}` : "Pull request"}</span>
-      {state && <span className={s.prMark}>{state}</span>}
-    </>
-  );
-  return PR_URL.test(pr.url)
-    ? <a className={s.prLine} href={pr.url} target="_blank" rel="noopener noreferrer">{body}</a>
-    : <span className={s.prLine}>{body}</span>;
-}
-
-// True when a nest has a line to show (an empty nest shows nothing).
-const nestShows = (n?: Nest): n is Nest => !!n && n.own.length + n.workers.length + n.prs.length > 0;
-
-// The nest of an item, in the server's order: own strips, each worker then its strips, the PRs.
-function NestBlock({ nest, openAgent, openTicket }: { nest: Nest; openAgent: (id: string) => void; openTicket: (id: string) => void }) {
-  const now = Date.now();
-  return (
-    <div className={s.nest}>
-      {nest.own.map((t) => <StripButton key={t.id} strip={t} now={now} onOpen={openTicket} />)}
-      {nest.workers.map((w) => (
-        <Fragment key={w.id}>
-          <WorkerLine w={w} onOpen={openAgent} />
-          {w.tickets.map((t) => <StripButton key={t.id} strip={t} now={now} onOpen={openTicket} />)}
-        </Fragment>
-      ))}
-      {nest.prs.map((p, i) => <PrLine key={`${p.url}:${i}`} pr={p} />)}
-    </div>
-  );
-}
-
-type MenuItem = { key: string; label: string; sep?: boolean; onSelect: () => void };
-
-// The row menu: a press runs the item and closes; a press outside or Esc closes.
-function RowMenu({ items, name }: { items: MenuItem[]; name: string }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); document.removeEventListener("keydown", onKey); };
-  }, [open]);
-  return (
-    <div className={s.menuWrap} ref={ref} data-open={open ? "" : undefined}>
-      <button type="button" className={s.dots} aria-label={`Actions for ${name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((v) => !v)}><MoreIcon size={16} /></button>
-      {open && (
-        <div className={s.menu} role="menu">
-          {items.map((i, n) => (
-            <button key={i.key} type="button" role="menuitem" className={s.menuItem} data-sep={i.sep && n > 0 ? "" : undefined} onClick={() => { setOpen(false); i.onSelect(); }}>{i.label}</button>
-          ))}
-        </div>
+    <div className={s.solo}>
+      <b className={s.soloTitle}>Ticket “{r.title}”</b>
+      <Line text={r.line} late="" />
+      {making ? (
+        <ItemForm label="Add" onCancel={onCancel} onSubmit={onSubmit} />
+      ) : (
+        <div className={s.acts}><button type="button" className={s.act} onClick={onMake}>Make it an item</button></div>
       )}
     </div>
   );
 }
 
-// `quick`: the compact view in the panel beside the chat. It is the same list; it leaves out the grip,
-// the row menu, the "Not work" fold and the done rows (a closed fold), and ends with one button.
+// "Pull request #7 · open": no "#N" with no number, no state when it is unknown.
+const prText = (p: PrMark): string => `Pull request${p.number !== null ? ` #${p.number}` : ""}${p.state === "unknown" ? "" : ` · ${p.state}`}`;
+const cap = (t: string): string => t.charAt(0).toUpperCase() + t.slice(1);
+
+// The id of a row in the view (all groups that show item rows), or null when it left the view.
+export function keepOpen(open: string | null, view: WorkView | null): string | null {
+  if (open === null || !view) return null;
+  return [view.waits, view.work, view.next, view.done].some((rows) => rows.some((r) => r.id === open)) ? open : null;
+}
+
+// Line 2 of a closed card. Only "ticket" is a control: its own button, beside the title button.
+function Face({ face, openTicket }: { face: CardFace; openTicket: (id: string) => void }) {
+  switch (face.kind) {
+    case "none": return null;
+    case "ticket":
+      return (
+        // The name starts with the visible line (label in name, WCAG 2.5.3), then says what a press does.
+        <button type="button" className={s.go} data-face="ticket" data-go-ticket={face.ticket} aria-label={`${face.text}: open the ticket`} onClick={() => openTicket(face.ticket)}>
+          <StateDot dot="turn" /><span className={s.goText}>{face.text}</span><ArrowRightIcon />
+        </button>
+      );
+    case "snoozed":
+      return <div className={s.m} data-face="snoozed"><StateDot dot="snoozed" /><span className={s.mt}>{face.text}</span></div>;
+    case "line":
+      return <div className={s.m} data-face="line"><StateDot dot={face.dot} /><span className={s.mt}>{face.text}</span></div>;
+    case "workers":
+      return (
+        <div className={s.m} data-face="workers">
+          {face.workers.map((w) => <span key={w.id} className={s.who}><StateDot dot={w.dot} /><span className={s.mt}>{w.label}</span></span>)}
+          {face.more > 0 && <span className={s.more}>+{face.more}</span>}
+          {face.pr !== null && <span className={s.pr}>#{face.pr}</span>}
+        </div>
+      );
+  }
+}
+
+// One open-part line: a dot (or an empty place for one), the text, the icon at the right edge.
+type PartLine = { id: string; text: string; dot: DotWord | null };
+
+// One item: a card (waits, work) or a row of an open stack (next, done). PURE (no hook): the list
+// owns the state and passes it in. Closed: the title button (its ::after covers the whole item) and,
+// on a card, line 2. Open: the part under the title, in this order: tickets, workers, pull
+// requests, the note, the late mark, "N answered today", actions; an error at the end.
+export function ItemRow(p: {
+  row: WorkRow; group: WorkRow["group"]; now: number; opened: boolean; answeredOpen: boolean; quick: boolean; dragging: boolean; error: string | null;
+  onToggle: () => void; onAnswered: () => void; openTicket: (id: string) => void; openAgent: (id: string) => void;
+  acts: Act[];
+  onGripDown?: (e: ReactPointerEvent) => void;
+}): ReactElement {
+  const { row: r, group: g, now, quick, openTicket, openAgent } = p;
+  const card = g === "waits" || g === "work";
+  const n = r.nest;
+  const note = r.note || (g === "next" ? r.line : "");
+  const late = r.lateDays > 0 ? cap(lateWord(r.lateDays)) : "";
+  // With no nest (always so in Next and Done): a linked ticket that waits (open, snoozed) is a dark
+  // ticket line; any other is a muted line with its state, so it does not look like one that waits.
+  const waits = (t: { status: string }) => t.status === "open" || t.status === "snoozed";
+  const tickets: PartLine[] = n
+    ? waitingStrips(n).map((t) => ({ id: t.id, text: stripLine(t, now), dot: t.kind === "snoozed" ? "snoozed" : "turn" }))
+    : r.links.tickets.filter(waits).map((t) => ({ id: t.id, text: t.title, dot: t.status === "snoozed" ? "snoozed" : "turn" }));
+  const oldTickets: PartLine[] = n ? [] : r.links.tickets.filter((t) => !waits(t))
+    .map((t) => ({ id: t.id, text: `${t.title} · ${t.status === "answered" ? "answered" : "closed"}`, dot: null }));
+  const workers: PartLine[] = n
+    ? n.workers.map((w) => {
+      const word = workerWord(w);
+      return { id: w.id, text: word === "closed" ? `${w.label} · closed` : w.label, dot: word === "closed" ? null : word };
+    })
+    : r.links.agents.map((a) => ({ id: a.id, text: a.open ? a.label : `${a.label} · closed`, dot: null }));
+  const prs = n ? nestPrs(n) : r.links.prs;
+  const answered = answeredStrips(n);
+  const canOpen = !!note || !!late || tickets.length + oldTickets.length + workers.length + prs.length + answered.length + p.acts.length > 0;
+  const opened = p.opened && canOpen;
+  const partId = `${quick ? "wq" : "wl"}-open-${r.id}`;
+  const err = p.error ? <span className={s.err} role="status">{p.error}</span> : null;
+
+  const title = (
+    <>
+      {g === "done" && <DoneMark dropped={!!r.dropped} />}
+      <b className={s.title}>{r.title}</b>
+    </>
+  );
+  const line = (t: PartLine, kind: "ticket" | "answered" | "worker", onClick: () => void): ReactNode => (
+    <button key={t.id} type="button" className={s.ln} data-line={kind} onClick={onClick}>
+      <StateDot dot={t.dot} /><span className={s.lt}>{t.text}</span><ChevronIcon dir="right" />
+    </button>
+  );
+  return (
+    <div
+      className={card ? s.card : s.srow} data-work-row={r.id} data-work-group={g} data-card={card ? "" : undefined}
+      data-open={opened ? "" : undefined} data-done={g === "done" ? "" : undefined} data-drag={p.dragging ? "" : undefined}
+    >
+      {canOpen ? (
+        <button type="button" className={s.pick} data-pick="" aria-expanded={opened} aria-controls={opened ? partId : undefined} onClick={p.onToggle}>{title}</button>
+      ) : (
+        <div className={s.pick} data-pick="">{title}</div>
+      )}
+      {p.onGripDown && (
+        <span className={s.grip} title="Drag to reorder" aria-hidden onPointerDown={p.onGripDown}><GripIcon size={14} /></span>
+      )}
+      {card && !opened && <Face face={cardFace(r, now)} openTicket={openTicket} />}
+      {opened ? (
+        <div className={s.part} data-open-part="" id={partId}>
+          {tickets.map((t) => line(t, "ticket", () => openTicket(t.id)))}
+          {oldTickets.map((t) => line(t, "answered", () => openTicket(t.id)))}
+          {workers.map((w) => line(w, "worker", () => openAgent(w.id)))}
+          {prs.map((pr, i) => PR_URL.test(pr.url) ? (
+            <a key={`${pr.url}:${i}`} className={s.ln} data-line="pr" href={pr.url} target="_blank" rel="noopener noreferrer">
+              <StateDot dot={null} /><span className={s.lt}>{prText(pr)}</span><ExternalIcon />
+            </a>
+          ) : (
+            <span key={`${pr.url}:${i}`} className={s.ln} data-line="pr"><StateDot dot={null} /><span className={s.lt}>{prText(pr)}</span></span>
+          ))}
+          {note && <p className={s.note} data-note="">{note}</p>}
+          {late && <p className={s.lateMark} data-late="">{late}</p>}
+          {answered.length > 0 && (
+            <button type="button" className={s.sub} data-answered-fold="" aria-expanded={p.answeredOpen} onClick={p.onAnswered}>
+              <span className={s.lt}>{`${answered.length} answered today`}</span><ChevronIcon dir={p.answeredOpen ? "up" : "down"} />
+            </button>
+          )}
+          {p.answeredOpen && answered.map((t) => (
+            <button key={t.id} type="button" className={s.ln} data-line="answered" onClick={() => openTicket(t.id)}>
+              <StateDot dot={null} />
+              <span className={s.lt}><span className={s.aTitle}>{t.title}</span><span className={s.aWord}>{t.word || "Answered"}</span></span>
+              <ChevronIcon dir="right" />
+            </button>
+          ))}
+          {p.acts.length > 0 && (
+            <div className={s.acts} data-acts="">
+              {p.acts.map((a) => <button key={a.key} type="button" className={s.act} onClick={a.onSelect}>{a.label}</button>)}
+            </div>
+          )}
+          {err}
+        </div>
+      ) : err && <div className={s.after}>{err}</div>}
+    </div>
+  );
+}
+
+// A closed stack of rows: the head (label, count, chevron) on one surface with two card edges
+// under it; open, one row for each item under the head. `mark` names it for the tests and the
+// path test (data-next-fold, …).
+function Stack({ kind, label, count, open, onToggle, idBase, children }: {
+  kind: StackKind; label: string; count: number; open: boolean; onToggle: () => void; idBase: string; children: ReactNode;
+}) {
+  const id = `${idBase}-stack-${kind}`;
+  return (
+    <section className={s.stack} data-stack={kind} data-open={open ? "" : undefined}>
+      <div className={s.stackCard}>
+        <button type="button" className={s.stackHead} {...{ [STACK_MARK[kind]]: "" }} aria-expanded={open} aria-controls={open ? id : undefined} onClick={onToggle}>
+          <span className={s.stackLabel}>{label}</span>
+          <span className={s.count}>{count}</span>
+          <span className={s.cv} aria-hidden><ChevronIcon dir="right" /></span>
+        </button>
+        {open && <div className={s.stackBody} id={id}>{children}</div>}
+      </div>
+    </section>
+  );
+}
+
+// `quick`: the panel beside the chat. It is the same list; it leaves out the "Not work" stack and
+// ends with "Full list" beside "Add an item".
 export function WorkList({ view, refusal, actions, quick }: { view: WorkView | null; refusal: string | null; actions: WorkActions; quick?: { onOpenFull: () => void } }) {
   const { area, openAgent, openTicket } = actions;
   const [openRow, setOpenRow] = useState<string | null>(null);
+  const [answeredOpen, setAnsweredOpen] = useState(false);
+  const [sortOpen, setSortOpen] = useState(false);
+  // null: the person did not press "Later" yet (then `laterOpen` decides).
+  const [nextOpen, setNextOpen] = useState<boolean | null>(null);
+  const [doneOpen, setDoneOpen] = useState(false);
+  const [notWorkOpen, setNotWorkOpen] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [making, setMaking] = useState<string | null>(null);
-  const [notWorkOpen, setNotWorkOpen] = useState(false);
-  const [doneOpen, setDoneOpen] = useState(false);
   const [rowErr, setRowErr] = useState<{ id: string; text: string } | null>(null);
   // The order of one group while it is dragged (until the next list from the server).
   // `saved`: the order was sent and accepted; it shows until the list has it (or 3 s).
@@ -237,8 +291,11 @@ export function WorkList({ view, refusal, actions, quick }: { view: WorkView | n
   dragRef.current = drag;
   const viewRef = useRef(view);
   viewRef.current = view;
-  // A new list never cancels a drag in progress: it clears the order only once it has it.
+  // A row that left the list closes; a new list never cancels a drag in progress: it clears the
+  // order only once it has it.
   useEffect(() => {
+    setOpenRow((o) => keepOpen(o, view));
+    setEditId((e) => keepOpen(e, view));
     setDrag((d) => (d?.saved && view && settledOrder(d.ids, view[d.group].map((r) => r.id)) ? null : d));
   }, [view]);
   const savedKey = drag?.saved ? drag.ids.join(",") : null;
@@ -304,89 +361,46 @@ export function WorkList({ view, refusal, actions, quick }: { view: WorkView | n
   };
 
   if (!view) {
-    return <div className={s.wl} data-quick={quick ? "" : undefined}>{refusal ? <p className={s.note}>{refusal}</p> : <div className={s.loading} aria-busy="true" />}</div>;
+    return <div className={s.wl} data-quick={quick ? "" : undefined}>{refusal ? <p className={s.empty}>{refusal}</p> : <div className={s.loading} aria-busy="true" />}</div>;
   }
 
+  const now = Date.now();
   const empty = view.waits.length + view.sort.length + view.work.length + view.next.length + view.done.length === 0;
-  const dot = (r: WorkRow, g: WorkRow["group"]) => <RowMark group={g} dropped={!!r.dropped} nest={g === "work" ? r.nest?.state : undefined} />;
+  const idBase = quick ? "wq" : "wl";
 
-  const links = (r: WorkRow) => {
-    const { tickets, agents, prs } = r.links;
-    if (!tickets.length && !agents.length && !prs.length) return null;
-    return (
-      <div className={s.links}>
-        {tickets.map((t) => <button key={t.id} type="button" className={s.link} onClick={() => openTicket(t.id)}>Ticket “{t.title}”</button>)}
-        {agents.map((a) => <button key={a.id} type="button" className={s.link} onClick={() => openAgent(a.id)}>{a.label}{a.open ? "" : " · closed"}</button>)}
-        {prs.map((p) => {
-          const text = `Pull request${p.number !== null ? ` #${p.number}` : ""}${p.state === "unknown" ? "" : ` · ${p.state}`}`;
-          return PR_URL.test(p.url)
-            ? <a key={p.url} className={s.link} href={p.url} target="_blank" rel="noopener noreferrer">{text}</a>
-            : <span key={p.url} className={s.linkPlain}>{text}</span>;
-        })}
-      </div>
-    );
-  };
-
-  const workRow = (r: WorkRow, g: WorkRow["group"]) => {
-    const isOpenGroup = g !== "done" && g !== "sort";
-    const items: MenuItem[] = g === "done"
-      ? [{ key: "back", label: "Bring back", onSelect: () => act(r.id, () => backWork(area, r.id)) }]
-      : [
-        { key: "change", label: "Change", onSelect: () => { setEditId(r.id); setOpenRow(null); } },
-        { key: "top", label: "Move to top", onSelect: () => act(r.id, () => topWork(area, r.id)) },
-        { key: "drop", label: "Drop", sep: true, onSelect: () => act(r.id, () => dropWork(area, r.id)) },
-      ];
+  const itemRow = (r: WorkRow, g: WorkRow["group"]) => {
     if (editId === r.id) {
+      // "Change": the form takes the place of the item's content, on the same surface.
       return (
-        <div key={r.id} className={s.row} data-work-row={r.id} data-work-group={g}>
+        <div key={r.id} className={g === "waits" || g === "work" ? s.card : s.srow} data-work-row={r.id} data-work-group={g} data-edit="">
           <ItemForm initial={r.title} label="Save" onCancel={() => setEditId(null)} onSubmit={async (t) => { const x = await renameWork(area, r.id, t); if (x.ok) setEditId(null); return x; }} />
         </div>
       );
     }
+    const acts: Act[] = g === "done"
+      ? [{ key: "back", label: "Bring back", onSelect: () => act(r.id, () => backWork(area, r.id)) }]
+      : [
+        { key: "change", label: "Change", onSelect: () => { setEditId(r.id); setOpenRow(null); } },
+        { key: "top", label: "Move to top", onSelect: () => act(r.id, () => topWork(area, r.id)) },
+        { key: "drop", label: "Drop", onSelect: () => act(r.id, () => dropWork(area, r.id)) },
+      ];
     const opened = openRow === r.id;
-    // A row with a shown nest shows its workers and tickets at all times: its title does not open a list.
-    // Its line is the lead's note only (the nest says the ticket and the workers); the late word stays.
-    const shown = nestShows(r.nest);
-    const tap = !shown && r.links.tickets.length + r.links.agents.length + r.links.prs.length > 0;
-    const lineText = shown ? r.note ?? "" : r.line;
-    const late = lateWord(r.lateDays);
     return (
-      <div key={r.id} className={s.row} data-work-row={r.id} data-work-group={g} data-done={g === "done" ? "" : undefined} data-drag={r.id === dragId ? "" : undefined} data-nested={shown ? "" : undefined}>
-        {isOpenGroup && !quick && (
-          <span className={s.grip} title="Drag to reorder" aria-hidden onPointerDown={(e) => onGripDown(e, g as OpenGroup, r.id)}><GripIcon size={14} /></span>
-        )}
-        {dot(r, g)}
-        <div className={s.tx}>
-          <button type="button" className={s.pick} aria-expanded={tap ? opened : undefined} data-flat={tap ? undefined : ""} onClick={tap ? () => setOpenRow(opened ? null : r.id) : undefined}>
-            <b className={s.title}>{r.title}</b>
-            {(!shown || lineText || late) && <Line text={lineText} late={late} />}
-          </button>
-          {tap && opened && links(r)}
-          {shown && r.nest && <NestBlock nest={r.nest} openAgent={openAgent} openTicket={openTicket} />}
-          {rowErr?.id === r.id && <span className={s.err} role="status">{rowErr.text}</span>}
-        </div>
-        {!quick && <RowMenu items={items} name={r.title} />}
-      </div>
+      <ItemRow
+        key={r.id} row={r} group={g} now={now} opened={opened} answeredOpen={opened && answeredOpen} quick={!!quick}
+        dragging={r.id === dragId} error={rowErr?.id === r.id ? rowErr.text : null}
+        onToggle={() => { setOpenRow(opened ? null : r.id); setAnsweredOpen(false); }}
+        onAnswered={() => setAnsweredOpen((v) => !v)} openTicket={openTicket} openAgent={openAgent} acts={acts}
+        onGripDown={g !== "done" ? (e) => onGripDown(e, g as OpenGroup, r.id) : undefined}
+      />
     );
   };
 
-  const group = (key: string, head: string, count: number, body: React.ReactNode) => count > 0 && (
-    <section key={key}>
-      <h3 className={s.grp}>{head} <span className={s.n}>{count}</span></h3>
-      <div className={s.card}>{body}</div>
-    </section>
-  );
-
   const sortRow = (r: SortRow) => (
-    <div key={r.ticket} className={s.row}>
-      <span className={s.dot} data-g="sort" aria-hidden />
-      <div className={s.tx}>
-        <button type="button" className={s.pick} onClick={() => openTicket(r.ticket)}>
-          <b className={s.title}>Ticket “{r.title}”</b>
-          <Line text={r.line} late={sortWord(r.lateDays)} />
-        </button>
-      </div>
-    </div>
+    <button key={r.ticket} type="button" className={s.sortRow} data-sort-ticket={r.ticket} onClick={() => openTicket(r.ticket)}>
+      <b className={s.soloTitle}>{r.title}</b>
+      <Line text={r.line} late={sortWord(r.lateDays)} />
+    </button>
   );
 
   const notWorkRow = (r: NotWorkRow) => (
@@ -398,35 +412,40 @@ export function WorkList({ view, refusal, actions, quick }: { view: WorkView | n
 
   return (
     <div className={s.wl} data-quick={quick ? "" : undefined}>
-      {empty && <p className={s.note}>No items yet. The lead adds its work here.</p>}
-      {group("waits", "Waits for you", view.waits.length, rowsOf("waits").map((r) => workRow(r, "waits")))}
-      {group("sort", "To sort", view.sort.length, view.sort.map(sortRow))}
-      {group("work", "In work", view.work.length, rowsOf("work").map((r) => workRow(r, "work")))}
-      {group("next", "Next", view.next.length, rowsOf("next").map((r) => workRow(r, "next")))}
-      {quick ? view.done.length > 0 && (
-        <section>
-          <button type="button" className={s.fold} aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
-            <ChevronIcon open={doneOpen} />Done this week <span className={s.n}>{view.done.length}</span>
-          </button>
-          {doneOpen && <div className={s.card}>{view.done.map((r) => workRow(r, "done"))}</div>}
-        </section>
-      ) : group("done", "Done this week", view.done.length, view.done.map((r) => workRow(r, "done")))}
-      {adding ? (
-        <div className={s.formCard}>
-          <ItemForm label="Add" onCancel={() => setAdding(false)} onSubmit={async (t) => { const x = await addWork(area, t); if (x.ok) setAdding(false); return x; }} />
-        </div>
-      ) : (
-        <button type="button" className={s.add} onClick={() => setAdding(true)}><PlusIcon size={16} />Add an item</button>
+      {empty && <p className={s.empty}>No items yet. The lead adds its work here.</p>}
+      {rowsOf("waits").map((r) => itemRow(r, "waits"))}
+      {rowsOf("work").map((r) => itemRow(r, "work"))}
+      {view.sort.length > 0 && (
+        <Stack kind="sort" label="To sort" count={view.sort.length} open={sortOpen} onToggle={() => setSortOpen((v) => !v)} idBase={idBase}>
+          {view.sort.map(sortRow)}
+        </Stack>
+      )}
+      {view.next.length > 0 && (
+        <Stack kind="later" label="Later" count={view.next.length} open={laterOpen(nextOpen, view)} onToggle={() => setNextOpen(!laterOpen(nextOpen, view))} idBase={idBase}>
+          {rowsOf("next").map((r) => itemRow(r, "next"))}
+        </Stack>
+      )}
+      {view.done.length > 0 && (
+        <Stack kind="done" label="Done this week" count={view.done.length} open={doneOpen} onToggle={() => setDoneOpen((v) => !v)} idBase={idBase}>
+          {view.done.map((r) => itemRow(r, "done"))}
+        </Stack>
       )}
       {!quick && view.notWork.length > 0 && (
-        <section>
-          <button type="button" className={s.fold} aria-expanded={notWorkOpen} onClick={() => setNotWorkOpen((v) => !v)}>
-            <ChevronIcon open={notWorkOpen} />Not work <span className={s.n}>{view.notWork.length}</span>
-          </button>
-          {notWorkOpen && <div className={s.card}>{view.notWork.map(notWorkRow)}</div>}
-        </section>
+        <Stack kind="notwork" label="Not work" count={view.notWork.length} open={notWorkOpen} onToggle={() => setNotWorkOpen((v) => !v)} idBase={idBase}>
+          {view.notWork.map(notWorkRow)}
+        </Stack>
       )}
-      {quick && <button type="button" className={s.full} onClick={quick.onOpenFull}>Open the full list</button>}
+      {adding && (
+        <div className={s.card} data-add-form="">
+          <ItemForm label="Add" onCancel={() => setAdding(false)} onSubmit={async (t) => { const x = await addWork(area, t); if (x.ok) setAdding(false); return x; }} />
+        </div>
+      )}
+      {(!adding || quick) && (
+        <div className={s.foot}>
+          {!adding && <button type="button" className={s.add} onClick={() => setAdding(true)}><PlusIcon size={14} />Add an item</button>}
+          {quick && <button type="button" className={s.full} onClick={quick.onOpenFull}>Full list</button>}
+        </div>
+      )}
     </div>
   );
 }

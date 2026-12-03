@@ -2,6 +2,7 @@
 import type { RuntimeId } from "./runtimes";
 import { chiefFetch, refusalSentence } from "./chief";
 import { agentMemory } from "./viewCache";
+import type { BgTask } from "./bgWork";
 
 export type AgentSession = {
   id: string; label: string; status: string; branch: string; baseBranch?: string; repo: string; worktree: string; head?: string | null; runtime?: RuntimeId; account?: string; closedAt?: number;
@@ -20,6 +21,8 @@ export type AgentSession = {
   host?: "headless";
   // A headless worker that this console does not run (its flag is off here): no Interrupt.
   hostOff?: true;
+  // The background work of the agent between turns (src/lib/bgWork.ts); absent = not known.
+  bg?: BgTask[];
 };
 export type RepoInfo = { name: string; path: string; branch: string };
 export type ChangedFile = {
@@ -156,6 +159,16 @@ export async function renameAgent(id: string, title: string): Promise<string | n
   if (r.ok) return null;
   const body = await r.json().catch(() => ({}));
   return refusalSentence(r.status, body, "Renaming an agent") ?? body.error ?? `failed (${r.status})`;
+}
+// The model of an agent (POST /api/agents/:id/model): null when the agent has it, now or at its
+// next start; else the line for the user. Fastify's own error body (`statusCode`) is not a line.
+export async function setAgentModel(id: string, model: string): Promise<string | null> {
+  const r = await chiefFetch(`/api/agents/${id}/model`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }),
+  }).catch(() => null);
+  if (r?.ok) return null;
+  const body = await r?.json().catch(() => null) as { error?: string; userAuth?: string; statusCode?: number } | null | undefined;
+  return refusalSentence(r?.status ?? 0, body, "Changing the model") ?? (body && !body.statusCode && body.error ? body.error : "The model did not change. Try again.");
 }
 // The model an agent runs on: the --model of its last start, else its own pick. When the console
 // does not know it (an agent of before runModel that has no pick, a Codex agent): none, no guess.

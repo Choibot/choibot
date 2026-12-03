@@ -12,9 +12,10 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { lstat, open, readdir, readFile, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { hardenedDeployment } from "../chief/hardened.js";
-import { O_DIR, at, fdPath, insideReal, openProven, removeEntry, writeNew } from "../agents/nofollow.js";
+import { O_DIR, O_READ_PROVEN, at, fdPath, insideReal, openProven, removeEntry, writeNew } from "../agents/nofollow.js";
 import { WidgetError } from "./errors.js";
 import { resolveWidgetsDataDir } from "./paths.js";
 
@@ -81,6 +82,17 @@ export async function exists(path: string): Promise<boolean> {
   try { await lstat(path); return true; } catch { return false; }
 }
 
+// The entry at `path` itself, never followed: a file, a folder, a link (a dangling one too) or any
+// other kind. Its lstat, or null when there is none. Strong protection: looked up in its folder
+// opened and proven first, so a folder that is a link gives null.
+export async function entryOf(path: string): Promise<Stats | null> {
+  const root = widgetsRoot();
+  if (!root) return lstat(path).catch(() => null);
+  let dir: FileHandle;
+  try { dir = await openProvenDir(dirname(path), root); } catch { return null; }
+  try { return await lstat(at(dir, basename(path))); } catch { return null; } finally { await dir.close(); }
+}
+
 // The names in a folder (a widget folder, or an agent's folder of widgets). Missing: [].
 export async function listNames(path: string): Promise<string[]> {
   const root = widgetsRoot();
@@ -99,10 +111,12 @@ export async function removeTree(path: string): Promise<void> {
   try { await removeEntry(parent, basename(path)); } finally { await parent.close(); }
 }
 
-// null = missing or not a regular file. Over `max` bytes → WidgetError 413.
-export async function readCapped(path: string, max: number): Promise<string | null> {
+// null = missing or not a regular file. Over `max` bytes → WidgetError 413. noFollow: a link at the
+// name itself is not read either (null). Strong protection never reads through a link.
+export async function readCapped(path: string, max: number, opts: { noFollow?: boolean } = {}): Promise<string | null> {
   const root = widgetsRoot();
   if (root) return readCappedProven(path, max, root);
+  if (opts.noFollow) return readCappedNoFollow(path, max);
   let size: number;
   try {
     const st = await stat(path);
@@ -123,20 +137,37 @@ async function readCappedProven(path: string, max: number, root: string): Promis
   const fh = await openProven(path, { root });
   if (!fh) return null;
   try {
-    const st = await fh.stat();
-    if (st.size > max) throw new WidgetError(413, `${basename(path)} is over ${max} bytes`);
-    const buf = Buffer.allocUnsafe(max + 1);
-    let got = 0;
-    while (got <= max) {
-      const { bytesRead } = await fh.read(buf, got, max + 1 - got, got);
-      if (bytesRead === 0) break;
-      got += bytesRead;
-    }
-    if (got > max) throw new WidgetError(413, `${basename(path)} is over ${max} bytes`); // grew between stat and read
-    return buf.subarray(0, got).toString("utf8");
+    return await readOpenCapped(fh, (await fh.stat()).size, path, max);
   } finally {
     await fh.close();
   }
+}
+
+// The open (O_NOFOLLOW: a link fails it) is checked on its fd: a regular file only.
+async function readCappedNoFollow(path: string, max: number): Promise<string | null> {
+  let fh: FileHandle;
+  try { fh = await open(path, O_READ_PROVEN); } catch { return null; }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
+    return await readOpenCapped(fh, st.size, path, max);
+  } finally {
+    await fh.close();
+  }
+}
+
+// The text of the file open as fh (`size`: from its fstat). Over `max` bytes → WidgetError 413.
+async function readOpenCapped(fh: FileHandle, size: number, path: string, max: number): Promise<string> {
+  if (size > max) throw new WidgetError(413, `${basename(path)} is over ${max} bytes`);
+  const buf = Buffer.allocUnsafe(max + 1);
+  let got = 0;
+  while (got <= max) {
+    const { bytesRead } = await fh.read(buf, got, max + 1 - got, got);
+    if (bytesRead === 0) break;
+    got += bytesRead;
+  }
+  if (got > max) throw new WidgetError(413, `${basename(path)} is over ${max} bytes`); // grew between stat and read
+  return buf.subarray(0, got).toString("utf8");
 }
 
 // Parsed JSON, or null when missing, too large or not JSON. For files whose

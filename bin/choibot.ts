@@ -5,9 +5,11 @@ import { runAgents } from "./lib/agents.js";
 import { runBrain } from "./lib/brain.js";
 import { runLeads } from "./lib/leads.js";
 import { runWork } from "./lib/work.js";
+import { runWidget } from "./lib/widget.js";
 import { runCoordinator, runFleet } from "./lib/fleet.js";
 import { runQueue } from "./lib/queue.js";
 import { runRemind } from "./lib/remind.js";
+import { runService } from "./lib/service.js";
 import { runMsg } from "./lib/msg.js";
 import { runDoctor } from "./lib/doctor.js";
 import { runPair } from "./lib/pair.js";
@@ -44,11 +46,13 @@ Usage: pnpm ${CLI_NAME} <command>     (short: pnpm ${CLI_SHORT_NAME})
   cron <sub>        scheduled claude runs (\`pnpm ${CLI_NAME} cron\` for help)
   agents <sub>      console agents: list, spawn, stop, resume, close, merge-pr, delete, pr, fetch-base (\`pnpm ${CLI_NAME} agents\` for help)
   brain <sub>       brain devices, rules and decisions: claim, pair, devices, revoke, decision, add, list, show, confirm, retire, distill, apply, rollback, import-memory, triage
-  queue <sub>       decision queue: add, show, list, withdraw, recommend
+  queue <sub>       decision queue: add, show, list, withdraw, recommend, notice
   remind <sub>      reminders an agent sets for itself: add, list, cancel
+  service <sub>     long-running programs an agent proposes: add, update, status, logs, list (\`pnpm ${CLI_NAME} service\` for help)
   msg <sub>         messages to other agents: send, peers, log
   leads <sub>       area leads: start, report, show, list
   work <sub>        the lead's work list: list, add, set, link, done, drop, dismiss
+  widget <sub>      widget texts for agents: parts, html, check <id>
   fleet [part]      the state of the fleet in short lines (read-only): queue, agents, leads, cron, work
   coordinator       the Coordinator's state; \`coordinator tell\` gives it a task (the fleet master or the user)
   names             the technical names of this install (unit, data dir, env prefix, folders) and why
@@ -98,6 +102,7 @@ const commands: Record<string, Handler> = {
   msg: (target, rest, flags) => runMsg(target, rest, { flags }),
   leads: (target, rest, flags) => runLeads(target, rest, { flags }),
   work: (target, rest, flags) => runWork(target, rest, { flags }),
+  widget: (target, rest) => runWidget(target, rest),
   fleet: (target, rest, flags) => runFleet(target, rest, { flags }),
   coordinator: (target, rest, flags) => runCoordinator(target, rest, { flags }),
   // An install made before the rename keeps its old names (server/names.mjs).
@@ -109,6 +114,13 @@ const commands: Record<string, Handler> = {
 };
 
 async function main(): Promise<number> {
+  // `service` takes the raw words: the part before the first `--` is for this command, the part
+  // after it is the program's own argv, unchanged (parseCli would merge repeated flags).
+  if (process.argv[2] === "service") {
+    const words = process.argv.slice(3);
+    const cut = words.indexOf("--");
+    return runService(cut < 0 ? words : words.slice(0, cut), cut < 0 ? [] : words.slice(cut + 1));
+  }
   const cli = parseCli(process.argv.slice(2));
   if (cli.help || !Object.hasOwn(commands, cli.command)) { console.log(HELP); return cli.help ? 0 : 2; }
   return commands[cli.command](cli.target, cli.rest, cli.flags);

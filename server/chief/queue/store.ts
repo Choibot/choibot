@@ -15,7 +15,7 @@ export type NewItem = Omit<QueueItem, "id" | "createdAt" | "updatedAt" | "status
 
 export const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
 const FILE_RE = /^(q[0-9a-z]{8})\.json$/;
-const KINDS = ["pr", "choice", "preview", "question", "doc", "deploy", "limit"] as const satisfies readonly QueueItem["kind"][];
+const KINDS = ["pr", "choice", "preview", "question", "doc", "deploy", "limit", "service"] as const satisfies readonly QueueItem["kind"][];
 const STATUSES = ["open", "answered", "auto", "undone", "withdrawn", "snoozed"] as const satisfies readonly QueueItem["status"][];
 const NEW_ID_TRIES = 10;
 
@@ -62,6 +62,7 @@ const storedItem = obj({
     to: obj({ id: z.string(), name: z.string() }).optional(),
     quietAt: z.number().optional(),
   }).optional(),
+  service: obj({ what: z.enum(["start", "failed"]), name: z.string() }).optional(),
   rule: obj({ id: z.string() }).optional(),
   pin: obj({ widget: z.string() }).optional(),
   recommend: obj({ value: z.string(), why: z.string(), ruleIds: z.array(z.string()), by: z.string(), at: z.number() }).optional(),
@@ -76,7 +77,8 @@ const storedItem = obj({
   && (i.kind !== "preview" || i.preview !== undefined)
   && (i.kind !== "doc" || i.doc !== undefined)
   && (i.kind !== "deploy" || i.deploy !== undefined)
-  && (i.kind !== "limit" || i.limit !== undefined));
+  && (i.kind !== "limit" || i.limit !== undefined)
+  && (i.kind !== "service" || i.service !== undefined));
 
 function isItem(v: unknown, id: string): v is QueueItem {
   return storedItem.safeParse(v).success && (v as QueueItem).id === id;

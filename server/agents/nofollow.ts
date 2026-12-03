@@ -26,19 +26,22 @@ export const errCode = (e: unknown): string => String((e as { code?: unknown } |
 export const at = (fh: FileHandle, name: string): string => `/proc/self/fd/${fh.fd}/${name}`;
 export const fdPath = (fh: FileHandle): string => `/proc/self/fd/${fh.fd}`;
 
+// The error of a dir that could not be opened, naming `shown`.
+function refusal(e: unknown, shown: string): unknown {
+  const code = errCode(e);
+  if (code === "ENOTDIR" || code === "ELOOP") return new Error(`[chief] ${shown} is a symlink or not a dir; refused`);
+  if (code === "EACCES") return new Error(`[chief] no access to ${shown} (EACCES)`);
+  if (code === "ENOENT") return new Error(`[chief] ${shown} does not exist`);
+  return e;
+}
+
 // The child dir `name` of the dir open as fh, never through a symlink: a
 // symlink or a non-dir there throws, naming `shown`. create: when it is
 // missing it is made, then given create.mode (if any) when the console owns
 // it; absent, a missing dir throws.
 type Create = { mode?: number };
 async function openChild(fh: FileHandle, name: string, flags: number, shown: string, create?: Create): Promise<FileHandle> {
-  const refuse = (e: unknown): never => {
-    const code = errCode(e);
-    if (code === "ENOTDIR" || code === "ELOOP") throw new Error(`[chief] ${shown} is a symlink or not a dir; refused`);
-    if (code === "EACCES") throw new Error(`[chief] no access to ${shown} (EACCES)`);
-    if (code === "ENOENT") throw new Error(`[chief] ${shown} does not exist`);
-    throw e;
-  };
+  const refuse = (e: unknown): never => { throw refusal(e, shown); };
   try {
     return await open(at(fh, name), flags);
   } catch (e) {
@@ -98,6 +101,30 @@ export async function openDirBelow(base: string, rel: string[]): Promise<FileHan
   } catch (e) {
     await fh.close();
     throw e;
+  }
+}
+
+// The dir <base>/<rel...> that is there already, open for reading: base as given (as openDirBelow),
+// each part of rel (one or more) never through a symlink. Makes nothing: a missing part (base too)
+// is null. A symlink or a non-dir throws, as openChild does.
+export async function openDirIn(base: string, rel: string[]): Promise<FileHandle | null> {
+  // One part is one name: a separator or ".." in it would leave the walk.
+  for (const name of rel) if (name === "" || name === "." || name === ".." || name.includes("/")) throw new Error(`[chief] ${JSON.stringify(name)} is not the name of a folder`);
+  let fh: FileHandle | null = null;
+  let walked = base;
+  try {
+    fh = await open(base, O_PATH | constants.O_DIRECTORY);
+    for (const [i, name] of rel.entries()) {
+      walked += `/${name}`;
+      const next: FileHandle = await open(at(fh, name), i === rel.length - 1 ? O_DIR : O_SEARCH);
+      await fh.close();
+      fh = next;
+    }
+    return fh;
+  } catch (e) {
+    await fh?.close();
+    if (errCode(e) === "ENOENT") return null;
+    throw refusal(e, walked);
   }
 }
 

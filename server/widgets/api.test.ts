@@ -1,8 +1,8 @@
 // server/widgets/api.test.ts — HTTP routes for agent widgets, driven with fastify inject.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_GONE, registerWidgetsApi, UNPIN_FIRST } from "./api.js";
@@ -11,6 +11,10 @@ import { AgentTyper } from "./agent.js";
 import { SessionStore, type AgentRecord } from "../agents/store.js";
 import { PinStore } from "../pages/store.js";
 import { envKey } from "../names.mjs";
+import { AGENT_HEADER, AGENT_TOKEN_HEADER } from "../chief/auth.js";
+import { registerCodeRouteGate } from "../chief/coderoutes.js";
+import { makeGate } from "../chief/gate.js";
+import { partsReference } from "./reference.js";
 
 let base: string;
 let app: FastifyInstance;
@@ -83,9 +87,18 @@ describe("GET /api/agents/:id/widgets/:wid", () => {
   it("returns html, data, history and state; ?since leaves out html", async () => {
     await widget("a1", "w1", { "data.json": '{"n":1}', "history.jsonl": '{"at":1,"data":1}\n{"at":2,"data":2}\n' });
     const full = (await app.inject({ method: "GET", url: `${W}/w1` })).json();
-    expect(full).toEqual({ html: "<p>hi</p>", data: { n: 1 }, history: [{ at: 1, data: 1 }, { at: 2, data: 2 }], state: {} });
+    expect(full).toEqual({ kind: "html", html: "<p>hi</p>", data: { n: 1 }, history: [{ at: 1, data: 1 }, { at: 2, data: 2 }], state: {} });
     const part = (await app.inject({ method: "GET", url: `${W}/w1?since=1` })).json();
     expect(part).toEqual({ data: { n: 1 }, history: [{ at: 2, data: 2 }], state: {} });
+  });
+  it("a parts widget: kind and the checked parts, no html", async () => {
+    await widget("a1", "p", { "parts.json": JSON.stringify({ parts: [{ type: "state", from: "s" }] }), "data.json": '{"s":"ok"}' });
+    const res = await app.inject({ method: "GET", url: `${W}/p` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body).toMatchObject({ kind: "parts", parts: { ok: true, columns: 1, parts: [{ ok: true, part: { type: "state", from: "s" } }] }, data: { s: "ok" } });
+    expect("html" in body).toBe(false);
+    expect((await app.inject({ method: "GET", url: W })).json().widgets).toMatchObject([{ id: "p", kind: "parts" }]);
   });
   it("404s an unknown or malformed widget id; 413 for widget.html over 1 MB", async () => {
     expect((await app.inject({ method: "GET", url: `${W}/nope` })).statusCode).toBe(404);
@@ -148,6 +161,22 @@ describe("POST refresh", () => {
     await post(`${W}/w1/refresh`, { args, confirmed: true });
     expect(writes[0]).toBe(`\x1b[200~${first.json().text}\x1b[201~`);
   });
+  it("a parts widget: the refresh script gets {} on stdin, even when the call sends args", async () => {
+    const echo = "#!/bin/sh\nprintf '{\"stdin\":'; cat; printf '}'\n";
+    await widget("a1", "p", { "parts.json": JSON.stringify({ parts: [{ type: "state", from: "s" }] }), refresh: echo }, ["refresh"]);
+    const res = await post(`${W}/p/refresh`, { args: { d: 1 } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toEqual({ stdin: {} });
+    // An html widget: the args reach the script, as before.
+    await widget("a1", "h", { refresh: echo }, ["refresh"]);
+    expect((await post(`${W}/h/refresh`, { args: { d: 1 } })).json().data).toEqual({ stdin: { d: 1 } });
+  });
+  it("a parts widget in agent mode: the typed text has no args", async () => {
+    await widget("a1", "p", { "parts.json": JSON.stringify({ parts: [{ type: "state", from: "s" }] }) });
+    const res = await post(`${W}/p/refresh`, { args: { d: 1 } });
+    expect(res.statusCode).toBe(428);
+    expect(res.json().text).not.toContain("Args:");
+  });
   it("415 for a text/plain body", async () => {
     await widget("a1", "w1");
     const res = await app.inject({
@@ -190,6 +219,177 @@ describe("POST action", () => {
     const missing = await post(`${W}/w1/action`, { name: "nope" });
     expect(missing.statusCode).toBe(400);
     expect(missing.json().error).toBe("not runnable");
+  });
+  it("an html widget of another agent: no confirm, and the script gets body.args, as before", async () => {
+    await agents.save(rec("b1"));
+    await widget("b1", "w1", { "actions/echo": ECHO }, ["actions/echo"]);
+    const res = await post("/api/agents/b1/widgets/w1/action", { name: "echo", args: { a: 1, extra: "x" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ result: { text: { a: 1, extra: "x" } } });
+  });
+  it("an html widget with confirmed in the body: 409 the widget changed, and the script does not run", async () => {
+    const ran = join(base, "ran");
+    await widget("a1", "w1", { "actions/echo": marker(ran) }, ["actions/echo"]);
+    for (const confirmed of [true, false]) {
+      const res = await post(`${W}/w1/action`, { name: "echo", confirmed });
+      expect([res.statusCode, res.json()]).toEqual([409, { error: "the widget changed" }]);
+    }
+    expect(existsSync(ran)).toBe(false);
+    const res = await post(`${W}/w1/action`, { name: "echo" });
+    expect(res.statusCode).toBe(200);
+    expect(existsSync(ran)).toBe(true);
+  });
+});
+
+// An action script that prints its stdin (the args as JSON) back as {"text": <stdin>}.
+const ECHO = "#!/bin/sh\nprintf '{\"text\":'; cat; printf '}'\n";
+// An action script that leaves a mark file, then prints {}.
+const marker = (path: string) => `#!/bin/sh\ntouch '${path}'\necho '{}'\n`;
+
+describe("POST action, kind parts (spec widget-parts §4)", () => {
+  const PARTS = JSON.stringify({
+    parts: [
+      { type: "state", from: "s", acts: [{ label: "Restart", action: "restart", args: { n: 1 } }] },
+      { type: "buttons", items: [{ label: "Deploy", action: "deploy", args: { env: "staging" } }] },
+      { type: "form", action: "send", submit: "Send", fields: [{ name: "count", label: "Count", kind: "number", min: 1, max: 5 }] },
+    ],
+  });
+  const parts = (agentId: string, files: Record<string, string> = {}, exec: string[] = []) =>
+    widget(agentId, "p", { "parts.json": PARTS, ...files }, exec);
+  const P = `${W}/p/action`;
+
+  it("no confirmed: 428 and the script does not run", async () => {
+    const ran = join(base, "ran");
+    await parts("a1", { "actions/restart": marker(ran) }, ["actions/restart"]);
+    for (const body of [{ name: "restart", args: { n: 1 } }, { name: "restart", args: { n: 1 }, confirmed: "true" }]) {
+      const res = await post(P, body);
+      expect([res.statusCode, res.json()]).toEqual([428, { error: "needs a confirm" }]);
+    }
+    expect(existsSync(ran)).toBe(false);
+  });
+  it("confirmed and declared: the script gets the declared args; other args are 400", async () => {
+    await parts("a1", { "actions/deploy": ECHO }, ["actions/deploy"]);
+    const extra = await post(P, { name: "deploy", confirmed: true, args: { env: "staging", other: "x" } });
+    expect([extra.statusCode, extra.json()]).toEqual([400, { error: "args do not match parts.json" }]);
+    const res = await post(P, { name: "deploy", confirmed: true, args: { env: "staging" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ result: { text: { env: "staging" } } });
+  });
+  it("a form: the script gets the checked fields; a field out of range is 400", async () => {
+    await parts("a1", { "actions/send": ECHO }, ["actions/send"]);
+    expect((await post(P, { name: "send", confirmed: true, args: { count: 2 } })).json()).toEqual({ result: { text: { count: 2 } } });
+    const bad = await post(P, { name: "send", confirmed: true, args: { count: 9 } });
+    expect([bad.statusCode, bad.json()]).toEqual([400, { error: "Count: over 5" }]);
+  });
+  it("a file in actions/ that parts.json does not declare: 400 not declared, and it does not run", async () => {
+    const ran = join(base, "ran");
+    await parts("a1", { "actions/other": marker(ran) }, ["actions/other"]);
+    const res = await post(P, { name: "other", confirmed: true });
+    expect([res.statusCode, res.json()]).toEqual([400, { error: "not declared" }]);
+    expect(existsSync(ran)).toBe(false);
+  });
+  it("declared but no file: 400 not runnable", async () => {
+    await parts("a1");
+    const res = await post(P, { name: "deploy", confirmed: true, args: { env: "staging" } });
+    expect([res.statusCode, res.json()]).toEqual([400, { error: "not runnable" }]);
+  });
+  it("a bad name is 400", async () => {
+    await parts("a1");
+    const res = await post(P, { name: "../x", confirmed: true });
+    expect([res.statusCode, res.json()]).toEqual([400, { error: "bad action name" }]);
+  });
+  it("parts.json made wrong after the first GET: every action is refused", async () => {
+    const ran = join(base, "ran");
+    const dir = await parts("a1", { "actions/deploy": marker(ran) }, ["actions/deploy"]);
+    expect((await app.inject({ method: "GET", url: `${W}/p` })).json().parts.ok).toBe(true);
+    await writeFile(join(dir, "parts.json"), "{not json");
+    const res = await post(P, { name: "deploy", confirmed: true, args: { env: "staging" } });
+    expect([res.statusCode, res.json()]).toEqual([400, { error: "not declared" }]);
+    // A wrong part: what it declares does not count either.
+    await writeFile(join(dir, "parts.json"), JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "Merge", action: "deploy" }] }] }));
+    expect((await post(P, { name: "deploy", confirmed: true })).json()).toEqual({ error: "not declared" });
+    expect(existsSync(ran)).toBe(false);
+  });
+  it("another agent's widget with the same id: each URL checks its own parts.json and runs its own script", async () => {
+    await parts("a1", { "actions/restart": ECHO }, ["actions/restart"]);
+    await agents.save(rec("b1"));
+    const other = JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "Restart", action: "restart", args: { n: 2 } }] }] });
+    await widget("b1", "p", { "parts.json": other, "actions/restart": "#!/bin/sh\nprintf '{\"text\":{\"by\":\"b1\",\"args\":'; cat; printf '}}'\n" }, ["actions/restart"]);
+    const a = await post(P, { name: "restart", confirmed: true, args: { n: 2 } });
+    expect([a.statusCode, a.json()]).toEqual([400, { error: "args do not match parts.json" }]);
+    const b = await post("/api/agents/b1/widgets/p/action", { name: "restart", confirmed: true, args: { n: 2 } });
+    expect(b.json()).toEqual({ result: { text: { by: "b1", args: { n: 2 } } } });
+  });
+  it("another agent's widget with the same id: B's confirm, B's declared names and B's refresh rule", async () => {
+    // A declares deploy; B does not, but B has the file.
+    await parts("a1", { "actions/deploy": ECHO }, ["actions/deploy"]);
+    await agents.save(rec("b1"));
+    const ranRestart = join(base, "b1-restart");
+    const ranDeploy = join(base, "b1-deploy");
+    const bParts = JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "Restart", action: "restart", args: { n: 2 } }] }] });
+    const echoStdin = "#!/bin/sh\nprintf '{\"stdin\":'; cat; printf '}'\n";
+    await widget(
+      "b1", "p",
+      { "parts.json": bParts, "actions/restart": marker(ranRestart), "actions/deploy": marker(ranDeploy), refresh: echoStdin },
+      ["actions/restart", "actions/deploy", "refresh"],
+    );
+    const B = "/api/agents/b1/widgets/p";
+    const noConfirm = await post(`${B}/action`, { name: "restart", args: { n: 2 } });
+    expect([noConfirm.statusCode, noConfirm.json()]).toEqual([428, { error: "needs a confirm" }]);
+    expect(existsSync(ranRestart)).toBe(false);
+    const notDeclared = await post(`${B}/action`, { name: "deploy", confirmed: true, args: { env: "staging" } });
+    expect([notDeclared.statusCode, notDeclared.json()]).toEqual([400, { error: "not declared" }]);
+    expect(existsSync(ranDeploy)).toBe(false);
+    const refresh = await post(`${B}/refresh`, { args: { d: 1 } });
+    expect([refresh.statusCode, refresh.json().data]).toEqual([200, { stdin: {} }]);
+  });
+  it("two runs in flight: the third is 429", async () => {
+    const marks = join(base, "marks");
+    const gate = join(base, "gate");
+    await mkdir(marks);
+    const wait = `#!/bin/sh\ntouch '${marks}'/run.$$\nwhile [ ! -e '${gate}' ]; do sleep 0.05; done\necho '{}'\n`;
+    await parts("a1", { "actions/deploy": wait }, ["actions/deploy"]);
+    const body = { name: "deploy", confirmed: true, args: { env: "staging" } };
+    const first = [post(P, body), post(P, body)];
+    await vi.waitFor(async () => expect((await readdir(marks)).length).toBe(2), { timeout: 5000, interval: 20 });
+    const third = await post(P, body);
+    expect([third.statusCode, third.json()]).toEqual([429, { error: "too many actions running" }]);
+    await writeFile(gate, "");
+    expect((await Promise.all(first)).map((r) => r.statusCode)).toEqual([200, 200]);
+  });
+
+  // confirmed is not a log-in: the route does not ask who calls. This test is at
+  // the code route gate level only (USER_ONLY does not list this route), so a
+  // caller with agent headers, confirmed true and a declared action runs it. On a
+  // hardened server, registerStrongAccess (server/chief/access.ts) refuses agent
+  // callers before the route. The reference tells agents that a run is no proof
+  // of a person.
+  it("a caller with agent headers and confirmed true runs a declared action: confirmed is no proof of a person", async () => {
+    const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001" };
+    const gate = makeGate({ misconfigured: null, userAuth: "log", deps: { devices: { verify: async () => null }, agents } });
+    const gated = Fastify();
+    try {
+      registerCodeRouteGate(gated, { gate, agents, env: HARD });
+      // A USER_ONLY route: it shows that the gate is on and sees the agent headers.
+      gated.post("/api/services", async () => ({ ok: true }));
+      registerWidgetsApi(gated, { agents, widgets, typer: new AgentTyper({ terminals: { has: () => true, hasSession: async () => true, inputReady: () => true, reattach: async () => null, write: () => {} }, sleep: async () => {} }), workspaceDir: base });
+      await gated.ready();
+      const headers = { [AGENT_HEADER]: "a1", [AGENT_TOKEN_HEADER]: "t" };
+      const svc = await gated.inject({ method: "POST", url: "/api/services", headers, payload: {} });
+      expect([svc.statusCode, svc.json().error]).toEqual([403, "pair-required"]);
+      const ran = join(base, "ran");
+      await parts("a1", { "actions/deploy": marker(ran) }, ["actions/deploy"]);
+      const res = await gated.inject({ method: "POST", url: P, headers, payload: { name: "deploy", confirmed: true, args: { env: "staging" } } });
+      expect(res.statusCode).toBe(200);
+      expect(existsSync(ran)).toBe(true);
+    } finally {
+      await gated.close();
+    }
+  });
+  it("the reference says a run is no proof of a person and no approval, and shows the question with both names in quotes", () => {
+    const ref = partsReference().replace(/\s+/g, " ");
+    expect(ref).toContain("A run is never a proof that a person pressed and never an approval: a decision goes through the queue.");
+    expect(ref).toContain('asks "Run "<action>" by "<agent>"?"');
   });
 });
 
@@ -343,6 +543,32 @@ describe("kept widgets (pinned as pages)", () => {
     expect((await kinject("POST", "/api/agents/a2/widgets/w1/action", { name: "where" })).json().result).toEqual({ cwd: ws, dir });
   });
 
+  it("a script runs in the workspace folder when its agent's record is there but its folder is gone", async () => {
+    const script = `#!/bin/sh\nprintf '{"cwd":"%s"}' "$(pwd)"\n`;
+    await widget("a2", "w1", { refresh: script, "actions/where": script }, ["refresh", "actions/where"]);
+    await pinIt("a2", "w1");
+    const gone = join(base, "gone-tree");
+    await mkdir(gone);
+    await agents.save(rec("a2", { repo: "r", worktree: gone, cwd: gone }));
+    rmSync(gone, { recursive: true, force: true });
+    const res = await kinject("POST", "/api/agents/a2/widgets/w1/refresh", {});
+    expect([res.statusCode, res.json().status.ok, res.json().data]).toEqual([200, true, { cwd: ws }]);
+    const act = await kinject("POST", "/api/agents/a2/widgets/w1/action", { name: "where" });
+    expect([act.statusCode, act.json().result]).toEqual([200, { cwd: ws }]);
+  });
+
+  it("a script of a record with a live folder runs in that folder", async () => {
+    const script = `#!/bin/sh\nprintf '{"cwd":"%s"}' "$(pwd)"\n`;
+    await widget("a2", "w1", { refresh: script, "actions/where": script }, ["refresh", "actions/where"]);
+    await pinIt("a2", "w1");
+    const live = join(base, "live-tree");
+    await mkdir(live);
+    await agents.save(rec("a2", { repo: "r", worktree: live, cwd: live }));
+    const res = await kinject("POST", "/api/agents/a2/widgets/w1/refresh", {});
+    expect([res.statusCode, res.json().status.ok, res.json().data]).toEqual([200, true, { cwd: live }]);
+    expect((await kinject("POST", "/api/agents/a2/widgets/w1/action", { name: "where" })).json().result).toEqual({ cwd: live });
+  });
+
   it("agent refresh and ask of a kept widget say the agent is deleted", async () => {
     await widget("a2", "w1");
     await pinIt("a2", "w1");
@@ -353,6 +579,21 @@ describe("kept widgets (pinned as pages)", () => {
     }
     expect(AGENT_GONE).toBe("The agent of this page is deleted.");
     expect(writes).toEqual([]);
+  });
+
+  it("a kept parts widget: an action is 409 and does not run; its refresh script still runs", async () => {
+    const ran = join(base, "ran");
+    const declared = JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "Restart", action: "restart" }] }] });
+    await widget("a2", "p", { "parts.json": declared, "actions/restart": marker(ran), refresh: "#!/bin/sh\necho '{\"n\":1}'\n" }, ["actions/restart", "refresh"]);
+    await pinIt("a2", "p");
+    await agents.delete("a2");
+    for (const body of [{ name: "restart", confirmed: true }, { name: "restart" }]) {
+      const res = await kinject("POST", "/api/agents/a2/widgets/p/action", body);
+      expect([res.statusCode, res.json()]).toEqual([409, { error: AGENT_GONE }]);
+    }
+    expect(existsSync(ran)).toBe(false);
+    const refresh = await kinject("POST", "/api/agents/a2/widgets/p/refresh", {});
+    expect([refresh.statusCode, refresh.json().data]).toEqual([200, { n: 1 }]);
   });
 
   it("the person cannot remove a pinned widget from the strip", async () => {

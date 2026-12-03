@@ -7,8 +7,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
 import { holdOnRelaunch } from "../chief/leads/lead.js";
+import type { QueueItem } from "../chief/queue/types.js";
 import { EventHub } from "../events.js";
-import { EventQueue } from "../master/events.js";
+import { EventQueue, requeueDigest } from "../master/events.js";
 import { InputTracker } from "../master/draft.js";
 import { DIGEST_GAP_MS, MasterInbox } from "../master/inbox.js";
 import { HANDOVER_MS, HELLO_WAIT_MS, NO_EVENTS, SEEN_MARGIN_MS, START_RETRY_MS, catchUp, makeCoordinatorFeed, readFeedFile, type CoordinatorFeed } from "./feed.js";
@@ -101,6 +102,28 @@ describe("one reader for the digest", () => {
     expect(events.size()).toBe(0);
     await events.addQueue("q00000003", "question", "app", "w1");
     expect(events.digest()).toBe("[events] queue q00000003 question app");
+  });
+
+  it("a notice of a script starts no Coordinator and gives it no line; a worker's question does", async () => {
+    const w = world({ attached: false });
+    w.feed.inbox.start("idle", { tickMs: 0 });
+    // The same repo word on each, so that only the source decides.
+    const item = (id: string, o: Partial<QueueItem>) => ({
+      id, kind: "question", repo: "app", area: "app", agentId: "console", createdBy: { agentId: "console", kind: "script" }, status: "open", ...o,
+    }) as QueueItem;
+    requeueDigest([item("q00000001", {}), item("q00000002", { status: "snoozed" }), item("q00000003", { status: "answered" })], w.events);
+    // The live event of each ticket goes to the same hub.
+    for (const status of ["open", "answered", "withdrawn"] as const) w.hub.emitEvent({ type: "queue", item: item("q00000001", { status }) });
+    w.advance(DIGEST_GAP_MS);
+    await w.feed.inbox.tick();
+    await flush();
+    expect([w.events.size(), w.starts(), w.typed.length, w.masterSent.length]).toEqual([0, 0, 0, 0]);
+    requeueDigest([item("q00000004", { agentId: "w1", createdBy: { agentId: "w1", kind: "worker" } })], w.events);
+    await flush();
+    expect(w.events.digest()).toBe("[events] queue q00000004 question app");
+    w.advance(DIGEST_GAP_MS);
+    await w.feed.inbox.tick();
+    expect(w.starts()).toBe(1);
   });
 
   it("a relaunch holds the Coordinator's inbox, as a lead's and the master's", () => {

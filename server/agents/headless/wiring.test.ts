@@ -17,7 +17,7 @@ import { HEADLESS_MAX_BYTES, HeadlessHost, cleanLogLine } from "./host.js";
 import { HelperTransport } from "./helper.js";
 import { LocalTransport } from "./local.js";
 import {
-  HEADLESS_HELD, HEADLESS_NOT_STOPPED, HeadlessWiring, STREAM_FLAGS, WHY_TERMINAL, acceptInbound, endHeadless, endLeftHeadless, headless,
+  HEADLESS_HELD, HEADLESS_NOT_STOPPED, HeadlessWiring, STREAM_FLAGS, WHY_TERMINAL, acceptInbound, endHeadless, endLeftHeadless, headless, headlessOffWhy,
   headlessLog, headlessRemover, headlessWanted, hookPoster, initHeadless, leadsHeadlessWanted, leftHeadless, leadNeedsOneSignIn, removeHeadless,
   setHeadlessOffHost, setupHeadless, startHeadless, stopHeadlessOff, streamEnv, type WiringDeps,
 } from "./wiring.js";
@@ -25,7 +25,7 @@ import { helperRig } from "../testdata/headless/helper-rig.js";
 import { SessionStore, type AgentRecord } from "../store.js";
 import { EventHub, type ConsoleEvent } from "../../events.js";
 import { spawnAgent, type SpawnDeps } from "../spawn.js";
-import { resumeAgent, switchAccount, type RecoveryCtx } from "../recovery.js";
+import { resumeAgent, switchAccount, wantedHost, type RecoveryCtx } from "../recovery.js";
 import { CHIEF_PROMPT_REV } from "../../chief/paths.js";
 import { chiefCurrent } from "../../chief/chiefaccount.js";
 import { agentExitHandler } from "../exit.js";
@@ -36,6 +36,9 @@ import type { LimitLogin as LoginInfo } from "../../chief/limit/service.js";
 import { LeadRuntimes, holdOnRelaunch } from "../../chief/leads/lead.js";
 import { restartSession, type ChiefRelaunchCtx } from "../../chief/relaunch.js";
 import { LEAD_STREAM_FLAGS, claudeRuntime } from "../runtimes/claude.js";
+import { STREAM_MIN_CLAUDE } from "../launch.js";
+import { HEADLESS_HELPER_NO_ANSWER, HEADLESS_HELPER_OTHER_FORM, HEADLESS_NO_SCOPE, HEADLESS_OLD_CLAUDE } from "../../health/warn.js";
+import { CAPS_OTHER_FORM } from "../terminal.js";
 import { setOneSignIn } from "../onesignin.js";
 import { MessageDeliverer, STOP_REASONS } from "../../chief/messages/deliver.js";
 import { MessageStore } from "../../chief/messages/store.js";
@@ -186,9 +189,10 @@ const argvOf = (id: string) => readFileSync(`/proc/${pidOf(id)}/cmdline`, "utf8"
 const idlePosts = (r: Rig, id: string) => r.posts.filter(([x, , b]) => x === id && b.hook_event_name === "Notification");
 
 describe("the flag", () => {
-  it("is on only for AGENT_HEADLESS=1; with no wiring, no host answers and headless() is null", () => {
+  it("is on only for AGENT_HEADLESS=1 (spaces trimmed); with no wiring, no host answers and headless() is null", () => {
     expect(headlessWanted({ AGENT_HEADLESS: "1" })).toBe(true);
-    for (const v of [undefined, "", "0", "true", "yes", " 1"]) expect(headlessWanted({ AGENT_HEADLESS: v })).toBe(false);
+    expect(headlessWanted({ AGENT_HEADLESS: " 1" })).toBe(true);
+    for (const v of [undefined, "", "0", "true", "yes", "11"]) expect(headlessWanted({ AGENT_HEADLESS: v })).toBe(false);
     expect(headless()).toBeNull();
     mkdirSync(join(tmp, "run", "w1"), { recursive: true });
     expect(hostOf("w1")).toBeNull();
@@ -259,9 +263,9 @@ describe("args, settings and env", () => {
     }
   });
 
-  it("leadNeedsOneSignIn, the one sign-in not active: a lead of the second account on its helper keeps its terminal, with main's reason when the switch is off and the sign-in reason when it is on", () => {
+  it("leadNeedsOneSignIn, the one sign-in not active: a lead of the second account on its helper keeps its terminal, with main's reason when no sign-in can be offered and the sign-in reason when it can", () => {
     // The rule itself: only the second account, only on a helper, only while the one sign-in is not active.
-    const off = { switchOn: false, active: false }, on = { switchOn: true, active: false };
+    const off = { canSignIn: false, active: false }, on = { canSignIn: true, active: false };
     expect(leadNeedsOneSignIn(true, { kind: "helper" }, off)).toBe(WHY_TERMINAL.secondAccount);
     expect(leadNeedsOneSignIn(true, { kind: "helper" }, on)).toBe(WHY_TERMINAL.needsOneSignIn);
     for (const m of [off, on]) {
@@ -279,9 +283,12 @@ describe("args, settings and env", () => {
     expect(why(rig({ accounts: { agent }, leads: true }).w, lead)).toEqual([WHY_TERMINAL.noHelper, false]);
     expect(why(rig({ accounts: { agent, chief: helperOf(join(tmp, "c-state")) }, leads: true }).w, lead)).toEqual([WHY_TERMINAL.secondAccount, false]);
     expect(why(rig({ accounts: { agent, chief: helperOf(join(tmp, "c2-state")) }, leads: true }).w, { ...lead, clone: true })).toEqual([WHY_TERMINAL.secondAccount, false]);
-    // The switch on (CLAUDE_ONE_SIGN_IN=1), the one sign-in not active: the sign-in reason.
+    // The switch on (CLAUDE_ONE_SIGN_IN=1), the one sign-in available and not active: the sign-in reason.
     vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
-    expect(why(rig({ accounts: { agent, chief: helperOf(join(tmp, "c3-state")) }, leads: true }).w, lead)).toEqual([WHY_TERMINAL.needsOneSignIn, false]);
+    setOneSignIn({ available: true, active: false });
+    try {
+      expect(why(rig({ accounts: { agent, chief: helperOf(join(tmp, "c3-state")) }, leads: true }).w, lead)).toEqual([WHY_TERMINAL.needsOneSignIn, false]);
+    } finally { setOneSignIn({ available: false, active: false }); }
     vi.stubEnv("CLAUDE_ONE_SIGN_IN", "");
     const chiefLocal = new LocalTransport({ runDir: join(tmp, "c-run"), unitPrefix: PREFIX });
     expect(why(rig({ accounts: { agent, chief: chiefLocal }, leads: true }).w, lead)).toEqual([null, true]);
@@ -295,11 +302,12 @@ describe("args, settings and env", () => {
   });
 
   it("leadNeedsOneSignIn, the one sign-in active: a lead of the second account on its helper runs with no terminal (the mode is read at each answer)", () => {
-    expect(leadNeedsOneSignIn(true, { kind: "helper" }, { switchOn: true, active: true })).toBeNull();
+    expect(leadNeedsOneSignIn(true, { kind: "helper" }, { canSignIn: true, active: true })).toBeNull();
     for (const [k, v] of Object.entries(STRONG_CHIEF)) vi.stubEnv(k, v);
     vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
     const lead: Pick<AgentRecord, "kind" | "clone"> = { kind: "lead" };
     const { w } = rig({ accounts: { agent: helperOf(join(tmp, "a-state")), chief: helperOf(join(tmp, "c-state")) }, leads: true });
+    setOneSignIn({ available: true, active: false });
     expect([w.whyTerminal(lead), w.eligible(lead)]).toEqual([WHY_TERMINAL.needsOneSignIn, false]);
     setOneSignIn({ available: true, active: true });
     try {
@@ -309,6 +317,15 @@ describe("args, settings and env", () => {
       expect(w.whyTerminal({ ...lead, terminal: true } as Pick<AgentRecord, "kind" | "terminal">)).toBe(WHY_TERMINAL.chosen);
     } finally { setOneSignIn({ available: false, active: false }); }
     expect(w.eligible(lead)).toBe(false);
+  });
+
+  it("leadNeedsOneSignIn, the switch on and the one sign-in not available (the gate said no): main's reason, never the sign-in text", () => {
+    for (const [k, v] of Object.entries(STRONG_CHIEF)) vi.stubEnv(k, v);
+    vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
+    setOneSignIn({ available: false, active: false });
+    const lead: Pick<AgentRecord, "kind" | "clone"> = { kind: "lead" };
+    const { w } = rig({ accounts: { agent: helperOf(join(tmp, "a-state")), chief: helperOf(join(tmp, "c-state")) }, leads: true });
+    expect([w.whyTerminal(lead), w.eligible(lead)]).toEqual([WHY_TERMINAL.secondAccount, false]);
   });
 
   it("the switch of the leads: exactly 1 (spaces trimmed)", () => {
@@ -436,12 +453,116 @@ describe("the hosts per account", () => {
     expect(logs.at(-1)).toBe("[headless] on: new leads start headless");
     endHeadless();
 
-    // A caps that failed: no transport of that account (here the workers' one): no wiring, and the warning.
+    // A caps with no answer is tried once more: the second try answers, so the normal wiring and
+    // no warning. The second account has its own helper (the caps of the two run at the same time).
+    const before = hr.calls().length;
+    const cr = helperRig(join(tmp, "chief"));
     hr.fault("caps", "sleep");
-    const failed = await setupHeadless({ env, agentExec: hr.exec, deps: base, capsTimeoutMs: 300 });
-    expect(failed.wiring).toBeNull();
-    expect(failed.warning?.id).toBe("headless-helper-old");
-    expect(logs.some((l) => /caps failed/.test(l))).toBe(true);
+    const retried = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect(retried.warning).toBeNull();
+    expect(retried.wiring!.hold).toBeNull();
+    expect(retried.wiring!.eligible({ clone: true })).toBe(true);
+    expect(retried.wiring!.chiefHost).not.toBeNull();
+    // Two caps of the workers' account, one of the second account.
+    expect(hr.calls().slice(before).map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(cr.calls().map((c) => c.verb)).toEqual(["caps"]);
+    expect(logs.some((l) => /caps failed/.test(l))).toBe(false);
+    endHeadless();
+  });
+
+  it("setupHeadless on strong protection, a helper that does not answer its caps twice: the wiring with the hold noAnswer and its own warning, never \"too old\"", async () => {
+    const hr = helperRig(tmp);
+    const logs: string[] = [];
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    // The workers' helper: no answer twice. The second account's helper (its own rig) answers.
+    const cr = helperRig(join(tmp, "chief"));
+    hr.fault("caps", "sleep", "sleep");
+    const r = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(cr.calls().map((c) => c.verb)).toEqual(["caps"]);
+    // The wiring stays (a live scope of either account is attached again).
+    expect(r.wiring).not.toBeNull();
+    expect(headless()).toBe(r.wiring);
+    expect(headlessOffWhy()).toBeNull();
+    expect(r.wiring!.hold).toBe("noAnswer");
+    expect(r.wiring!.chiefHost).not.toBeNull();
+    // Every new start keeps a terminal: a worker, a worker with its own clone, a lead.
+    for (const rec of [{}, { clone: true as const }, { kind: "lead" as const }]) {
+      expect(r.wiring!.whyTerminal(rec)).toBe(WHY_TERMINAL.noAnswer);
+      expect(r.wiring!.eligible(rec)).toBe(false);
+    }
+    expect(WHY_TERMINAL.noAnswer).toBe("This server's helper did not answer at the start of the console. A restart of the console checks again.");
+    // Its own warning, in its words; never the warning of an old helper.
+    expect(r.warning).toBe(HEADLESS_HELPER_NO_ANSWER);
+    expect(r.warning).toEqual({
+      id: "headless-helper-no-answer", level: "warn",
+      title: "This server's helper did not answer.",
+      text: "The console could not check the helper at the start of the console. New agents start in a terminal.",
+      todo: "Restart the console to check again.",
+    });
+    expect(logs.filter((l) => /caps failed twice/.test(l))).toHaveLength(1);
+    expect(logs.filter((l) => /caps failed twice/.test(l))[0]).toMatch(/^\[headless\] the workers' account: caps failed twice \(.+\)\. Agents start in a terminal; an agent that runs with no terminal now goes on\.$/);
+    expect(logs.some((l) => /too old|\[headless\] on:/.test(l))).toBe(false);
+    endHeadless();
+
+    // Only the second account's helper does not answer: the same hold for every new start.
+    cr.fault("caps", "sleep", "sleep");
+    logs.length = 0;
+    const chief = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect([chief.wiring?.hold, chief.warning]).toEqual(["noAnswer", HEADLESS_HELPER_NO_ANSWER]);
+    expect(chief.wiring!.whyTerminal({})).toBe(WHY_TERMINAL.noAnswer);
+    expect(logs.filter((l) => /caps failed twice/.test(l))).toEqual([expect.stringMatching(/^\[headless\] the second account: caps failed twice/)]);
+    endHeadless();
+
+    // An old helper: one caps call (no second try), no transport of that account, no wiring, the
+    // warning of an old helper.
+    const old = helperRig(join(tmp, "old"), { FAKE_HELPER_OLD: "1" });
+    const oldOne = await setupHeadless({ env, agentExec: old.exec, deps: base, capsTimeoutMs: 300 });
+    expect([oldOne.wiring, oldOne.warning?.id]).toEqual([null, "headless-helper-old"]);
+    expect(old.calls().map((c) => c.verb)).toEqual(["caps"]);
+  });
+
+  it("setupHeadless on strong protection, a caps in another form twice: the same hold noAnswer, with its own warning and sentence; a quiet helper comes first", async () => {
+    const hr = helperRig(tmp);
+    const logs: string[] = [];
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const cr = helperRig(join(tmp, "chief"));
+    hr.fault("caps", "bad", "bad");
+    const r = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(r.wiring!.hold).toBe("noAnswer");
+    expect(r.wiring!.holdWhy()).toBe(WHY_TERMINAL.otherForm);
+    for (const rec of [{}, { clone: true as const }, { kind: "lead" as const }]) {
+      expect(r.wiring!.whyTerminal(rec)).toBe(WHY_TERMINAL.otherForm);
+      expect(r.wiring!.eligible(rec)).toBe(false);
+    }
+    expect(WHY_TERMINAL.otherForm).toBe("This server's helper answered in a form that this console does not know. Update the helper, then restart the console.");
+    expect(r.warning).toBe(HEADLESS_HELPER_OTHER_FORM);
+    expect(r.warning).toEqual({
+      id: "headless-helper-other-form", level: "warn",
+      title: "This server's helper gave an answer that the console cannot read.",
+      text: "The helper answered in a form that this console does not know. New agents start in a terminal.",
+      todo: "Update your server's helper, then restart the console.",
+    });
+    expect(logs.filter((l) => /caps failed twice/.test(l))).toEqual([`[headless] the workers' account: caps failed twice (${CAPS_OTHER_FORM}). Agents start in a terminal; an agent that runs with no terminal now goes on.`]);
+    endHeadless();
+
+    // Another form on one account, no answer on the other: the warning and the sentence of no answer.
+    hr.fault("caps", "bad", "bad");
+    cr.fault("caps", "sleep", "sleep");
+    const both = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect([both.wiring?.hold, both.warning, both.wiring?.holdWhy()]).toEqual(["noAnswer", HEADLESS_HELPER_NO_ANSWER, WHY_TERMINAL.noAnswer]);
+    expect(both.wiring!.whyTerminal({})).toBe(WHY_TERMINAL.noAnswer);
+    endHeadless();
+
+    // Another form first, a good answer second: no hold, no warning.
+    hr.fault("caps", "bad");
+    const again = await setupHeadless({ env, agentExec: hr.exec, chiefExec: cr.exec, deps: base, capsTimeoutMs: 300 });
+    expect([again.wiring?.hold, again.warning, again.wiring?.holdWhy()]).toEqual([null, null, null]);
+    expect(again.wiring!.eligible({ clone: true })).toBe(true);
+    endHeadless();
   });
 
   it("setupHeadless with only the workers' switch: no caps of the second account, so its helper gives no warning", async () => {
@@ -456,6 +577,84 @@ describe("the hosts per account", () => {
     expect(r.wiring?.eligible({ clone: true })).toBe(true);
     expect(hr.calls().map((c) => c.verb)).toEqual(["caps"]);
     expect(logs.filter((l) => l.includes("second account"))).toEqual([]);
+  });
+});
+
+describe("setupHeadless: the version of the launch's Claude", () => {
+  const OLD_LINE = `[headless] Claude 2.1.331 is below ${STREAM_MIN_CLAUDE}, the version of the stream path. Agents start in a terminal; an agent that runs with no terminal now goes on.`;
+  const baseOf = (logs: string[]) => ({ agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } });
+  const basicEnv = () => ({ AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") });
+  const scopeOk = async () => ({ ok: true as const });
+
+  it("strong protection, helpers with the h-verbs, a Claude below the floor: the hosts are there (a live scope goes on), every new start keeps a terminal, one log line, the warning", async () => {
+    const hr = helperRig(tmp);
+    const logs: string[] = [];
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const r = await setupHeadless({ env, agentExec: hr.exec, chiefExec: hr.exec, deps: baseOf(logs), claudeVersion: async () => "2.1.331" });
+    expect(r.warning).toBe(HEADLESS_OLD_CLAUDE);
+    expect(r.wiring).toBe(headless());
+    expect(r.wiring!.hold).toBe("oldClaude");
+    expect(r.wiring!.chiefHost).not.toBeNull();
+    for (const rec of [{}, { clone: true as const }, { kind: "lead" as const }]) expect(r.wiring!.whyTerminal(rec)).toBe(WHY_TERMINAL.oldClaude);
+    expect(logs).toEqual([OLD_LINE]);
+  });
+
+  it("basic protection with a user scope, a Claude below the floor: the same hold on the local transport; with no user scope as well, the no-scope hold and its warning", async () => {
+    const logs: string[] = [];
+    const r = await setupHeadless({ env: basicEnv(), deps: baseOf(logs), scopeProbe: scopeOk, claudeVersion: async () => "2.1.331" });
+    expect([r.warning, r.wiring?.hold, r.wiring?.whyTerminal({}), r.wiring?.whyTerminal({ kind: "lead" })])
+      .toEqual([HEADLESS_OLD_CLAUDE, "oldClaude", WHY_TERMINAL.oldClaude, WHY_TERMINAL.oldClaude]);
+    expect(logs).toEqual([OLD_LINE]);
+    endHeadless();
+    const both = await setupHeadless({ env: basicEnv(), deps: baseOf([]), scopeProbe: async () => ({ ok: false, why: "no bus" }), claudeVersion: async () => "2.1.331" });
+    expect([both.warning, both.wiring?.hold]).toEqual([HEADLESS_NO_SCOPE, "noScope"]);
+  });
+
+  it("at the floor, later, or not known (null, a reader that throws, no reader): no hold, no warning; the stream check stays the guard", async () => {
+    const readers: Array<(() => Promise<string | null>) | undefined> = [
+      async () => STREAM_MIN_CLAUDE, async () => "2.2.0", async () => "3.0.0", async () => null, async () => { throw new Error("no claude"); }, undefined,
+    ];
+    for (const claudeVersion of readers) {
+      const logs: string[] = [];
+      const r = await setupHeadless({ env: basicEnv(), deps: baseOf(logs), scopeProbe: scopeOk, claudeVersion });
+      expect([r.warning, r.wiring?.hold, r.wiring?.whyTerminal({})]).toEqual([null, null, null]);
+      expect(logs.filter((l) => l.includes("is below"))).toEqual([]);
+      endHeadless();
+    }
+  });
+
+  it("the unit tag of a test instance (CHIEF_TEST=1 + CHIEF_TEST_UNIT_TAG): the local scopes have the tag; with no gate or a bad tag, today's names; the helper's names never change", async () => {
+    const unitOf = (r: { wiring: HeadlessWiring | null }, id: string) =>
+      ((r.wiring as unknown as { d: WiringDeps }).d.accounts.agent as unknown as { unit(id: string): string }).unit(id);
+    const tagged = await setupHeadless({ env: { ...basicEnv(), CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "w3" }, deps: baseOf([]), scopeProbe: scopeOk });
+    expect(tagged.wiring!.host.unitPrefix).toBe("agent-headless-w3-");
+    expect(unitOf(tagged, "lead-hello")).toBe("agent-headless-w3-lead-hello.scope");
+    endHeadless();
+    for (const extra of [{ CHIEF_TEST_UNIT_TAG: "w3" }, { CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "W3!" }, {}]) {
+      const r = await setupHeadless({ env: { ...basicEnv(), ...extra }, deps: baseOf([]), scopeProbe: scopeOk });
+      expect(r.wiring!.host.unitPrefix, JSON.stringify(extra)).toBe("agent-headless-");
+      expect(unitOf(r, "lead-hello")).toBe("agent-headless-lead-hello.scope");
+      endHeadless();
+    }
+    const hr = helperRig(tmp);
+    const strong = await setupHeadless({
+      env: { ...STRONG, AGENT_HEADLESS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl2"), CHIEF_TEST: "1", CHIEF_TEST_UNIT_TAG: "w3" },
+      agentExec: hr.exec, deps: baseOf([]),
+    });
+    expect(strong.wiring!.host.unitPrefix).toBe("agent-headless-");
+    expect(unitOf(strong, "w1")).toBe("agent-headless-w1.scope");
+  });
+
+  it("the read runs at the same time as the probe: it starts before the probe answers", async () => {
+    let probed = false;
+    let readBeforeProbe: boolean | null = null;
+    const r = await setupHeadless({
+      env: basicEnv(), deps: baseOf([]),
+      scopeProbe: async () => { await new Promise((ok) => setTimeout(ok, 50)); probed = true; return { ok: true }; },
+      claudeVersion: async () => { readBeforeProbe = !probed; return "2.1.331"; },
+    });
+    expect(readBeforeProbe).toBe(true);
+    expect(r.wiring?.hold).toBe("oldClaude");
   });
 });
 
@@ -505,6 +704,51 @@ describe.skipIf(!SYSTEMD)("a headless worker", () => {
     await expect(r.w.first("w1", big)).rejects.toThrow(/too long for this agent/);
     await sleep(200);
     expect(fakeGot("w1")).toEqual(["from agent-x: please check"]);
+  });
+
+  it("the model: an init with another model than the record corrects runModel, one time; the answer of a set_model alone and a name with none of the words change nothing", async () => {
+    const ran: Array<[string, string]> = [];
+    const runsOn: WiringDeps["runsOn"] = async (id, model) => { ran.push([id, model]); r.recs.set(id, { ...r.recs.get(id)!, runModel: model }); };
+    const r = rig({ runsOn });
+    const turn = async (text: string) => {
+      const before = idlePosts(r, "w1").length;
+      expect(await r.w.seam.send("w1", text)).toBe("sent");
+      await until(`the end of "${text}"`, () => idlePosts(r, "w1").length > before);
+    };
+    r.recs.set("w1", record("w1", { model: "opus", runModel: "opus" }));
+    await launchFake(r.w, "w1", "hello");                                     // the fake runs on claude-haiku-5-5
+    await until("the idle hook", () => idlePosts(r, "w1").length === 1);
+    expect(ran).toEqual([["w1", "haiku"]]);
+    expect(r.recs.get("w1")).toMatchObject({ model: "opus", runModel: "haiku" });   // the pick stays for the next start
+    await turn("the same model");
+    expect(ran).toHaveLength(1);
+    // The answer of a set_model writes nothing here (the route does). Its route gave up: the next turn says it.
+    expect(await r.w.seam.setModel!("w1", "sonnet")).toEqual({ ok: true });
+    await sleep(100);
+    expect(ran).toHaveLength(1);
+    await turn("the next turn");
+    expect(ran).toEqual([["w1", "haiku"], ["w1", "sonnet"]]);
+    expect(await r.w.seam.setModel!("w1", "nextgen")).toEqual({ ok: true });  // claude-nextgen-5-5
+    await turn("a model with none of the words");
+    expect(ran).toHaveLength(2);
+    expect(r.logs).toEqual([]);
+  });
+
+  it("the model: an init whose record read ends after a newer answer of the program writes nothing", async () => {
+    const ran: string[] = [];
+    let reads = 0;
+    let go = () => {};
+    const gate = new Promise<void>((done) => { go = done; });
+    const r = rig({
+      runsOn: async (_id, model) => { ran.push(model); },
+      load: async () => { reads++; await gate; return record("w1", { status: "idle", model: "opus", runModel: "opus" }); },
+    });
+    await launchFake(r.w, "w1", "[fake sleep=1500] hello");                   // init: haiku
+    await until("the read of the init", () => reads === 1);
+    expect(await r.w.seam.setModel!("w1", "opus")).toEqual({ ok: true });
+    go();
+    await sleep(100);
+    expect(ran).toEqual([]);
   });
 
   it("the stream check: no init and no ack within the limit of a send → one log line, and new workers start in a terminal", async () => {
@@ -814,17 +1058,17 @@ describe.skipIf(!SYSTEMD)("the product paths (flag on)", () => {
     expect(await typeIntoAgentWhy(noTerminal, res.id, "a second message")).toBe("sent");
     await until("the second message", () => fakeGot(res.id).includes("a second message"));
     // A persistent agent is not a worker: its terminal, as before.
-    const lead = await spawnAgent(t.d, { prompt: "lead", kind: "lead", area: "a" } as never);
+    const lead = await spawnAgent(t.d, { prompt: "lead work", kind: "lead", area: "a" } as never);
     if (lead.ok) {
       expect((await t.store.load(lead.id))?.host).toBeUndefined();
       expect(t.spawned.map((x) => x.id)).toEqual([lead.id]);
     }
     // After a failed stream check: a terminal.
     (r.w as unknown as { failed: unknown }).failed = { version: null, at: 1 };
-    const later = await spawnAgent(t.d, { prompt: "later" });
+    const later = await spawnAgent(t.d, { prompt: "later work" });
     if (!later.ok) throw new Error(later.error);
     expect((await t.store.load(later.id))?.host).toBeUndefined();
-    expect((await t.store.load(later.id))?.firstPrompt).toBe("later");
+    expect((await t.store.load(later.id))?.firstPrompt).toBe("later work");
     expect(t.spawned.map((x) => x.id)).toContain(later.id);
   });
 
@@ -832,7 +1076,7 @@ describe.skipIf(!SYSTEMD)("the product paths (flag on)", () => {
     const t = await spawnSetup();
     consoleRig();
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", join(tmp, "no-such-claude"));
-    const res = await spawnAgent(t.d, { prompt: "x" });
+    const res = await spawnAgent(t.d, { prompt: "x y" });
     expect(res.ok).toBe(false);
     expect(await t.store.list()).toEqual([]);
     let left: string[] = [];
@@ -849,6 +1093,47 @@ describe.skipIf(!SYSTEMD)("the product paths (flag on)", () => {
     expect(t.spawned.map((x) => x.id)).toEqual([res.id]);
     expect(t.spawned[0]!.args.at(-1)).toBe("do it");
     expect(t.spawned[0]!.args).not.toContain("-p");
+  });
+
+  it("with the switches on and no systemd user scope (basic protection): a wiring that holds new starts, a worker starts in a terminal", async () => {
+    const t = await spawnSetup();
+    const logs: string[] = [];
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const r = await setupHeadless({ env, deps: base, scopeProbe: async () => ({ ok: false, why: "no bus" }) });
+    expect(r.warning).toBe(HEADLESS_NO_SCOPE);
+    expect(r.wiring).toBe(headless());
+    expect(r.wiring!.hold).toBe("noScope");
+    expect(headlessOffWhy()).toBeNull();
+    expect(r.wiring!.whyTerminal({})).toBe(WHY_TERMINAL.noScope);
+    expect(r.wiring!.whyTerminal({ kind: "lead" })).toBe(WHY_TERMINAL.noScope);
+    expect(logs).toEqual(["[headless] the console's account: no systemd user scope (no bus). Agents start in a terminal; an agent that runs with no terminal now goes on."]);
+    const res = await spawnAgent(t.d, { prompt: "do it" });
+    if (!res.ok) throw new Error(res.error);
+    expect((await t.store.load(res.id))?.host).toBeUndefined();
+    expect(t.spawned.map((x) => x.id)).toEqual([res.id]);
+    expect(t.spawned[0]!.args).not.toContain("-p");
+    expect(hostOf(res.id)).toBeNull();
+  });
+
+  it("with the switches on and a Claude below the floor of the stream path: a wiring that holds new starts, its warning, a worker starts in a terminal", async () => {
+    const t = await spawnSetup();
+    const logs: string[] = [];
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const env = { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const r = await setupHeadless({ env, deps: base, scopeProbe: async () => ({ ok: true }), claudeVersion: async () => "2.1.331" });
+    expect(r.warning).toBe(HEADLESS_OLD_CLAUDE);
+    expect(r.wiring).toBe(headless());
+    expect(r.wiring!.hold).toBe("oldClaude");
+    expect(r.wiring!.whyTerminal({})).toBe(WHY_TERMINAL.oldClaude);
+    expect(r.wiring!.whyTerminal({ kind: "lead" })).toBe(WHY_TERMINAL.oldClaude);
+    expect(logs).toEqual([`[headless] Claude 2.1.331 is below ${STREAM_MIN_CLAUDE}, the version of the stream path. Agents start in a terminal; an agent that runs with no terminal now goes on.`]);
+    const res = await spawnAgent(t.d, { prompt: "do it" });
+    if (!res.ok) throw new Error(res.error);
+    expect((await t.store.load(res.id))?.host).toBeUndefined();
+    expect(t.spawned.map((x) => x.id)).toEqual([res.id]);
+    expect(t.spawned[0]!.args).not.toContain("-p");
+    expect(hostOf(res.id)).toBeNull();
   });
 
   it("resume: a headless worker starts again headless, with its prompt as the first message; with the flag off it refuses", async () => {
@@ -1204,6 +1489,90 @@ describe.skipIf(!SYSTEMD)("round 2", () => {
   });
 });
 
+// A boot that holds new starts (wiring.ts hold): basic protection with no systemd user scope
+// ("noScope"), or a Claude below the floor of the stream path ("oldClaude", here with a user scope).
+// The hold is for new starts only. A worker that lives in its scope is reconnected; one whose scope
+// is gone starts in a terminal on its session (recovery.ts), never a throw.
+const HOLDS = [
+  { hold: "noScope", probe: { ok: false, why: "no bus" }, version: "2.1.332", warning: HEADLESS_NO_SCOPE, why: WHY_TERMINAL.noScope },
+  { hold: "oldClaude", probe: { ok: true }, version: "2.1.331", warning: HEADLESS_OLD_CLAUDE, why: WHY_TERMINAL.oldClaude },
+] as const;
+describe.skipIf(!SYSTEMD).each(HOLDS)("basic protection: the boot holds new starts ($hold)", (h) => {
+  const W = "cccccccc-1111-4111-8111-111111111111";
+  const ended = (pid: number) => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z"); } catch { return true; } };
+  // index.ts at boot: setupHeadless (the hold), then startHeadless (the boot of the hosts).
+  async function bootNoScope(store: SessionStore) {
+    const logs: string[] = [];
+    const r = await setupHeadless({
+      env: { AGENT_HEADLESS: "1" },
+      deps: deps({ exits: [], posts: [], told: [], logs, recs: new Map() }, { load: (id) => store.load(id) }),
+      scopeProbe: async () => h.probe,
+      claudeVersion: async () => h.version,
+    });
+    const ops = { list: async () => [], logins: async () => [], stopRead: async () => ({ ok: false as const }), goOn: async () => "sent" as const };
+    const stop = await startHeadless(store, ops as never, (l) => logs.push(l), 60_000);
+    return { ...r, stop, logs };
+  }
+  const ctxOf = (store: SessionStore, spawned: Array<{ id: string; args: string[] }>) => ({
+    port: 1, workspaceDir: tmp,
+    accounts: { root: join(tmp, "accounts"), defaultDir: join(tmp, "default"), defaultClaudeJson: join(tmp, "default", ".claude.json") },
+    claudeHooksPathFor: (x: AgentRecord) => join(tmp, `${x.id}.hooks.json`),
+    writeClaudeHookSettings: async (_x: AgentRecord, p: string) => { writeFileSync(p, "{}"); },
+    store,
+    terminals: { has: () => false, hasSession: async () => false, reattach: async () => null, spawn: (o: { id: string; args: string[] }) => { spawned.push(o); }, kill: () => {} },
+  }) as unknown as RecoveryCtx;
+
+  it("a worker that lives in its scope: reconnected at boot, its resume finds it live, no terminal; a new worker starts in a terminal", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude());
+    const store = new SessionStore(join(tmp, "store"));
+    const a = rig();
+    await launchFake(a.w, W, "the task");
+    a.w.shutdown();                                    // the console stops; the program lives on
+    const pid = pidOf(W);
+    await store.save(record(W, { status: "idle", sessionId: "sess-w" }));
+    const b = await bootNoScope(store);
+    try {
+      expect(b.warning).toBe(h.warning);
+      expect(b.wiring?.hold).toBe(h.hold);
+      expect(b.wiring!.host.has(W)).toBe(true);
+      const spawned: Array<{ id: string; args: string[] }> = [];
+      expect(await resumeAgent((await store.load(W))!, ctxOf(store, spawned), { prompt: "go on" })).toBe("alive");
+      expect(spawned).toEqual([]);
+      expect(pidOf(W)).toBe(pid);
+      expect(ended(pid)).toBe(false);
+      expect((await store.load(W))?.host).toBe("headless");
+      expect(b.wiring!.whyTerminal({})).toBe(h.why);
+      expect(b.logs.filter((l) => l.includes("did not") || l.includes("boot skipped"))).toEqual([]);
+    } finally { b.stop?.(); }
+  });
+
+  it("a worker whose scope is gone: its resume starts it in a terminal on its session, its folder goes, no throw", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude());
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const store = new SessionStore(join(tmp, "store"));
+    const a = rig();
+    await launchFake(a.w, W, "the task");
+    a.w.shutdown();
+    const pid = pidOf(W);
+    stopOurUnits();                                    // its scope ends (a crash, a stop of the user manager)
+    await until("the program's end", () => ended(pid));
+    await store.save(record(W, { status: "idle", sessionId: "sess-w" }));
+    const b = await bootNoScope(store);
+    try {
+      const spawned: Array<{ id: string; args: string[] }> = [];
+      expect(await resumeAgent((await store.load(W))!, ctxOf(store, spawned), { prompt: "go on" })).toBe("resumed");
+      expect(spawned.map((x) => x.id)).toEqual([W]);
+      expect(spawned[0]!.args).toContain("--resume=sess-w");
+      expect(spawned[0]!.args.at(-1)).toBe("go on");
+      expect(spawned[0]!.args).not.toContain("-p");
+      expect((await store.load(W))?.host).toBeUndefined();
+      expect((await store.load(W))?.status).toBe("idle");
+      expect(existsSync(join(tmp, "run", W))).toBe(false);
+      expect(hostOf(W)).toBeNull();
+    } finally { b.stop?.(); }
+  });
+});
+
 describe("no wiring on strong protection: the helper of the id's account", () => {
   const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: () => {} };
   const S = "a1111111-1111-4111-8111-111111111111", D = "b1111111-1111-4111-8111-111111111111";
@@ -1370,6 +1739,167 @@ describe("no wiring on strong protection: the helper of the id's account", () =>
       c.shutdown();
     }
   }, 30_000);
+});
+
+// Strong protection, a helper that did not answer its caps at boot (two tries): the wiring stays
+// with the hold "noAnswer". A run that lives in its scope is attached again; a worker whose scope
+// ended starts in a terminal on its session (recovery.ts workerOut); every new start keeps a terminal.
+describe.skipIf(!SYSTEMD)("strong protection: a helper that did not answer at boot (hold noAnswer)", () => {
+  const W = "d1111111-1111-4111-8111-111111111111", X = "d2222222-2222-4222-8222-222222222222";
+  const ended = (pid: number) => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z"); } catch { return true; } };
+
+  it("a live scope is attached again and goes on; a worker whose scope ended starts in a terminal; a new worker and a new lead start in a terminal", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude());
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const hr = helperRig(tmp);
+    const HP = `${PREFIX}n-headless-`;
+    const env = { ...STRONG, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const state = join(tmp, "hl", "state"), runDir = join(tmp, "hl", "run");
+    const plain = () => new HelperTransport({ exec: hr.exec, stateDir: state, unitPrefix: HP, onData: () => {} });
+    // The run before the restart: two workers through the helper.
+    const earlier = new HeadlessHost({ runDir, stateDir: state, unitPrefix: HP, transport: plain() });
+    try {
+      for (const id of [W, X]) {
+        expect(await earlier.spawn({
+          id, cwd: tmp, command: hr.node, args: [FAKE, ...STREAM_FLAGS],
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? tmp, FAKE_LOG: join(tmp, `${id}.fake.log`) },
+        })).toEqual({ ok: true, notResent: [] });
+      }
+    } finally { earlier.shutdown(); }
+    const holder = (id: string) => Number(readFileSync(join(hr.runDir, id, "holder"), "utf8").split(" ")[0]);
+    const pidW = holder(W), pidX = holder(X);
+    // The scope of X ends (a crash, a stop of the user manager).
+    execFileSync(SYSTEMCTL, ["--user", "stop", `${HP}${X}.scope`], { stdio: "ignore" });
+    await until("the end of X", () => ended(pidX));
+    const store = new SessionStore(join(tmp, "store"));
+    for (const id of [W, X]) await store.save(record(id, { status: "idle", sessionId: `sess-${id}` }));
+
+    // The boot: the caps of the helper has no answer twice, then the boot of the hosts.
+    const logs: string[] = [];
+    hr.fault("caps", "sleep", "sleep");
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: (id: string) => store.load(id), postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const r = await setupHeadless({ env, agentExec: hr.exec, deps: base, capsTimeoutMs: 300, helperUnitPrefix: HP });
+    const ops = { list: async () => [], logins: async () => [], stopRead: async () => ({ ok: false as const }), goOn: async () => "sent" as const };
+    const stop = await startHeadless(store, ops as never, (l) => logs.push(l), 60_000);
+    const spawned: Array<{ id: string; args: string[] }> = [];
+    const ctx = {
+      port: 1, workspaceDir: tmp,
+      accounts: { root: join(tmp, "accounts"), defaultDir: join(tmp, "default"), defaultClaudeJson: join(tmp, "default", ".claude.json") },
+      claudeHooksPathFor: (x: AgentRecord) => join(tmp, `${x.id}.hooks.json`),
+      writeClaudeHookSettings: async (_x: AgentRecord, p: string) => { writeFileSync(p, "{}"); },
+      store,
+      terminals: { has: () => false, hasSession: async () => false, reattach: async () => null, spawn: (o: { id: string; args: string[] }) => { spawned.push(o); }, kill: () => {} },
+    } as unknown as RecoveryCtx;
+    try {
+      expect([r.wiring?.hold, r.warning]).toEqual(["noAnswer", HEADLESS_HELPER_NO_ANSWER]);
+      expect(stop).not.toBeNull();
+      // W lives in its scope: attached again by the walk (the boot does not wait for it); its
+      // resume finds it live, no terminal.
+      await until("the walk takes W back", () => r.wiring!.host.has(W));
+      expect(logs.filter((l) => l.includes("boot skipped"))).toEqual([]);
+      expect(await resumeAgent((await store.load(W))!, ctx, { prompt: "go on" })).toBe("alive");
+      expect(spawned).toEqual([]);
+      expect(ended(pidW)).toBe(false);
+      expect((await store.load(W))?.host).toBe("headless");
+      // X: its resume starts it in a terminal on its session (never "headless workers are off").
+      expect(await resumeAgent((await store.load(X))!, ctx, { prompt: "go on" })).toBe("resumed");
+      expect(spawned.map((x) => x.id)).toEqual([X]);
+      expect(spawned[0]!.args).toContain(`--resume=sess-${X}`);
+      expect((await store.load(X))?.host).toBeUndefined();
+      expect(hostOf(X)).toBeNull();
+      // A new worker and a new lead: a terminal, with the reason of the hold.
+      expect(wantedHost(record("new-worker", { host: undefined }))).toBe("terminal");
+      expect(wantedHost(record("lead-shop", { kind: "lead", area: "shop", host: undefined }))).toBe("terminal");
+      for (const rec of [{}, { kind: "lead" as const }]) expect(r.wiring!.whyTerminal(rec)).toBe(WHY_TERMINAL.noAnswer);
+      const workspaceDir = join(tmp, "ws");
+      mkdirSync(workspaceDir, { recursive: true });
+      const terminals = { spawn: (o: { id: string; args: string[] }) => { spawned.push(o); }, kill: () => {} };
+      const d: SpawnDeps = { terminals: terminals as unknown as SpawnDeps["terminals"], store, hub: new EventHub(), workspaceDir, worktreeRoot: join(tmp, ".wt"), port: 1 };
+      const res = await spawnAgent(d, { prompt: "do the task" });
+      if (!res.ok) throw new Error(res.error);
+      expect((await store.load(res.id))?.host).toBeUndefined();
+      expect(spawned.map((x) => x.id)).toEqual([X, res.id]);
+      expect(hostOf(res.id)).toBeNull();
+    } finally {
+      stop?.();
+      endHeadless();
+      const c = new HeadlessHost({ runDir, stateDir: state, unitPrefix: HP, transport: plain() });
+      for (const id of [W, X]) await c.remove(id);
+      c.shutdown();
+    }
+  }, 30_000);
+
+  it("a helper that does not answer halive either: the boot does not wait for the walk, and a worker's run never starts twice", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", fakeClaude());
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const hr = helperRig(tmp);
+    const HP = `${PREFIX}q-headless-`;
+    const env = { ...STRONG, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const state = join(tmp, "hl", "state"), runDir = join(tmp, "hl", "run");
+    const plain = () => new HelperTransport({ exec: hr.exec, stateDir: state, unitPrefix: HP, onData: () => {} });
+    // The run before the restart: W through the helper.
+    const earlier = new HeadlessHost({ runDir, stateDir: state, unitPrefix: HP, transport: plain() });
+    try {
+      expect(await earlier.spawn({
+        id: W, cwd: tmp, command: hr.node, args: [FAKE, ...STREAM_FLAGS],
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? tmp, FAKE_LOG: join(tmp, `${W}.fake.log`) },
+      })).toEqual({ ok: true, notResent: [] });
+    } finally { earlier.shutdown(); }
+    const holder = () => Number(readFileSync(join(hr.runDir, W, "holder"), "utf8").split(" ")[0]);
+    const pidW = holder();
+    const store = new SessionStore(join(tmp, "store"));
+    await store.save(record(W, { status: "idle", sessionId: `sess-${W}` }));
+
+    // The boot: no answer to the caps (two tries), and no answer to the walk's halive of W (two
+    // tries of 10 s each).
+    const logs: string[] = [];
+    hr.fault("caps", "sleep", "sleep");
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: (id: string) => store.load(id), postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const r = await setupHeadless({ env, agentExec: hr.exec, deps: base, capsTimeoutMs: 300, helperUnitPrefix: HP });
+    hr.fault("halive", "sleep", "sleep");
+    const ops = { list: async () => [], logins: async () => [], stopRead: async () => ({ ok: false as const }), goOn: async () => "sent" as const };
+    const n0 = hr.calls().length;
+    const t0 = Date.now();
+    const stop = await startHeadless(store, ops as never, (l) => logs.push(l), 60_000);
+    const spawned: Array<{ id: string; args: string[] }> = [];
+    const ctx = {
+      port: 1, workspaceDir: tmp,
+      accounts: { root: join(tmp, "accounts"), defaultDir: join(tmp, "default"), defaultClaudeJson: join(tmp, "default", ".claude.json") },
+      claudeHooksPathFor: (x: AgentRecord) => join(tmp, `${x.id}.hooks.json`),
+      writeClaudeHookSettings: async (_x: AgentRecord, p: string) => { writeFileSync(p, "{}"); },
+      store,
+      terminals: { has: () => false, hasSession: async () => false, reattach: async () => null, spawn: (o: { id: string; args: string[] }) => { spawned.push(o); }, kill: () => {} },
+    } as unknown as RecoveryCtx;
+    const verbs = () => hr.calls().slice(n0).map((c) => c.verb);
+    try {
+      // The boot does not wait for the walk.
+      expect(r.wiring?.hold).toBe("noAnswer");
+      expect(stop).not.toBeNull();
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      // W in the walk: no run here, and no helper call for the answer.
+      const before = verbs().filter((v) => v === "halive").length;
+      expect(await hostOf(W)!.hasSession(W)).toBe(false);
+      expect(verbs().filter((v) => v === "halive")).toHaveLength(before);
+      // Its resume waits for the walk's reattach of W (no answer), then its own reattach takes the
+      // run back: no terminal, no stop, no second start.
+      expect(await resumeAgent((await store.load(W))!, ctx, { prompt: "go on" })).toBe("alive");
+      expect(r.wiring!.host.has(W)).toBe(true);
+      expect(await hostOf(W)!.hasSession(W)).toBe(true);
+      expect(spawned).toEqual([]);
+      expect([ended(pidW), holder()]).toEqual([false, pidW]);
+      // The calls since the boot: the walk's two tries, then the resume's reattach (its state, its
+      // stream, its passed ids). No start (hspawn) and no stop (hkill).
+      expect(verbs()).toEqual(["halive", "halive", "halive", "hstream", "hread"]);
+      expect((await store.load(W))?.host).toBe("headless");
+      expect(logs.filter((l) => l.includes("boot skipped"))).toEqual([]);
+    } finally {
+      stop?.();
+      endHeadless();
+      const c = new HeadlessHost({ runDir, stateDir: state, unitPrefix: HP, transport: plain() });
+      await c.remove(W);
+      c.shutdown();
+    }
+  }, 90_000);
 });
 
 // A lead with no terminal (AGENT_HEADLESS_LEADS=1): the end of its stream, its env, and its move.
@@ -1643,7 +2173,7 @@ describe.skipIf(!SYSTEMD)("a lead with no terminal", () => {
       expect(live.has(LEAD)).toBe(false);
       expect(r.w.host.has(LEAD)).toBe(true);
       expect((await store.load(LEAD))?.host).toBe("headless");
-      expect(argvOf(LEAD)).toEqual(expect.arrayContaining(["--resume", "SID"]));
+      expect(argvOf(LEAD)).toEqual(expect.arrayContaining(["--resume=SID"]));
       await sleep(1_200);                              // a tick of the feed: held until SessionStart
       expect(fakeGot(LEAD)).toEqual([]);
       sessionStart();
@@ -1659,7 +2189,7 @@ describe.skipIf(!SYSTEMD)("a lead with no terminal", () => {
       expect(hostOf(LEAD)).toBeNull();
       expect(existsSync(join(tmp, "run", LEAD))).toBe(false);
       expect(live.has(LEAD)).toBe(true);
-      expect(spawned.at(-1)!.args).toEqual(expect.arrayContaining(["--resume", "SID"]));
+      expect(spawned.at(-1)!.args).toEqual(expect.arrayContaining(["--resume=SID"]));
       const rec = (await store.load(LEAD))!;
       expect([rec.host, rec.terminal]).toEqual([undefined, true]);
       await sleep(1_200);

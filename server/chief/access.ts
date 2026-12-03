@@ -61,6 +61,9 @@ export const LOOPBACK_ROUTES: ReadonlySet<RouteKey> = new Set([`GET ${VERSION_RO
 // A loopback request with one of these headers came through a proxy on this server (tailscale
 // serve, a tunnel) for another peer: it is not a true loopback peer.
 export const FORWARDED_HEADERS: readonly string[] = ["x-forwarded-for", "forwarded", "x-real-ip"];
+// The check of it, for the hook below and for the notice route (queue/api.ts), in both modes.
+export const trueLoopback = (req: FastifyRequest): boolean =>
+  listenerKind(req) === "loopback" && !FORWARDED_HEADERS.some((h) => req.headers[h] !== undefined);
 
 // Which agent a rule with an `:id` may name: itself, a worker (not a persistent agent), a worker
 // that the caller spawned, a queue item of the caller, or (a lead) an item of the caller or of a
@@ -93,6 +96,12 @@ export const WORKER_RULES: readonly Rule[] = [
   { route: "POST /api/messages" },
   { route: "GET /api/messages" },
   { route: "GET /api/messages/peers" },
+  // The services (svc/api.ts): a worker proposes one and reads. The routes that start, stop,
+  // restart or remove one are the person's alone, so no level has them.
+  { route: "POST /api/svc/proposals" },
+  { route: "GET /api/svc/services" },
+  { route: "GET /api/svc/services/:name" },
+  { route: "GET /api/svc/services/:name/logs" },
 ];
 
 // A lead: a worker's list, plus its workers (its prompt, server/chief/leads/prompt.ts: agents
@@ -101,7 +110,8 @@ export const WORKER_RULES: readonly Rule[] = [
 // `queue list`: every item, as before (the route filters only a worker's list).
 const LEAD_ITEM_ROUTES: ReadonlySet<RouteKey> = new Set(["GET /api/queue/:id", "GET /api/queue/:id/page"]);
 export const LEAD_RULES: readonly Rule[] = [
-  ...WORKER_RULES.filter((r) => r.route !== "GET /api/agents/:id" && !LEAD_ITEM_ROUTES.has(r.route)),
+  // A lead reads the services; only a worker proposes one (svc/api.ts refuses a lead).
+  ...WORKER_RULES.filter((r) => r.route !== "GET /api/agents/:id" && r.route !== "POST /api/svc/proposals" && !LEAD_ITEM_ROUTES.has(r.route)),
   { route: "GET /api/agents/:id", target: "self-or-spawned" },
   { route: "GET /api/queue/:id", target: "own-or-spawned-item" },
   { route: "GET /api/queue/:id/page", target: "own-or-spawned-item" },
@@ -196,12 +206,14 @@ export const MASTER_RULES: readonly Rule[] = [
 
 // The console's own account: exactly what `doctor`, `status`, `access`, `setup` and the install
 // agent (`repair`) call (bin/lib/doctor.ts askConsole; status runs systemctl only; access and the
-// set-up's check ask "/", which is the shell), plus ONE write: POST /api/chief/pair/start, which
+// set-up's check ask "/", which is the shell), plus TWO writes: POST /api/chief/pair/start, which
 // `brain pair` needs (a person at the server's shell makes a pairing link and claims it with
-// `brain claim`, to get the user's rights).
+// `brain claim`, to get the user's rights), and POST /api/queue/notice, which `queue notice` needs
+// (a script of this account makes a plain ticket; the route has limits and sends it to no agent).
 export const CONSOLE_RULES: readonly Rule[] = [
   { route: "GET /api/setup/steps" },
   { route: "POST /api/chief/pair/start" },
+  { route: "POST /api/queue/notice" },
 ];
 
 const byLevel = (rules: readonly Rule[]): ReadonlyMap<RouteKey, Rule> => new Map(rules.map((r) => [r.route, r]));
@@ -292,7 +304,7 @@ export function registerStrongAccess(app: FastifyInstance, d: AccessDeps & { gat
       method: req.method, route: req.routeOptions.url, url: req.url,
       params: (req.params ?? {}) as Record<string, unknown>,
       socket: (req.headers.upgrade ?? "").toLowerCase() === "websocket",
-      loopback: listenerKind(req) === "loopback" && !FORWARDED_HEADERS.some((h) => req.headers[h] !== undefined),
+      loopback: trueLoopback(req),
     };
     if (await mayAccess(caller.level, caller, r, d.pageRoute, d)) return undefined;
     if (!gateRoute(d.gate, reply)) return reply;

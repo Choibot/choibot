@@ -1,5 +1,5 @@
 // The token of the console's own account (consoletoken.ts).
-import { lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ describe("the console token", () => {
   it("is 32 random bytes in a 0600 file; the console keeps only its hash", () => {
     const file = join(tmp(), "chief", "console-token");
     const t = makeConsoleToken(file);
+    t.write();
     expect(lstatSync(file).mode & 0o777).toBe(0o600);
     const text = readFileSync(file, "utf8").trim();
     expect(text).toMatch(CONSOLE_TOKEN_RE);
@@ -24,9 +25,12 @@ describe("the console token", () => {
 
   it("is new at each start: the old one stops at once", () => {
     const file = join(tmp(), "console-token");
-    makeConsoleToken(file);
+    makeConsoleToken(file).write();
     const old = readFileSync(file, "utf8").trim();
     const next = makeConsoleToken(file);
+    // Not before its own write: a start that stops first leaves the token of the console that runs.
+    expect(readFileSync(file, "utf8").trim()).toBe(old);
+    next.write();
     expect(next.verify(old)).toBe(false);
     expect(next.verify(readFileSync(file, "utf8").trim())).toBe(true);
   });
@@ -36,9 +40,20 @@ describe("the console token", () => {
     const target = join(d, "elsewhere");
     writeFileSync(target, "keep\n");
     symlinkSync(target, join(d, "console-token"));
-    makeConsoleToken(join(d, "console-token"));
+    makeConsoleToken(join(d, "console-token")).write();
     expect(readFileSync(target, "utf8")).toBe("keep\n");
     expect(lstatSync(join(d, "console-token")).isFile()).toBe(true);
+  });
+
+  it("a write that fails leaves no file with a token behind, and its error has no token", () => {
+    const d = tmp();
+    // A folder in the place of the file: the rename fails after the temp file is written.
+    mkdirSync(join(d, "console-token", "x"), { recursive: true });
+    let text = "";
+    try { makeConsoleToken(join(d, "console-token")).write(); } catch (e) { text = String(e); }
+    expect(text).not.toBe("");
+    expect(text).not.toMatch(/[A-Za-z0-9_-]{43}/);
+    expect(readdirSync(d)).toEqual(["console-token"]);
   });
 
   it("the CLI reads it only from a plain file of the right form", () => {

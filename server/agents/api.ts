@@ -2,6 +2,7 @@
 import { reopenIfClosed, closeAgent } from "./closed.js";
 import { rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, join, dirname, resolve } from "node:path";
 import { runGit } from "./git.js";
 import { initLocalRepo } from "./localrepo.js";
@@ -13,12 +14,17 @@ import type { EventHub } from "../events.js";
 import { baseCommit, worktreeChangedFiles, worktreeGitState, discardFileInWorktree, worktreeHeadBranch, worktreeHeadLabel } from "./worktree.js";
 import { pick } from "./runtimes/index.js";
 import type { HookPayload } from "./runtimes/types.js";
+import { bgAfterHook } from "./bghook.js";
+import { subRowsOf, type SubList } from "./sublist.js";
+import { subsWork, type BgTask } from "../../src/lib/bgWork.js";
 import { claudeHooksPath } from "./runtimes/claude.js";
 import { diffPatch, merge, discard } from "./reconcile.js";
 import { listRepos, listBranches, defaultBranch, normalizeCloneUrl, cloneArgv, safeRepoName } from "./repos.js";
 import { workspaceChangedFiles, workspaceDiff, workspaceDiscardFile } from "./workspace.js";
-import { saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER } from "./upload.js";
-import { moveLeadHost, resumeAgent, switchAccount, waitUntilGone, type RecoveryCtx } from "./recovery.js";
+import { readUploadPicture, saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, FILE_EXTS, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER, TYPE_BY_EXT, type UploadPicture } from "./upload.js";
+import { sniffImage } from "../chief/queue/media.js";
+import { answerGone, turns } from "./turns.js";
+import { moveLeadHost, restartKey, resumeAgent, switchAccount, switchModel, waitUntilGone, type RecoveryCtx } from "./recovery.js";
 import { accessTokenFor, accountPaths, clearSignedOut, createAccount, deleteAccount, isAccountId, isDefaultAccount, isSignedOut, listAccounts, accountExists, loginInPlaceOf, markSignedOut, preferredAccount, setDefaultLogin, DEFAULT_ACCOUNT, type AccountInfo, type AccountPaths } from "./accounts.js";
 import { logoutCommand, runLogout, type LogoutRun, type LogoutWhy } from "./claudelogout.js";
 import { busyNow } from "../chief/relaunch.js";
@@ -47,11 +53,15 @@ import { hardenedDeployment } from "../chief/hardened.js";
 import { readThreadAfter, readThreadBefore, sessionFileFor } from "./threadfile.js";
 import { continueText, goOnText, readStopFile, type StopRead, type StopWhy } from "./stopwhy.js";
 import { sendToAgent, typeIntoAgentWhy, withTypingLock } from "../issues/reply.js";
+import { claudePromptProblem, claudeTextProblem } from "./runtimes/claude-commands.js";
 import type { GoOnResult, LimitAgents, LimitLogin } from "../chief/limit/service.js";
 import { isSubagentId } from "./thread.js";
+import { bgLive } from "../../src/lib/bgWork.js";
 import { MAX_SUBAGENTS, hasLaterSubagents, newestWrite, openSubagentDir, subagentIdsOf, subagentStates } from "./subagents.js";
 import { resolveWorkspaceDir } from "../defaults.js";
-import { hostOf } from "./host.js";
+import { hostOf, type SetModelResult } from "./host.js";
+import { isAgentModel, MODEL_REFUSAL, type AgentModel } from "./model.js";
+import { onChain } from "../chief/files.js";
 import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, headless, headlessLog, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
 import { promptKeySeq } from "./prompt.js";
 
@@ -86,6 +96,7 @@ export function makeRecoveryCtx(deps: {
   chiefWait?: RecoveryCtx["chiefWait"];
   loginHold?: RecoveryCtx["loginHold"];
   refusedExits?: Set<string>;
+  sleep?: RecoveryCtx["sleep"];
   relaunchLead?: RecoveryCtx["relaunchLead"];
 }): RecoveryCtx {
   const workspaceDir = deps.workspaceDir ?? resolveWorkspaceDir();
@@ -93,11 +104,17 @@ export function makeRecoveryCtx(deps: {
   return {
     terminals: deps.terminals, store: deps.store, port, workspaceDir, accounts: deps.accounts,
     ...(deps.chiefWait ? { chiefWait: deps.chiefWait } : {}), ...(deps.loginHold ? { loginHold: deps.loginHold } : {}),
-    ...(deps.refusedExits ? { refusedExits: deps.refusedExits } : {}),
+    ...(deps.refusedExits ? { refusedExits: deps.refusedExits } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}),
     ...(deps.relaunchLead ? { relaunchLead: deps.relaunchLead } : {}),
   };
 }
 
+// One page of the sub-agent list, and the helper calls one request may use for it.
+const SUBS_PAGE = 24, SUBS_CALLS = 36;
+// The pictures of the chats (GET …/upload/:name): how many are read and sent at one time, and how long
+// one answer can keep its turn (a connection that stands still must not stop the others).
+export const PICTURES_AT_ONCE = 4;
+export const PICTURE_TURN_MS = 15_000;
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
 export function registerAgentApi(
@@ -106,6 +123,8 @@ export function registerAgentApi(
     terminals: TerminalManager;
     store: SessionStore;
     hub: EventHub;
+    // The sub-agents of each agent, from its hooks (sublist.ts). Absent: no list.
+    subs?: SubList;
     workspaceDir?: string;
     worktreeRoot?: string;
     // Where the Claude harness writes its per-session task files. Injected so
@@ -256,7 +275,7 @@ export function registerAgentApi(
   // routes (resume, a move), not only those of the boot and of the ensures.
   const chiefMayStart = deps.chiefWait?.mayStart?.bind(deps.chiefWait);
   const recoveryCtx = makeRecoveryCtx({
-    terminals, store, workspaceDir, accounts,
+    terminals, store, workspaceDir, accounts, ...(deps.sleep ? { sleep: deps.sleep } : {}),
     ...(chiefMayStart ? { chiefWait: { mayStart: chiefMayStart } } : {}), ...(deps.loginHold ? { loginHold: deps.loginHold } : {}),
     ...(deps.relaunchLead ? { relaunchLead: deps.relaunchLead } : {}),
   });
@@ -301,7 +320,8 @@ export function registerAgentApi(
   // (store.list() is already createdAt-sorted and the sort is stable).
   // With chief on, hookToken is hidden unless the caller is the paired user
   // (always hidden in misconfigured mode). Works on a copy.
-  const stripToken = async (req: FastifyRequest): Promise<boolean> =>
+  // notUser: chief is on and the caller is not the paired user (nobody is, in misconfigured mode).
+  const notUser = async (req: FastifyRequest): Promise<boolean> =>
     !!deps.chief && (deps.chief.misconfigured !== null || (await deps.chief.caller(req)).level !== "user");
   // The mode of the one Claude sign-in (onesignin.ts): off where its deps are not given.
   const one = (): { available: boolean; active: boolean } => (deps.oneSignIn ? oneSignInMode() : { available: false, active: false });
@@ -323,7 +343,7 @@ export function registerAgentApi(
   };
 
   app.get("/api/agents", async (req: FastifyRequest) => {
-    const strip = await stripToken(req);
+    const strip = await notUser(req);
     const recs = (await store.list()).filter((r) => !isMaster(r))
       .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity));
     const sessions = await Promise.all(
@@ -422,7 +442,7 @@ export function registerAgentApi(
     const m = one();
     if (!ones || !m.available) return { accounts: await loginsView(), preferred: preferredAccount() ?? DEFAULT_ACCOUNT };
     // The one row: its e-mail only to the paired user (an agent never reads it).
-    const user = !!deps.chief && !(await stripToken(req));
+    const user = !!deps.chief && !(await notUser(req));
     const accounts = m.active ? [await ones.row(user, (await openClaude()).length)] : await loginsView();
     return { accounts, preferred: m.active ? DEFAULT_ACCOUNT : preferredAccount() ?? DEFAULT_ACCOUNT, oneSignIn: { available: true, active: m.active, endsAt: m.active ? await ones.endsAt() : null } };
   });
@@ -838,14 +858,25 @@ export function registerAgentApi(
   // login given, with the first message that was kept for it.
   async function startWaiting(rec: AgentRecord, account: string | undefined, startedOn?: AgentRecord["startedOn"]): Promise<void> {
     // A held worker (exit.ts WORKER_HOLD) has no prompt in its wait: its kept first message.
-    const prompt = rec.waitsLogin?.prompt || rec.firstPrompt || "";
+    const kept = rec.waitsLogin?.prompt || rec.firstPrompt || "";
+    // A kept line that no Claude argv word can hold (a control character other than LF and TAB,
+    // more than 131071 bytes: runtimes/claude-commands.ts claudeTextProblem; a record from before
+    // that rule) is neither sent nor typed: the start goes on without it. The log names the id only.
+    const dropped = (rec.runtime ?? "claude") === "claude" && rec.host !== "headless" && claudeTextProblem(kept) !== null;
+    if (dropped) console.warn(`[accounts] ${rec.id}: its kept first message cannot go to Claude (a control character or too long); the start goes on without it`);
+    const prompt = dropped ? "" : kept;
     // From now on the first message is kept as for any Claude agent (store.ts): a start before
     // Claude takes it in sends it again.
     const firstPrompt = keptFirst(rec, prompt);
     const firstPromptAt = firstPrompt !== undefined ? Date.now() : undefined;
+    // A line kept for it that Claude can read as a command or an option (one small word, an
+    // address, a leading "-": runtimes/claude-commands.ts) is never an argument of claude: the
+    // session starts with no prompt, and resumeAgent types the kept line in when the screen is
+    // ready (recovery.ts typeKeptLine; a start after a screen that was not ready types it again).
+    const typed = firstPrompt !== undefined && claudePromptProblem(prompt) !== null;
     await store.patch(rec.id, { account, waitsLogin: undefined, startedOn, firstPrompt, firstPromptAt });
     const { waitsLogin: _w, ...rest } = rec;
-    const outcome = await resumeAgent({ ...rest, account, firstPrompt, firstPromptAt, ...(startedOn ? { startedOn } : {}) }, recoveryCtx, prompt.trim() ? { prompt } : {});
+    const outcome = await resumeAgent({ ...rest, account, firstPrompt, firstPromptAt, ...(startedOn ? { startedOn } : {}) }, recoveryCtx, prompt.trim() && !typed ? { prompt } : {});
     // It waits again (the helper found no Claude sign-in; its hold keeps the task): no status step.
     if (outcome === "waits") return;
     const status = prompt.trim() ? "running" : "idle";
@@ -969,6 +1000,94 @@ export function registerAgentApi(
     return r.ok ? reply.send({ ok: true, ...(r.next ? { next: true } : {}) }) : reply.code(409).send({ error: r.why });
   });
 
+  // The user changes the model of an agent: a word of AGENT_MODELS (models.ts). The paired user only,
+  // as for its login. The Coordinator has a fixed model. Two presses for one agent, or a press and a
+  // login move, go one after the other: the last one counts, and the record says what the program has.
+  app.post("/api/agents/:id/model", async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const { id } = req.params as { id: string };
+    if (!isAgentId(id)) return reply.code(404).send({ error: "not found" });
+    const rec = await store.load(id);
+    if (!rec) return reply.code(404).send({ error: "not found" });
+    const model = (req.body as { model?: unknown } | null)?.model;
+    if (!isAgentModel(model)) return reply.code(400).send({ error: MODEL_REFUSAL });
+    if ((rec.runtime ?? "claude") !== "claude") return reply.code(400).send({ error: "This agent has no Claude model." });
+    if (rec.kind === "coordinator") return reply.code(400).send({ error: "The Coordinator has a fixed model." });
+    const no = await onChain(restartKey(id), () => changeModel(id, model));
+    return no ? reply.code(no.code).send({ error: no.error }) : reply.send({ id, model });
+  });
+
+  // The agents with no terminal that gave no answer to the last change: the program can have taken it
+  // late, so the record is not sure, and the next press asks the program also for the same model.
+  const modelUnsure = new Set<string>();
+
+  // Null: the agent has the model, now or at its next start. A refusal writes nothing that stays.
+  async function changeModel(id: string, model: AgentModel): Promise<{ code: 404 | 409; error: string } | null> {
+    const rec = await store.load(id);
+    if (!rec) return { code: 404, error: "not found" };
+    if (rec.closedAt !== undefined || rec.removedAt !== undefined) return { code: 409, error: "This agent is closed. Reopen it first." };
+    if ((rec.runModel ?? rec.model) === model && !rec.modelWaits && !modelUnsure.has(id)) {
+      // It runs on it, but not by a pick (a lead on the model of its session): the next start keeps it.
+      if (rec.model !== model) await store.patch(id, { model });
+      return null;
+    }
+    const next = { model, runModel: model };
+    const done = (): null => { hub.emitEvent({ type: "agent-model", agentId: id, model }); return null; };
+    // The host is read each time: a lead can change between a terminal and none at a start.
+    const runs = async () => { const t = hostOf(id) ?? terminals; return t.has(id) || (await t.hasSession(id)); };
+    // Not live. Under the typing lock, which a relaunch holds from its end to its new start: a start
+    // that read the old model is then over, and the agent is live again.
+    if (!(await runs()) && (await withTypingLock(id, async () => {
+      if (await runs()) return false;
+      await store.patch(id, next);
+      return true;
+    }))) return done();
+    // No terminal: the program takes it now, also in a turn. The record only after its answer.
+    const host = hostOf(id);
+    if (host) {
+      const r: SetModelResult = (await host.setModel?.(id, model)) ?? { ok: false, why: "no-answer" };
+      if (r.ok) modelUnsure.delete(id); else if (r.why === "no-answer") modelUnsure.add(id);
+      if (!r.ok) {
+        return { code: 409, error: r.why !== "refused" ? "The agent did not answer. Try again."
+          : r.text ? `Claude refused the model: ${r.text}` : "Claude refused the model." };
+      }
+      await store.patch(id, next);
+      return done();
+    }
+    // A question on its screen is in a turn, but its status is idle: a restart would end the question.
+    // The menu of a limit is no question (rec.stop): another model is a way out of it.
+    const asks = async (r: AgentRecord) => !r.stop && (await terminals.dialogOn?.(id).catch(() => false)) === true;
+    const ASKS = { code: 409, error: "The agent waits for your answer. Answer it first." } as const;
+    // A terminal: a restart with its conversation. The record first (the start reads it); a restart
+    // that did not work puts the old words back.
+    const failed = async (why: string): Promise<{ code: 409; error: string }> => {
+      console.warn(`[agents] ${id}: no restart on ${model}: ${why}`);
+      await store.patch(id, { model: rec.model, runModel: rec.runModel });
+      return { code: 409, error: "The restart did not work. Try again." };
+    };
+    if (isPersistentKind(rec.kind) && deps.relaunchPersistent) {
+      if (await asks(rec)) return ASKS;
+      await store.patch(id, next);
+      // "waits": it works now, and the relaunch comes when it is idle.
+      const r = await deps.relaunchPersistent(id).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+      if (r === "waits") await store.patch(id, { ...next, modelWaits: true });
+      return r === "relaunched" || r === "waits" ? done() : failed(r);
+    }
+    // Under the lock of its lines: no line is typed into a program that ends.
+    return withTypingLock(id, async () => {
+      const cur = await store.load(id);
+      if (!cur) return { code: 404, error: "not found" };
+      if (cur.status === "running") return { code: 409, error: "The agent works now. Try again when it is idle." };
+      if (await asks(cur)) return ASKS;
+      try {
+        if ((await switchModel(cur, model, recoveryCtx)) !== "patched") hub.emitEvent({ type: "agent-status", agentId: id, status: "idle" });
+      } catch (e) {
+        return failed(e instanceof Error ? e.message : String(e));
+      }
+      return done();
+    });
+  }
+
   // The end of the err.log of an agent with no terminal, for its pane (USER-only): the last 200
   // lines, each with no control character (headless/host.ts cleanLogLine). 404: no folder of it.
   app.get("/api/agents/:id/log", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -1023,7 +1142,7 @@ export function registerAgentApi(
     for (const rec of mine) {
       try {
         if (rec.closedAt !== undefined) { await store.patch(rec.id, { account }); continue; }
-        if (!stuck && rec.status === "running") { out.working++; continue; }
+        if (!stuck && (rec.status === "running" || subsWork(rec))) { out.working++; continue; }
         if ((await moveAgent(rec, account)) === "waits") out.waits++; else out.moved++;
       } catch (e) {
         out.failed++;
@@ -1134,7 +1253,7 @@ export function registerAgentApi(
       const list = strong ? [] : await listAccounts(accounts);
       const others = list.filter((a) => a.id !== id && a.loggedIn);
       const busy = deps.agentBusy ?? ((r: AgentRecord) => busyNow(r, { terminals, masterHasDraft: () => false }));
-      const works = (r: AgentRecord) => r.status === "running" || busy(r);
+      const works = (r: AgentRecord) => r.status === "running" || subsWork(r) || busy(r);
       const live: AgentRecord[] = [];
       if (onIt.length && others.length) {
         if (to === undefined || to === null) return reply.code(400).send({ error: "Pick the login that its agents move to." });
@@ -1229,7 +1348,7 @@ export function registerAgentApi(
   app.get("/api/agents/:id", async (req: FastifyRequest, reply: FastifyReply) => {
     const rec = await store.load((req.params as { id: string }).id);
     if (!rec) return reply.code(404).send({ error: "not found" });
-    return forPage((await stripToken(req)) ? withoutToken(rec) : rec);
+    return forPage((await notUser(req)) ? withoutToken(rec) : rec);
   });
 
   app.get("/api/agents/:id/diff", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -1304,7 +1423,10 @@ export function registerAgentApi(
       return reply.code(400).send({ error: "before and after are byte offsets; send at most one" });
     }
     reply.header("cache-control", "no-store");
-    const base = { status: rec.status, now: Date.now() };
+    // `bg`: what still runs after the turn, for the head chip (the page reads src/lib/bgWork.ts).
+    // `subsTotal`: how many sub-agents the hooks named in this session (the panel's full list).
+    const subsTotal = deps.subs && typeof rec.sessionId === "string" ? (await deps.subs.read(rec.id, rec.sessionId)).length : 0;
+    const base = { status: rec.status, now: Date.now(), ...(rec.bg ? { bg: rec.bg } : {}), ...(subsTotal ? { subsTotal } : {}) };
     const file = await sessionFileFor(rec, { workspaceDir, projectsRoot: deps.projectsRoot });
     if (!file.ok) return { ok: false, reason: file.reason, ...base };
     const head = { ok: true, sessionId: file.sessionId, ...base };
@@ -1338,6 +1460,38 @@ export function registerAgentApi(
     }
   });
 
+  // The full list of the sub-agents of the agent's session (sublist.ts): one page = the open ones
+  // and 24 ended ones from `from` (page 0), later pages 24 ended ones. Same gate as the thread.
+  // The rows come from the ids of the hooks; each state is read by id (subagents.ts). With
+  // strong protection one request reads for 36 helper calls at most: `later` says rows wait for
+  // the next request (they come with the entry's data only).
+  app.get("/api/agents/:id/subagents", async (req: FastifyRequest, reply: FastifyReply) => {
+    const rec = await store.load((req.params as { id: string }).id);
+    if (!rec) return reply.code(404).send({ error: "not found" });
+    if (deps.chief && hardenedDeployment() && isPersistentKind(rec.kind) && !(await gateUser(deps.chief, req, reply))) return reply;
+    const q = (req.query ?? {}) as { from?: unknown };
+    const from = q.from === undefined ? 0 : typeof q.from === "string" && /^\d{1,6}$/.test(q.from) ? Number(q.from) : undefined;
+    if (from === undefined) return reply.code(400).send({ error: "from is a number" });
+    reply.header("cache-control", "no-store");
+    const now = Date.now();
+    const file = await sessionFileFor(rec, { workspaceDir, projectsRoot: deps.projectsRoot });
+    if (!file.ok) return { ok: false, reason: file.reason, now };
+    const entries = deps.subs ? await deps.subs.read(rec.id, file.sessionId) : [];
+    const ended = entries.filter((e) => e.end !== undefined);
+    const page = [...(from === 0 ? entries.filter((e) => e.end === undefined) : []), ...ended.slice(from, from + SUBS_PAGE)];
+    const alive = rec.status === "running" || rec.status === "idle";
+    const held = new Set(bgLive(rec, now).map((t) => t.id));
+    const rows = deps.subs && page.length ? await subRowsOf(deps.subs, {
+      agentId: rec.id, session: file.sessionId,
+      atWork: (sid) => rec.status === "running" || held.has(sid),
+      read: (ids) => subagentStates(file.path, ids, { alive, now }, undefined, { calls: SUBS_CALLS, max: ids.length }),
+    }, page) : [];
+    return {
+      ok: true, now, session: createHash("sha256").update(file.sessionId).digest("hex").slice(0, 12), total: entries.length, running: rows.filter((r) => r.state === "running").length,
+      from, rows, later: hasLaterSubagents(file.path, page.map((e) => e.id)),
+    };
+  });
+
   // Receive an image or a file of an allowed type, write it into the agent's
   // worktree (git-excluded), and return its worktree-relative path. The client
   // types that path into the terminal, or puts it in the composer, so the
@@ -1352,9 +1506,46 @@ export function registerAgentApi(
     const buf = req.body as Buffer;
     if (!Buffer.isBuffer(buf) || buf.length === 0) return reply.code(400).send({ error: "the file is empty" });
     if (uploadFolderMissing(rec)) return reply.code(409).send({ error: NO_UPLOAD_FOLDER });
+    // The read below gives a picture by its bytes only: take no other bytes under a picture's name.
+    if (!FILE_EXTS.has(ext) && !sniffImage(buf)) return reply.code(415).send({ error: "this is not a PNG, JPG, GIF or WEBP picture" });
     // Strong protection: a console folder that the agent reads, never its own clone.
     const path = await saveAgentUpload(rec, buf, ext);
     return reply.code(200).send({ path });
+  });
+
+  // One picture that went to an agent, for its chat (a closed agent too): the paired user only;
+  // chief off: open as the routes around. A caller that is not the user never causes a read of the
+  // agent's record or folder, and never waits for a turn. Null is the one refusal: who asks, the
+  // agent, the name, the file.
+  const pictureFor = async (req: FastifyRequest): Promise<UploadPicture | null> => {
+    const { id, name } = req.params as { id: string; name: string };
+    const rec = await store.load(id);
+    return rec && readUploadPicture(rec, name, workspaceDir);
+  };
+  // So every refusal of this route is one 404, and it tells nothing about an agent or a file. The
+  // layers before it (the router, the sign-in, the device gate, the hook of strong protection)
+  // answer as for each route: the same for each id and name.
+  // A picture is in memory (up to 10 MB) until its answer has gone out, and a chat asks for all of its
+  // pictures at once: a few have a turn, the others wait.
+  const pictureTurn = turns(PICTURES_AT_ONCE);
+  app.get("/api/agents/:id/upload/:name", async (req: FastifyRequest, reply: FastifyReply) => {
+    const refuse = (): FastifyReply => reply.code(404).send({ error: "not found" });
+    if (await notUser(req)) return refuse();
+    await pictureTurn(async () => {
+      // The browser can be gone after the wait: nothing is read for it.
+      const pic = reply.raw.destroyed ? null : await pictureFor(req);
+      if (!pic) { refuse(); return; }
+      // The type is of the bytes. An agent can write the file: no sniffing, no script, a fixed name, and
+      // no use on a page of another site. No copy in the browser's cache: it would answer also after the
+      // device is unpaired.
+      reply.code(200).header("content-type", TYPE_BY_EXT[pic.ext])
+        .header("x-content-type-options", "nosniff").header("content-security-policy", "default-src 'none'; sandbox")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("content-disposition", `inline; filename="picture.${pic.ext}"`)
+        .header("cache-control", "private, no-store").send(pic.buf);
+      await answerGone(reply.raw, PICTURE_TURN_MS);
+    });
+    return reply;
   });
 
   app.get("/api/agents/:id/changed", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -1469,6 +1660,7 @@ export function registerAgentApi(
       }
     }
     await store.delete(id);
+    await deps.subs?.drop(id).catch(() => { /* already gone */ });
     moveWaits.delete(id);
     // The usage-limit ticket drops its row now, not at its next minute.
     for (const fn of [...removedFns]) { try { fn(id); } catch { /* a listener's fault */ } }
@@ -1629,10 +1821,33 @@ export function registerAgentApi(
     }
     // The start of the turn (a lead's quiet rule: a message in the log after it, chief/leads/quiet.ts).
     if (body.hook_event_name === "UserPromptSubmit") patch.turnAt = Date.now();
-    if (Object.keys(patch).length) await store.patch(id, patch);
+    // The background work (bghook.ts) is worked out on the fresh record inside the write's chain,
+    // in the same write as the rest. Claude agents only.
+    let bgFrom: BgTask[] | undefined;
+    let bgNew: BgTask[] | undefined;
+    const saved = await store.update(id, (fresh) => {
+      if ((fresh.runtime ?? "claude") === "claude") {
+        bgNew = bgAfterHook(fresh, body, Date.now());
+        bgFrom = fresh.bg;
+      }
+      return bgNew ? { ...patch, bg: bgNew } : patch;
+    });
+    // Not waited for: the status event must not wait for a file write. The list's own chain keeps
+    // the order: a read of it (the route, the thread) waits for this write.
+    if (deps.subs && (rec.runtime ?? "claude") === "claude") void deps.subs.note(id, body, Date.now()).catch(() => { /* the list is only a help */ });
     // The turn ended: the kept views of its own clone are old now (the page reads them again).
     if (body.hook_event_name === "Stop" && isClone(rec)) dropCloneReads(id);
-    if (status) hub.emitEvent({ type: "agent-status", agentId: id, status });
+    if (status) hub.emitEvent({ type: "agent-status", agentId: id, status, ...(saved?.bg ? { bg: saved.bg } : {}) });
+    else if (bgNew) {
+      // An entry came: at once. An entry went: 1 s later, and only if the agent still waits (it
+      // wakes about 0.1 s after SubagentStop: a frame with "your turn" between would blink).
+      const came = bgNew.some((t) => !bgFrom?.some((o) => o.id === t.id));
+      const emit = (bg: BgTask[]) => hub.emitEvent({ type: "agent-bg", agentId: id, bg });
+      if (came) emit(bgNew);
+      else setTimeout(() => {
+        void store.load(id).then((r) => { if (r?.status === "idle" && r.bg) emit(r.bg); }).catch(() => {});
+      }, 1000).unref();
+    }
     if (reopen) hub.emitEvent({ type: "agent-reopened", agentId: id });
     if (patch.stop) hub.emitEvent({ type: "agent-stop", agentId: id, why: patch.stop.why });
     // Claude said that the login of this agent is signed out: the login gets its mark (it is not

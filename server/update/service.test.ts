@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { QueueStore } from "../chief/queue/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { DEPLOY_CLOSED, type UpdateRun } from "../chief/deploy/ticket.js";
-import { UPDATE_RESULTS, updatePaths, type UpdateResult, type UpdateStatus } from "./status.js";
+import { UPDATE_RESULTS, readUpdateStatus, updatePaths, type UpdateResult, type UpdateStatus } from "./status.js";
 import { ASK_WAIT_MS, RUN_MAX_MS, UpdateService, nextRun, type Next } from "./service.js";
 
 const A848 = "a".repeat(40), B849 = "b".repeat(40), C850 = "c".repeat(40);
@@ -158,6 +158,83 @@ describe("the Update ticket", () => {
     expect((await open())[0].deploy?.update?.state).toBe("asked");
   });
 
+  it("agents that did not stop (failed-back at the stop): the ticket stays with its button, and a second press works", async () => {
+    status({ mode: "check", result: "available", installed: { version: 848, commit: A848 }, available: offer(849, B849), attention: "root-busy" });
+    const svc = service();
+    await svc.check();
+    for (const _press of [1, 2]) {
+      expect((await svc.start("tab")).code).toBe(200);
+      rmSync(join(dir, "update", "ask")); // root took it
+      now += 5_000;
+      status({ mode: "ask", result: "running", step: "stop", tried: { version: 849, commit: B849 }, installed: { version: 848, commit: A848 }, available: offer(849, B849), attention: "root-busy" });
+      await svc.check();
+      expect((await open())[0].deploy?.update).toMatchObject({ state: "running", step: "stop" });
+      now += 60_000;
+      // Root still offers the release: nothing was marked bad.
+      status({ mode: "ask", result: "failed-back", step: "stop", tried: { version: 849, commit: B849 }, installed: { version: 848, commit: A848 }, available: offer(849, B849), attention: "root-busy" });
+      await svc.check();
+      await svc.check();
+      const [t, ...rest] = await items();
+      expect(rest).toEqual([]);
+      expect([t.status, t.lastError, t.title]).toEqual(["open", undefined, "ChoiBot 849 is ready"]);
+      expect(t.deploy?.update).toMatchObject({ state: "refused", step: "stop" });
+      expect(svc.busy).toBe(false);
+      now += 5_000;
+    }
+  });
+
+  it("the word of root's status: in the view and for the door; gone with the status", async () => {
+    const svc = service();
+    const said = () => [svc.view().attention, svc.doorWord()];
+    const one = { mode: "check", result: "available", installed: { version: 848, commit: A848 }, available: offer(849, B849) };
+    expect(said()).toEqual([null, null]); // no check yet
+    await svc.check();
+    expect(said()).toEqual([null, null]); // no updater here
+    for (const [field, view, door] of [
+      [{ attention: "root-busy" }, "root-busy", "root-busy"],
+      [{ attention: "security-blocked" }, "security-blocked", "security-blocked"],
+      [{ attention: null }, null, "none"],
+      [{}, null, null], // an older updater
+      [{ attention: "a-new-word" }, null, null],
+      [{ attention: 5 }, null, null],
+    ] as const) {
+      status({ ...one, ...field });
+      await svc.check();
+      expect([field, ...said()]).toEqual([field, view, door]);
+    }
+    // A word of an earlier read never stays: no file, a file that is refused, a read that throws.
+    const blocked = async () => { status({ ...one, attention: "security-blocked" }); await svc.check(); expect(said()).toEqual(["security-blocked", "security-blocked"]); };
+    await blocked();
+    rmSync(join(dir, "update", "status.json"));
+    await svc.check();
+    expect(said()).toEqual([null, null]);
+    await blocked();
+    writeFileSync(join(dir, "update", "status.json"), "{nope");
+    await svc.check();
+    expect(said()).toEqual([null, null]);
+    let broken = false;
+    const other = new UpdateService({
+      store, paths: paths(), running: { version: 848, commit: A848 }, now: () => now, log: () => {},
+      read: (p) => { if (broken) throw new Error("EIO"); return readUpdateStatus(p.status, false); },
+    });
+    status({ ...one, attention: "security-blocked" });
+    await other.check();
+    expect(other.doorWord()).toBe("security-blocked");
+    broken = true;
+    await expect(other.check()).rejects.toThrow("EIO");
+    expect([other.view().on, other.doorWord()]).toEqual([false, null]);
+  });
+
+  it("the word is there before the first check; a read that fails never stops the start", () => {
+    status({ mode: "check", result: "current", installed: { version: 848, commit: A848 }, attention: "security-blocked" });
+    expect(service().doorWord()).toBe("security-blocked");
+    const broken = new UpdateService({
+      store, paths: paths(), running: { version: 848, commit: A848 }, now: () => now, log: () => {},
+      read: () => { throw new Error("EIO"); },
+    });
+    expect([broken.view().on, broken.doorWord()]).toEqual([false, null]);
+  });
+
   it("says when root did not take the press", async () => {
     status({ mode: "check", result: "available", installed: { version: 848, commit: A848 }, available: offer(849, B849) });
     const svc = service();
@@ -244,6 +321,27 @@ describe("nextRun: one rule for each result, each mode of root's run and each pr
       }
     }
     expect(pairs).toBe(3 * 5 * 2 * 10);
+  });
+
+  it("failed-back at the stop is a refusal in each state and mode (agents did not stop: nothing is marked bad); failed-stuck there closes", () => {
+    for (const state of ["asked", "running", "not-started"] as const) {
+      for (const mode of MODES) {
+        for (const pending of [false, true]) {
+          for (const [result, end] of [["failed-back", "set refused"], ["failed-stuck", "close failed-stuck"]] as const) {
+            const u = pressed(state);
+            const want = answers(state, mode, pending, result) ? end : `keep ${state}`;
+            expect([state, mode, pending, result, show(nextRun(u, st(result, { mode, step: "stop" }), { ...ctx, pending }), u)]).toEqual([state, mode, pending, result, want]);
+          }
+        }
+      }
+    }
+    expect(nextRun(pressed("running"), st("failed-back", { step: "stop" }), ctx)).toMatchObject({ t: "set", run: { state: "refused", step: "stop", endedAt: ctx.now } });
+    // Each other step, and no step, closes as before.
+    for (const step of ["start", "health", "root", "swap", null]) {
+      expect([step, nextRun(pressed("running"), st("failed-back", { step }), ctx)]).toMatchObject([step, { t: "close", why: DEPLOY_CLOSED.updateFailed, run: { state: "failed-back" } }]);
+    }
+    // The stop of an older release says nothing of this one.
+    expect(nextRun(pressed("running"), st("failed-back", { step: "stop", tried: { version: 848, commit: A848 } }), ctx).t).toBe("keep");
   });
 
   it("the review's case: root answers inside the press's own second (the console saw running)", () => {

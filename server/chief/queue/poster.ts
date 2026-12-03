@@ -13,6 +13,7 @@ import { TelegramError, type InlineKeyboard, type TelegramClient, type TgFile, t
 import type { CardChat } from "../../master/telegram.js";
 import { sha256Hex, type CardIndex } from "../cards.js";
 import { answeredCardText, autoKeyboard, autoLineText, queueCardKeyboard, queueCardText } from "./cards.js";
+import { isNotice } from "./notice.js";
 import type { QueueStore } from "./store.js";
 import { hasImages, type QueueItem } from "./types.js";
 
@@ -430,13 +431,14 @@ export class CardPoster {
     const { chatId, threadId } = this.d.cfg;
     const text = queueCardText(item, { now: this.now(), ruleText: this.d.ruleText, consoleUrl: this.d.consoleUrl });
     const keyboard = queueCardKeyboard(item, this.d.consoleUrl);
+    const noPreview = isNotice(item); // the text of a script: an address in it opens no preview
     try {
-      return await this.d.tg.sendMessage(chatId, text, { threadId, keyboard });
+      return await this.d.tg.sendMessage(chatId, text, { threadId, keyboard, noPreview });
     } catch (e) {
       const bare = withoutUrlButtons(keyboard);
       if (!bare || !refused(e)) throw e;
       this.logOnce(item.id, `card refused (${errText(e)}); sent without its link buttons`);
-      return await this.d.tg.sendMessage(chatId, text, { threadId, keyboard: bare });
+      return await this.d.tg.sendMessage(chatId, text, { threadId, keyboard: bare, noPreview });
     }
   }
 
@@ -446,10 +448,11 @@ export class CardPoster {
     const text = open ? queueCardText(item, o) : answeredCardText(item, o);
     const keyboard = open ? queueCardKeyboard(item, this.d.consoleUrl) : undefined;
     const renderHash = cardRenderHash(item, this.d.consoleUrl, this.d.ruleText);
+    const preview = { noPreview: isNotice(item) };
     try {
       try {
         // The client resolves a 400 "message is not modified": that is success.
-        await this.d.tg.editMessageText(this.d.cfg.chatId, cardId, text, keyboard);
+        await this.d.tg.editMessageText(this.d.cfg.chatId, cardId, text, keyboard, preview);
         this.logged.delete(item.id);
       } catch (e) {
         // A URL Telegram refuses in a button (a 400): the edit once more at
@@ -460,7 +463,7 @@ export class CardPoster {
         // item; a failed retry leaves one stable line to the catch below.
         const bare = keyboard && withoutUrlButtons(keyboard);
         if (!bare || !(e instanceof TelegramError && e.status === 400) || CLEARED.test(e.description)) throw e;
-        await this.d.tg.editMessageText(this.d.cfg.chatId, cardId, text, bare);
+        await this.d.tg.editMessageText(this.d.cfg.chatId, cardId, text, bare, preview);
         this.logOnce(item.id, `card ${cardId} refused (${errText(e)}); edited without its link buttons`);
       }
     } catch (e) {

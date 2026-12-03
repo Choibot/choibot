@@ -2,6 +2,7 @@
 // its writes (the paired user only), plus pure helpers. Titles, lines and labels are written by
 // agents: callers render them as plain text.
 import { chiefFetch, refusalSentence } from "./chief";
+import type { Remembered } from "./viewCache";
 import type { WorkView } from "../../server/chief/work/types";
 
 type FetchDeps = Parameters<typeof chiefFetch>[2];
@@ -81,6 +82,21 @@ export function shownIds(pending: string[] | null, viewIds: string[]): string[] 
 export function settledOrder(pending: string[], viewIds: string[]): boolean {
   if (pending.length !== viewIds.length || !viewIds.every((id) => pending.includes(id))) return true;
   return pending.every((id, i) => id === viewIds[i]);
+}
+
+// What a pane shows of the list of `area`. `remembered`: the list is the one of an earlier pane, and
+// this pane has no answer of its own yet.
+export type WorkState = { area: string | null; view: WorkView | null; refusal: string | null; remembered: boolean };
+
+// The first frame: the last list that this page read of the area, else nothing.
+export function firstWork(store: Remembered<WorkView>, area: string | null): WorkState {
+  const view = (area !== null && store.get(area)) || null;
+  return { area, view, refusal: null, remembered: view !== null };
+}
+
+// A refused read: its sentence shows, but a list that this pane read itself stays.
+export function refusedWork(s: WorkState, area: string, refusal: string): WorkState {
+  return s.area === area && s.view && !s.remembered ? s : { area, view: null, refusal, remembered: false };
 }
 
 // The reads of one view: a reply sets the view unless a newer reply set it before. A newer read that

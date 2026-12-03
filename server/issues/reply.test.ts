@@ -8,6 +8,7 @@ import { IssueActions } from "./actions.js";
 import { IssueIntake } from "./intake.js";
 import { IssueStore, type Issue } from "./store.js";
 import { SessionStore } from "../agents/store.js";
+import { CLAUDE_CNTRL_LINE } from "../agents/runtimes/claude-commands.js";
 import { fakeBotApi, clientFor, makeIssue, tgMessage, USER_ID } from "./testkit.js";
 import { captureUserLine, type CaptureLine } from "../chief/brain/capture.js";
 import { DecisionLog, RuleStore, type Rule } from "../chief/brain/store.js";
@@ -224,6 +225,27 @@ describe("handleReply", () => {
     expect(lastPost(t.bot)).not.toBe(REPLY_TEXT.notLive);
   });
 
+  // Second read N1: a one-word reply resumed the session with no prompt (agents/closed.ts
+  // "starting"). The reply waits for the screen, then is typed in one time.
+  it("a one-word reply to a closed agent is typed in when the resumed session is ready", async () => {
+    const terms = fakeTerms();
+    const up = new Set<string>();
+    let polls = 0;
+    const t = await setup({ status: "running", agentId: "agent-1" }, {
+      terms: { ...terms, has: (id: string) => up.has(id), inputReady: (id: string) => up.has(id) && ++polls > 3 } as never,
+    });
+    t.deps.resumeClosed = async (id) => { up.add(id); return "starting"; };
+    await handleReply(t.deps, "t100", reply(217, "yes"));
+    expect(terms.writes).toEqual(["\x1b[200~yes\x1b[201~", "\r"]);
+    expect(lastPost(t.bot)).not.toBe(REPLY_TEXT.starting);
+    // A session that never gets ready: nothing is typed, and the chat says to send it again.
+    const late = await setup({ status: "running", agentId: "agent-1" }, { terms: fakeTerms() });
+    late.deps.resumeClosed = async () => "starting";
+    await handleReply(late.deps, "t100", reply(218, "ok"));
+    expect(late.terms.writes).toEqual([]);
+    expect(lastPost(late.bot)).toBe(REPLY_TEXT.starting);
+  });
+
   // Lead review N1: a closed worker that waits for a login keeps the reply for its start. The
   // chat says so (kept, not sent); the issue goes on as for a sent reply.
   it("a reply to a closed worker that waits for a login is kept, and the chat says so", async () => {
@@ -239,6 +261,19 @@ describe("handleReply", () => {
     await handleReply(done.deps, "t100", reply(216, "one more thing"));
     expect(lastPost(done.bot)).toBe(REPLY_TEXT.kept);
     expect(done.terms.writes).toEqual([]);
+  });
+
+  // Review item 1b: a reply that no Claude start can take (agents/closed.ts { refused }): nothing is
+  // typed, the chat gets the user's line, and the issue keeps its status.
+  it("a reply to a closed agent that its start cannot take: nothing typed, the chat says why", async () => {
+    for (const status of ["needs-input", "done"] as const) {
+      const t = await setup({ status, agentId: "agent-1" }, { terms: fakeTerms() });
+      t.deps.resumeClosed = async () => ({ refused: CLAUDE_CNTRL_LINE });
+      await handleReply(t.deps, "t100", reply(219, "fix \u001b[31mthe bug"));
+      expect(t.terms.writes).toEqual([]);
+      expect(lastPost(t.bot)).toBe(CLAUDE_CNTRL_LINE);
+      expect((await t.store.get("t100"))?.status).toBe(status);
+    }
   });
 
   it("skips a re-delivered reply", async () => {

@@ -4,6 +4,7 @@
 // Only a machine check on the server marks a step done; nothing here can.
 import { stepsFor, type StepId, type StepStatus } from "../../server/setup/steps";
 import type { NextLine } from "../../server/setup/next";
+import type { MissionView } from "../../server/setup/mission"; // type-only: mission.ts has node imports
 import { USER_CLI } from "../../server/brand";
 import { chiefFetch } from "./chief";
 
@@ -13,10 +14,15 @@ import { chiefFetch } from "./chief";
 // helper. Every other console keeps the old list.
 // `commitName`: git on the server has a name and an e-mail for commits (server/setup/api.ts).
 // `gitTooOld`: the server's git is older than 2.38: the server's line for the card "Make the repo".
+// `mission`: the tour's first mission (server/setup/mission.ts). `making`: the console makes the
+// lead now, or its last make failed (chief/leads/lead.ts leadMaking). Both only with a tour.
+export type LeadMaking = { busy: boolean; failed: boolean };
 export type SetupAnswer = {
   steps: StepStatus[]; checkedAt: number; home: boolean; protection?: "strong" | "basic"; githubApp?: boolean; tour?: boolean; next?: NextLine | null;
   commitName?: boolean;
   gitTooOld?: string;
+  mission?: MissionView;
+  making?: LeadMaking;
 };
 
 // done: its check passes. turn: open, and nothing is in its way. waits: a step before it is
@@ -32,9 +38,13 @@ export type SetupRow = {
   // now: the GitHub approval, then the choice of the repo ("Pick a repo"'s own check).
   app?: true;
   part?: "github" | "repo";
-  // The row is a step of the tour order (answer.tour): its card can differ ("agent": the lead
-  // starts the helper, SetupList TourHelperStep).
+  // The row is a step of the tour order (answer.tour): its card can differ ("agent" and "merge":
+  // the first mission, MissionStep and PinStep; "lead": the making state).
   tour?: true;
+  // The tour's rows "agent" and "merge": the first mission (answer.mission, the same object).
+  mission?: MissionView;
+  // The tour's row "lead": the console makes the lead now, or its last make failed (answer.making).
+  making?: LeadMaking;
   // The GitHub row only: git on the server has a name for commits (answer.commitName). The card's
   // second way (a repo on the server with no GitHub, LocalRepo) says the name commits then get.
   commitName?: boolean;
@@ -60,7 +70,12 @@ export function setupRows(answer: SetupAnswer | null): SetupRow[] {
   const rows = stepsFor(answer?.tour === true).filter((step) => !step.sometimes || got.has(step.id)).map((step): SetupRow => {
     const optional = step.optional === true;
     const s = got.get(step.id);
-    const base = { id: step.id, title: step.title, why: step.why, optional, ...(answer?.tour === true ? { tour: true as const } : {}) };
+    const tour = answer?.tour === true;
+    const base = {
+      id: step.id, title: step.title, why: step.why, optional, ...(tour ? { tour: true as const } : {}),
+      ...(tour && answer?.mission && (step.id === "agent" || step.id === "merge") ? { mission: answer.mission } : {}),
+      ...(tour && answer?.making && step.id === "lead" ? { making: answer.making } : {}),
+    };
     if (!s || !str(s.text)) return { ...base, state: "checking", text: "" };
     const state: RowState = s.state === "done" ? "done" : s.state === "blocked" ? "waits" : optional ? "optional" : "turn";
     const named = step.id === "github" && typeof answer?.commitName === "boolean" ? { commitName: answer.commitName } : {};
@@ -114,14 +129,16 @@ export function stateWord(row: SetupRow): string {
   return "Checking…";
 }
 
-// One line for the head of the page: "Step 5 of 8 · Connect GitHub".
+// One line for the head of the page: "Step 5 of 8 · Connect GitHub". A tour row: "Step 8 of 9"
+// only (its card has the title, and the title of a card can change with its state).
 export function headline(rows: SetupRow[]): string {
   const { done, total } = progress(rows);
   if (rows.every((r) => r.state === "checking")) return "Checking the steps…";
   if (done === total) return "Set-up is done";
   const next = firstTurn(rows);
   if (!next) return `${done} of ${total} steps done`;
-  return `Step ${rows.filter((r) => !r.optional).indexOf(next) + 1} of ${total} · ${next.title}`;
+  const n = `Step ${rows.filter((r) => !r.optional).indexOf(next) + 1} of ${total}`;
+  return next.tour ? n : `${n} · ${next.title}`;
 }
 
 // The status line of the Set-up row of Settings: a green dot only when every required step is
@@ -130,6 +147,10 @@ export function setupStatus(done: number, total: number, known: boolean, failed:
   if (!known) return failed ? { tone: "err", text: "The console did not answer" } : { tone: "load", text: "Checking…" };
   return done === total ? { tone: "ok", text: "Set-up is done" } : { tone: "off", text: `${done} of ${total} steps done` };
 }
+
+const MISSION_STATES = new Set(["ask", "sent", "helper", "waits", "page", "stopped"]);
+const isMission = (v: unknown): v is MissionView =>
+  !!v && typeof v === "object" && MISSION_STATES.has((v as { state?: unknown }).state as string);
 
 export async function fetchSetup(deps: { fetch?: typeof chiefFetch } = {}): Promise<SetupAnswer> {
   const res = await (deps.fetch ?? chiefFetch)("/api/setup/steps");
@@ -145,6 +166,9 @@ export async function fetchSetup(deps: { fetch?: typeof chiefFetch } = {}): Prom
     ...(str(body.gitTooOld) ? { gitTooOld: body.gitTooOld } : {}),
     // The next line of the tour: an object, or null (no line, or anything else).
     ...("next" in body ? { next: body.next && typeof body.next === "object" ? body.next : null } : {}),
+    // The first mission: an object with a state. The making state: an object, two yes/no.
+    ...(isMission(body.mission) ? { mission: body.mission } : {}),
+    ...(body.making && typeof body.making === "object" ? { making: { busy: body.making.busy === true, failed: body.making.failed === true } } : {}),
   };
 }
 

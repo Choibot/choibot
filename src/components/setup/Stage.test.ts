@@ -1,19 +1,23 @@
 // src/components/setup/Stage.test.ts — the stage of the Set-up page draws one step, the rail and
-// the fold "All steps"; the wait for the first answer; the end card.
+// the fold "All steps"; the wait for the first answer; the end card; the tour's cards of the lead
+// and its first page (S7, S8, S9): "Skip", a headline with no title, the text parts on the phone.
 import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { STEPS, type StepStatus } from "../../../server/setup/steps";
-import type { SetupAnswer } from "../../lib/setup";
+import type { MissionTicket, MissionView } from "../../../server/setup/mission";
+import { HELPER_WAITS, STEPS, TOUR_STEPS, type StepStatus } from "../../../server/setup/steps";
+import { OPEN_ALL, SKIP } from "../../lib/mission";
+import { setupRows, type SetupAnswer } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import type { FirstView } from "../../lib/setupActions";
 import type { PromptState } from "../../lib/prompt";
 import { prefetchPrompt } from "../../lib/usePrompt";
 import { PromptCard } from "../PromptCard";
 import { AgentState } from "./FirstAgentStep";
-import { END_LINE, SetupStage, TOUR_END_LINE } from "./Stage";
+import { StepAction } from "./SetupList";
+import { END_LINE, SetupStage, StageStep, TOUR_END_LINE } from "./Stage";
 
 // The ticket of the merge step draws with the console's fonts (next/font, which runs only in the
 // app's build). The stage needs no font file.
@@ -186,5 +190,118 @@ describe("the first agent on the stage", () => {
     // The way to leave the page shows only when it takes longer than usual.
     expect(draw(first({}), null)).not.toContain("You can close this page");
     expect(draw(first({ startedAt: -20 * 60_000 }), null)).toContain("You can close this page: the agent keeps working.");
+  });
+});
+
+describe("the tour's cards of the lead and its page", () => {
+  const tour = (states: Record<string, StepStatus["state"]>, mission?: MissionView): SetupAnswer => ({
+    steps: TOUR_STEPS.map((x) => ({ id: x.id, title: x.title, why: x.why, optional: x.optional, state: states[x.id] ?? "done", text: `${x.id} text` }) as StepStatus),
+    checkedAt: 1, home: true, tour: true, ...(mission ? { mission } : {}),
+  });
+  const m = (state: MissionView["state"], ticket: MissionTicket | null = null): MissionView => ({ state, area: "shop", repo: "o/shop", ask: "Make a page for shop.", tries: 1, ticket });
+  const opt = { phone: "todo", telegram: "todo" } as const;
+  const pinT: MissionTicket = { id: "q1", kind: "pin", agentId: "a1", widget: "w1" };
+  const at = {
+    lead: (mi?: MissionView) => tour({ lead: "todo", agent: "blocked", merge: "blocked", ...opt }, mi),
+    agent: (mi?: MissionView) => tour({ agent: "todo", merge: "blocked", ...opt }, mi),
+    merge: (mi?: MissionView) => tour({ merge: "todo", ...opt }, mi),
+  };
+  const stage = (a: SetupAnswer, phone = true, nav: Record<string, unknown> = { onOpenAll: () => {}, onOpenPage: () => {}, onLeave: () => {} }) =>
+    renderToStaticMarkup(createElement(SetupStage, { setup: view(a), nav, phone }));
+  // The text parts that show: every text between two tags. The frame's "Loading…" of the page is
+  // not a part of the card (the live page replaces it), and words for a screen reader only do not
+  // show.
+  const parts = (html: string) => html.replace(/<span class="[^"]*srOnly[^"]*">[^<]*<\/span>/g, "")
+    .split(/<[^>]+>/).map((t) => t.trim()).filter((t) => t && t !== "Loading…");
+
+  it("Skip on the rows lead, agent and merge of the tour; Open all rooms on every other row and on the end", () => {
+    for (const a of [at.lead(), at.agent(m("ask")), at.merge(m("page", pinT))]) expect(stage(a)).toContain(`>${SKIP}</button>`);
+    const github = tour({ github: "todo", repo: "blocked", lead: "blocked", agent: "blocked", merge: "blocked", ...opt });
+    expect(stage(github)).toContain(`>${OPEN_ALL}</button>`);
+    expect(stage(github)).not.toContain(`>${SKIP}</button>`);
+    expect(stage(tour(opt))).not.toContain(`>${SKIP}</button>`);
+    // No way to open the rooms: no button.
+    expect(stage(at.lead(), true, {})).not.toContain(`>${SKIP}</button>`);
+  });
+
+  it("the headline of a tour row: Step N of M, with no title", () => {
+    expect(stage(at.agent(m("ask")))).toContain(">Step 8 of 9<");
+    expect(stage(at.merge(m("page", pinT)))).toContain(">Step 9 of 9<");
+    expect(stage(at.agent(m("ask")))).not.toContain("Step 8 of 9 ·");
+  });
+
+  it("the text parts on the phone, one card each: a title, one line at most, one action", () => {
+    expect(parts(stage(at.agent(m("ask"))))).toEqual(["Step 8 of 9", SKIP, "Ask your lead for a page", "Make a page for shop.", "Send", "All steps · 7 of 9 done"]);
+    expect(parts(stage(at.agent(m("helper"))))).toEqual(["Step 8 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", "All steps · 7 of 9 done"]);
+    // The login's first frame (it reads the login's state; then its one button "Log in to Claude").
+    expect(parts(stage(at.agent(m("waits")))))
+      .toEqual(["Step 8 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the login…", "All steps · 7 of 9 done"]);
+    expect(parts(stage(at.agent(m("stopped"))))).toEqual(["Step 8 of 9", SKIP, "Ask your lead for a page", "Your lead stopped with no page.", "Try again", "All steps · 7 of 9 done"]);
+    expect(parts(stage(at.merge(m("page", pinT))))).toEqual(["Step 9 of 9", SKIP, "Pin your first page", "Pin", "All steps · 8 of 9 done"]);
+    expect(parts(stage(tour(opt, m("page", { ...pinT, answer: "pin" })), true, { onOpenPage: () => {} })))
+      .toEqual(["Set-up is done", "Your page is pinned", "It is in Pages.", "Open my page", "All steps · 9 of 9 done"]);
+  });
+
+  it("the phone and the computer show the same card; the page's frame has the phone's size on a phone", () => {
+    for (const a of [at.agent(m("ask")), at.agent(m("waits")), at.agent(m("stopped")), at.merge(m("page", pinT))]) {
+      expect(parts(stage(a, true))).toEqual(parts(stage(a, false)));
+    }
+    expect(stage(at.merge(m("page", pinT)), true)).toMatch(/data-pin-frame="" data-phone=""/);
+    expect(stage(at.merge(m("page", pinT)), false)).not.toMatch(/data-pin-frame="" data-phone/);
+  });
+
+  it("the stage with the sidebar (its foot has Open all rooms): Skip on the tour's cards, no Open all rooms", () => {
+    const side = { onOpenAll: () => {}, onOpenPage: () => {}, onLeave: () => {}, skipOnly: true };
+    for (const a of [at.lead(), at.agent(m("ask")), at.merge(m("page", pinT))]) expect(stage(a, false, side)).toContain(`>${SKIP}</button>`);
+    const github = tour({ github: "todo", repo: "blocked", lead: "blocked", agent: "blocked", merge: "blocked", ...opt });
+    expect(stage(github, false, side)).not.toContain(`>${OPEN_ALL}</button>`);
+    expect(stage(tour(opt), false, side)).not.toContain(`>${OPEN_ALL}</button>`);
+  });
+
+  it("no ticket on the pin step: the card of S8 in its state, never an empty card", () => {
+    expect(parts(stage(at.merge(m("waits")))))
+      .toEqual(["Step 9 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the login…", "All steps · 8 of 9 done"]);
+    expect(parts(stage(at.merge(m("stopped")))))
+      .toEqual(["Step 9 of 9", SKIP, "Ask your lead for a page", "Your lead stopped with no page.", "Try again", "All steps · 8 of 9 done"]);
+  });
+
+  it("the done pin step opened from All steps: pinned: the end's words and no Open my page; the answer no: the row's line only", () => {
+    const nav = { onOpenAll: () => {}, onOpenPage: () => {}, onLeave: () => {} };
+    const card = (mi: MissionView) => {
+      const row = setupRows(tour(opt, mi)).find((r) => r.id === "merge")!;
+      const children = createElement(StepAction, { row, nav, onDone: async () => {}, stage: true, phone: true });
+      return renderToStaticMarkup(createElement(StageStep, { row, picked: true, phone: true, card: false, onBack: () => {}, children }));
+    };
+    expect(parts(card(m("page", { ...pinT, answer: "pin" })))).toEqual(["Your page is pinned", "Done", "It is in Pages.", "Back"]);
+    expect(parts(card(m("page", { ...pinT, answer: "no" })))).toEqual(["Pin your first page", "Done", "merge text", "Back"]);
+  });
+
+  it("the tour's lead card: its title, no line of why", () => {
+    const html = stage(at.lead());
+    expect(html).toContain(">Make your lead</h2>");
+    expect(html).not.toContain("Your lead plans the work and starts helpers for it.");
+  });
+
+  it("a tour merge row never shows the old first task", () => {
+    for (const t of [pinT, { ...pinT, answer: "no" }, { ...pinT, kind: "pr" as const, widget: undefined }, null]) {
+      const html = stage(at.merge(m(t ? "page" : "helper", t)));
+      expect(html).not.toContain("Start the first task again");
+      expect(html).not.toContain("Try this first task");
+    }
+    expect(stage(at.merge(m("page", { ...pinT, kind: "pr", widget: undefined })))).toContain(">Answer your first ticket</h2>");
+  });
+
+  it("the answer no: no word of a pin", () => {
+    expect(stage(at.merge(m("page", { ...pinT, answer: "no" })))).not.toMatch(/pinned/i);
+    expect(stage(tour(opt, m("page", { ...pinT, answer: "no" })))).not.toMatch(/pinned/i);
+  });
+
+  it("the end after a Pin: the page is the one way on", () => {
+    const html = stage(tour(opt, m("page", { ...pinT, answer: "pin" })));
+    expect(html).toContain("Your page is pinned");
+    expect(html).toMatch(/<button[^>]*data-pin-open=""[^>]*>Open my page<\/button>/);
+    expect(html).not.toContain("Open the console");
+    // No way to open a page: the end card of the tour.
+    expect(stage(tour(opt, m("page", { ...pinT, answer: "pin" })), true, { onLeave: () => {} })).toContain(TOUR_END_LINE);
   });
 });

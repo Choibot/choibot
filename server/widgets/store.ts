@@ -8,22 +8,26 @@ import { join } from "node:path";
 import type { AgentExec } from "../agents/terminal.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { WidgetError } from "./errors.js";
-import { exists, listNames, mtimeOf, readCapped, readJsonSoft, removeTree, writeAtomic } from "./files.js";
+import { entryOf, exists, listNames, mtimeOf, readCapped, readJsonSoft, removeTree, writeAtomic } from "./files.js";
 import {
   appendHistory, ingestAgentData, readData, readHistory, readStatus, writeData, writeStatus,
   type HistoryEntry, type WidgetStatus,
 } from "./history.js";
 import { KeyedLock } from "./lock.js";
 import { parseMeta, parseUi, resolveLayout, sortWidgets, uiFromObject, type WidgetLayout, type WidgetUi, type WidgetWidth } from "./meta.js";
+import { PARTS_CAPS, PARTS_TOO_BIG, checkPartsText, type CheckedParts } from "./parts.js";
 import { LIMITS, agentWidgetsDir, isAgentId, isWidgetId, widgetDir } from "./paths.js";
 import { resolveRunnable, runScript, scriptEnv } from "./runner.js";
 
+// kind: "parts" when the folder has parts.json (the console draws the parts), else "html" (widget.html).
+// htmlMtime: the mtime of the look file (parts.json for kind parts, else widget.html).
 export type WidgetInfo = {
-  id: string; title: string; width: WidgetWidth; height: number; chrome: boolean;
+  id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
   htmlMtime: number; dataMtime: number | null; status: WidgetStatus | null;
 };
-export type WidgetPayload = { html?: string; data: unknown; history: HistoryEntry[]; state: unknown };
+// A full GET has kind, and html (kind html) or the checked parts (kind parts); a `since` GET has neither.
+export type WidgetPayload = { kind?: "html" | "parts"; html?: string; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
 // agentExec: set only in a hardened deployment after the helper probe passed
 // (the TerminalManager's); scripts then run as the agent uid (runner.ts).
 // keep: the widget ids of an agent that the person pinned as pages (server/pages): removeAgent
@@ -34,6 +38,7 @@ export type ScriptRefresh = { data: unknown; status: WidgetStatus };
 export const MAX_ACTIONS = 2;
 
 const HTML = "widget.html";
+const PARTS = "parts.json";
 export const NEEDS_HELPER = "widget scripts need the agent helper";
 
 export class WidgetStore {
@@ -56,6 +61,31 @@ export class WidgetStore {
     if (!this.opts.agentExec && hardenedDeployment()) throw new WidgetError(503, NEEDS_HELPER);
   }
 
+  // The look file: any entry named parts.json (any content; a folder or a link too) → kind parts;
+  // else widget.html → kind html; else null (not a widget). mtime: that entry's (a link's own, never
+  // its target's). A parts.json that is not a regular file is not read: readParts gives its problem.
+  private async source(dir: string): Promise<{ kind: WidgetInfo["kind"]; mtime: number } | null> {
+    const parts = await entryOf(join(dir, PARTS));
+    if (parts) return { kind: "parts", mtime: parts.mtimeMs };
+    const html = await mtimeOf(join(dir, HTML));
+    return html === null ? null : { kind: "html", mtime: html };
+  }
+
+  // parts.json, checked. A file over 64 KB is refused by the capped read (413); it gets the check's
+  // own over-64 KB problem, so the widget shows it in place of failing the request. Never read
+  // through a link: a link, a folder or any other entry that is not a regular file gives the
+  // "missing or not readable" problem.
+  private async readParts(dir: string): Promise<CheckedParts> {
+    let text: string | null;
+    try {
+      text = await readCapped(join(dir, PARTS), PARTS_CAPS.bytes, { noFollow: true });
+    } catch (e) {
+      if (e instanceof WidgetError && e.code === 413) return { ok: false, problem: PARTS_TOO_BIG };
+      throw e;
+    }
+    return checkPartsText(text);
+  }
+
   // meta.json + ui.json → layout. A file over 64 KB counts as missing.
   private async layout(dir: string, wid: string): Promise<WidgetLayout> {
     const soft = (name: string) => readCapped(join(dir, name), LIMITS.small).catch(() => null);
@@ -70,12 +100,12 @@ export class WidgetStore {
     return sortWidgets(infos.filter((i): i is WidgetInfo => i !== null));
   }
 
-  // One widget's list entry. A folder without widget.html is not a widget.
+  // One widget's list entry. A folder with neither parts.json nor widget.html is not a widget.
   async info(agentId: string, wid: string): Promise<WidgetInfo | null> {
     if (!isAgentId(agentId) || !isWidgetId(wid)) return null;
     const dir = this.dir(agentId, wid);
-    const htmlMtime = await mtimeOf(join(dir, HTML));
-    if (htmlMtime === null) return null;
+    const src = await this.source(dir);
+    if (!src) return null;
     const layout = await this.layout(dir, wid);
     // Agent-written data.json → history (spec "History"). Never fails the list.
     await this.locks.run(this.key(agentId, wid), () => ingestAgentData(dir, layout.historyMax)).catch(() => null);
@@ -83,23 +113,34 @@ export class WidgetStore {
       exists(join(dir, "refresh")), mtimeOf(join(dir, "data.json")), readStatus(dir),
     ]);
     return {
-      id: wid, title: layout.title, width: layout.width, height: layout.height, chrome: layout.chrome,
-      autoRefresh: layout.autoRefresh, order: layout.order, hasRefresh, htmlMtime, dataMtime, status: status.last,
+      id: wid, kind: src.kind, title: layout.title, width: layout.width, height: layout.height, chrome: layout.chrome,
+      autoRefresh: layout.autoRefresh, order: layout.order, hasRefresh, htmlMtime: src.mtime, dataMtime, status: status.last,
     };
   }
 
-  // `since` given: only history entries with at > since, and no html (the
-  // client asks this way on each dataMtime change).
+  // Full: kind, and html (kind html) or the checked parts (kind parts: never html, even when
+  // widget.html is there too). `since` given: only history entries with at > since, and no kind,
+  // html or parts (the client asks this way on each dataMtime change).
   async get(agentId: string, wid: string, since?: number): Promise<WidgetPayload | null> {
     if (!isAgentId(agentId) || !isWidgetId(wid)) return null;
     const dir = this.dir(agentId, wid);
-    if ((await mtimeOf(join(dir, HTML))) === null) return null;
+    const src = await this.source(dir);
+    if (!src) return null;
     const [data, history, state] = await Promise.all([
       readData(dir), readHistory(dir, since), readJsonSoft(join(dir, "state.json"), LIMITS.state),
     ]);
     const payload: WidgetPayload = { data, history, state: state ?? {} };
-    if (since === undefined) payload.html = (await readCapped(join(dir, HTML), LIMITS.html)) ?? "";
-    return payload;
+    if (since !== undefined) return payload;
+    if (src.kind === "parts") return { kind: "parts", parts: await this.readParts(dir), ...payload };
+    return { kind: "html", html: (await readCapped(join(dir, HTML), LIMITS.html)) ?? "", ...payload };
+  }
+
+  // parts.json of one widget, checked (read again on each call); null for a bad id or no widget.
+  async parts(agentId: string, wid: string): Promise<CheckedParts | null> {
+    if (!isAgentId(agentId) || !isWidgetId(wid)) return null;
+    const dir = this.dir(agentId, wid);
+    if (!(await this.source(dir))) return null;
+    return this.readParts(dir);
   }
 
   async setState(agentId: string, wid: string, state: unknown): Promise<boolean> {
@@ -179,7 +220,7 @@ export class WidgetStore {
     const layout = await this.layout(dir, wid);
     return this.locks.run(this.key(agentId, wid), async () => {
       // Deleted while the script ran: write nothing, so no folder comes back.
-      if ((await mtimeOf(join(dir, HTML))) === null) throw new WidgetError(404, "not found");
+      if (!(await this.source(dir))) throw new WidgetError(404, "not found");
       const prev = await readStatus(dir);
       const at = Date.now();
       if (!res.ok) {
@@ -228,7 +269,7 @@ export class WidgetStore {
     if (!isAgentId(agentId) || !isWidgetId(wid)) return false;
     const dir = this.dir(agentId, wid);
     return this.locks.run(this.key(agentId, wid), async () => {
-      if ((await mtimeOf(join(dir, HTML))) === null) return false;
+      if (!(await this.source(dir))) return false;
       await fn(dir);
       return true;
     });

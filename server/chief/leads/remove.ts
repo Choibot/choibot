@@ -19,6 +19,7 @@ import { isOpenReminder, type ReminderStore } from "../remind/store.js";
 import { withAreaLock } from "./arealock.js";
 import { AREA_RE, leadId as leadIdOf, type AreaStore } from "./areas.js";
 import { waitsForUser } from "./close.js";
+import { subsWork } from "../../../src/lib/bgWork.js";
 import type { LeadRuntimes } from "./lead.js";
 
 export type RemovalCounts = { idle: number; running: number; openItems: number };
@@ -69,7 +70,7 @@ const workersOf = (list: AgentRecord[], lead: string): AgentRecord[] => list.fil
 async function countFor(d: RemoveDeps, lead: string): Promise<{ counts: RemovalCounts; idle: AgentRecord[] }> {
   const all = workersOf(await d.store.list(), lead);
   const open = all.filter((w) => w.closedAt === undefined);
-  const idle = open.filter((w) => w.status !== "running");
+  const idle = open.filter((w) => w.status !== "running" && !subsWork(w));
   const ids = new Set([lead, ...all.map((w) => w.id)]);
   const openItems = (await d.queue.list()).filter((i) => waitsForUser(i) && ids.has(i.agentId)).length;
   return { counts: { idle: idle.length, running: open.length - idle.length, openItems }, idle };

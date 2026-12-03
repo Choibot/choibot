@@ -7,8 +7,9 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type * as pty from "node-pty";
+import * as ptyReal from "node-pty";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClaudeMint, MINT_MS, sweepMintDirs, type ClaudeMintDeps, type MintState } from "./claudemint.js";
+import { ClaudeMint, CORE_SH, ENTER_MS, MINT_MS, sweepMintDirs, type ClaudeMintDeps, type MintState } from "./claudemint.js";
 import type { MintRecord, TokenAccount } from "./onesignin.js";
 
 // A made-up token that says so (the public-export scan reads the "FAKE" word).
@@ -25,7 +26,14 @@ let dataDir: string;
 let made: ClaudeMint[];
 let terms: FakeTerm[];
 
-// What the fake terminal does: at the start, and when a code is typed in.
+// What Claude Code 2.1.334 draws for a code that it refuses: it does not end, it waits for Enter.
+const REFUSED = [
+  "\u001b[38;5;211m\u2718\u001b[4GOAuth error: That code wasn't acc",
+  "epted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code.\u001b[39m\r\r\n",
+  "\r\r\n\u001b[2G\u001b[38;5;153mPress\u001b[8G\u001b[1mEnter\u001b[22m to\u001b[17Gretry\u001b[39m\r\r\n",
+];
+
+// What the fake terminal does: at the start, and when a code is sent (typed in, then the Enter).
 type Play = { start?: (t: FakeTerm) => void; code?: (t: FakeTerm, code: string) => void; slowKill?: boolean };
 const linkAndPrompt = (t: FakeTerm) => t.send(`${OSC8(LINK, "Sign in")}\r\nUse the url below to sign in:\r\n${LINK}\r\n`, "Paste code here if prompted > ");
 const echoAndToken = (t: FakeTerm, code: string) => { t.send(`${code}\r\n`, `\r\n${MARKER}\r\n`, "Store this token securely.\r\n"); t.exit(0); };
@@ -37,15 +45,21 @@ class FakeTerm {
   readonly kills: string[] = [];
   readonly chunks: Buffer[] = [];
   private ended = false;
+  private typed = "";
   constructor(readonly file: string, readonly args: string[], readonly opts: pty.IPtyForkOptions & { encoding?: string | null }, private play: Play) {
     setImmediate(() => (play.start ?? linkAndPrompt)(this));
   }
   onData = (cb: (d: Buffer) => void) => { this.data.push(cb); return { dispose: () => {} }; };
   onExit = (cb: (e: { exitCode: number }) => void) => { this.exits.push(cb); return { dispose: () => {} }; };
+  // As the real command: an Enter counts only as a write of its own. In one write with the code it
+  // is a part of the typed text, and nothing is sent.
   write(d: string | Buffer): void {
     const s = String(d);
     this.written.push(s);
-    (this.play.code ?? echoAndToken)(this, s.replace(/\r$/, ""));
+    if (s !== "\r") { this.typed += s.replace(/\r/g, ""); return; }
+    const code = this.typed;
+    this.typed = "";
+    if (code) (this.play.code ?? echoAndToken)(this, code);
   }
   // A slow kill: the command ends only when the test says so.
   kill(sig?: string): void { this.kills.push(sig ?? "SIGHUP"); if (!this.play.slowKill) this.exit(143); }
@@ -96,6 +110,7 @@ function mint(o: Partial<ClaudeMintDeps> & { play?: Play; storeOk?: Partial<Reco
     onPartial: async (r) => { seen.calls.push("partial"); seen.records.push({ kind: "partial", r }); },
     log: (s) => seen.logs.push(s),
     now: () => 1_764_500_000_000,
+    enterMs: 5,
     ...deps,
   });
   made.push(m);
@@ -138,7 +153,7 @@ describe("ClaudeMint", () => {
     await m.start("lead-1");
     const t = terms[0];
     expect(t.file).toBe("/bin/sh");
-    expect(t.args).toEqual(["setup-token"]);
+    expect(t.args).toEqual(["-c", CORE_SH, "sh", "/bin/sh", "setup-token"]);
     expect(t.opts).toMatchObject({ encoding: null, cols: 400, rows: 50 });
     const env = t.opts.env as Record<string, string>;
     expect(Object.keys(env).sort()).toEqual([
@@ -176,12 +191,48 @@ describe("ClaudeMint", () => {
     const { m, seen } = mint();
     await m.start("lead-1");
     expect(m.submit(CODE)).toEqual({ state: "checking", account: "lead-1", one: true });
-    expect(terms[0].written).toEqual([`${CODE}\r`]);
     expect(await until(m, "done")).toEqual({ state: "done", account: "lead-1", email: EMAIL, plan: null, org: "Marker Org", one: true });
     expect(seen.calls).toEqual(["store chief", "store agent", "who", "record", "logout"]);
     expect(seen.same).toEqual([true, true]);
     expect(seen.records).toEqual([{ kind: "done", r: { mintedAt: 1_764_500_000_000, setOn: { chief: true, agent: true } } }]);
     expect(m.busyWith()).toBeNull();
+  });
+
+  it("mint: the Enter is a write of its own, ENTER_MS after the code", async () => {
+    const { m, seen } = mint({ enterMs: undefined });
+    await m.start("lead-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      m.submit(CODE);
+      vi.advanceTimersByTime(ENTER_MS - 1);
+      expect(terms[0].written).toEqual([CODE]);
+      vi.advanceTimersByTime(1);
+      expect(terms[0].written).toEqual([CODE, "\r"]);
+    } finally { vi.useRealTimers(); }
+    await until(m, "done");
+    expect(seen.same).toEqual([true, true]);
+    expect(terms[0].written).toEqual([CODE, "\r"]);
+  });
+
+  it("mint: no Enter when the run ended or changed after the code", async () => {
+    const { m } = mint({ enterMs: undefined });
+    await m.start("lead-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // The user closed the form, and a new sign-in started.
+      m.submit(CODE);
+      m.stop();
+      await m.start("lead-1");
+      vi.advanceTimersByTime(ENTER_MS * 2);
+      expect(terms.map((t) => t.written)).toEqual([[CODE], []]);
+      // The command ended by itself.
+      m.submit(CODE);
+      terms[1].exit(1);
+      await new Promise((r) => setImmediate(r));
+      expect(m.state()).toMatchObject({ state: "failed", reason: "not-read" });
+      vi.advanceTimersByTime(ENTER_MS * 2);
+      expect(terms.map((t) => t.written)).toEqual([[CODE], [CODE]]);
+    } finally { vi.useRealTimers(); }
   });
 
   it("mint: a token that comes in two chunks is stored whole, never a part", async () => {
@@ -346,6 +397,21 @@ describe("ClaudeMint", () => {
     expect(await until(a.m, "failed")).toMatchObject({ reason: "wrong-code" });
     // A made-up part that says so, too short to be a token.
     const b = wrong("sk-ant-oat01-fake\r\n");
+    await b.m.start("lead-1");
+    b.m.submit(CODE);
+    expect(await until(b.m, "failed")).toMatchObject({ reason: "not-read" });
+    expect([...a.seen.calls, ...b.seen.calls]).toEqual([]);
+  });
+
+  it("mint: a refusal with no exit ends the try at once with wrong-code; with a token part it is not-read", async () => {
+    // checkMs is the real limit here: only the words can end the try in time.
+    const a = mint({ play: { code: (t) => t.send("\u001b[8A\u001b[1C* Finishing sign-i\u001b[21G\u2026\u001b[K", ...REFUSED) } });
+    await a.m.start("lead-1");
+    a.m.submit(CODE);
+    expect(await until(a.m, "failed")).toEqual({ state: "failed", account: "lead-1", reason: "wrong-code", one: true });
+    expect(terms[0].kills).toEqual(["SIGTERM"]);
+    expect(mintDirs()).toEqual([]);
+    const b = mint({ play: { code: (t) => t.send("sk-ant-oat01-fake\r\n", ...REFUSED) } });
     await b.m.start("lead-1");
     b.m.submit(CODE);
     expect(await until(b.m, "failed")).toMatchObject({ reason: "not-read" });
@@ -531,7 +597,7 @@ describe("real PTY", () => {
     copyFileSync(SCRIPT, bin);
     chmodSync(bin, 0o755);
     writeFileSync(join(dir, "fake-claude.env"), `CHIEF_FAKE_MINT_TOKEN=${MARKER}\n${knobs}`);
-    return mint({ bin, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, ptySpawn: undefined, checkMs: 5_000, firstMs: 5_000 });
+    return mint({ bin, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, ptySpawn: undefined, enterMs: undefined, checkMs: 5_000, firstMs: 5_000 });
   }
 
   it("real PTY: the fake setup-token gives the marker to store", async () => {
@@ -542,6 +608,44 @@ describe("real PTY", () => {
     expect(seen.calls).toEqual(["store chief", "store agent", "who", "record", "logout"]);
     expect(seen.same).toEqual([true, true]);
     expect(mintDirs()).toEqual([]);
+  });
+
+  it("real PTY: the sign-in command starts with a core limit of 1 byte (soft and hard)", async () => {
+    mkdirSync(join(dir, "bin"));
+    const bin = join(dir, "bin", "claude");
+    writeFileSync(bin, '#!/bin/sh\ngrep "Max core file size" /proc/self/limits\nsleep 2\n');
+    chmodSync(bin, 0o755);
+    let text = "";
+    const spy = ((...a: Parameters<typeof pty.spawn>) => {
+      const p = ptyReal.spawn(...a);
+      p.onData((d: unknown) => { text += Buffer.from(d as Buffer).toString(); });
+      return p;
+    }) as typeof pty.spawn;
+    const { m } = mint({ bin, env: { PATH: process.env.PATH, LANG: "C.UTF-8" }, ptySpawn: spy, firstMs: 5_000 });
+    await m.start("lead-1");
+    for (let i = 0; i < 50 && !text.includes("bytes"); i++) await new Promise((r) => setTimeout(r, 100));
+    m.stop();
+    expect(text).toMatch(/Max core file size\s+1\s+1\s+bytes/);
+  });
+
+  it("one log line when the command runs with another core limit, and the sign-in goes on", async () => {
+    const row = (soft: string, hard: string) => `Limit  Soft Limit  Hard Limit  Units\nMax core file size        ${soft}                    ${hard}                    bytes     \nMax processes  1  1  processes\n`;
+    const logs = async (limits: string | null) => {
+      const pids: number[] = [];
+      const spawn = ((file: string, args: string[], opts: pty.IPtyForkOptions) =>
+        Object.assign(new FakeTerm(file, args, opts, {}), { pid: 4242 })) as unknown as typeof pty.spawn;
+      const { m, seen } = mint({ ptySpawn: spawn, limitsOf: (pid) => { pids.push(pid); return limits; } });
+      await m.start("lead-1");
+      m.submit(CODE);
+      expect(await until(m, "done")).toMatchObject({ state: "done" });
+      expect(pids).toEqual([4242]);
+      return seen.logs.filter((l) => l.includes("core limit"));
+    };
+    for (const [soft, hard] of [["0", "0"], ["0", "unlimited"], ["1", "unlimited"]]) {
+      expect(await logs(row(soft, hard)), `${soft} ${hard}`).toEqual(["[accounts] Claude one sign-in runs with no core limit of 1 byte: a crash of Claude now could give the token to another program"]);
+    }
+    expect(await logs(row("1", "1"))).toEqual([]);
+    expect(await logs(null)).toEqual([]);
   });
 
   it("real PTY: the knobs of the env file give a wrong code and a split token", async () => {

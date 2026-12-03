@@ -20,6 +20,8 @@
 # CLAUDE_CONFIG_DIR), and for a test bot CHIEF_TEST_BOT_TOKEN with
 # CHIEF_TEST_USER_ID, CHIEF_TEST_MASTER_CHAT_ID, CHIEF_TEST_MASTER_THREAD_ID,
 # CHIEF_TEST_CRON_CHAT_ID, CHIEF_TEST_CRON_THREAD_ID (the topic of the recurring results),
+# CHIEF_TEST_UNIT_TAG (the tag of its scope names; when not given: the one of before, else one
+# from the root path, see unit_tag),
 # and CHIEF_TEST_QUIET_PRESENT_MS, CHIEF_TEST_QUIET_BLOCKED_MS (shorter
 # windows of the quiet master, server/master/quiet.ts; test only), and
 # CHIEF_TEST_TELEGRAM_API=http://127.0.0.1:<port> (a fake Bot API for every
@@ -210,6 +212,18 @@ put() {
   printf '%s=%s\n' "$1" "$2"
 }
 
+# The tag of the instance's scope names (server/testseams.ts testUnitTag): an agent with no terminal
+# runs in agent-headless-<tag>-<id>.scope, never the name of a scope of another console. The
+# caller's CHIEF_TEST_UNIT_TAG, else the one of this root's instance.env (a restart keeps it), else
+# "ci" + 8 hex of the SHA-256 of the root path. Sets UNIT_TAG.
+unit_tag() {
+  UNIT_TAG=${CHIEF_TEST_UNIT_TAG:-}
+  [ -n "$UNIT_TAG" ] || UNIT_TAG=$(env_get CHIEF_TEST_UNIT_TAG "$ROOT/instance.env")
+  [ -n "$UNIT_TAG" ] || UNIT_TAG=ci$(printf '%s' "$ROOT" | sha256sum | cut -c1-8)
+  [[ $UNIT_TAG =~ ^[a-z0-9]{1,16}$ && ! $UNIT_TAG =~ ^[0-9a-f]{8}$ ]] ||
+    die "refusing CHIEF_TEST_UNIT_TAG '$UNIT_TAG': [a-z0-9]{1,16}, and not 8 hex characters only"
+}
+
 # Writes <root>/instance.env and <root>/cli.env from the caller's env.
 render_env() {
   local port=$1 dtach=$2 secret=$3 node node_dir dtach_bin
@@ -224,6 +238,7 @@ render_env() {
   local sudo_bin=""
   check_agent_env
   if [ -n "${CHIEF_AGENT_UID:-}" ]; then sudo_bin=${AGENT_SUDO_BIN:-$ROOT/bin/sudo}; fi
+  unit_tag
   {
     put HOME "$ROOT/home"
     put USER claude
@@ -249,6 +264,7 @@ render_env() {
     put AGENT_DTACH_BIN "$dtach_bin"
     put CHIEF_ENABLED "${CHIEF_ENABLED:-1}"
     put CHIEF_TEST 1
+    put CHIEF_TEST_UNIT_TAG "$UNIT_TAG"
     put CHIEF_USER_AUTH "${CHIEF_USER_AUTH:-log}"
     put CHIEF_CONSOLE_URL "http://127.0.0.1:$port"
     put BOT_ENABLED 0
@@ -360,6 +376,7 @@ render_env() {
     echo "B=http://127.0.0.1:$port"
     echo 'H="./node_modules/.bin/tsx bin/choibot.ts"'
     echo "CHIEF_TEST=1"
+    echo "CHIEF_TEST_UNIT_TAG=$UNIT_TAG"
     echo "HOME=$ROOT/home"
     echo "AGENT_DTACH_DIR=$dtach"
     echo "CRON_DATA_DIR=$ROOT/cron"

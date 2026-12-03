@@ -1,6 +1,6 @@
 // src/lib/version.test.ts — Settings, "Version": the status line and the read of GET /api/version.
 import { describe, expect, it } from "vitest";
-import { fetchUpdateView, fetchVersion, updateWords, versionName, versionStatus, type VersionInfo, type UpdateView } from "./version";
+import { attentionWords, fetchUpdateView, fetchVersion, updateWords, versionName, versionStatus, type VersionInfo, type UpdateView } from "./version";
 
 const COMMIT = "33c531a" + "0".repeat(33);
 const base: VersionInfo = { kind: "checkout", version: null, commit: COMMIT, buildId: COMMIT, channel: null, builtAt: null };
@@ -33,7 +33,7 @@ describe("version words", () => {
 
 describe("the update line of Settings (a hosted console)", () => {
   const NOW = Date.parse("2026-11-26T16:00:00Z");
-  const view = (o: Partial<UpdateView>): UpdateView => ({ on: true, running: 848, checkedAt: null, result: null, tried: null, installed: null, step: null, ...o });
+  const view = (o: Partial<UpdateView>): UpdateView => ({ on: true, running: 848, checkedAt: null, result: null, tried: null, installed: null, step: null, attention: null, ...o });
   it("says the version and when root last checked; nothing where there is no updater", () => {
     expect(updateWords(null, NOW)).toBeNull();
     expect(updateWords(view({ on: false }), NOW)).toBeNull();
@@ -44,6 +44,17 @@ describe("the update line of Settings (a hosted console)", () => {
   it("says how an update ended; 'back on' only when the way back passed", () => {
     expect(updateWords(view({ result: "failed-back", tried: 849, installed: 848 }), NOW)).toBe("Update to 849 failed. Back on 848.");
     expect(updateWords(view({ result: "failed-stuck", tried: 849, installed: 848 }), NOW)).toBe("Update to 849 failed. The console needs help.");
+  });
+  it("a security update that waits or is blocked: one line of its own; nothing for each other answer", () => {
+    expect(attentionWords(view({ attention: "security-blocked" }))).toBe("A security update could not be installed. Ask the person who runs your server.");
+    expect(attentionWords(view({ attention: "root-busy" }))).toBe("A security update waits. Stop your agents, then update in the Queue.");
+    expect(attentionWords(view({}))).toBeNull();
+    expect(attentionWords(null)).toBeNull();
+    expect(attentionWords(view({ on: false, attention: "root-busy" }))).toBeNull();
+    // A server of another version: no field, or a word that this page does not know.
+    const { attention: _none, ...old } = view({});
+    expect(attentionWords(old as UpdateView)).toBeNull();
+    for (const other of ["a-new-word", "toString", 5]) expect(attentionWords({ ...view({}), attention: other } as unknown as UpdateView)).toBeNull();
   });
   it("reads the view from GET /api/deploy, and nothing from a git console's answer", async () => {
     const answer = (body: unknown) => async () => new Response(JSON.stringify(body), { status: 200 });

@@ -14,7 +14,7 @@
 //   lifecycle  command_lifecycle: the state of one input (queued, started, completed, cancelled),
 //              with the uuid of our line as command_uuid (captured)
 //   result     the end of a turn: the worker is idle
-//   control    control_response: the answer to an interrupt
+//   control    control_response: the answer to an interrupt or to a set_model, with its request id
 // The fixture and its source: ../testdata/headless/README.md.
 
 // A frame id: the relay checks it with the same pattern.
@@ -52,6 +52,12 @@ export function interruptLine(requestId: string): string {
   return asciiJson({ type: "control_request", request_id: requestId, request: { subtype: "interrupt" } });
 }
 
+// The model of the program from now on. It takes it also in a turn: the turn goes on, and its next
+// step has the new model (measured).
+export function setModelLine(requestId: string, model: string): string {
+  return asciiJson({ type: "control_request", request_id: requestId, request: { subtype: "set_model", model } });
+}
+
 // The refusal of a message that is too large, or null.
 export function tooLargeWhy(json: string): string | null {
   const n = json.length; // ASCII: chars = bytes
@@ -73,7 +79,8 @@ export type StreamEvent =
   | { kind: "ack"; uuid: string | null; text: string; local: boolean }
   | { kind: "lifecycle"; commandUuid: string | null; state: string | null }
   | { kind: "result"; subtype: string | null; isError: boolean; sessionId: string | null; text: string | null; turns: number | null }
-  | { kind: "control"; requestId: string | null; ok: boolean };
+  // error: the text of a refusal. model: the model that a set_model gave (its full name).
+  | { kind: "control"; requestId: string | null; ok: boolean; error?: string; model?: string };
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -114,7 +121,13 @@ export function parseEvent(line: unknown): StreamEvent | null {
       return { kind: "lifecycle", commandUuid: str(v.command_uuid), state: str(v.state) };
     case "control_response": {
       const r = isObj(v.response) ? v.response : {};
-      return { kind: "control", requestId: str(r.request_id), ok: r.subtype === "success" };
+      const ok = r.subtype === "success";
+      const model = ok && isObj(r.response) ? str(r.response.model) : null;
+      return {
+        kind: "control", requestId: str(r.request_id), ok,
+        ...(!ok && typeof r.error === "string" ? { error: r.error } : {}),
+        ...(model !== null ? { model } : {}),
+      };
     }
     default:
       return null;

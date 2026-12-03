@@ -127,7 +127,7 @@ async function boot(f: F, over: Partial<OneSignInBootDeps> = {}) {
     agentExec: agentX, chiefExec: chiefX, agentAuth, chiefAuth,
     agentStatus: agent.r, chiefStatus: chief.r, store, hub,
     run: f.run, runIn: f.runIn, exec: f.exec, rootClaudeVersion: async () => "2.1.332",
-    mint: { bin: "/bin/sh", env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" }, log: () => {}, ptySpawn: fakePty() },
+    mint: { bin: "/bin/sh", env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" }, log: () => {}, ptySpawn: fakePty(), enterMs: 5 },
     log: (s) => lines.push(s),
     ...over,
   });
@@ -139,11 +139,16 @@ class FakeTerm {
   private data: ((d: Buffer) => void)[] = [];
   private exits: ((e: { exitCode: number }) => void)[] = [];
   private ended = false;
+  private typed = "";
   constructor() { setImmediate(() => this.send(`Use the url below to sign in:\r\n${LINK}\r\n`, "Paste code here if prompted > ")); }
   onData = (cb: (d: Buffer) => void) => { this.data.push(cb); return { dispose: () => {} }; };
   onExit = (cb: (e: { exitCode: number }) => void) => { this.exits.push(cb); return { dispose: () => {} }; };
+  // As the real command: an Enter counts only as a write of its own.
   write(d: string | Buffer): void {
-    const c = String(d).replace(/\r$/, "");
+    if (String(d) !== "\r") { this.typed += String(d).replace(/\r/g, ""); return; }
+    const c = this.typed;
+    this.typed = "";
+    if (!c) return;
     this.send(`${c}\r\n`, `\r\n${MARKER}\r\n`, "Store this token securely.\r\n");
     this.exit(0);
   }
@@ -486,7 +491,7 @@ describe("one sign-in wiring: the mint's helper calls", () => {
     const seen: { active: boolean; verb: string }[] = [];
     f.onLogout(() => {
       const r = { id: W, worktree: "/w", cwd: "/w" } as AgentRecord;
-      seen.push({ active: oneSignInMode().active, verb: helperLaunchOf(r, "terminal", "/usr/local/bin/claude", ["--resume", "s"]).verb });
+      seen.push({ active: oneSignInMode().active, verb: helperLaunchOf(r, "terminal", "/usr/local/bin/claude", ["--resume=0b1c2d3e-1111-4222-8333-123456789abc"]).verb });
     });
     const one = oneSignIn(api, () => { f.order.push("release"); }, () => {});
     expect(await one.mint.start("default")).toMatchObject({ state: "waiting", url: LINK });
@@ -795,7 +800,7 @@ describe("one sign-in wiring: the cron runner", () => {
     const console = readFileSync(join(repo, "deploy", "choibot.service"), "utf8");
     expect(console).toContain("EnvironmentFile={{SETTINGS_FILE}}");
     for (const f of ["bin/lib/cron.ts", "bin/lib/steps.ts"]) expect(readFileSync(join(repo, f), "utf8")).toContain("SETTINGS_FILE: settingsFile(");
-    expect(readFileSync(join(repo, "bin/lib/cron-login.mjs"), "utf8")).toContain('env.CLAUDE_ONE_SIGN_IN === "1"');
+    expect(readFileSync(join(repo, "bin/lib/cron-login.mjs"), "utf8")).toContain('import { oneSignInOn } from "../../server/agents/switches.mjs"');
     expect(readFileSync(join(repo, "bin/cron-runner.mjs"), "utf8")).toContain("strongLogin(process.env)");
   });
 });

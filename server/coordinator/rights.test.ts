@@ -242,6 +242,8 @@ describe("the Coordinator's state for its Settings row", () => {
   it("says when Claude asks a question on its screen, and when its session did not say hello yet", () => {
     expect(coordinatorState(undefined)).toBe("not-started");
     expect(coordinatorState("idle")).toBe("waiting");
+    expect(coordinatorState("idle", { bgWorks: true })).toBe("working");
+    expect(coordinatorState("idle", { bgWorks: false })).toBe("waiting");
     expect(coordinatorState("idle", { live: true, blocked: "dialog" })).toBe("asks");
     expect(coordinatorState("idle", { live: true, blocked: "starting" })).toBe("starting");
     // Not attached in this process: the record's state.

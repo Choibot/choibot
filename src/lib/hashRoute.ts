@@ -13,6 +13,8 @@ export type HashRoute =
   | { kind: "pr"; slug: string; number: number }
   // A recurring task's page (the link of a run's Telegram message: bin/lib/cron-result.mjs taskPageUrl).
   | { kind: "recurring"; name: string }
+  // A service of the Server page (the link of its failed ticket: serviceHash).
+  | { kind: "service"; name: string }
   // A pinned page in the sidebar (the same one-shot form as #agent=).
   | { kind: "page"; id: string }
   // The way back from the account page of "Add your phone": the set-up step of the phone, or
@@ -28,6 +30,8 @@ const AGENT_RE = /^[\w-]{1,64}$/;
 const PR_RE = /^pr=([\w.-]{1,100}\/[\w.-]{1,100})\/([1-9]\d{0,8})$/;
 // A task name (NAME_RE of bin/lib/cronspec.ts).
 const RECURRING_RE = /^recurring=([a-z0-9][a-z0-9-]{0,40})$/;
+// A service name (checkName of server/svc/rules.mjs).
+const SERVICE_RE = /^service=([a-z][a-z0-9-]{1,30})$/;
 // A page id: PAGE_ID_RE without its anchors (the copy in pages.ts that pages.test.ts ties to the server).
 const PAGE_RE = new RegExp(`^page=(${PAGE_ID_RE.source.replace(/^\^|\$$/g, "")})$`);
 
@@ -35,6 +39,12 @@ const PAGE_RE = new RegExp(`^page=(${PAGE_ID_RE.source.replace(/^\^|\$$/g, "")})
 export function prHash(slug: string, number: number): string | null {
   const h = `pr=${slug}/${number}`;
   return PR_RE.test(h) ? `/#${h}` : null;
+}
+
+// The link to a service on the Server page, or null when the name is not a plain one.
+export function serviceHash(name: string): string | null {
+  const h = `service=${name}`;
+  return SERVICE_RE.test(h) ? `/#${h}` : null;
 }
 
 // Where the start page goes for the code of a new device: the pair page, the code alone in the fragment.
@@ -55,10 +65,14 @@ export function parseHashRoute(hash: string): HashRoute | null {
   if (pr) return { kind: "pr", slug: pr[1], number: Number(pr[2]) };
   const task = RECURRING_RE.exec(h);
   if (task) return { kind: "recurring", name: task[1] };
+  const service = SERVICE_RE.exec(h);
+  if (service) return { kind: "service", name: service[1] };
   const page = PAGE_RE.exec(h);
   if (page) return { kind: "page", id: page[1] };
   return null;
 }
+
+const STALE_AGENT_RE = /^#?agent=[^&]*$/;
 
 // What the start page (app/page.tsx) does for each route.
 export type HashActs = {
@@ -69,6 +83,7 @@ export type HashActs = {
   reconcile: (agentId: string) => void;
   pr: (pr: { slug: string; number: number }) => void;
   recurring: (name: string) => void;
+  service: (name: string) => void;
   page: (id: string) => void;
   // The way back from the account page of "Add your phone" to the set-up step.
   setupPhone: () => void;
@@ -80,7 +95,8 @@ export type HashActs = {
 // Devices takes the mark and looks for the phone. A hash that is no route changes nothing.
 export function applyHashRoute(hash: string, acts: HashActs): HashRoute | null {
   const route = parseHashRoute(hash);
-  if (!route) return null;
+  // A bare "#agent=<id>" is no route (only "&reconcile" is): the address follows what is shown.
+  if (!route) { if (STALE_AGENT_RE.test(hash)) acts.clear(); return null; }
   acts.clear();
   switch (route.kind) {
     case "pair": acts.pair(route.code); break;
@@ -88,6 +104,7 @@ export function applyHashRoute(hash: string, acts: HashActs): HashRoute | null {
     case "reconcile": acts.reconcile(route.agentId); break;
     case "pr": acts.pr({ slug: route.slug, number: route.number }); break;
     case "recurring": acts.recurring(route.name); break;
+    case "service": acts.service(route.name); break;
     case "page": acts.page(route.id); break;
     case "setup-phone": acts.setupPhone(); break;
     case "settings": markPhoneBack("settings"); acts.settings(route.section); break;

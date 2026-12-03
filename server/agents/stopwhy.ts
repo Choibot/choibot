@@ -54,6 +54,11 @@ const textOf = (l: Record<string, unknown>): string => {
     ? content.map((b) => (b && typeof b === "object" && (b as { type?: unknown }).type === "text" ? String((b as { text?: unknown }).text ?? "") : "")).join(" ")
     : typeof content === "string" ? content : "";
 };
+// A change of the model adds its command line ("/model haiku") and what the command printed to the
+// file, also with no line of the user (host.ts setModel). Not a turn: the agent did nothing after
+// its stop. (The output of another command stays behind the line of that command, which is a turn.)
+const modelChange = (text: string): boolean =>
+  text.startsWith("<local-command-stdout>") || (/^<command-(name|message)>/.test(text) && text.includes("<command-name>/model</command-name>"));
 // A line of the user (typed, or sent by the console or another session): not a result of a
 // tool, and not a note of the harness.
 const isUserTurn = (l: Record<string, unknown>): boolean => {
@@ -91,6 +96,7 @@ export function stopOfTail(tail: string): StopWhy | null {
       if (LIMIT_NOTE_RE.test(text)) return { why: "limit", text: "Usage limit reached", ...at };
       continue; // another note of the harness: not of the conversation
     }
+    if (l.type === "user" && modelChange(textOf(l).trimStart())) continue;
     if (isUserTurn(l)) return null;
     if (l.type === "assistant" && l.isApiErrorMessage === true) {
       const text = textOf(l);

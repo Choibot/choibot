@@ -174,7 +174,7 @@ describe("classifyUserText", () => {
 describe("stepLabel", () => {
   it("uses the tool's description when it has one", () => {
     expect(stepLabel("Bash", { command: "ls", description: "List the files" })).toBe("List the files");
-    expect(stepLabel("Agent", { description: "Review the change", prompt: "long…" })).toBe("Review the change (subagent)");
+    expect(stepLabel("Agent", { description: "Review the change", prompt: "long…" })).toBe("Review the change (sub-agent)");
   });
   it("falls back to a short form of the input", () => {
     expect(stepLabel("Bash", { command: "git status\ngit diff" })).toBe("git status");

@@ -6,8 +6,17 @@
 #     the real service manager;
 #   - its PATH holds only <root>/fakebin (fake systemctl, loginctl, sudo, tailscale, curl, id,
 #     journalctl) and <root>/sysbin (links to the tools of /usr/bin, WITHOUT systemctl,
-#     loginctl, sudo, tailscale, crontab and their kind). The real ones cannot be reached.
+#     loginctl, sudo, tailscale, crontab and their kind). The PATH cannot reach the real ones.
 #   - the fake systemctl runs the console as a plain process of this test, with the same PATH.
+# One thing is real: set-up turns on agents with no terminal, and for them the console calls
+# /usr/bin/systemd-run and /usr/bin/systemctl by their full path (server/agents/headless/local.ts)
+# on the real user manager of this user (XDG_RUNTIME_DIR, else /run/user/<uid>). At each start, a
+# probe runs one no-op scope (a random name, removed at once); each such agent runs in a real
+# transient scope agent-headless-[<tag>-]<agent id>.scope, and the console stops only that unit.
+# run.sh starts no agent itself. A test that starts agents gives each console its own tag:
+# CHIEF_TEST=1 and CHIEF_TEST_UNIT_TAG=<[a-z0-9]{1,16}> in <root>/state/service-env (the path
+# test does). `down` does not see the holder of such an agent (its env has no HOME): the holder
+# ends when its program ends, and systemd then drops the scope.
 #
 #   run.sh new <root> [--warm <other root>]   make the root (/tmp/choibot-it-<name>)
 #   run.sh install <root> [KEY=value …]       run install.sh in it, in a terminal of its own

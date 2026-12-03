@@ -9,6 +9,7 @@ import { reopened, summaryOf, type Issue, type IssueStore } from "./store.js";
 import type { TgMessage } from "./telegram.js";
 import { largestPhoto } from "./updates.js";
 import { hostOf, TOO_LARGE_TEXT } from "../agents/host.js";
+import type { ResumeClosedResult } from "../agents/closed.js";
 
 export type ReplyTerminals = Pick<TerminalManager, "has" | "hasSession" | "write" | "inputReady"> & {
   reattach(id: string): Promise<unknown>;
@@ -107,6 +108,18 @@ export function sendToAgent(
   });
 }
 
+// An agent that was just started: wait until its screen takes a paste (at most `tries` × 250 ms),
+// then send as sendToAgent does. "starting": it did not get ready, and nothing was written.
+export async function sendWhenReady(
+  terminals: ReplyTerminals, agentId: string, text: string, sleep = defaultSleep, tries = 80,
+): Promise<SendResult> {
+  for (let i = 0; !(terminals.has(agentId) && terminals.inputReady(agentId)); i++) {
+    if (i >= tries) return "starting";
+    await sleep(250);
+  }
+  return sendToAgent(terminals, agentId, text, sleep, { checkReady: true });
+}
+
 export const REPLY_TEXT = {
   closed: "Issue closed.",
   notLive: "Agent not live — resume it in the console.",
@@ -126,7 +139,10 @@ export type ReplyDeps = {
   // Resumes a closed agent whose session is stopped, with `text` as its first
   // turn. True when it did; false sends the text to the live terminal as usual.
   // "kept": a closed worker that waits for a login keeps the reply for its start (agents/closed.ts).
-  resumeClosed?: (agentId: string, text: string) => Promise<boolean | "kept">;
+  // "starting": it started with no prompt (agents/closed.ts): the reply is typed in when it is ready.
+  // { refused }: no Claude start can take the reply (agents/closed.ts): nothing is typed, and the
+  // thread gets the user's line.
+  resumeClosed?: (agentId: string, text: string) => Promise<ResumeClosedResult>;
   // sendToAgent's readiness check (index.ts sets it from chiefActive).
   checkReady?: boolean;
   // The chief's capture of a reply typed into the agent (spec §6.2 source 2);
@@ -160,9 +176,12 @@ export async function handleReply(d: ReplyDeps, issueId: string, msg: TgMessage)
       d.store.mutate(issueId, (i) => change({ ...i, chatMessageIds: [...i.chatMessageIds, msg.message_id] }));
     const say = (t: string) => d.actions.postInQueue(issueId, t);
     // "kept": a closed worker that waits for a login keeps the reply for its start (agents/closed.ts).
-    const send = async (): Promise<SendResult | "kept"> => {
+    // { refused }: no Claude start can take the reply (agents/closed.ts); nothing is typed.
+    const send = async (): Promise<SendResult | "kept" | { refused: string }> => {
       const resumed = await d.resumeClosed?.(cur.agentId!, text);
       if (resumed === "kept") return "kept";
+      if (typeof resumed === "object") return resumed;
+      if (resumed === "starting") return sendWhenReady(d.terminals, cur.agentId!, text, d.sleep);
       return resumed ? "sent" : sendToAgent(d.terminals, cur.agentId!, text, d.sleep, { checkReady: d.checkReady });
     };
     // After a "sent" reply is recorded: the user's own words (no screenshot
@@ -178,9 +197,9 @@ export async function handleReply(d: ReplyDeps, issueId: string, msg: TgMessage)
         .catch((e: unknown) => console.warn(`[issues] capture ${issueId}:`, e instanceof Error ? e.message : e));
     };
     // Nothing was typed: keep the status, tell the user why.
-    const refused = async (r: Exclude<SendResult, "sent">) => {
+    const refused = async (r: Exclude<SendResult, "sent"> | { refused: string }) => {
       await record();
-      await say(r === "starting" ? REPLY_TEXT.starting : r === "too-large" ? REPLY_TEXT.tooLarge : REPLY_TEXT.notLive);
+      await say(typeof r === "object" ? r.refused : r === "starting" ? REPLY_TEXT.starting : r === "too-large" ? REPLY_TEXT.tooLarge : REPLY_TEXT.notLive);
     };
 
     switch (cur.status) {

@@ -566,17 +566,18 @@ describe("doctor chief mode report (hardened deployment)", () => {
     const { mkdirSync, writeFileSync, chmodSync } = await import("node:fs");
     const { join } = await import("node:path");
     const ws = join(root, "ws");
-    const repo = (name: string, o: { config: number; gitSticky: boolean; hooksSticky: boolean; top?: number }) => {
+    const repo = (name: string, o: { config: number; git: number; hooks: number; top?: number }) => {
       mkdirSync(join(ws, name, ".git", "hooks"), { recursive: true });
       chmodSync(join(ws, name), o.top ?? 0o755); // set: the test umask may be 002
       writeFileSync(join(ws, name, ".git", "config"), "[core]\n");
       chmodSync(join(ws, name, ".git", "config"), o.config);
-      chmodSync(join(ws, name, ".git"), o.gitSticky ? 0o1755 : 0o775);
-      chmodSync(join(ws, name, ".git", "hooks"), o.hooksSticky ? 0o1755 : 0o755);
+      chmodSync(join(ws, name, ".git"), o.git);
+      chmodSync(join(ws, name, ".git", "hooks"), o.hooks);
     };
-    repo("ok", { config: 0o644, gitSticky: true, hooksSticky: true });
-    repo("bad", { config: 0o664, gitSticky: false, hooksSticky: true, top: 0o775 });
-    repo("worse", { config: 0o644, gitSticky: true, hooksSticky: false });
+    repo("ok", { config: 0o644, git: 0o1755, hooks: 0o1755 });
+    repo("cloned", { config: 0o644, git: 0o755, hooks: 0o755 }); // as git clone makes it with umask 022
+    repo("bad", { config: 0o664, git: 0o775, hooks: 0o1755, top: 0o775 });
+    repo("worse", { config: 0o644, git: 0o1755, hooks: 0o775 });
     writeFileSync(join(ws, "bad", ".git", "commondir"), "/elsewhere\n"); // ruling 2c-6-d
     mkdirSync(join(ws, "wt"));
     writeFileSync(join(ws, "wt", ".git"), "gitdir: /nowhere/.git/worktrees/wt\n"); // a worktree: skipped
@@ -604,6 +605,7 @@ describe("doctor chief mode report (hardened deployment)", () => {
       "repo bad: .git/ is group- or world-writable (mode 0775)",
       "repo bad: .git/ has no sticky bit",
       "repo bad: .git/commondir exists (a main repo has none)",
+      "repo worse: .git/hooks/ is group- or world-writable (mode 0775)",
       "repo worse: .git/hooks/ has no sticky bit",
     ]);
   });

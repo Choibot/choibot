@@ -6,7 +6,8 @@
 //   POST /api/setup/tour/seen       USER: { room } the user went into a room (a closed room opens)
 //   POST /api/setup/tour/open-all   USER: every room at once (the tour order of the steps stays)
 // The record is tour.json in the data folder. It is written once at the first read, and then
-// only when a room opens, a hint is seen, or the user opens all rooms. A room never closes.
+// only when a room opens, a hint is seen, the user opens all rooms, or the tour ends (one time).
+// A room never closes, and the end of the tour stays.
 // An existing console never gets a tour (C5): a console with an agent record or with its first
 // pull request merged gets every room at the first read, and keeps its old step list. Any doubt
 // (a check that fails, a file that does not read) gives every room: never a tour by error.
@@ -15,28 +16,35 @@
 // of chief/access.ts. The writes are gateUser.
 import { readFile } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
+import type { AgentRecord } from "../agents/store.js";
 import { atomicWrite, onChain } from "../chief/files.js";
 import { gateRoute, gateUser, pairRequired, type ChiefGate } from "../chief/gate.js";
 import { NEEDS_PAIRING } from "./actions.js";
 import { makesStale } from "./api.js";
 import { ALL_OPEN, HINTS, ROOMS, isRoom, type RoomId, type TourView } from "./rooms.js";
 import type { StepId, StepStatus } from "./steps.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
 
 export { ALL_OPEN, HINTS, ROOMS, type RoomId, type TourView } from "./rooms.js";
 
-// The step of the tour order that opens a room. The Queue opens by its own rule (observe), and
-// the merge opens every room.
+// The step of the tour order that opens a room. Agents also opens when a helper of a lead exists,
+// the Queue opens by its own rule (observe), and the end of step "merge" (the pin) opens every room.
 const OPENS: [StepId, RoomId][] = [["claude", "usage"], ["github", "github"], ["lead", "leads"], ["agent", "agents"]];
 
 // from "upgrade": the console existed before the tour (C5). It has every room and the old list.
-export type TourRecord = { v: 1; startedAt: number; opened: RoomId[]; seen: RoomId[]; allOpen: boolean; from?: "upgrade" };
+// ended: the time a read of the steps first saw the tour's last step ("merge") done. Written one
+// time, never taken away: the facts of S8 and S9 expire (a closed ticket and a closed helper record
+// are deleted, a lead can be removed), the end of the tour does not. A file from before has none:
+// not ended, until the next read that sees the step done.
+export type TourRecord = { v: 1; startedAt: number; opened: RoomId[]; seen: RoomId[]; allOpen: boolean; from?: "upgrade"; ended?: number };
 
 const roomList = (v: unknown): v is RoomId[] => Array.isArray(v) && v.every(isRoom);
 function isRecord(v: unknown): v is TourRecord {
   if (typeof v !== "object" || v === null) return false;
   const r = v as Record<string, unknown>;
   return r.v === 1 && typeof r.startedAt === "number" && roomList(r.opened) && roomList(r.seen)
-    && typeof r.allOpen === "boolean" && (r.from === undefined || r.from === "upgrade");
+    && typeof r.allOpen === "boolean" && (r.from === undefined || r.from === "upgrade")
+    && (r.ended === undefined || typeof r.ended === "number");
 }
 
 // off: no tour on this console. broken: the file does not read as a record (kept for the life
@@ -62,8 +70,10 @@ export class TourStore {
     // The console has work from before the tour: an agent record of any kind, or the first pull
     // request merged. Asked once, when there is no file.
     existing: () => Promise<boolean>;
-    // A pull request ticket waits for the user's answer in the Queue.
-    prWaits: () => Promise<boolean>;
+    // A ticket waits for the user's answer in the Queue: a pull request ticket or a pin ticket.
+    ticketWaits: () => Promise<boolean>;
+    // A helper that a lead started exists (setup/probes.ts isLeadHelper).
+    helperExists: () => Promise<boolean>;
     now?: () => number;
     log?: (s: string) => void;
     // A write after the first one (a room opened, a hint seen, all rooms open).
@@ -91,22 +101,39 @@ export class TourStore {
     return (await this.view()).tour;
   }
 
-  // A new read of the step list: open the rooms of its done steps.
+  // A new read of the step list: open the rooms of its done steps. The first read that sees step
+  // "merge" done writes the end of the tour (`ended`), also after Open all rooms.
   async observe(steps: StepStatus[]): Promise<void> {
     const s = await this.load();
-    if (s.k !== "rec" || s.rec.allOpen) return;
+    if (s.k !== "rec" || s.rec.from === "upgrade") return;
     const state = (id: StepId) => steps.find((st) => st.id === id)?.state;
+    const end = state("merge") === "done";
     const add = new Set<RoomId>();
-    if (state("merge") === "done") ROOMS.forEach((r) => add.add(r));
-    for (const [step, room] of OPENS) if (state(step) === "done") add.add(room);
-    // The Queue: the merge is the step to do now, and its pull request waits in the Queue.
-    if (state("merge") === "todo" && !s.rec.opened.includes("queue")) {
-      try { if (await this.d.prWaits()) add.add("queue"); } catch (e) { this.log(`[tour] the read of the Queue failed: ${msg(e)}`); }
+    if (!s.rec.allOpen) {
+      if (end) ROOMS.forEach((r) => add.add(r));
+      for (const [step, room] of OPENS) if (state(step) === "done") add.add(room);
+      // Agents: the lead is there and its first helper exists (before the helper's ticket).
+      if (state("lead") === "done" && !add.has("agents") && !s.rec.opened.includes("agents")) {
+        try { if (await this.d.helperExists()) add.add("agents"); } catch (e) { this.log(`[tour] the read of the helpers failed: ${msg(e)}`); }
+      }
+      // The Queue: the pin step is the step to do now, and its ticket waits in the Queue.
+      if (state("merge") === "todo" && !s.rec.opened.includes("queue")) {
+        try { if (await this.d.ticketWaits()) add.add("queue"); } catch (e) { this.log(`[tour] the read of the Queue failed: ${msg(e)}`); }
+      }
     }
     await this.change((rec) => {
       const opened = ROOMS.filter((r) => rec.opened.includes(r) || add.has(r));
-      return opened.length === rec.opened.length ? null : { ...rec, opened };
+      const ended = rec.ended ?? (end ? this.now() : undefined);
+      if (opened.length === rec.opened.length && ended === rec.ended) return null;
+      return { ...rec, opened, ...(ended !== undefined ? { ended } : {}) };
     });
+  }
+
+  // The tour has ended: its end is on record (observe). No tour, or a console from before the
+  // tour: false.
+  async ended(): Promise<boolean> {
+    const s = await this.load();
+    return s.k === "rec" && s.rec.from !== "upgrade" && s.rec.ended !== undefined;
   }
 
   // The user went into a room. A room that is closed opens (a link of the Queue, a typed address).
@@ -256,22 +283,48 @@ export function registerTourApi(app: FastifyInstance, d: {
 // while the user is in another room. A read whose steps changed but opened no room (the helper
 // waits for the login) sends "tour" too, so the page reads its card again. One read per burst,
 // at most one per WATCH_GAP_MS. No read while every room is open, or on a console with no tour.
-//   agent events of a helper that a lead started: while the Agents room is closed (a helper flips
-//     its state on each turn; after its room opens, its events change no room)
-//   a pull request ticket (setup/api.ts makesStale): while a room is closed (the Queue opens,
-//     the merge opens every room)
+//   agent events of a helper that a lead started: while the Agents room is closed, each one. While
+//     the Agents room is open and step "agent" is not done, only an event that changes the
+//     helper's card (helperCard: made, closed or removed, its status, its login wait; review E):
+//     the hook sends agent-status on each prompt, stop and notification, and those change no card.
+//     A helper whose record is gone reads once. Once step "agent" is done: none.
+//   agent events of the lead of a first mission in state "sent" (missionLead): an event that
+//     changes its status or its turn time (no event comes at the end of its turn; the read starts
+//     the mission's quiet window, setup/mission.ts, and its timer moves the card to "stopped").
+//   a pull request ticket or a pin ticket (setup/api.ts makesStale): while a room is closed (the
+//     Queue opens, the end of the pin step opens every room)
 export const WATCH_DELAY_MS = 500;
 export const WATCH_GAP_MS = 5_000;
 
-type Watched = { type: string; agentId?: string; item?: { kind?: string } };
+type Watched = { type: string; agentId?: string; item?: { kind?: string; pin?: unknown } };
 type StepsRead = { steps: StepStatus[] };
-const AGENT_EVENTS = new Set(["agent-status", "agent-closed", "agent-reopened"]);
+const AGENT_EVENTS = new Set(["agent-status", "agent-bg", "agent-closed", "agent-reopened"]);
+
+// An agent between two turns with background work counts as running (the steps read it the same).
+const cardStatus = (r: AgentRecord): string => (bgWorks(r) ? "running" : r.status);
+
+// What the S8 card reads of one helper. The watch compares it from event to event.
+export type HelperCard = { status: string; closed: boolean; removed: boolean; waits: boolean };
+export function helperCard(r: AgentRecord): HelperCard {
+  return { status: cardStatus(r), closed: r.closedAt !== undefined, removed: r.removedAt !== undefined, waits: r.waitsLogin !== undefined };
+}
+const cardKey = (c: HelperCard): string => JSON.stringify([c.status, c.closed, c.removed, c.waits]);
+// What the watch compares of the first mission's lead.
+export type LeadCard = { status: string; turnAt: number | null };
+export function leadCard(r: AgentRecord): LeadCard {
+  return { status: cardStatus(r), turnAt: r.turnAt ?? null };
+}
 const stepsKey = (a: StepsRead | null): string => (a ? JSON.stringify(a.steps.map((s) => [s.id, s.state, s.text])) : "");
+// Step "agent" is done in the kept answer (none kept: not known, so it counts as not done).
+const agentDone = (a: StepsRead | null): boolean => a?.steps.find((s) => s.id === "agent")?.state === "done";
 
 export function watchTour(d: {
   store: TourStore;
-  // The agent is a helper that a lead started (setup/probes.ts isLeadHelper).
-  helper: (agentId: string) => Promise<boolean>;
+  // The card of the agent when it is a helper that a lead started (setup/probes.ts isLeadHelper),
+  // else null (no helper, or no record).
+  helper: (agentId: string) => Promise<HelperCard | null>;
+  // The card of the agent when it is the lead of a first mission in state "sent", else null.
+  missionLead?: (agentId: string) => Promise<LeadCard | null>;
   // setup/api.ts registerSetupApi: forget the kept steps, read them (onSteps opens the rooms), and
   // the answer that is kept.
   forget: () => void;
@@ -290,6 +343,10 @@ export function watchTour(d: {
   let lastRun = Number.NEGATIVE_INFINITY;
   let running = false;
   let again = false;
+  // The last card of each helper the watch saw.
+  const seen = new Map<string, string>();
+  // The last card of the mission's lead the watch saw.
+  const leads = new Map<string, string>();
 
   const run = async (): Promise<void> => {
     timer = undefined;
@@ -322,7 +379,26 @@ export function watchTour(d: {
     void (async () => {
       const v = await d.store.view();
       if (!v.tour || v.allOpen) return;
-      if (agent !== null && (v.rooms.includes("agents") || !(await d.helper(agent)))) return;
+      if (agent !== null) {
+        const open = v.rooms.includes("agents");
+        if (open && agentDone(d.last())) return;
+        const card = await d.helper(agent);
+        const lead = card === null ? await d.missionLead?.(agent) : null;
+        if (lead) {
+          const key = JSON.stringify([lead.status, lead.turnAt]);
+          if (leads.get(agent) === key) return;
+          leads.set(agent, key);
+        } else if (card === null) {
+          // No helper (or its record is gone): a helper the watch saw reads once, while Agents is open.
+          const known = seen.delete(agent);
+          if (!open || !known) return;
+        } else {
+          const key = cardKey(card);
+          const same = seen.get(agent) === key;
+          seen.set(agent, key);
+          if (open && same) return;
+        }
+      }
       schedule();
     })().catch((err: unknown) => log(`[tour] the watch failed: ${msg(err)}`));
   };

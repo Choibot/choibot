@@ -5,17 +5,22 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RecoveryCtx } from "../../agents/recovery.js";
+import Fastify from "fastify";
+import { wantedHost, type RecoveryCtx } from "../../agents/recovery.js";
 import { SessionStore, type AgentRecord } from "../../agents/store.js";
 import { agentSessionName } from "../../agents/terminal.js";
 import { EventHub } from "../../events.js";
 import { EventQueue } from "../../master/events.js";
+import { DeviceStore, USER_HEADER } from "../auth.js";
+import { makeGate } from "../gate.js";
+import { registerLeadsApi } from "./api.js";
 import { AREA_RE, AreaStore, LEAD_LEFT_ERR, LEAD_REMOVED_ERR } from "./areas.js";
 import { removeLead, restoreLead, type RemoveDeps } from "./remove.js";
 import { ROLE_STRONG_ERR } from "./roles.js";
-import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, LeadRuntimes, masterAccept } from "./lead.js";
+import { withAreaLock } from "./arealock.js";
+import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, leadMaking, LeadRuntimes, masterAccept } from "./lead.js";
 import { addHost } from "../../agents/host.js";
-import { endHeadless, initHeadless } from "../../agents/headless/wiring.js";
+import { WHY_TERMINAL, endHeadless, initHeadless, setupHeadless } from "../../agents/headless/wiring.js";
 import { LocalTransport } from "../../agents/headless/local.js";
 
 const tmps: string[] = [];
@@ -128,6 +133,27 @@ describe("ensureLead", () => {
     expect(log.filter((l) => l.startsWith("spawn:"))).toHaveLength(1);
   });
 
+  // The set-up card "Make your lead": a second press, or a second tab, while the first make runs.
+  it("POST /api/leads twice at the same time, and once more later: one area, one record, one spawn", async () => {
+    const { d, store, areas, chiefDir, log, runtimes } = await setup();
+    const devices = new DeviceStore(join(chiefDir, "user-devices.json"));
+    const headers = { [USER_HEADER]: await devices.add("laptop") };
+    const app = Fastify();
+    registerLeadsApi(app, {
+      gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices, agents: store } }),
+      areas, agents: store, leadsDir: join(chiefDir, "leads"), events: { addLead: vi.fn() }, runtimes,
+      ensureLead: (area) => ensureLead(d, area),
+    });
+    const press = () => app.inject({ method: "POST", url: "/api/leads", headers, payload: { area: "shop", repos: ["shop"] } });
+    const answers = [...(await Promise.all([press(), press()])), await press()];
+    expect(answers.map((r) => [r.statusCode, r.json()])).toEqual(answers.map(() => [200, { id: "lead-shop" }]));
+    expect((await store.list()).map((r) => r.id)).toEqual(["lead-shop"]);
+    expect(await areas.read()).toEqual({ shop: { repos: ["shop"], leadId: "lead-shop" } });
+    expect(log.filter((l) => l.startsWith("spawn:"))).toEqual(["spawn:lead-shop"]);
+    runtimes.stopAll();
+    await app.close();
+  });
+
   it("two areas in parallel: two records, two spawns", async () => {
     const { d, store, areas, log } = await setup();
     await Promise.all([ensureLead(d, "app-shop"), ensureLead(d, "indexer")]);
@@ -173,6 +199,66 @@ describe("ensureLead", () => {
     for (const bad of ["", "App", "../x", "a b", "a".repeat(33)]) await expect(ensureLead(d, bad)).rejects.toThrow();
     expect(await store.list()).toEqual([]);
     expect(existsSync(join(chiefDir, "leads"))).toBe(false);
+  });
+});
+
+// The set-up card "Make your lead" reads this state on each read of the steps: a reload keeps
+// "Making your lead…" while an ensure runs, and "Try again" shows only after one failed.
+describe("leadMaking", () => {
+  // Holds the lock of an area until release(); the state is read while the lock is held. The lock
+  // is released in every case, so a failed read never holds the area for the next test.
+  async function whileHeld(area: string, read: () => void): Promise<void> {
+    let release!: () => void;
+    let got!: () => void;
+    const has = new Promise<void>((r) => { got = r; });
+    const held = withAreaLock(area, () => new Promise<void>((r) => { release = r; got(); }));
+    await has;
+    try { read(); } finally { release(); await held; }
+  }
+
+  it("busy while an ensure of the area waits (another area is not busy), clear after a good run", async () => {
+    const { d } = await setup();
+    let run: Promise<string> | undefined;
+    await whileHeld("app-shop", () => {
+      run = ensureLead(d, "app-shop");
+      expect(leadMaking("app-shop")).toEqual({ busy: true, failed: false });
+      expect(leadMaking("other")).toEqual({ busy: false, failed: false });
+    });
+    await run;
+    expect(leadMaking("app-shop")).toEqual({ busy: false, failed: false });
+  });
+
+  it("failed after a throw; a new ensure of the area clears it when it starts, and a good run keeps it clear", async () => {
+    const { d } = await setup();
+    const bad = { ...d, areas: { startError: async () => "removed" } as unknown as typeof d.areas };
+    await expect(ensureLead(bad, "app-shop")).rejects.toThrow("removed");
+    expect(leadMaking("app-shop")).toEqual({ busy: false, failed: true });
+    let run: Promise<string> | undefined;
+    await whileHeld("app-shop", () => {
+      run = ensureLead(d, "app-shop");
+      expect(leadMaking("app-shop")).toEqual({ busy: true, failed: false });
+    });
+    await run;
+    expect(leadMaking("app-shop")).toEqual({ busy: false, failed: false });
+  });
+
+  it("per area (review F): a failure in one area does not mark another, and a run of another does not clear it", async () => {
+    const { d } = await setup();
+    let old: Promise<Error | null> | undefined;
+    let next: Promise<string> | undefined;
+    await whileHeld("bad", () => {
+      // "bad" waits for the lock; its area reads as removed, so it throws once it runs.
+      // Its end is caught at once: it fails while the test waits for the run of the other area.
+      old = ensureLead({ ...d, areas: { startError: async () => "removed" } as unknown as typeof d.areas }, "bad").then(() => null, (e: Error) => e);
+      next = ensureLead(d, "app-shop");
+    });
+    await next;
+    expect((await old)?.message).toBe("removed");
+    expect(leadMaking("app-shop")).toEqual({ busy: false, failed: false });
+    expect(leadMaking("bad")).toEqual({ busy: false, failed: true });
+    // A good run of another area leaves the failure of "bad" as it is.
+    await ensureLead(d, "app-shop");
+    expect(leadMaking("bad")).toEqual({ busy: false, failed: true });
   });
 });
 
@@ -739,6 +825,51 @@ describe("bootLeads", () => {
         expect(s.log).toEqual([]);
       } finally { endHeadless(); }
     }
+  });
+
+  // A boot that holds new starts (headless/wiring.ts hold): basic protection with no user scope
+  // ("noScope"), or a Claude below the floor of the stream path ("oldClaude"). The hold is for new
+  // starts only. A lead that lives with no terminal is not stopped for it.
+  it.each([
+    { hold: "noScope", probe: { ok: false, why: "no bus" }, version: "2.1.332", why: WHY_TERMINAL.noScope },
+    { hold: "oldClaude", probe: { ok: true }, version: "2.1.331", why: WHY_TERMINAL.oldClaude },
+  ] as const)("boot that holds new starts ($hold): an idle lead that lives with no terminal stays; no stop, no move", async (h) => {
+    const s = await setup();
+    await ensureLead(s.d, "app-shop");
+    await s.store.patch(LEAD, { status: "idle", host: "headless" });
+    s.log.length = 0;
+    const dir = await tmp("lead-noscope-");
+    const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-ln-" };
+    const r = await setupHeadless({
+      env: { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(dir, "hl") },
+      deps: {
+        agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
+        postHook: async () => {}, tellUser: () => {}, log: () => {}, host, chiefStateDir: join(dir, "chief-state"),
+      },
+      scopeProbe: async () => h.probe,
+      claudeVersion: async () => h.version,
+    });
+    // The lead's live scope: the host that holds it.
+    const killed: string[] = [];
+    const off = addHost({
+      owns: (id) => id === LEAD, has: () => true, hasSession: async () => true, reattach: async () => true,
+      inputReady: () => true, kill: (id) => { killed.push(id); }, send: async () => "sent",
+    });
+    const moves: string[] = [];
+    Object.assign(s.d.recoveryCtx, {
+      relaunchLead: async (id: string) => { moves.push(id); return { outcome: "relaunched" }; },
+    });
+    try {
+      expect(r.wiring?.hold).toBe(h.hold);
+      const rec = (await s.store.load(LEAD))!;
+      expect(r.wiring!.whyTerminal(rec)).toBe(h.why);
+      expect(wantedHost(rec)).toBe("terminal");
+      expect(await ensureLeadsAtBoot(s.d)).toEqual([]);
+      expect(moves).toEqual([]);
+      expect(killed).toEqual([]);
+      expect((await s.store.load(LEAD))!.host).toBe("headless");
+      expect(s.log).toEqual([]);
+    } finally { off(); endHeadless(); }
   });
 });
 

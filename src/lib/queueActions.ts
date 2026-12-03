@@ -3,6 +3,7 @@
 // Undelivered slot choice. No React, no fetch: QueueView runs the returned plan.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isStuckAnswer } from "../../server/chief/queue/sections";
+import { isNotice } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
 import type { QueueAction } from "./useQueueKeys";
 import { canAccept, githubUrl, isPin, localPrHref, replyValue } from "./queueDetail";
@@ -36,6 +37,8 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   if (f.kind === "deploy") return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
   // The usage-limit ticket: its rows' buttons only (LimitPanel). No key answers or snoozes it.
   if (f.kind === "limit") return null;
+  // The service ticket: its own buttons only (ServicePanel).
+  if (f.kind === "service") return null;
   // A pin ticket: only Pin or No answers it. No reply box, no typed text, no suggestion.
   if (isPin(f)) {
     if (a.t === "pin" || a.t === "no") return { t: "answer", item: f, value: a.t };
@@ -44,7 +47,9 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   switch (a.t) {
     case "approve":
       if (f.kind === "pr") return { t: "checkPr", item: f };
-      return f.kind === "preview" || f.kind === "doc" ? { t: "answer", item: f, value: "approve" } : null;
+      // A notice has one button at a time: with a typed text it is Send, so `a` does not drop the text.
+      if (isNotice(f) && c.draft.trim()) return null;
+      return f.kind === "preview" || f.kind === "doc" || isNotice(f) ? { t: "answer", item: f, value: "approve" } : null;
     case "pick":
       return f.kind === "choice" && f.choice?.options.some((o) => o.key === a.key) ? { t: "answer", item: f, value: a.key } : null;
     case "accept":

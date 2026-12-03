@@ -1,9 +1,11 @@
 // src/components/ThreadTicket.tsx — a queue ticket inside its agent's thread (direction A, 3b).
-// Open: a card with the Queue view's own actions (looks good, one button per option, a reply, the
-// master's suggestion; a pr ticket has no approve: it shows "Not merged yet" and the link to where
-// the user merges, overview decision 60). A pin ticket: Pin · No, no reply box and no frame (the
-// Queue shows the live widget). Closed: a small card with the answer; a click shows the question
-// again. Colour only at dot size. Every item string is a React text node.
+// Open: the newest one is a card, each other one is a small row that opens the panel above the
+// message box (TicketBar), where the same card shows with no frame. The card has the Queue view's
+// own actions (looks good, one button per option, a reply, the master's suggestion; a pr ticket has
+// no approve: it shows "Not merged yet" and the link to where the user merges, overview decision
+// 60). A pin ticket: Pin · No, no reply box and no frame (the Queue shows the live widget). Closed:
+// a small card with the answer; a click shows the question again. Colour only at dot size. Every
+// item string is a React text node.
 "use client";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
@@ -18,6 +20,7 @@ import { useOnScreen, usePrCi } from "../lib/prCi";
 import { usePinAnswer, usePrChecking } from "../lib/useQueueRun";
 import { fmtClock, fmtDay } from "../lib/thread";
 import { canUndo, closedAt, closedMark, closedText, kindWord, type TicketRow } from "../lib/threadTickets";
+import { spoken, waits } from "../lib/ticketLine";
 import type { ThreadTickets } from "../lib/useThreadTickets";
 import type { QueueAction } from "../lib/useQueueKeys";
 import { Md, Zoom } from "./QueueView";
@@ -26,7 +29,7 @@ import { ChecksFact, ChecksList, PreviewLinks } from "./PrCi";
 import { shiftGuardBlocks } from "../lib/queueGuard";
 import { getChiefState } from "../lib/chief";
 import { mergeableWord } from "../lib/queueInbox";
-import { ArrowUpIcon, DiamondIcon, ExternalIcon } from "./SideIcons";
+import { DiamondIcon, ExternalIcon } from "./SideIcons";
 import s from "./ThreadTicket.module.css";
 import { AuthedImg } from "./AuthedImg";
 import { AnswerThumbs, AttachedRow, AttachImages } from "./AnswerImages";
@@ -88,17 +91,20 @@ function Thumbs({ item: i, onZoom }: { item: QueueItem; onZoom: (item: QueueItem
 }
 
 type CardProps = {
-  row: TicketRow; nowTs: number; readOnly: boolean; draft: string; error: string | null;
+  item: QueueItem; nowTs: number; readOnly: boolean; draft: string; error: string | null;
   act: ThreadTickets["act"]; setDraft: ThreadTickets["setDraft"]; dismissError: () => void;
   // When this card last moved on the screen by itself (the shift guard's input).
   movedAt: (id: string) => number | undefined;
   onZoom: (item: QueueItem, name: string, n: number) => void;
   // The user opens something in the card: the thread must not jump away from it.
   onToggle: () => void;
+  // In the panel above the message box: the row over it has the title, and the panel is the frame.
+  bare?: boolean;
+  // Bare: the answer part stays at the bottom edge of the panel while the text scrolls.
+  sticks?: boolean;
 };
 
-export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft, error, act, setDraft, dismissError, movedAt, onZoom, onToggle }: CardProps) {
-  const i = row.item;
+export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, draft, error, act, setDraft, dismissError, movedAt, onZoom, onToggle, bare = false, sticks = false }: CardProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [note, setNote] = useState(false);
   const replyRef = useRef<HTMLTextAreaElement>(null);
@@ -152,28 +158,38 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
     else if (r === "done") setNote(false);
   };
   const click = (a: QueueAction) => (e: MouseEvent) => go(a, e.detail !== 0);
-  const closeReply = (): void => { setDraft(i.id, ""); answerImages.clear(i.id); setReplyOpen(false); replyRef.current?.blur(); };
+  const closeReply = (): void => {
+    setDraft(i.id, ""); answerImages.clear(i.id); setReplyOpen(false); replyRef.current?.blur();
+    // The focus stays in the panel, so the next Esc closes it.
+    if (bare) cardRef.current?.focus({ preventScroll: true });
+  };
   const onReplyKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); go({ t: "send" }, false); }
-    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeReply(); }
+    else if (e.key === "Escape") {
+      // A question's box is always there: with nothing in it, Esc is for the panel.
+      if (bare && i.kind === "question" && draft === "" && imgs.length === 0) return;
+      e.preventDefault(); e.stopPropagation(); closeReply();
+    }
   };
 
   return (
     <section
-      ref={cardRef} className={s.card} data-ticket-card={i.id} data-ticket-moved={row.moved ? "" : undefined} aria-label={`${kindWord(i)} ticket: ${i.title}`}
+      ref={cardRef} className={bare ? s.bare : s.card} tabIndex={bare ? -1 : undefined} data-ticket-card={i.id} aria-label={`${kindWord(i)} ticket: ${i.title}`}
       // An image dropped on this card goes with its reply: the pane's drop cover reads this mark
       // (AgentPane, lib/answerImages ticketAt), and the reply shows with the image.
       data-answer-images={takesImages ? "" : undefined}
     >
-      <div className={s.kd}>
-        <i className={s.dot} data-tone={wait ? "warn" : i.blocking || i.kind === "deploy" ? "turn" : "idle"} aria-hidden />
-        <span>{kindWord(i)} · {i.kind === "deploy" ? "in your queue · from the console" : `in your queue · ${i.blocking ? "the agent waits" : "not blocking"}`}</span>
-        <time dateTime={new Date(i.createdAt).toISOString()} title={new Date(i.createdAt).toLocaleString()}>
-          {row.moved ? `asked ${when(i.createdAt, nowTs)} · earlier in the thread` : when(i.createdAt, nowTs)}
-        </time>
-      </div>
-      <h3 className={s.title}><Linked text={i.title} /></h3>
+      {!bare && (
+        <>
+          <div className={s.kd}>
+            <i className={s.dot} data-tone={wait ? "warn" : waits(i) ? "turn" : "idle"} aria-hidden />
+            <span>{kindWord(i)} · {i.kind === "deploy" ? "in your queue · from the console" : `in your queue · ${i.blocking ? "the agent waits" : "not blocking"}`}</span>
+            <time dateTime={new Date(i.createdAt).toISOString()} title={new Date(i.createdAt).toLocaleString()}>{when(i.createdAt, nowTs)}</time>
+          </div>
+          <h3 className={s.title}><Linked text={i.title} /></h3>
+        </>
+      )}
       {i.body && <Body text={i.body} onToggle={onToggle} />}
       <Thumbs item={i} onZoom={onZoom} />
       {i.html && <div className={s.ro}>This ticket has a page: see it in the Queue.</div>}
@@ -187,81 +203,95 @@ export const TicketCard = memo(function TicketCard({ row, nowTs, readOnly, draft
       )}
       {pr && <ChecksList view={ci} />}
       {facts && "branch" in facts && <div className={s.facts}><span>Branch: {facts.branch}</span></div>}
-      {i.kind === "choice" && i.choice && (
-        <div className={s.options} role="group" aria-label="Options">
-          {i.choice.options.map((o) => (
-            <button key={o.key} type="button" className={s.option} disabled={readOnly} onClick={click({ t: "pick", key: o.key as PickKey })}>
-              <span className={s.optKey}>{o.key}</span>
-              <span className={s.optText}>{o.label}{o.detail ? <span className={s.optDetail}> — {o.detail}</span> : null}</span>
-              {rec && i.recommend?.value === o.key && <span className={s.star} title="suggested" role="img" aria-label="suggested"><DiamondIcon size={10} /></span>}
-            </button>
-          ))}
-        </div>
-      )}
-      {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
-      {wait && <div className={s.wait} role="status"><b>{PR_WAIT_TEXT}</b><span>{wait.hint.replace("This item", "This ticket")}</span></div>}
-      {i.kind === "deploy" && (
-        <DeployPanel
-          item={i} readOnly={readOnly} userAuth={getChiefState().userAuth}
-          blocked={(byPointer) => byPointer && shiftGuardBlocks(movedAt(i.id), Date.now())}
-        />
-      )}
-      <div className={s.acts}>
-        {wait && openAttrs && !local && <a className={`${s.b} ${s.pri}`} {...openAttrs} onClick={wentToPr} onAuxClick={wentToPr}>{wait.open}{openAttrs.target && <ExternalIcon size={10} />}</a>}
-        {/* "I merged it" (decision 64): no approve. The server reads the PR's state now and closes
-            the ticket when the PR is merged; else the card shows the reason. */}
-        {wait && !readOnly && (
-          <button type="button" className={s.b} title={PR_CHECK_TITLE} disabled={checking} onClick={click({ t: "approve" })}>
-            {checking ? PR_CHECKING_TEXT : PR_CHECK_TEXT}
-          </button>
+      {/* The answer part. In the card its box is not there for the layout (display: contents). */}
+      <div className={s.answer} data-ticket-answer="" data-stick={bare && sticks ? "" : undefined}>
+        {i.kind === "choice" && i.choice && (
+          <div className={s.options} role="group" aria-label="Options">
+            {i.choice.options.map((o) => (
+              <button key={o.key} type="button" className={s.option} disabled={readOnly} onClick={click({ t: "pick", key: o.key as PickKey })}>
+                <span className={s.optKey}>{o.key}</span>
+                <span className={s.optText}>{o.label}{o.detail ? <span className={s.optDetail}> — {o.detail}</span> : null}</span>
+                {rec && i.recommend?.value === o.key && <span className={s.star} title="suggested" role="img" aria-label="suggested"><DiamondIcon size={10} /></span>}
+              </button>
+            ))}
+          </div>
         )}
-        {bar.map((a) => {
-          if (a.id === "approve" || a.id === "accept") {
-            return <button key={a.id} type="button" className={`${s.b} ${s.pri}`} onClick={click({ t: a.id })}>{a.label}</button>;
-          }
-          if (a.id === "pin" || a.id === "no") {
-            return <button key={a.id} type="button" className={a.id === "pin" ? `${s.b} ${s.pri}` : s.b} disabled={pinAnswer.busy} onClick={click({ t: a.id })}>{a.label}</button>;
-          }
-          if (i.kind === "question") return null; // its reply box is open
-          return <button key={a.id} type="button" className={s.b} aria-expanded={showReply} onClick={click({ t: a.id } as QueueAction)}>{a.label}</button>;
-        })}
-        {/* A pr ticket has its PR link above ("Open PR #n"); this one is for another kind that names a PR. */}
-        {facts && "url" in facts && i.kind !== "pr" && <button type="button" className={s.b} onClick={() => openLink(facts.url)}>PR #{facts.number} <ExternalIcon size={10} /></button>}
-        {local && <a className={s.b} href={local}>Reconcile</a>}
-        {previewUrl && <button type="button" className={s.b} onClick={() => openLink(previewUrl)}>Open preview <ExternalIcon size={10} /></button>}
-        {readOnly && i.kind !== "deploy" && <span className={s.ro}>Read-only. Pair this device to answer (see the Queue).</span>}
+        {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
+        {wait && <div className={s.wait} role="status"><b>{PR_WAIT_TEXT}</b><span>{wait.hint.replace("This item", "This ticket")}</span></div>}
+        {i.kind === "deploy" && (
+          <DeployPanel
+            item={i} readOnly={readOnly} userAuth={getChiefState().userAuth}
+            blocked={(byPointer) => byPointer && shiftGuardBlocks(movedAt(i.id), Date.now())}
+          />
+        )}
+        <div className={s.acts}>
+          {wait && openAttrs && !local && <a className={`${s.b} ${s.pri}`} {...openAttrs} onClick={wentToPr} onAuxClick={wentToPr}>{wait.open}{openAttrs.target && <ExternalIcon size={10} />}</a>}
+          {/* "I merged it" (decision 64): no approve. The server reads the PR's state now and closes
+              the ticket when the PR is merged; else the card shows the reason. */}
+          {wait && !readOnly && (
+            <button type="button" className={s.b} title={PR_CHECK_TITLE} disabled={checking} onClick={click({ t: "approve" })}>
+              {checking ? PR_CHECKING_TEXT : PR_CHECK_TEXT}
+            </button>
+          )}
+          {bar.map((a) => {
+            if (a.id === "approve" || a.id === "accept") {
+              return <button key={a.id} type="button" className={`${s.b} ${s.pri}`} onClick={click({ t: a.id })}>{a.label}</button>;
+            }
+            if (a.id === "pin" || a.id === "no") {
+              return <button key={a.id} type="button" className={a.id === "pin" ? `${s.b} ${s.pri}` : s.b} disabled={pinAnswer.busy} onClick={click({ t: a.id })}>{a.label}</button>;
+            }
+            if (i.kind === "question") return null; // its reply box is open
+            return <button key={a.id} type="button" className={s.b} aria-expanded={showReply} onClick={click({ t: a.id } as QueueAction)}>{a.label}</button>;
+          })}
+          {/* A pr ticket has its PR link above ("Open PR #n"); this one is for another kind that names a PR. */}
+          {facts && "url" in facts && i.kind !== "pr" && <button type="button" className={s.b} onClick={() => openLink(facts.url)}>PR #{facts.number} <ExternalIcon size={10} /></button>}
+          {local && <a className={s.b} href={local}>Reconcile</a>}
+          {previewUrl && <button type="button" className={s.b} onClick={() => openLink(previewUrl)}>Open preview <ExternalIcon size={10} /></button>}
+          {readOnly && i.kind !== "deploy" && <span className={s.ro}>Read-only. Pair this device to answer (see the Queue).</span>}
+        </div>
+        {showReply && (
+          <div className={s.replyRow}>
+            <AttachedRow itemId={i.id} />
+            <div className={s.replyField}>
+              {!readOnly && <AttachImages itemId={i.id} onAdd={onToggle} />}
+              <textarea
+                ref={replyRef} className={s.reply} rows={2} value={draft} maxLength={REPLY_MAX} aria-label="Reply"
+                placeholder={isReview(i) ? "What should change?" : "Your answer"}
+                onChange={(e) => setDraft(i.id, e.target.value)} onKeyDown={onReplyKey}
+                // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
+                onPaste={(e) => { const files = filesOf(e.clipboardData); if (files.length > 0 && !readOnly) { e.preventDefault(); addImages(files); } }}
+              />
+            </div>
+            <div className={s.replyActs}>
+              {/* No shift guard: Send takes this card's own draft, and on a phone the keyboard that
+                  closes at the press moves the thread. */}
+              <button type="button" className={`${s.b} ${s.pri}`} disabled={!ready} onClick={() => go({ t: "send" }, false)}>Send</button>
+              {i.kind !== "question" && <button type="button" className={s.b} onClick={closeReply}>Cancel</button>}
+              {!bare && <span className={s.hint}>Enter sends · Shift+Enter adds a line</span>}
+            </div>
+          </div>
+        )}
+        {note && <div className={s.note} role="status">The thread moved. Press again.</div>}
+        {pinAsk && pinAnswer.error && <div className={s.error} role="alert"><span>{pinAnswer.error}</span></div>}
+        {error && (
+          <div className={s.error} role="alert">
+            <span>{error}</span>
+            <button type="button" className={s.b} onClick={dismissError}>Dismiss</button>
+          </div>
+        )}
       </div>
-      {showReply && (
-        <div className={s.replyRow}>
-          <AttachedRow itemId={i.id} />
-          <div className={s.replyField}>
-            {!readOnly && <AttachImages itemId={i.id} onAdd={onToggle} />}
-            <textarea
-              ref={replyRef} className={s.reply} rows={2} value={draft} maxLength={REPLY_MAX} aria-label="Reply"
-              placeholder={isReview(i) ? "What should change?" : "Your answer"}
-              onChange={(e) => setDraft(i.id, e.target.value)} onKeyDown={onReplyKey}
-              // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
-              onPaste={(e) => { const files = filesOf(e.clipboardData); if (files.length > 0 && !readOnly) { e.preventDefault(); addImages(files); } }}
-            />
-          </div>
-          <div className={s.replyActs}>
-            {/* No shift guard: Send takes this card's own draft, and on a phone the keyboard that
-                closes at the press moves the thread. */}
-            <button type="button" className={`${s.b} ${s.pri}`} disabled={!ready} onClick={() => go({ t: "send" }, false)}>Send</button>
-            {i.kind !== "question" && <button type="button" className={s.b} onClick={closeReply}>Cancel</button>}
-            <span className={s.hint}>Enter sends · Shift+Enter adds a line</span>
-          </div>
-        </div>
-      )}
-      {note && <div className={s.note} role="status">The thread moved. Press again.</div>}
-      {pinAsk && pinAnswer.error && <div className={s.error} role="alert"><span>{pinAnswer.error}</span></div>}
-      {error && (
-        <div className={s.error} role="alert">
-          <span>{error}</span>
-          <button type="button" className={s.b} onClick={dismissError}>Dismiss</button>
-        </div>
-      )}
     </section>
+  );
+});
+
+// An open ticket at the place where the agent asked, when it is not the full card: one line.
+// A press opens it in the panel above the message box.
+export const TicketSmall = memo(function TicketSmall({ item: i, onOpen }: { item: QueueItem; onOpen: (id: string) => void }) {
+  return (
+    <button type="button" className={s.small} data-ticket-small={i.id} aria-label={spoken(`Open ticket: ${i.title}`, waits(i))} onClick={() => onOpen(i.id)}>
+      <i className={s.dot} data-tone={waits(i) ? "turn" : "idle"} aria-hidden />
+      <span>{i.title}</span>
+    </button>
   );
 });
 
@@ -272,23 +302,26 @@ type LineProps = {
 };
 
 // The word after the kind ("Choice · answered") and the tone of the dot.
-function phaseOf(i: QueueItem, phase: TicketRow["phase"]): { word: string; tone: string } {
+export function phaseOf(i: QueueItem, phase: TicketRow["phase"]): { word: string; tone: string } {
   if (phase === "snoozed") return { word: "snoozed", tone: "idle" };
   if (phase === "answered") return { word: "answered", tone: "done" };
   return closedMark(i) === "✓" ? { word: "closed", tone: "done" } : { word: "closed", tone: "idle" };
 }
 
+// How a ticket that is not open ended, in one line.
+export const endedText = (i: QueueItem, phase: TicketRow["phase"], now: number): string =>
+  (phase === "snoozed" ? `Snoozed until ${when(i.snoozedUntil ?? 0, now)}` : closedText(i));
+
 // A closed (or snoozed) ticket: one line. A click shows the question again.
 export const TicketLine = memo(function TicketLine({ row, nowTs, readOnly, undoMs, undo, onToggle, onZoom }: LineProps) {
   const i = row.item;
   const [open, setOpen] = useState(false);
-  const snoozed = row.phase === "snoozed";
-  const text = snoozed ? `Snoozed until ${when(i.snoozedUntil ?? 0, nowTs)}` : closedText(i);
-  const at = snoozed ? 0 : closedAt(i);
+  const text = endedText(i, row.phase, nowTs);
+  const at = row.phase === "snoozed" ? 0 : closedAt(i);
   const stuck = isUndelivered(i);
   const ph = phaseOf(i, row.phase);
   return (
-    <div className={s.lineWrap} data-phase={row.phase} data-open={open ? "" : undefined} data-ticket-line={i.id} data-ticket-moved={row.moved ? "" : undefined}>
+    <div className={s.lineWrap} data-phase={row.phase} data-open={open ? "" : undefined} data-ticket-line={i.id}>
       <div className={s.lineTop}>
         <i className={s.dot} data-tone={ph.tone} aria-hidden />
         <span className={s.lkind}>{kindWord(i)} · {ph.word}</span>
@@ -311,84 +344,57 @@ export const TicketLine = memo(function TicketLine({ row, nowTs, readOnly, undoM
   );
 });
 
-// ---- the thread view's side: where the cards are, the pill, the image overlay ----
-
-// A ticket card with less than this many px on screen counts as above it; a
-// jump to it leaves this gap over the card.
-const ABOVE_PX = 24;
-const ABOVE_GAP_PX = 14;
+// ---- the thread view's side: where the cards are, the image overlay ----
 
 export type TicketCards = {
   // Measure every card now. `byUser`: after a scroll event (lib/queueGuard, measureCard).
   measure: (byUser: boolean) => void;
   movedAt: (id: string) => number | undefined;
-  above: number; // open cards above the visible part of the thread
-  toAbove: () => void;
   zoom: { item: QueueItem; name: string; n: number } | null;
   onZoom: (item: QueueItem, name: string, n: number) => void;
   closeZoom: () => void;
 };
 
-// `stick`: the thread view's "follow the bottom" flag; a jump to a card ends it.
+// `root`: the thread view with its scroller and the panel above the message box. `onPassed`: the
+// thread follows its end (`stick`) and wrote past these cards (no part of them is on screen).
 export function useTicketCards(
-  scroller: RefObject<HTMLDivElement | null>, content: RefObject<HTMLDivElement | null>, stick: { current: boolean }, tickets: QueueItem[],
+  scroller: RefObject<HTMLDivElement | null>, root: RefObject<HTMLDivElement | null>, stick: { current: boolean }, tickets: QueueItem[],
+  onPassed: (ids: string[]) => void,
 ): TicketCards {
   const places = useRef(new Map<string, CardPlace>());
-  const [above, setAbove] = useState(0);
   const [zoom, setZoom] = useState<TicketCards["zoom"]>(null);
   const any = tickets.length > 0;
   const anyRef = useRef(any);
   anyRef.current = any;
 
   const measure = useCallback((byUser: boolean) => {
-    const inner = content.current;
-    if (!inner || (!anyRef.current && places.current.size === 0)) return; // no ticket: a scroll costs nothing
+    const all = root.current;
+    if (!all || (!anyRef.current && places.current.size === 0)) return; // no ticket: a scroll costs nothing
     const at = Date.now();
-    const edge = scroller.current?.getBoundingClientRect().top ?? 0;
+    const el = scroller.current;
+    const edge = el?.getBoundingClientRect().top ?? 0;
+    // A thread with no height is hidden (a lead's Work tab): its cards have no place.
+    const follows = stick.current && !!el && el.clientHeight > 0;
     const seen = new Set<string>();
-    let hidden = 0;
-    inner.querySelectorAll<HTMLElement>("[data-ticket-card]").forEach((el) => {
-      const id = el.dataset.ticketCard ?? "";
-      const box = el.getBoundingClientRect();
+    const passed: string[] = [];
+    all.querySelectorAll<HTMLElement>("[data-ticket-card]").forEach((card) => {
+      const id = card.dataset.ticketCard ?? "";
+      const box = card.getBoundingClientRect();
       seen.add(id);
       places.current.set(id, measureCard(places.current.get(id), box, at, byUser));
-      if (box.bottom <= edge + ABOVE_PX) hidden++;
+      if (follows && box.bottom <= edge && el.contains(card)) passed.push(id);
     });
     for (const id of [...places.current.keys()]) if (!seen.has(id)) places.current.delete(id);
-    setAbove(hidden);
-  }, [scroller, content]);
+    if (passed.length > 0) onPassed(passed);
+  }, [scroller, root, stick, onPassed]);
   const movedAt = useCallback((id: string) => places.current.get(id)?.movedAt, []);
-
-  // To the nearest open ticket above: the next one up comes with the next press.
-  const toAbove = useCallback(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const edge = el.getBoundingClientRect().top;
-    const all = Array.from(content.current?.querySelectorAll<HTMLElement>("[data-ticket-card]") ?? []);
-    const target = all.reverse().find((c) => c.getBoundingClientRect().bottom <= edge + ABOVE_PX);
-    if (!target) return;
-    stick.current = false;
-    el.scrollTop += target.getBoundingClientRect().top - edge - ABOVE_GAP_PX;
-  }, [scroller, content, stick]);
 
   // The overlay's ticket left the thread (a refetch): close it.
   useEffect(() => { if (zoom && !tickets.some((t) => t.id === zoom.item.id)) setZoom(null); }, [zoom, tickets]);
   const onZoom = useCallback((item: QueueItem, name: string, n: number) => setZoom({ item, name, n }), []);
   const closeZoom = useCallback(() => setZoom(null), []);
 
-  return { measure, movedAt, above, toAbove, zoom, onZoom, closeZoom };
-}
-
-// Open tickets above the visible part: one pill names them, so a ticket the
-// agent wrote past is never out of sight.
-export function TicketsAbove({ count, onJump }: { count: number; onJump: () => void }) {
-  if (count <= 0) return null;
-  return (
-    <button type="button" className={s.above} onClick={onJump}>
-      <span className={s.aboveDot} aria-hidden />
-      {count === 1 ? "1 open ticket" : `${count} open tickets`}<ArrowUpIcon />
-    </button>
-  );
+  return { measure, movedAt, zoom, onZoom, closeZoom };
 }
 
 // A preview image, opened from a thumbnail: the Queue view's own overlay.

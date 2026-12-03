@@ -144,6 +144,34 @@ describe("steps", () => {
     await settle();
     expect(await stepAt()).toBe(T0);
   });
+  it("a notice of a script is no step and no line, in no list", async () => {
+    const notice = (o: Partial<QueueItem>): QueueItem =>
+      ticket("q9a2b3c4d", "console", { createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", blocking: false, ...o });
+    now = T0 + 5000;
+    for (const o of [{}, { status: "snoozed" }, { status: "open" }, { status: "answered", answer: { value: "approve", by: "user", via: "tab", at: T0 } }, { status: "withdrawn" }] as Partial<QueueItem>[]) {
+      tickets = [notice(o)];
+      emitQueue(tickets[0]!);
+      await settle();
+    }
+    expect(await stepAt()).toBe(T0);
+    expect(notify).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, "leads", "notice"))).toBe(false);
+  });
+  it("a notice that a lead linked by hand is a step of that item, and no line goes to the lead", async () => {
+    await seed((f) => mk(f, ["q9a2b3c4d"]));
+    const { id } = (await read()).items.at(-1)!;
+    const done = ticket("q9a2b3c4d", "console", {
+      createdBy: { agentId: "console", kind: "script" }, repo: "script/notice", area: "script/notice", blocking: false,
+      status: "answered", answer: { value: "approve", by: "user", via: "tab", at: T0 },
+    });
+    now = T0 + 5000;
+    tickets = [done];
+    emitQueue(done);
+    await settle();
+    const item = (await read()).items.find((i) => i.id === id)!;
+    expect([item.stepAt, item.done]).toEqual([T0 + 5000, undefined]);
+    expect(notify).not.toHaveBeenCalled();
+  });
   it("a status change of a linked worker is a step", async () => {
     now = T0 + 6 * 60_000;
     hub.emitEvent({ type: "agent-status", agentId: "agent-1", status: "idle" });

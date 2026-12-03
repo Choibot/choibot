@@ -2,11 +2,11 @@
 // it. The state now (processor, memory, each disk, uptime), one hour and one day of history, the
 // agents and the programs that use the most, and what fills the disk. A second tab, Files, shows
 // every folder and file of the server (FilesTab.tsx). A third tab, Clean-up, lists what could be
-// removed (CleanUpTab.tsx). Read only: the page stops nothing and
-// removes nothing. Desktop: a 52 px head and one column. Phone: one screen with the
-// back arrow to the home list.
+// removed (CleanUpTab.tsx). Health also has the services (Services.tsx), the one part of it that
+// changes something. Desktop: a 52 px head and one column. Phone: one screen with the back arrow
+// to the home list.
 "use client";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ago, checkPlaces, fullTone, placeWords, seriesOf, type HealthView, type PlaceSize, type Range, type Use } from "../../lib/server";
 import { useHealth } from "../../lib/useServer";
 import { useRemembered, useScrollMemory, viewMemory } from "../../lib/viewCache";
@@ -18,6 +18,7 @@ import { Block, cx as k, Dot, Empty } from "../settings/kit";
 import { CleanUpTab } from "./CleanUpTab";
 import { FilesTab } from "./FilesTab";
 import { LineChart } from "./LineChart";
+import { Services } from "./Services";
 import s from "./Server.module.css";
 
 // The limits of the server's own warnings (server/health/warn.ts), for the colour of a bar.
@@ -201,7 +202,6 @@ function Places({ view, refresh }: { view: HealthView; refresh: () => Promise<vo
         {rows.map((r) => <PlaceRow key={r.id} p={{ ...placeWords(r), bytes: r.bytes }} max={max} />)}
         {rest > 0 && <PlaceRow p={{ name: "Everything else on this disk", note: restBiggest ? "Most of the space is here. The Files tab shows where: open a folder and press \"Measure the folders\"." : "The system, other programs and files that this page does not know", bytes: rest }} max={max} />}
       </div>
-      <p className={k.note}>This page is read only: it stops nothing and removes nothing.</p>
     </section>
   );
 }
@@ -220,12 +220,17 @@ function Tabs({ tab, set }: { tab: Tab; set: (t: Tab) => void }) {
   );
 }
 
-export function ServerPage({ onBack, onOpenAgent, onOpenExplorer }: {
+export function ServerPage({ onBack, onOpenAgent, onOpenExplorer, onOpenTicket, service, onServiceShown }: {
   onBack?: () => void; onOpenAgent: (id: string) => void;
+  // A ticket of the Queue ("" = the Queue alone).
+  onOpenTicket: (id: string) => void;
+  // The service a link asks for (#service=): the page goes to Health and opens it one time.
+  service: string | null; onServiceShown: () => void;
   // "Open in the code explorer" on a file of the work folder: the folder to open, and the file.
   onOpenExplorer: (folder: string, file?: string) => void;
 }) {
   const [tab, setTab] = useRemembered<Tab>(tabSeen, "tab", "health");
+  useEffect(() => { if (service) setTab("health"); }, [service, setTab]);
   const health = useHealth();
   const scroll = useScrollMemory<HTMLDivElement>("server");
   const { view, why } = health;
@@ -235,6 +240,7 @@ export function ServerPage({ onBack, onOpenAgent, onOpenExplorer }: {
       <Now view={view} />
       <OverTime view={view} />
       <Agents view={view} onOpenAgent={onOpenAgent} />
+      <Services onOpenTicket={onOpenTicket} wanted={service} onShown={onServiceShown} />
       <Top view={view} />
       <Places view={view} refresh={health.refresh} />
     </>

@@ -1,10 +1,12 @@
 // src/components/PageView.tsx — a pinned page at full size (spec item 2): the console's header
-// (the title, `by agent "…" · updated 2 min ago`, ⟳, ⋯), then the widget's frame. The frame is the
+// (the title, `x · updated 12 s ago`, ⟳, ⋯), then the widget's frame. The frame is the
 // strip's own WidgetFrame (sandbox="allow-scripts", srcDoc): the page cannot draw over the header.
 // Its document has PAGE_POLICY (lib/widgets): scripts only inline or from the CDNs; no fetch,
 // socket, form, popup or outside image. The frame can still change its own address, and the
 // page's scripts on the server have network access; the console's cookies, tokens and other data
-// cannot leave through the frame. A page of a deleted agent still updates (byLine says so).
+// cannot leave through the frame. A page of a deleted agent still updates (byLine says so). The
+// header's line has the words of the frame's own box head (lib/pages byLine, headLine). Its age is
+// live: only the line (PageLine) draws again each second, not the page or the frame.
 // On the phone the header is the screen's header, with the back arrow.
 //
 // ⋯ = Rename · Open the agent · Unpin. A deleted agent has no "Open the agent", and its Unpin asks
@@ -13,10 +15,11 @@
 // Pin in the header, and ⋯ = Open the agent. At 12 pages Pin is off and one line says why.
 "use client";
 import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { byLine, FULL_ERR, NAME_ERR, pageName, patchPage, pinPage, TITLE_MAX, unpinPage, type OtherPage, type PageView as Page } from "../lib/pages";
+import { FULL_ERR, NAME_ERR, pageName, patchPage, pinPage, TITLE_MAX, unpinPage, type OtherPage, type PageView as Page } from "../lib/pages";
 import { useDocVisible } from "../lib/useDocVisible";
 import { usePages } from "../lib/usePages";
 import { PAGE_POLICY } from "../lib/widgets";
+import { PageLine } from "./PageLine";
 import { PhoneHeader, PhoneIconButton } from "./PhoneHeader";
 import { MoreIcon, RefreshIcon } from "./SideIcons";
 import { WidgetFrame, type HeadContext } from "./WidgetFrame";
@@ -25,8 +28,6 @@ import s from "./PageView.module.css";
 export const GONE_TEXT = "The widget of this page is gone.";
 export const DELETE_ASK = "Unpin and delete this page? Its agent is deleted.";
 const FAILED = "The last update failed";
-// The age in the header ("2 min ago") is drawn again at this pace.
-const AGE_TICK_MS = 30_000;
 const ERROR_MS = 8_000;
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -120,7 +121,6 @@ export function PageView({ page, other, phone = false, full = false, onBack, onO
   const [named, setNamed] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
-  const [, setTick] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
 
@@ -128,7 +128,6 @@ export function PageView({ page, other, phone = false, full = false, onBack, onO
   const baseTitle = page ? page.title : other.widget.title;
   useEffect(() => { setMenuOpen(false); setNaming(false); setNamed(null); setError(null); setAsking(false); }, [key]);
   useEffect(() => { if (named !== null && baseTitle === named) setNamed(null); }, [baseTitle, named]);
-  useEffect(() => { const t = setInterval(() => setTick((n) => n + 1), AGE_TICK_MS); return () => clearInterval(t); }, []);
   useEffect(() => {
     if (!error) return;
     const t = setTimeout(() => setError(null), ERROR_MS);
@@ -201,7 +200,7 @@ export function PageView({ page, other, phone = false, full = false, onBack, onO
   const fullLine = !page && full && <div className={s.note} role="status">{FULL_ERR}</div>;
 
   const head = (c: HeadContext | null): ReactNode => {
-    const line = c?.asked && !shown.agentGone ? `by agent "${shown.agentTitle}" · asked agent…` : byLine(shown, c?.updated ?? null);
+    const line = <PageLine page={shown} lastAt={c?.lastAt ?? null} asked={!!c?.asked} />;
     const failed = !!c?.failed;
     const why = shown.widget?.status?.error;
     const dot = failed && <i className={s.dot} role="img" aria-label={FAILED} title={why ? `${FAILED}: ${why}` : FAILED} />;
@@ -256,6 +255,8 @@ export function PageView({ page, other, phone = false, full = false, onBack, onO
             key={key}
             agentId={agentId}
             info={shown.widget}
+            agentName={shown.agentTitle}
+            agentGone={shown.agentGone}
             size="large"
             autoActive={visible}
             onChanged={() => void pages.reload()}

@@ -1,0 +1,20 @@
+/* The files of a sent message (SentFiles.tsx), below the text in its bubble. */
+.files { display: grid; gap: 6px; min-width: 0; margin-top: 8px; }
+.files:first-child { margin: 2px 0; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+/* The height is the same while the picture loads, when it is there and when it is gone: nothing in the
+   chat moves. A picture that is smaller than its place is not made larger, and none is cut. */
+.pic { display: block; flex: none; height: 120px; max-width: 100%; object-fit: scale-down; border-radius: var(--radius-sm); background: var(--bg-3); }
+/* It loads: an empty place. An <img> with no address shows the browser's broken picture and its words. */
+.pic:not([src]) { width: 120px; opacity: 0; }
+/* More than one: each place has one width, so no line breaks anew when the pictures come. */
+.row[data-many] .pic { width: 120px; }
+.gone {
+  display: grid; place-items: center; flex: none; box-sizing: border-box; width: 120px; height: 120px; max-width: 100%; padding: 0 14px;
+  border: 1px dashed var(--line-2); border-radius: var(--radius-sm); color: var(--ink-2); text-align: center;
+  font: var(--weight-regular) var(--text-xs)/16px var(--font-sans);
+}
+.chip {
+  flex: none; padding: 0 8px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: var(--bg-3); color: var(--ink-1);
+  font: var(--weight-medium) var(--text-xs)/24px var(--font-sans); white-space: nowrap;
+}

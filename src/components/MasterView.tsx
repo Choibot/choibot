@@ -16,9 +16,8 @@ import { PhoneHeader } from "./PhoneHeader";
 import { ensureFleetMaster, fetchMasterStatus, masterStatusLine, type MasterStatus } from "../lib/master";
 import { fetchLeadsState, reportAge, type LeadRow } from "../lib/leads";
 import { statusDot } from "../lib/agentGroups";
+import { useBgClock } from "../lib/useBgClock";
 import type { UseQueue } from "../lib/useQueue";
-import { ExampleTask } from "./setup/ExampleTask";
-import { leadComposerHint } from "../lib/stageMove";
 import s from "./MasterView.module.css";
 import { WaitsForSignIn } from "./WaitsForSignIn";
 
@@ -91,6 +90,7 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
   // The pane is made again for each lead (its key), and the switch with it: the row's scroll
   // position is kept here.
   const switchScroll = useRef(0);
+  useBgClock(leads.map((l) => ({ status: l.status ?? "", bg: l.bg })));
   const leadSwitch = leads.length > 0 && <LeadSwitch leads={leads} openLead={openLead} onOpen={setOpenLead} scrollMemo={switchScroll} />;
   const statusText = status ? masterStatusLine(status) : undefined;
   return (
@@ -119,11 +119,9 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
               // Phone: the open lead's avatar is beside the title. Desktop: the switch's active segment has it.
               avatar={shownLead && onBack ? <LeadAvatar area={shownLead.area} size={36} /> : undefined}
               onBack={onBack}
-              aboveComposer={openLead && shownLead ? <ExampleTask area={shownLead.area} /> : undefined}
-              // An open lead: its host from its row (no terminal: thread only, the ⋯ items, the hint).
+              // An open lead: its host from its row (no terminal: thread only, the ⋯ items).
               headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : false}
               leadHost={openLead ? (shownLead?.noTerminal ? { noTerminal: shownLead.noTerminal } : {}) : undefined}
-              composerHint={openLead ? leadComposerHint([], openLead, shownLead?.host === "headless") : undefined}
             />
           </div>
         )}
@@ -197,7 +195,7 @@ function LeadSwitch({ leads, openLead, onOpen, scrollMemo }: {
               onClick={() => l.leadId && l.status != null && onOpen(l.leadId)}
               title={l.leadId ? `Open ${l.area} lead · ${l.reportAt ? `last report ${age}` : age} (Esc outside the terminal, or Master, returns)` : `${l.area}: no lead started`}
             >
-              <LeadAvatar area={l.area} size={24} status={statusDot(l.status ?? "")} />
+              <LeadAvatar area={l.area} size={24} status={statusDot(l.status ?? "", l)} />
               <span>{l.area}</span>
               {open && <span className={s.age}>{age}</span>}
             </button>

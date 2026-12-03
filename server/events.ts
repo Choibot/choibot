@@ -3,11 +3,14 @@ import { EventEmitter } from "node:events";
 import type { QueueItem } from "./chief/queue/types.js";
 import type { Issue } from "./issues/store.js";
 import type { PromptKind } from "./agents/prompt.js";
+import type { BgTask } from "../src/lib/bgWork.js";
 
 export type AgentEvent =
   // quiet: the console ended the agent on purpose ("Sign out" of its login, agents/api.ts): the
   // page shows the status; no Telegram message, no notice and no digest line say "finished".
-  | { type: "agent-status"; agentId: string; status: "running" | "idle" | "done" | "error"; quiet?: true }
+  | { type: "agent-status"; agentId: string; status: "running" | "idle" | "done" | "error"; quiet?: true; bg?: BgTask[] }
+  // The background work of an agent changed with no change of status (agents/bghook.ts).
+  | { type: "agent-bg"; agentId: string; bg: BgTask[] }
   | { type: "agent-error"; agentId: string; message: string }
   | { type: "agent-notify"; agentId: string; level: "info" | "attention" | "error"; text: string }
   // A closed agent was used again and is back in the open list (agents/closed.ts).
@@ -16,7 +19,10 @@ export type AgentEvent =
   // the rail moves it to the Closed section.
   | { type: "agent-closed"; agentId: string }
   // The agent got a new title (POST /api/agents/:id/rename): the list and the header show it.
-  | { type: "agent-renamed"; agentId: string; label: string };
+  | { type: "agent-renamed"; agentId: string; label: string }
+  // The agent has another model (POST /api/agents/:id/model, or its program said so at a turn:
+  // agents/headless/wiring.ts). model: the word that the page shows (runModel of the record).
+  | { type: "agent-model"; agentId: string; model: string };
 
 // The terminal dialog an agent waits on changed (agents/prompt-watch.ts): one
 // appeared (`kind` set), its options or selection changed (a new `rev`), or it

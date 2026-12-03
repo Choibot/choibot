@@ -128,7 +128,7 @@ describe("agents api", () => {
       terminals: fakeTerminals() as any, store, hub: new EventHub(),
       workspaceDir, worktreeRoot: join(workspaceDir, ".wt"),
     });
-    const prompt = "  " + "p".repeat(60) + "  ";
+    const prompt = "  " + "p".repeat(30) + " " + "q".repeat(30) + "  ";
     const res = await app.inject({
       method: "POST", url: "/api/agents",
       payload: { repo, prompt, kind: "issue", issueId: "t1", label: "x" },
@@ -157,7 +157,7 @@ describe("agents api", () => {
     expect(rec?.runModel).toBe("opus");
     const before = (await store.list()).length;
     for (const [title, error] of [["t".repeat(41), "title is 41 characters; the most is 40"], ["a\nb", "title must be one line"], ["", "title must not be empty"], [3, "title must be text"]] as const) {
-      const bad = await app.inject({ method: "POST", url: "/api/agents", payload: { repo, title, prompt: "go" } });
+      const bad = await app.inject({ method: "POST", url: "/api/agents", payload: { repo, title, prompt: "go on" } });
       expect(bad.statusCode).toBe(400);
       expect(bad.json().error).toBe(error);
     }
@@ -452,6 +452,91 @@ describe("agents api", () => {
     expect(bad.statusCode).toBe(401);
   });
 
+  describe("hook route: bg", () => {
+    const post = (app: any, id: string, payload: object, token = "sekret") =>
+      app.inject({ method: "POST", url: `/api/agents/${id}/hook?token=${token}`, payload });
+    async function rig(runtime?: "codex", status: AgentRecord["status"] = "running") {
+      const app = Fastify();
+      const hub = new EventHub();
+      const events: any[] = [];
+      hub.subscribe((e) => events.push(e));
+      registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub, workspaceDir: "/tmp" });
+      await store.save({
+        id: "bg1", label: "G", repo: "/tmp", worktree: "/tmp/w", branch: "agent/abc12345", baseBranch: "main",
+        sessionId: null, hookToken: "sekret", status, createdAt: 1, ...(runtime ? { runtime } : {}),
+      });
+      return { app, events };
+    }
+    const sub = { id: "a1", type: "subagent", status: "running" };
+    const cmd = { id: "c1", type: "shell", status: "running" };
+
+    it("Stop keeps the list on the record and agent-status carries it", async () => {
+      const { app, events } = await rig();
+      expect((await post(app, "bg1", { hook_event_name: "Stop", background_tasks: [sub, cmd] })).statusCode).toBe(200);
+      const r = await store.load("bg1");
+      expect(r?.status).toBe("idle");
+      expect(r?.bg?.map((t) => [t.id, t.kind])).toEqual([["a1", "sub"], ["c1", "cmd"]]);
+      const ev = events.find((e) => e.type === "agent-status");
+      expect(ev.bg).toEqual(r?.bg);
+      expect(events.some((e) => e.type === "agent-bg")).toBe(false); // the status event carries it
+    });
+
+    it("SubagentStart between turns: agent-bg at once; in a running turn: no change", async () => {
+      const run = await rig();
+      await post(run.app, "bg1", { hook_event_name: "SubagentStart", agent_id: "a1", agent_type: "x" });
+      expect((await store.load("bg1"))?.bg).toBeUndefined();
+      expect(run.events.some((e) => e.type === "agent-bg")).toBe(false);
+      await store.patch("bg1", { status: "idle", bg: [] });
+      await post(run.app, "bg1", { hook_event_name: "SubagentStart", agent_id: "a1", agent_type: "x" });
+      expect((await store.load("bg1"))?.bg?.map((t) => t.id)).toEqual(["a1"]);
+      expect(run.events.filter((e) => e.type === "agent-bg")).toHaveLength(1);
+      expect(run.events.some((e) => e.type === "agent-status")).toBe(false);
+    });
+
+    it("SubagentStop between turns: agent-bg one second later, only if still idle", async () => {
+      const run = await rig(undefined, "idle");
+      await store.patch("bg1", { bg: [{ id: "a1", kind: "sub", at: 1 }] });
+      await post(run.app, "bg1", { hook_event_name: "SubagentStop", agent_id: "a1" });
+      expect((await store.load("bg1"))?.bg).toEqual([]);
+      expect(run.events.some((e) => e.type === "agent-bg")).toBe(false);
+      await new Promise((r) => setTimeout(r, 1150));
+      expect(run.events.filter((e) => e.type === "agent-bg")).toEqual([{ type: "agent-bg", agentId: "bg1", bg: [] }]);
+      // The agent woke before the timer: no frame.
+      await store.patch("bg1", { bg: [{ id: "a2", kind: "sub", at: 1 }] });
+      run.events.length = 0;
+      await post(run.app, "bg1", { hook_event_name: "SubagentStop", agent_id: "a2" });
+      await store.patch("bg1", { status: "running" });
+      await new Promise((r) => setTimeout(r, 1150));
+      expect(run.events.some((e) => e.type === "agent-bg")).toBe(false);
+    });
+
+    it("a Notification that asks clears; a plain one does not touch bg", async () => {
+      const run = await rig(undefined, "idle");
+      await store.patch("bg1", { bg: [{ id: "a1", kind: "sub", at: 1 }] });
+      await post(run.app, "bg1", { hook_event_name: "Notification" });
+      expect((await store.load("bg1"))?.bg).toHaveLength(1);
+      await post(run.app, "bg1", { hook_event_name: "Notification", notification_type: "permission_prompt" });
+      expect((await store.load("bg1"))?.bg).toEqual([]);
+    });
+
+    it("a wrong token gives 401 and no change", async () => {
+      const { app, events } = await rig();
+      const res = await post(app, "bg1", { hook_event_name: "Stop", background_tasks: [sub] }, "wrong");
+      expect(res.statusCode).toBe(401);
+      const r = await store.load("bg1");
+      expect(r?.bg).toBeUndefined();
+      expect(r?.status).toBe("running");
+      expect(events).toEqual([]);
+    });
+
+    it("a codex agent never gets bg", async () => {
+      const { app, events } = await rig("codex");
+      await post(app, "bg1", { hook_event_name: "Stop", background_tasks: [sub] });
+      expect((await store.load("bg1"))?.bg).toBeUndefined();
+      expect(events.find((e) => e.type === "agent-status")?.bg).toBeUndefined();
+    });
+  });
+
   it("POST /api/agents/:id/hook tracks a session change (/clear starts a new session id)", async () => {
     const { default: Fastify } = await import("fastify");
     const app = Fastify();
@@ -604,7 +689,7 @@ describe("agents api", () => {
       branch: "agent/up1", baseBranch: "main", sessionId: null, hookToken: "t",
       status: "running", createdAt: 1,
     });
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const res = await app.inject({
       method: "POST", url: "/api/agents/up1/upload",
       headers: { "content-type": "image/png" }, payload: png,
@@ -677,6 +762,27 @@ describe("agents api", () => {
     expect(res.statusCode).toBe(415);
   });
 
+  it("POST /api/agents/:id/upload 415s for a picture type with other bytes, and writes nothing", async () => {
+    const { workspaceDir, repo, cleanup } = await makeWorkspaceWithRepo();
+    const app = Fastify();
+    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir });
+    await store.save({
+      id: "up5", label: "U", repo, worktree: repo,
+      branch: "agent/up5", baseBranch: "main", sessionId: null, hookToken: "t",
+      status: "running", createdAt: 1,
+    });
+    for (const type of ["image/png", "image/jpeg", "image/gif", "image/webp"]) {
+      const res = await app.inject({
+        method: "POST", url: "/api/agents/up5/upload",
+        headers: { "content-type": type }, payload: Buffer.from("BM a picture of another kind"),
+      });
+      expect(res.statusCode, type).toBe(415);
+      expect(res.json().error, type).toBe("this is not a PNG, JPG, GIF or WEBP picture");
+    }
+    await expect(stat(join(repo, ".choibot", "uploads"))).rejects.toThrow();
+    await cleanup();
+  });
+
   it("POST /api/agents/:id/upload takes a file of an allowed extension and makes the name itself", async () => {
     const { workspaceDir, repo, cleanup } = await makeWorkspaceWithRepo();
     const app = Fastify();
@@ -744,7 +850,7 @@ describe("agents api", () => {
       });
       const res = await app.inject({
         method: "POST", url: "/api/agents",
-        payload: { repo, prompt: "hi", runtime: "codex" },
+        payload: { repo, prompt: "hi there", runtime: "codex" },
       });
       expect(res.statusCode).toBe(202);
       const { id } = res.json();
@@ -759,7 +865,7 @@ describe("agents api", () => {
         terminals: fakeTerminals() as any, store, hub: new EventHub(),
         workspaceDir, worktreeRoot: join(workspaceDir, ".wt"),
       });
-      const res = await app.inject({ method: "POST", url: "/api/agents", payload: { repo, prompt: "hi" } });
+      const res = await app.inject({ method: "POST", url: "/api/agents", payload: { repo, prompt: "hi there" } });
       expect(res.statusCode).toBe(202);
       const { id } = res.json();
       expect((await store.load(id))?.runtime).toBe("claude");
@@ -791,7 +897,7 @@ describe("agents api", () => {
       });
       const res = await app.inject({
         method: "POST", url: "/api/agents",
-        payload: { repo, prompt: "hi", runtime },
+        payload: { repo, prompt: "hi there", runtime },
       });
       expect(res.statusCode).toBe(400);
       expect(res.json().error).toMatch(/runtime/);
@@ -835,7 +941,7 @@ describe("agents api", () => {
       });
       const res = await app.inject({
         method: "POST", url: "/api/agents",
-        payload: { repo, prompt: "hi", runtime: "codex" },
+        payload: { repo, prompt: "hi there", runtime: "codex" },
       });
       expect(res.statusCode).toBe(202);
       const { id } = res.json();
@@ -993,7 +1099,7 @@ describe("agents api", () => {
     });
     const hook = (payload: object) =>
       app.inject({ method: "POST", url: "/api/agents/ta1/hook?token=sekret", payload });
-    const patches = vi.spyOn(store, "patch");
+    const patches = vi.spyOn(store, "update"); // the route writes with update (the bg change is in the same write)
     for (const ev of ["SessionStart", "Notification", "Stop"]) await hook({ hook_event_name: ev, session_id: "s1" });
     expect((await store.load("ta1"))!.turnAt).toBeUndefined();
     patches.mockClear();
@@ -1001,7 +1107,7 @@ describe("agents api", () => {
     await hook({ hook_event_name: "UserPromptSubmit", session_id: "s1" });
     const t1 = Date.now();
     expect(patches).toHaveBeenCalledTimes(1);
-    expect(patches.mock.calls[0][1]).toMatchObject({ status: "running", turnAt: expect.any(Number) });
+    expect(patches.mock.calls[0][1]({ status: "idle" } as AgentRecord)).toMatchObject({ status: "running", turnAt: expect.any(Number) });
     const at = (await store.load("ta1"))!.turnAt!;
     expect(at).toBeGreaterThanOrEqual(t0);
     expect(at).toBeLessThanOrEqual(t1);
@@ -1430,7 +1536,7 @@ describe("POST /api/agents spawnedBy (chief)", () => {
       chief: withChief ? chiefGate(null, store) : undefined,
     });
     const spawn = async (headers: Record<string, string>, payload: Record<string, unknown> = {}) => {
-      const res = await app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go", ...payload } });
+      const res = await app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go on", ...payload } });
       expect(res.statusCode).toBe(202);
       return (await store.load(res.json().id))!;
     };
@@ -1524,7 +1630,7 @@ describe("lead spawn limits (chief)", () => {
       ...(o.areas === false ? {} : { areas }),
     });
     const spawn = (headers: Record<string, string>, payload: Record<string, unknown>) =>
-      app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go", ...payload } });
+      app.inject({ method: "POST", url: "/api/agents", headers, payload: { prompt: "go on", ...payload } });
     const ids = async () => (await store.list()).map((r) => r.id).sort();
     const before = await ids();
     // Nothing was created: no worktree dir, no new record, no terminal.
@@ -1691,7 +1797,7 @@ describe("POST /api/agents ref names, hardened (final review C1)", () => {
     cleanups.push(() => app.close());
     registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir, worktreeRoot });
     const spawn = (payload: Record<string, unknown>) =>
-      app.inject({ method: "POST", url: "/api/agents", payload: { repo, prompt: "go", ...payload } });
+      app.inject({ method: "POST", url: "/api/agents", payload: { repo, prompt: "go on", ...payload } });
     const hasRef = async (ref: string) =>
       run("git", ["-C", repo, "show-ref", "--verify", "--quiet", ref]).then(() => true, () => false);
     // An agent-made branch whose name holds shell text, and a planted reflog

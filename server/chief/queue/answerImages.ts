@@ -94,9 +94,10 @@ export type TakeDeps = { save?: (rec: UploadTarget, buf: Buffer, ext: string) =>
 // back, so the same answer can be sent again.
 // A copy that fails after some images were copied leaves those copies in the agent's folder, and
 // a send again copies them once more. That is fine: such a copy is never named to the agent (only
-// the paths of the answer that is written are), it is the user's own image, and it goes as the
-// composer's uploads go (with the worktree; with removeCloneFiles at the agent's delete). The
-// console never removes a file by its path in a folder that an agent can write.
+// the paths of the answer that is written are), and it is the user's own image. Each copy of the
+// agent goes as the composer's uploads go: after 7 days (agents/uploadSweep.ts: by its name in the
+// open folder, never by its path), or before that with the worktree or the agent. The ticket's own
+// file stays.
 export async function takeDrafts(
   dir: string, names: string[], seq: number, rec: UploadTarget | null, d: TakeDeps = {},
 ): Promise<{ ok: true; images: AnswerImage[]; undo(): Promise<void> } | ImagesRefusal> {

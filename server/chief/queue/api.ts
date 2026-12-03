@@ -6,6 +6,8 @@
 //   GET  /api/queue/:id/page                any session (the checked rich part, as JSON)
 //   GET  /api/queue/:id/doc                 USER only: the text of a doc item (the one route that carries it)
 //   POST /api/queue                         AGENT | LEAD | MASTER | COORDINATOR
+//   POST /api/queue/notice                  CONSOLE (a script of the console's own account, from this
+//                                           server): a plain ticket (notice.ts), with limits
 //   POST /api/queue/:id/answer              USER (by: "user"); the master's
 //                                           `auto` answer goes to AutoAnswer
 //   POST /api/queue/:id/answer-image        USER only: one image for the user's answer (answerImages.ts)
@@ -26,8 +28,12 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { SessionStore } from "../../agents/store.js";
 import type { EventQueue } from "../../master/events.js";
-import type { CallerLevel } from "../auth.js";
+import { trueLoopback } from "../access.js";
+import { callerOf, CONSOLE_HEADER, type CallerLevel, type DeviceStore } from "../auth.js";
 import type { Counts } from "../brain/metrics.js";
+import type { ConsoleToken } from "../consoletoken.js";
+import { CONSOLE_AGENT_ID } from "../deploy/ticket.js";
+import { onChain } from "../files.js";
 import { gateRoute, gateUser, pairRequired, USER_ALONE_ERR, type ChiefGate } from "../gate.js";
 import { hardenedDeployment } from "../hardened.js";
 import type { ActionResult, QueueActions } from "./actions.js";
@@ -39,6 +45,7 @@ import { MEDIA_NAME_RE } from "./media.js";
 import { ANSWER_IMAGE_RE, answerKeeps } from "./answerImages.js";
 import { MAX_UPLOAD_BYTES } from "../../agents/upload.js";
 import { checkRich } from "./rich.js";
+import { isNotice, NOTICE_LIMITS, NOTICE_PLACE, parseNotice } from "./notice.js";
 import { sortOpen } from "./priority.js";
 import type { PrWatch } from "./prwatch.js";
 import { isRecentAuto, isUndelivered } from "./sections.js";
@@ -64,6 +71,10 @@ export type QueueApiDeps = {
     check(callerId: string, item: string): Promise<{ area: string } | { error: string; code: 400 | 403 }>;
     link(leadId: string, item: string, ref: string): Promise<void>;
   };
+  // The notice route alone: the token of the console's own account (boot.ts ChiefCore.noticeToken),
+  // in both modes. The gate above has it with strong protection only, so no other route takes it.
+  // No token (it was not written at the start): the route answers 503 to a script that sends one.
+  notice?: { devices: Pick<DeviceStore, "verify" | "list">; token: () => ConsoleToken | undefined };
   now?: () => number; log?: (s: string) => void;
 };
 
@@ -71,6 +82,11 @@ export type QueueCounts = { open: number; auto: number; undelivered: number };
 
 const ERR = {
   agentsOnly: "agents only", notFound: "not found", invalidQuery: "invalid query", internal: "internal error",
+  noticeOnly: "only a script of the console's own account",
+  noticeOff: "this console has no token for scripts: see its log, then start it again",
+  noticeUnpaired: "no device is paired with this console, so nobody can read a notice: pair a device first",
+  noticeOpen: `${NOTICE_LIMITS.open} notices are open. Close some first.`,
+  noticeHour: `${NOTICE_LIMITS.hour} notices in one hour at most. Try again later.`,
   pageRefused: "the stored page did not pass the check", autoUser: '"auto" is a master-only verb', autoPhase: "auto answers arrive in Phase 2b",
 } as const;
 
@@ -255,6 +271,42 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     if (workItem) await d.work!.link(agentId, workItem, id);
     if (created) await digest(id);
     return { id };
+  }));
+
+  // A notice (notice.ts): a plain ticket of a script that runs as the console's own account, on this
+  // server. The one route that takes the console token with no strong protection. No digest line:
+  // nothing of it is for the master.
+  app.post("/api/queue/notice", { bodyLimit: NOTICE_LIMITS.bytes }, guard(async (req, reply) => {
+    if (!gateRoute(gate, reply)) return reply;
+    const token = d.notice?.token();
+    if (!d.notice || !token) {
+      // Only a script that sends a token learns that the console has none.
+      return req.headers[CONSOLE_HEADER] === undefined ? reply.code(403).send({ error: ERR.noticeOnly }) : reply.code(503).send({ error: ERR.noticeOff });
+    }
+    const caller = await callerOf(req.headers, { devices: d.notice.devices, agents: d.agents, consoleToken: token });
+    if (caller.level !== "console" || !trueLoopback(req)) return reply.code(403).send({ error: ERR.noticeOnly });
+    // The same answer on each kind of install: the lock of a first start lets this route through (firstrun.ts).
+    if ((await d.notice.devices.list()).length === 0) return reply.code(403).send({ error: ERR.noticeUnpaired });
+    const v = parseNotice(req.body);
+    if (!v.ok) return reply.code(400).send({ error: v.error });
+    // One at a time: the check and the new ticket are one step. The limits count the stored tickets,
+    // so a restart does not reset them.
+    return onChain(`queue-notice:${d.store.dir}`, async () => {
+      const notices = (await d.store.list()).filter(isNotice);
+      const live = notices.filter(isLive);
+      // The same text while it still waits is the same notice. Once it is closed, the same text is a
+      // new ticket: a problem that comes back must not be silent.
+      const same = live.find((i) => i.title === v.value.title && i.body === v.value.body);
+      if (same) return { id: same.id };
+      if (live.length >= NOTICE_LIMITS.open) return reply.code(429).send({ error: ERR.noticeOpen });
+      const since = now() - NOTICE_LIMITS.hourMs;
+      if (notices.filter((i) => i.createdAt > since).length >= NOTICE_LIMITS.hour) return reply.code(429).send({ error: ERR.noticeHour });
+      const { id } = await d.store.add({
+        kind: "question", agentId: CONSOLE_AGENT_ID, createdBy: { agentId: CONSOLE_AGENT_ID, kind: "script" },
+        repo: NOTICE_PLACE, area: NOTICE_PLACE, ...v.value, blocking: false,
+      });
+      return { id };
+    });
   }));
 
   // USER → by: "user". The `auto` check runs before any item lookup.

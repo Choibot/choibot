@@ -16,10 +16,10 @@ import { parseEnv, serializeEnv } from "./env.js";
 import { patchEnvText } from "../../server/settings/envfile.js";
 import {
   CONSOLE_GROUP_CHECK, CONSOLE_STOPPED_CHECK, COPY_DIRS, COPY_FILES, FIXED_PATH, NAMES, NODE_FROM_COPY, PRODUCT, RESTART_STEP, SUDO_KEEP,
-  STDERR_MAX, STRONG_DEFAULTS, applyPlan, checkFacts, chiefId, copyRefusal, ensureSharedDir, helperConfText, sudoersText, factRefusal, factsArgv, pipeRun, planText,
+  STDERR_MAX, STRONG_DEFAULTS, applyPlan, checkFacts, chiefId, copyRefusal, ensureSharedDir, helperConfText, servicesDirOf, sudoersText, factRefusal, factsArgv, pipeRun, planText,
   CGROUP_NAMES_MAX, COPY_ENTRIES_MAX, chiefHomes, chiefTmpDir, printable, procOf, processRefusal, readFacts, readSystemdEnv, realExec, runRootCopy, settingsRefusal, settingsText, strongPlan, systemdValues,
-  COPY_KINDS, READ_ONLY_RUNS, homesPlan, planWrites,
-  type Action, type CopyFs, type DirFs, type Exec, type Pipe, type Proc, type Step, type StrongFacts, type Write,
+  COPY_KINDS, CORE_COMMENT, CORE_KNOWN_SH, CORE_SOCKET_SH, READ_ONLY_RUNS, coreLine, homesPlan, planWrites, sudoersWithCore,
+  type Action, type CopyFs, type StrongOpts, type DirFs, type Exec, type Pipe, type Proc, type Step, type StrongFacts, type Write,
 } from "./strong-root.js";
 
 // The strays and layout actions of a fake run: they read no real folder.
@@ -609,8 +609,8 @@ describe("the write list of a plan (--write-list)", () => {
     const steps: Step[] = [
       { id: "a", why: "", actions: [
         write,
-        { dir: "/srv/h/clones", owner: "root", group: "g", mode: 0o3770 },
-        { strays: "/srv/h", owner: "choibot" },
+        { dir: "/srv/h/clones", owner: "root", group: "g", mode: 0o3770, writes: [{ path: "/srv/h/clones", kind: "folder", as: "root" }, { path: "/srv/h/clones", kind: "meta", as: "root" }] },
+        { strays: "/srv/h", owner: "choibot", agent: "a" },
         { env: { A: "1" }, as: "choibot" },
         { layout: "/srv/h", consoleUser: "choibot", chiefUser: "c", agentUser: "a" },
         { settingsCheck: { A: "1" }, as: "choibot" },
@@ -621,11 +621,41 @@ describe("the write list of a plan (--write-list)", () => {
       { path: "/etc/x.conf", kind: "whole", as: "root" },
       { path: "/etc/x.conf.tmp-strong", kind: "temp", as: "root" },
       { path: "/srv/h/clones", kind: "folder", as: "root" },
+      { path: "/srv/h/clones", kind: "meta", as: "root" },
       { path: "/srv/h", kind: "strays", as: "root" },
       { path: ENV, kind: "keys", as: "choibot" },
       { path: `${ENV}.strong-new`, kind: "temp", as: "choibot" },
       { path: "/srv/h", kind: "meta", as: "root" },
     ]);
+  });
+
+  it("a dir action gives its declared rows; one that declares no rows stops the list, with its step and its folder", () => {
+    const rows: Write[] = [{ path: "/srv/h/chief/.x", kind: "folder", as: "c" }, { path: "/srv/h/chief/.x", kind: "meta", as: "c" }];
+    const dir = { dir: "/srv/h/chief/.x", owner: "c", group: "c", mode: 0o700 };
+    Object.defineProperty(dir, "writes", { value: rows, enumerable: false });
+    expect(planWrites(one(dir), ENV)).toEqual(rows);
+    expect(() => planWrites(one({ dir: "/srv/h/y", owner: "c", group: "c", mode: 0o700 }), ENV)).toThrow("The step x has a folder that declares no writes: /srv/h/y");
+  });
+
+  it("each folder of each plan has a folder row and a meta row, as the same account", () => {
+    const o = STRONG_DEFAULTS;
+    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["set-up, used server", strongPlan(FACTS, { ...o, acceptUsed: true })], ["homes", homesPlan(o, "/opt/choibot/app", "choibot", COPY, "", "")]] as const) {
+      let n = 0;
+      for (const s of steps) {
+        for (const a of s.actions) {
+          if (!("dir" in a)) continue;
+          n++;
+          const w = a.writes ?? [];
+          expect(w.map((x) => [x.path, x.kind]), `${name}: ${a.dir}`).toEqual([[a.dir, "folder"], [a.dir, "meta"]]);
+          expect(w[0].as, `${name}: ${a.dir}`).toBe(w[1].as);
+        }
+      }
+      // The full plans have the services folder too; --homes does not touch it.
+      expect(n, name).toBe(name === "homes" ? 7 : 8);
+      // And in the list: no folder row of a folder action without its meta row.
+      const list = planWrites(steps, FACTS.envFile);
+      for (const s of steps) for (const a of s.actions) if ("dir" in a) expect(list, `${name}: ${a.dir}`).toContainEqual({ path: a.dir, kind: "meta", as: a.writes![0].as });
+    }
   });
 
   it("each plan declares each of its writes: a root copy, a first set-up, a used server, --homes", () => {
@@ -636,7 +666,7 @@ describe("the write list of a plan (--write-list)", () => {
       ["set-up", strongPlan(FACTS)],
       ["set-up, used server", strongPlan(FACTS, { ...o, acceptUsed: true })],
       ["set-up, no gh", strongPlan({ ...FACTS, gh: null })],
-      ["homes", homesPlan(o, "/opt/choibot/app", "choibot", COPY, "")],
+      ["homes", homesPlan(o, "/opt/choibot/app", "choibot", COPY, "", "")],
     ];
     const accounts = ["root", "choibot", o.agentUser, o.chiefUser];
     // A temp row: an absolute pattern, one "*" at most, in its last part only, with a literal head
@@ -667,11 +697,11 @@ describe("the write list of a plan (--write-list)", () => {
 
   it("the declared rows of each action are frozen: an action that shares them with another cannot change them", () => {
     const o = STRONG_DEFAULTS;
-    for (const steps of [fromCopy(), strongPlan(FACTS), homesPlan(o, "/opt/choibot/app", "choibot", COPY, "")]) {
+    for (const steps of [fromCopy(), strongPlan(FACTS), homesPlan(o, "/opt/choibot/app", "choibot", COPY, "", "")]) {
       for (const s of steps) {
         for (const a of s.actions) {
-          if (!("run" in a) || a.writes === undefined) continue;
-          expect(Object.isFrozen(a.writes), `${s.id}: ${a.run.join(" ")}`).toBe(true);
+          if (!("run" in a || "dir" in a) || a.writes === undefined) continue;
+          expect(Object.isFrozen(a.writes), `${s.id}: ${"run" in a ? a.run.join(" ") : a.dir}`).toBe(true);
           for (const x of a.writes) expect(Object.isFrozen(x), `${s.id}: ${JSON.stringify(x)}`).toBe(true);
           // Still not an own enumerable key of the action.
           expect(Object.keys(a), s.id).not.toContain("writes");
@@ -803,15 +833,21 @@ describe("the pinned write list, by path, kind and account", () => {
     row(FACTS.privateFiles[0], "meta", U),
     row(dirname(homes), "folder", "root"), row(dirname(homes), "meta", "root"),
     row(homes, "folder", "root"), row(homes, "meta", "root"), row(homes, "strays", "root"),
-    row(`${homes}/clones`, "folder", "root"),
-    row(`${homes}/uploads`, "folder", "root"),
-    row(`${homes}/settings`, "folder", "root"),
-    row(`${homes}/cron-spool`, "folder", "root"),
+    row(`${homes}/clones`, "folder", "root"), row(`${homes}/clones`, "meta", "root"),
+    row(`${homes}/uploads`, "folder", "root"), row(`${homes}/uploads`, "meta", "root"),
+    row(`${homes}/settings`, "folder", "root"), row(`${homes}/settings`, "meta", "root"),
+    row(`${homes}/cron-spool`, "folder", "root"), row(`${homes}/cron-spool`, "meta", "root"),
+    // The workers' folder of the agents with no terminal: in the homes folder, where only root adds
+    // an entry.
+    row(`${homes}/.headless`, "folder", "root"), row(`${homes}/.headless`, "meta", "root"),
     row(O.tmpfiles, "whole", "root"), row(`${O.tmpfiles}.tmp-strong`, "temp", "root"),
     row(O.dtachDir, "effect", "root"),
-    row(chiefHomes(O), "folder", "root"),
+    row(chiefHomes(O), "folder", "root"), row(chiefHomes(O), "meta", "root"),
+    // The second account's one: in its homes (3770), where that account adds entries.
+    row(`${chiefHomes(O)}/.headless`, "folder", O.chiefUser), row(`${chiefHomes(O)}/.headless`, "meta", O.chiefUser),
     row(O.chiefTmpfiles, "whole", "root"), row(`${O.chiefTmpfiles}.tmp-strong`, "temp", "root"),
     row(O.chiefDtachDir, "effect", "root"),
+    row(servicesDirOf(O), "folder", "root"), row(servicesDirOf(O), "meta", "root"),
     row(FACTS.widgetsDir, "folder", U), row(FACTS.widgetsDir, "meta", U), row(FACTS.widgetsDir, "acl", U),
     row(FACTS.workspace, "meta", U),
     row(O.helperConf, "whole", "root"), row("/etc/choibot-agent-exec.conf.tmp-strong", "temp", "root"),
@@ -844,7 +880,7 @@ describe("the pinned write list, by path, kind and account", () => {
 
   it("a root copy writes exactly these rows, in this order", () => {
     expect(planWrites(fromCopy(), FACTS.envFile)).toEqual(copyRows());
-    expect(copyRows().length).toBe(61);
+    expect(copyRows().length).toBe(72);
   });
 
   it("a first set-up writes the rows of a root copy, plus its packages, accounts, tools and the restart", () => {
@@ -875,11 +911,11 @@ describe("the pinned write list, by path, kind and account", () => {
       checkRow(),
     ];
     expect(planWrites(strongPlan(FACTS), FACTS.envFile)).toEqual(expected);
-    expect(expected.length).toBe(79);
+    expect(expected.length).toBe(90);
   });
 
   it("--homes writes exactly these rows, in this order", () => {
-    expect(planWrites(homesPlan(O, FACTS.app, U, COPY, ""), FACTS.envFile)).toEqual([
+    expect(planWrites(homesPlan(O, FACTS.app, U, COPY, "", ""), FACTS.envFile)).toEqual([
       row("/etc/cron.deny", "lines", "root"), row("/etc/cron.deny.strong-*", "temp", "root"),
       row("/etc/at.deny", "lines", "root"), row("/etc/at.deny.strong-*", "temp", "root"),
       row(O.sshDropin, "whole", "root"), row("/etc/ssh/sshd_config.d/.strong-*", "temp", "root"),
@@ -889,20 +925,23 @@ describe("the pinned write list, by path, kind and account", () => {
       row("unit:sshd.service", "effect", "root"),
       row(O.helperConf, "whole", "root"), row("/etc/choibot-agent-exec.conf.tmp-strong", "temp", "root"),
       row(chiefTmpDir(O), "folder", O.chiefUser), row(chiefTmpDir(O), "meta", O.chiefUser),
+      row(O.sudoers, "whole", "root"), row(`${O.sudoers}.tmp-strong`, "temp", "root"),
       row(O.helper, "whole", "root"), row(`${O.helper}.new`, "temp", "root"),
       row(homes, "meta", "root"), row(homes, "strays", "root"),
-      row(`${homes}/clones`, "folder", "root"),
-      row(`${homes}/uploads`, "folder", "root"),
-      row(`${homes}/settings`, "folder", "root"),
-      row(`${homes}/cron-spool`, "folder", "root"),
-      row(chiefHomes(O), "folder", "root"),
+      row(`${homes}/clones`, "folder", "root"), row(`${homes}/clones`, "meta", "root"),
+      row(`${homes}/uploads`, "folder", "root"), row(`${homes}/uploads`, "meta", "root"),
+      row(`${homes}/settings`, "folder", "root"), row(`${homes}/settings`, "meta", "root"),
+      row(`${homes}/cron-spool`, "folder", "root"), row(`${homes}/cron-spool`, "meta", "root"),
+      row(`${homes}/.headless`, "folder", "root"), row(`${homes}/.headless`, "meta", "root"),
+      row(chiefHomes(O), "folder", "root"), row(chiefHomes(O), "meta", "root"),
+      row(`${chiefHomes(O)}/.headless`, "folder", O.chiefUser), row(`${chiefHomes(O)}/.headless`, "meta", O.chiefUser),
     ]);
   });
 
   // Each temp name that strong-root.ts makes next to a target (a stop can leave it), as the code
   // writes it, and the temp rows that cover it; or why it is not a temp name. A new form in the code
-  // (a mktemp template, a name that ends in .new, .old, .tmp-strong or .strong-new) stops the test
-  // below until it is here, with rows that the plans give.
+  // (a mktemp template, a name that ends in .new, .old, .tmp, .lock, .tmp-strong or .strong-new)
+  // stops the test below until it is here, with rows that the plans give.
   const TEMP_FORMS: Record<string, Write[] | string> = {
     '"$1/.strong-check.XXXXXX"': [checkRow()],
     '"$f.strong-XXXXXX"': [row("/etc/cron.deny.strong-*", "temp", "root"), row("/etc/at.deny.strong-*", "temp", "root")],
@@ -918,7 +957,18 @@ describe("the pinned write list, by path, kind and account", () => {
     "$2.old": [row(`${O.toolsDir}/node.old`, "temp", "root")],
     "${node}.old": [row(`${O.toolsDir}/node.old`, "temp", "root")],
     "/var/backups/choibot-agents-sshd.conf.old": "the default name of the sshd backup: a backup row; it stays",
+    "/.gitconfig.lock": [O.agentUser, O.chiefUser].map((u) => row(`/home/${u}/.gitconfig.lock`, "temp", u)),
+    "/.tmp": "the second account's own temp folder (chiefTmpDir): a folder row; it stays",
   };
+  // Tools that make a temp name of their own next to the target, which no text of the code shows:
+  // ln -f (Cu*), sed -i (sed*), perl -i, awk -i inplace, rsync (.<name>.*). The code uses none of them.
+  const HIDDEN_TEMPS = [/\bln\s(?:[^\n;|&]*\s)?-(?:-f|[a-zA-Z]*f)/, /\bsed\s(?:[^\n;|&]*\s)?-(?:-i|[a-zA-Z]*i)/, /\bperl\s(?:[^\n;|&]*\s)?-[a-zA-Z]*i/, /\bawk\s[^\n;|&]*\binplace\b/, /\brsync\b/];
+  it("the check for tools with a hidden temp name finds each form, and no other use of the tools", () => {
+    const found = (cmd: string) => HIDDEN_TEMPS.some((re) => re.test(cmd));
+    for (const cmd of ['ln -f -T -- "$f" "$k"', "ln -T -f a b", "ln -sf a b", "ln --force a b", "sed -i s/a/b/ f", "sed -E -i s/a/b/ f", "sed -ni p f", "sed --in-place=.x p f", "sed -e s/a/b/ -i f", "sed s/a/b/ -i f", "awk -i inplace 1 f", "perl -pi -e x f", "rsync -a a/ b"]) expect(found(cmd), cmd).toBe(true);
+    for (const cmd of ['ln -T -- "$bt" "$x"', "ln -s a b", "sed -n p f", "sed s/-i/x/ f", "perl -e x"]) expect(found(cmd), cmd).toBe(false);
+  });
+
   // A temp name and a temp row: the same path, or the pattern with its "*" in the last part.
   const covers = (pattern: string, p: string): boolean => {
     const star = pattern.indexOf("*");
@@ -935,9 +985,10 @@ describe("the pinned write list, by path, kind and account", () => {
     expect(code).not.toMatch(/\bmktemp\s+(?!-- ")/);
     expect(code).not.toMatch(/mkdtemp/);
     expect((code.match(/XXXXXX/g) ?? []).length).toBe(templates.length);
-    const names = [...code.matchAll(/(?:\$\{[^}]+\}|\$\w+|[\w/-][\w./-]*)\.(?:new|old|tmp-strong|strong-new)(?![\w-])/g)].map((m) => m[0]);
+    const names = [...code.matchAll(/(?:\$\{[^}]+\}|\$\w+|[\w/-][\w./-]*)\.(?:new|old|tmp|lock|tmp-strong|strong-new)(?![\w-])/g)].map((m) => m[0]);
     expect([...new Set([...templates, ...names])].sort()).toEqual(Object.keys(TEMP_FORMS).sort());
-    const plans: [string, Step[]][] = [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "")]];
+    for (const re of HIDDEN_TEMPS) expect(code, String(re)).not.toMatch(re);
+    const plans: [string, Step[]][] = [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "", "")]];
     const all = plans.flatMap(([, p]) => planWrites(p, FACTS.envFile));
     for (const [form, rows] of Object.entries(TEMP_FORMS)) {
       if (typeof rows === "string") continue;
@@ -952,14 +1003,17 @@ describe("the pinned write list, by path, kind and account", () => {
       for (const s of steps) {
         for (const a of s.actions) {
           if (!("run" in a)) continue;
+          for (const re of HIDDEN_TEMPS) expect(a.run.join(" "), `${name}, step ${s.id}: a tool with a temp name of its own`).not.toMatch(re);
           if ((a.writes ?? []).length === 0) {
             expect(a.run.join(" "), `${name}, step ${s.id}: a check that makes a temp name`).not.toMatch(/mktemp/);
             continue;
           }
           const backups = (a.writes ?? []).filter((x) => x.kind === "backup").map((x) => x.path);
-          const own = a.run.filter((x) => /^\/.*\.(new|old)$/.test(x) && !backups.includes(x));
+          const own = a.run.filter((x) => /^\/.*\.(new|old|tmp|lock)$/.test(x) && !backups.includes(x) && x !== chiefTmpDir(O));
+          // git config writes <home>/.gitconfig.lock, then renames it.
+          if (a.run[0] === "git" && a.run[1] === "config") own.push(`/home/${a.as}/.gitconfig.lock`);
           if ((a.run[0] === "sh" || a.run[0] === "bash") && a.run[1] === "-c") {
-            for (const m of a.run[2].matchAll(/"\$(\d)\.(new|old)"/g)) own.push(`${a.run[3 + Number(m[1])]}.${m[2]}`);
+            for (const m of a.run[2].matchAll(/"\$(\d)\.(new|old|tmp|lock)"/g)) own.push(`${a.run[3 + Number(m[1])]}.${m[2]}`);
             for (const m of a.run[2].matchAll(/mktemp -- "\$(\d)(\/[^"$]*)XXXXXX"/g)) own.push(`${a.run[3 + Number(m[1])]}${m[2]}X`);
           }
           for (const p of new Set(own)) {
@@ -999,8 +1053,22 @@ describe("the pinned write list, by path, kind and account", () => {
     }
   });
 
+  // The second account and the console user (its group) add entries in the second account's homes
+  // (3770): no row of root puts back a path in it, only the homes folder itself is root's.
+  it("no row of root is in the second account's homes; its folder of the agents with no terminal is that account's", () => {
+    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "", "")]] as const) {
+      const w = planWrites(steps, FACTS.envFile);
+      const inside = w.filter((x) => x.path.startsWith(`${chiefHomes(O)}/`));
+      for (const x of inside) expect(x.as, `${name} ${JSON.stringify(x)}`).not.toBe("root");
+      expect(inside.filter((x) => x.kind !== "temp"), name).toEqual([
+        row(`${chiefHomes(O)}/.headless`, "folder", O.chiefUser), row(`${chiefHomes(O)}/.headless`, "meta", O.chiefUser),
+      ]);
+      expect(w.filter((x) => x.path === `${O.homesRoot}/.headless`), name).toEqual([row(`${O.homesRoot}/.headless`, "folder", "root"), row(`${O.homesRoot}/.headless`, "meta", "root")]);
+    }
+  });
+
   it("--homes: the list does not stop, and every row has a kind of a copy", () => {
-    const w = planWrites(homesPlan(O, FACTS.app, U, COPY, ""), FACTS.envFile);
+    const w = planWrites(homesPlan(O, FACTS.app, U, COPY, "", ""), FACTS.envFile);
     expect(w.length).toBeGreaterThan(0);
     for (const x of w) expect(COPY_KINDS, JSON.stringify(x)).toContain(x.kind);
   });
@@ -1020,7 +1088,7 @@ describe("the pinned write list, by path, kind and account", () => {
   it("every command of every plan declares its writes, or is a read-only one; each unless and check is a read-only one", () => {
     let unless = 0;
     let checks = 0;
-    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "")]] as const) {
+    for (const [name, steps] of [["copy", fromCopy()], ["set-up", strongPlan(FACTS)], ["homes", homesPlan(O, FACTS.app, U, COPY, "", "")]] as const) {
       for (const s of steps) {
         for (const a of s.actions) {
           if ("write" in a && a.check) {
@@ -1057,7 +1125,9 @@ describe("the pinned write list, by path, kind and account", () => {
     const COPY_CHECKS: string[][] = [
       ["stopped", "root", "bash", "-c", "<CONSOLE_STOPPED_CHECK>", "bash", "1000", "choibot.service", "/sys/fs/cgroup"],
       ["packages", "root", "sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"],
+      ["packages", "root", "sh", "-c", "if IFS= read -r p < /proc/sys/kernel/core_pattern; then case \"$p\" in \"@\"*) exit 1 ;; esac; fi"],
       ["packages", "root", "sh", "-c", "command -v setfacl && command -v visudo"],
+      ["packages", "root", "sh", "-c", "printf \"%s\\n\" \"$1\" | visudo -cf - >/dev/null 2>&1", "sh", "Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1"],
       ["accounts", "root", "getent", "group", "choibot-shared"],
       ["accounts", "root", "id", "-u", "--", "choibot-agent"],
       ["accounts", "root", "id", "-u", "--", "choibot-chief"],
@@ -1081,15 +1151,19 @@ describe("the pinned write list, by path, kind and account", () => {
       ["helper write check", "root", "visudo", "-cf"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "core-check"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared 2750"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes/chief", "root:choibot-chief 3770"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/run/choibot-dtach-chief", "choibot:choibot-chief 3770"],
-      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper, its config or its sudoers file.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper, its config or its sudoers file, and a session that runs keeps the temp folder, the tsconfig and the core limit of its start. A worker that runs gets the core limit at its next start."],
     ];
     const SETUP: string[][] = [
       ["fresh", "choibot", "sh", "-c", "for d in \"$1\" \"$2\"; do if [ -d \"$d\" ] && [ -n \"$(ls -A -- \"$d\")\" ]; then echo \"$d is not empty\"; exit 1; fi; done", "sh", "/home/choibot/.local/share/choibot/agents", "/home/choibot/.claude/projects"],
       ["packages", "root", "sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"],
+      ["packages", "root", "sh", "-c", "if IFS= read -r p < /proc/sys/kernel/core_pattern; then case \"$p\" in \"@\"*) exit 1 ;; esac; fi"],
       ["packages unless", "root", "sh", "-c", "command -v setfacl && command -v visudo"],
+      ["packages", "root", "sh", "-c", "printf \"%s\\n\" \"$1\" | visudo -cf - >/dev/null 2>&1", "sh", "Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1"],
       ["accounts unless", "root", "getent", "group", "choibot-shared"],
       ["accounts unless", "root", "id", "-u", "choibot-agent"],
       ["accounts unless", "root", "sh", "-c", "id -nG -- \"$1\" | tr \" \" \"\\n\" | grep -qx -- \"$2\"", "sh", "choibot", "choibot-shared"],
@@ -1107,28 +1181,33 @@ describe("the pinned write list, by path, kind and account", () => {
       ["helper write check", "root", "visudo", "-cf"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "core-check"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared 2750"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes/chief", "root:choibot-chief 3770"],
       ["check", "root", "sh", "-c", "test ! -L \"$1\" && test \"$(stat -c \"%U:%G %a\" -- \"$1\")\" = \"$2\"", "sh", "/run/choibot-dtach-chief", "choibot:choibot-chief 3770"],
       ["check", "root", "sh", "-c", "<CONSOLE_GROUP_CHECK>", "sh", "1000", "choibot.service", "choibot-chief", "/sys/fs/cgroup", "/proc"],
-      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper, its config or its sudoers file.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper, its config or its sudoers file, and a session that runs keeps the temp folder, the tsconfig and the core limit of its start. A worker that runs gets the core limit at its next start."],
     ];
     const HOMES: string[][] = [
       ["chief-tmp", "choibot-chief", "test", "!", "-L", "/home/choibot-chief/.tmp"],
       ["chief-tmp", "choibot-chief", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U %a\" -- \"$1\")\" = \"$2 700\"", "sh", "/home/choibot-chief/.tmp", "choibot-chief"],
+      ["sudoers write check", "root", "visudo", "-cf"],
       ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
       ["helper unless", "root", "sh", "-c", "test -f \"$2\" && test ! -L \"$2\" && cmp -s -- \"$1\" \"$2\"", "sh", "/var/lib/choibot-update/root-copy/857/app/deploy/choibot-agent-exec", "/usr/local/bin/choibot-agent-exec"],
       ["homes", "root", "sh", "-c", "test ! -L \"$1\" && test -d \"$1\" && test \"$(stat -c \"%U:%G\" -- \"$1\")\" = \"$2\"", "sh", "/srv/choibot/agent-homes", "root:choibot-shared"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
-      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper or its config.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper or its config, and a session that runs keeps the temp folder and the tsconfig of its start."],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["check", "choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["sessions", "root", "sh", "-c", "if [ \"$1\" = 1 ]; then printf \"%s\\n\" \"$2\"; else echo \"This run did not change the helper, its config or its sudoers file.\"; fi", "sh", "<helper changed in this run>", "Start the fleet master, the leads and the Coordinator again: this run changed the helper, its config or its sudoers file, and a session that runs keeps the temp folder, the tsconfig and the core limit of its start. A worker that runs gets the core limit at its next start."],
     ];
     expect(list(fromCopy())).toEqual(COPY_CHECKS);
     expect(list(fromCopy({ ...FACTS, gh: null }))).toEqual(COPY_CHECKS);
     expect(list(strongPlan(FACTS))).toEqual(SETUP);
     expect(list(strongPlan({ ...FACTS, gh: null }))).toEqual(SETUP);
     expect(list(strongPlan(FACTS, { ...O, acceptUsed: true }))).toEqual(SETUP.filter((x) => x[0] !== "fresh"));
-    expect(list(homesPlan(O, FACTS.app, U, COPY, ""))).toEqual(HOMES);
+    expect(list(homesPlan(O, FACTS.app, U, COPY, "", ""))).toEqual(HOMES);
     expect(CONSOLE_STOPPED_CHECK.split("\n")).toEqual([
       "systemctl is-active --quiet \"user@$1.service\" || { echo \"The user manager does not run: the console does not run.\"; exit 0; }",
       "cg=$(systemctl show -p ControlGroup --value \"user@$1.service\")",
@@ -1338,6 +1417,169 @@ describe("the shells of a root copy run (stubs)", () => {
   });
 });
 
+describe("the services folder", () => {
+  // Opts of the old names (server/names.mjs: data dir choibot, accounts and group of that name).
+  const OLD_OPTS: StrongOpts = {
+    ...STRONG_DEFAULTS, agentUser: "choibot-agent", group: "choibot-shared", homesRoot: "/srv/choibot/agent-homes",
+    chiefUser: "choibot-chief",
+  };
+  const cases: [string, StrongOpts, string][] = [
+    ["new names", STRONG_DEFAULTS, "/srv/choibot/services"],
+    ["old names", OLD_OPTS, "/srv/choibot/services"],
+  ];
+  it.each(cases)("%s: made for the console, in the shared group, 2750; the helper conf and the settings hold the same path", (_n, o, path) => {
+    const plan = strongPlan(FACTS, o);
+    const acts = plan.flatMap((s) => s.actions);
+    const dirs = acts.filter((a): a is Extract<Action, { dir: string }> => "dir" in a);
+    expect(dirs.find((d) => d.dir === path)).toEqual({ dir: path, owner: FACTS.user, group: o.group, mode: 0o2750 });
+    expect(helperConfText(FACTS, o).split("\n")).toContain(`SERVICES_DIR=${path}`);
+    const env = acts.filter((a): a is Extract<Action, { env: Record<string, string> }> => "env" in a);
+    expect(env.some((e) => e.env.SERVICES_DIR === path)).toBe(true);
+  });
+});
+
+// The core limit of 1 byte: the sudoers line, the check that sudo knows it, the helper's own proof.
+describe("a crash of an agent gives its memory to no program and no file", () => {
+  const O = STRONG_DEFAULTS;
+  const LINE = "Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1";
+  const COMMENT = "# A core limit of 1 byte: the memory of an agent that crashes goes to no program and no file.";
+  const SOCKET = 'kernel.core_pattern starts with "@": an agent that crashes would give its memory to a socket, and no limit stops that. Change kernel.core_pattern first.';
+  const NOT_KNOWN = "visudo did not take the option rlimit_core: sudo is older than 1.9.9, or visudo is not on the PATH of root (look in /usr/sbin). Without it, an agent that crashes could give its memory to another program.";
+  const VISUDO = ["/usr/sbin/visudo", "/usr/bin/visudo", "/sbin/visudo"].find((p) => existsSync(p));
+  const visudo = (text: string) => spawnSync(VISUDO!, ["-cf", "-"], { encoding: "utf8", input: text });
+  const step = (steps: Step[], id: string) => steps.find((s) => s.id === id)!;
+  // sudo knows the option from 1.9.9.
+  const newSudo = VISUDO !== undefined && visudo(`${LINE}\n`).status === 0;
+
+  it("the sudoers text ends with the comment and the line; the example file too", () => {
+    expect([coreLine(O), CORE_COMMENT]).toEqual([LINE, COMMENT]);
+    expect(coreLine({ ...O, helper: "/usr/local/bin/x" })).toBe("Defaults!/usr/local/bin/x rlimit_core=1");
+    const end = `\nDefaults!/usr/local/bin/choibot-agent-exec !log_input, !log_output\n${COMMENT}\n${LINE}\n`;
+    expect(sudoersText("choibot", O).endsWith(end)).toBe(true);
+    expect(readFileSync(fileURLToPath(new URL("../../deploy/choibot-agent-exec.sudoers.example", import.meta.url)), "utf8").endsWith(end)).toBe(true);
+    // One line for the two accounts: the helper, not an account.
+    expect(sudoersText("choibot", O).split("\n").filter((l) => l.includes("rlimit_core"))).toEqual([LINE]);
+  });
+
+  it.skipIf(!newSudo)("visudo takes the sudoers text and the text of --homes, and refuses an option that it does not know", () => {
+    for (const t of [sudoersText("choibot", O), sudoersWithCore(sudoersText("choibot", O).split(COMMENT)[0], O), sudoersWithCore("", O)]) {
+      const r = visudo(t);
+      expect([r.status, r.stderr], t).toEqual([0, ""]);
+    }
+    expect(visudo(sudoersText("choibot", O).replace("rlimit_core", "rlimit_corx")).status).not.toBe(0);
+  });
+
+  it("the packages step stops on a socket before it installs a package, and ends with the check that sudo knows the option; with no write", () => {
+    for (const steps of [fromCopy(), strongPlan(FACTS), strongPlan(FACTS, { ...O, acceptUsed: true })]) {
+      const acts = step(steps, "packages").actions as Run[];
+      expect(acts).toHaveLength(4);
+      expect(acts[1]).toEqual({ run: ["sh", "-c", CORE_SOCKET_SH], fail: SOCKET });
+      expect(acts[1].writes).toEqual([]);
+      expect(acts.at(-1)).toEqual({ run: ["sh", "-c", CORE_KNOWN_SH, "sh", LINE], fail: NOT_KNOWN });
+      expect(acts.at(-1)!.writes).toEqual([]);
+    }
+    expect(CORE_KNOWN_SH).toBe('printf "%s\\n" "$1" | visudo -cf - >/dev/null 2>&1');
+  });
+
+  it("the socket check's shell: only a pattern that starts with @ stops the set-up", () => {
+    const f = join(mkdtempSync(join(tmpdir(), "strong-core-")), "pattern");
+    const code = (pattern: string | null): number | null => {
+      if (pattern !== null) writeFileSync(f, pattern);
+      const r = spawnSync("/bin/sh", ["-c", CORE_SOCKET_SH.replace("/proc/sys/kernel/core_pattern", f)], { encoding: "utf8" });
+      return r.status;
+    };
+    expect(CORE_SOCKET_SH).toContain("/proc/sys/kernel/core_pattern");
+    expect(["@/run/x.sock\n", "@@/run/x.sock\n"].map(code)).toEqual([1, 1]);
+    expect(["core\n", "|/x %p\n", "\n", "/tmp/@x\n"].map(code)).toEqual([0, 0, 0, 0]);
+    rmSync(join(f, ".."), { recursive: true });
+  });
+
+  it("the check's shell: it passes the line to visudo's stdin, and its exit is visudo's; with no visudo it fails", () => {
+    const t = mkdtempSync(join(tmpdir(), "strong-core-"));
+    try {
+      const run = (path: string) => spawnSync("/bin/sh", ["-c", CORE_KNOWN_SH, "sh", LINE], { encoding: "utf8", env: { PATH: path, T: t } as unknown as NodeJS.ProcessEnv });
+      expect(run(join(t, "none")).status).not.toBe(0);
+      const stub = (code: number) => writeFileSync(join(t, "visudo"), `#!/bin/sh\nprintf "%s|" "$@" > "$T/args"\n/bin/cat > "$T/in"\necho noise; echo noise >&2\nexit ${code}\n`, { mode: 0o755 });
+      stub(0);
+      let r = run(t);
+      expect([r.status, r.stdout, r.stderr, readFileSync(join(t, "args"), "utf8"), readFileSync(join(t, "in"), "utf8")]).toEqual([0, "", "", "-cf|-|", `${LINE}\n`]);
+      stub(1);
+      r = run(t);
+      expect([r.status, r.stdout, r.stderr]).toEqual([1, "", ""]);
+    } finally {
+      rmSync(t, { recursive: true, force: true });
+    }
+  });
+
+  // A run with a fake exec: each command passes but the one that `bad` names.
+  const apply = (steps: Step[], bad: (argv: string[], as?: string) => string | null) => {
+    const calls: string[] = [];
+    const log: string[] = [];
+    const exec: Exec = (argv, x = {}) => {
+      calls.push(`${x.as ?? "root"}: ${argv.join(" ")}`);
+      const out = bad(argv, x.as);
+      if (out !== null) return { code: 1, out };
+      return { code: 0, out: argv[0] === "id" ? "1001\n" : "" };
+    };
+    const writes: string[] = [];
+    const code = applyPlan(steps, { exec, dir: () => null, ...NO_FS, envFile: FACTS.envFile, writeFile: (p) => { writes.push(p); }, log: (s) => log.push(s) });
+    return { code, calls, log, writes };
+  };
+
+  it("a sudo that does not know the option stops the set-up before the accounts step: no account, no write", () => {
+    for (const steps of [fromCopy(), strongPlan(FACTS, { ...O, acceptUsed: true })]) {
+      const r = apply(steps, (argv) => (argv[2] === CORE_KNOWN_SH ? "" : null));
+      expect(r.code).toBe(1);
+      expect(r.log.at(-1)).toBe(`✖ packages: ${NOT_KNOWN}\n    `);
+      expect(r.calls.at(-1)).toBe(`root: sh -c ${CORE_KNOWN_SH} sh ${LINE}`);
+      expect(r.log.some((l) => l.startsWith("→ accounts"))).toBe(false);
+      expect(r.writes).toEqual([]);
+      expect(r.calls.filter((c) => /useradd|groupadd|usermod/.test(c))).toEqual([]);
+    }
+  });
+
+  it("the check step proves it with the helper as both accounts, right after the probes; a failure shows its line and the helper's line", () => {
+    const helper = ["sudo", "-n", "-u"];
+    const only = (steps: Step[]): Step[] => [step(steps, "check")];
+    for (const steps of [fromCopy(), strongPlan(FACTS), homesPlan(O, FACTS.app, "choibot", COPY, "", "")]) {
+      const acts = (step(steps, "check").actions as Run[]).slice(0, 4);
+      expect(acts.map((a) => [a.as, ...a.run])).toEqual([
+        ["choibot", ...helper, O.agentUser, O.helper, "probe"], ["choibot", ...helper, O.chiefUser, O.helper, "probe"],
+        ["choibot", ...helper, O.agentUser, O.helper, "core-check"], ["choibot", ...helper, O.chiefUser, O.helper, "core-check"],
+      ]);
+      // The checks write nothing of the set-up: no row in the write list.
+      expect(acts.map((a) => a.writes)).toEqual([[], [], [], []]);
+      expect(step(steps, "check").why).toContain("a crash of a program of either account gives its memory to no program and no file");
+      for (const account of [O.agentUser, O.chiefUser]) {
+        const r = apply(only(steps), (argv) => (argv.at(-1) === "core-check" && argv[3] === account ? "the helper's own line\n" : null));
+        expect(r.code).toBe(1);
+        expect(r.log.at(-1)).toBe(`✖ check: A crash of a program of ${account} could give its memory to another program or to a file.\n    the helper's own line`);
+        expect(r.calls.at(-1)).toBe(`choibot: sudo -n -u ${account} ${O.helper} core-check`);
+      }
+    }
+  });
+
+  it("the helper step says it, and its sudoers file stays last", () => {
+    const says = " A crash of an agent gives its memory to no program and no file (a limit of the helper only; the crash reporter of this server stays as it is).";
+    for (const steps of [fromCopy(), strongPlan(FACTS)]) {
+      expect(step(steps, "helper").why.endsWith(says)).toBe(true);
+      expect(step(steps, "helper").actions.at(-1)).toEqual({ write: O.sudoers, text: sudoersText("choibot", O), mode: 0o440, owner: "root", group: "root", check: ["visudo", "-cf"], sessions: true });
+    }
+  });
+
+  it("sudoersWithCore: the two lines at the end, every other byte as it was; a text that has the line stays", () => {
+    const add = `${COMMENT}\n${LINE}\n`;
+    const own = "# the owner's line\r\nchoibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n\n\tDefaults  x = \"é\"  \n";
+    expect(sudoersWithCore(own, O)).toBe(`${own}${add}`);
+    expect(sudoersWithCore(own.slice(0, -1), O)).toBe(`${own}${add}`);
+    expect(sudoersWithCore("", O)).toBe(add);
+    expect(sudoersWithCore("\n", O)).toBe(`\n${add}`);
+    for (const t of [`${own}${add}`, sudoersText("choibot", O), LINE, `${LINE}\n# more\n`, `${LINE}\nno newline`]) expect(sudoersWithCore(t, O)).toBe(t);
+    // Not the line itself: a comment, another value, another helper, a part of a longer line.
+    for (const t of [`# ${LINE}\n`, `${LINE}0\n`, "Defaults!/usr/local/bin/other rlimit_core=1\n", `${LINE} \n`]) expect(sudoersWithCore(t, O)).toBe(`${t}${add}`);
+  });
+});
+
 // main's output (strong.ts at 75f8f39, before this file existed), rendered with tsx for the facts
 // of testdata/strong-root/facts.json: once as a new install (an empty HOME), once as an old one
 // (CHOIBOT_AGENT_ID set: server/names.mjs). Kept as they are: a change of a text fails here.
@@ -1462,7 +1704,7 @@ describe("ensureSharedDir: the folder is opened with O_NOFOLLOW, and its owner c
       flags, owned,
       mkdir: () => { throw Object.assign(new Error("EEXIST"), { code: "EEXIST" }); },
       lstat: () => dirStat(0), open: (_p, f) => { flags.push(f); return 7; }, fstat: () => dirStat(o.fstatUid),
-      fchown: (_fd, uid) => { owned.push(uid); }, fchmod: () => {}, close: () => {},
+      fchown: (_fd, uid) => { owned.push(uid); }, fchmod: () => {}, close: () => {}, acl: () => { throw new Error("no ACL read for a folder that is not exact"); },
     };
   };
   const A = { dir: "/srv/choibot/agent-homes/uploads", owner: "choibot", group: "choibot-shared", mode: 0o2750 };
@@ -1477,5 +1719,63 @@ describe("ensureSharedDir: the folder is opened with O_NOFOLLOW, and its owner c
     const f = fake({ fstatUid: 1002 });
     expect(ensureSharedDir(A, { uid: 1000, gid: 1001 }, f)).toBe(`${A.dir} changed while the set-up ran. Run it again.`);
     expect(f.owned).toEqual([]);
+  });
+});
+
+describe("ensureSharedDir: an exact folder (.headless) with an access list stops the plan; root removes no ACL", () => {
+  const H = { dir: "/srv/choibot/agent-homes/.headless", owner: "choibot-agent", group: "choibot-agent", mode: 0o700, exact: true } as const;
+  const IDS = { uid: 1001, gid: 1001 };
+  // A folder that is there (an older set-up's homes folder let the agents add entries): it has the
+  // owner given, a mode and an ACL; fchown and fchmod change what fstat reads after them.
+  const planted = (o: { uid?: number; mode?: number; acl: boolean | null; chmodOff?: boolean }) => {
+    const st = { uid: o.uid ?? 1001, gid: 1001, mode: o.mode ?? 0o40755 };
+    const calls: string[] = [];
+    const stat = () => ({ isSymbolicLink: () => false, isDirectory: () => true, uid: st.uid, gid: st.gid, mode: st.mode }) as unknown as Stats;
+    const f: DirFs = {
+      mkdir: () => { throw Object.assign(new Error("EEXIST"), { code: "EEXIST" }); },
+      lstat: stat, open: () => 9, fstat: stat,
+      fchown: (_fd, uid, gid) => { calls.push(`fchown ${uid}:${gid}`); st.uid = uid; st.gid = gid; },
+      fchmod: (_fd, m) => { calls.push(`fchmod ${m.toString(8)}`); if (!o.chmodOff) st.mode = 0o40000 | m; },
+      close: (fd) => { calls.push(`close ${fd}`); }, acl: (fd) => { calls.push(`acl ${fd}`); return o.acl; },
+    };
+    return { f, calls };
+  };
+  const ACL_WHY = `${H.dir} has an access list (ACL) beyond its owner, group and other entries, and the helper does not use such a folder. Look at it, remove it, and run the set-up again.`;
+
+  it("a planted folder of the agent with an ACL: refused after owner and mode are set on the open folder, the ACL read on that fd, the fd closed", () => {
+    const { f, calls } = planted({ acl: true });
+    expect(ensureSharedDir(H, IDS, f)).toBe(ACL_WHY);
+    expect(calls).toEqual(["fchown 1001:1001", "fchmod 700", "acl 9", "close 9"]);
+  });
+
+  it("the same folder with no ACL is taken; an ACL that cannot be read, a mode that did not take, or another group: refused", () => {
+    expect(ensureSharedDir(H, IDS, planted({ acl: false }).f)).toBeNull();
+    expect(ensureSharedDir(H, IDS, planted({ acl: false, uid: 0 }).f)).toBeNull();
+    expect(ensureSharedDir(H, IDS, planted({ acl: null }).f)).toBe(`${H.dir}: its access list cannot be read (ls). Run the set-up again.`);
+    expect(ensureSharedDir(H, IDS, planted({ acl: false, mode: 0o42700, chmodOff: true }).f)).toBe(`${H.dir} is not choibot-agent:choibot-agent 0700 after the set-up set it. Run it again.`);
+    expect(ensureSharedDir(H, { uid: 1001, gid: 1002 }, planted({ acl: false }).f)).toBeNull();
+    const g = planted({ acl: false });
+    g.f.fchown = () => {};
+    expect(ensureSharedDir(H, { uid: 1001, gid: 1002 }, g.f)).toBe(`${H.dir} is not choibot-agent:choibot-agent 0700 after the set-up set it. Run it again.`);
+  });
+
+  it("a folder that is not exact is not read for an ACL (its old rule stays)", () => {
+    const { f, calls } = planted({ acl: true });
+    expect(ensureSharedDir({ ...H, exact: undefined }, IDS, f)).toBeNull();
+    expect(calls).not.toContain("acl 9");
+  });
+
+  it("the plan stops at the step of the folder, with the fixed line, exit 1, and no later action runs", () => {
+    const { f } = planted({ acl: true });
+    const log: string[] = [];
+    const ran: string[] = [];
+    const steps = [
+      { id: "shared", why: "", actions: [H, { run: ["true", "after"] }] as Action[] },
+      { id: "next", why: "", actions: [{ run: ["true", "next"] }] as Action[] },
+    ];
+    const exec: Exec = (argv) => { ran.push(argv.join(" ")); return { code: 0, out: "" }; };
+    expect(applyPlan(steps, { exec, envFile: "/opt/choibot/app/.env", log: (t) => log.push(t), dir: (x) => ensureSharedDir(x, IDS, f) })).toBe(1);
+    expect(log).toEqual(["→ shared: ", `✖ shared: folder ${H.dir}\n    ${ACL_WHY}`]);
+    expect(ran).toEqual([]);
   });
 });

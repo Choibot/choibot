@@ -259,3 +259,123 @@ describe("telegramSender", () => {
     expect(urls).toEqual(["http://127.0.0.1:9999/botT/sendMessage", "https://api.telegram.org/botT/sendMessage"]);
   });
 });
+
+describe("Notifier: background work", () => {
+  const T0 = 1_000_000_000_000;
+  const setup = (rec: () => Record<string, unknown> | null) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    const hub = new EventHub();
+    const sent: string[] = [];
+    new Notifier(hub, async (t) => { sent.push(t); }, async () => rec() as never).start();
+    const notes: ConsoleEvent[] = [];
+    hub.subscribe((e) => { if (e.type === "agent-notify") notes.push(e); });
+    return { hub, sent, notes };
+  };
+  const settle = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); };
+  const after = () => vi.useRealTimers();
+
+  it("a sub-agent at work: no notice; the notice comes when the work passes its limit", async () => {
+    const r = { status: "idle", bg: [{ id: "s", kind: "sub", at: T0 }] };
+    const { hub, sent, notes } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(60 * 60_000);
+    expect(sent).toEqual([]);
+    expect(notes).toEqual([]);
+    await settle(12 * 60 * 60_000);
+    expect(notes).toHaveLength(1);
+    expect(sent).toEqual(["💬 a is waiting on you"]);
+    after();
+  });
+
+  it("a command: one notice after 60 minutes", async () => {
+    const r = { status: "idle", bg: [{ id: "c", kind: "cmd", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(59 * 60_000);
+    expect(sent).toEqual([]);
+    await settle(2 * 60_000);
+    expect(sent).toHaveLength(1);
+    await settle(5 * 60 * 60_000);
+    expect(sent).toHaveLength(1);
+    after();
+  });
+
+  it("a new turn before the limit: no notice", async () => {
+    const r: Record<string, unknown> = { status: "idle", bg: [{ id: "c", kind: "cmd", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(10 * 60_000);
+    r.status = "running";
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "running" });
+    await settle(2 * 60 * 60_000);
+    expect(sent).toEqual([]);
+    after();
+  });
+
+  it("the timer checks the record: closed, or not idle any more, gives no notice", async () => {
+    const r: Record<string, unknown> = { status: "idle", bg: [{ id: "c", kind: "cmd", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(1000);
+    r.closedAt = T0;
+    await settle(61 * 60_000);
+    expect(sent).toEqual([]);
+    after();
+  });
+
+  it("agent-bg with no work left and no wake: the notice comes 30 s later", async () => {
+    const r: Record<string, unknown> = { status: "idle", bg: [{ id: "s", kind: "sub", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(1000);
+    r.bg = [];
+    hub.emitEvent({ type: "agent-bg", agentId: "a", bg: [] });
+    await settle(29_000);
+    expect(sent).toEqual([]);
+    await settle(2000);
+    expect(sent).toHaveLength(1);
+    after();
+  });
+
+  it("a notice sent at the command limit, then agent-bg []: no second notice", async () => {
+    const r: Record<string, unknown> = { status: "idle", bg: [{ id: "c", kind: "cmd", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(61 * 60_000);
+    expect(sent).toHaveLength(1);
+    r.bg = [];
+    hub.emitEvent({ type: "agent-bg", agentId: "a", bg: [] });
+    await settle(60_000);
+    expect(sent).toHaveLength(1);
+    after();
+  });
+
+  it("agent-bg then a wake (status running): no notice", async () => {
+    const r: Record<string, unknown> = { status: "idle", bg: [{ id: "s", kind: "sub", at: T0 }] };
+    const { hub, sent } = setup(() => r);
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle", bg: r.bg as never });
+    await settle(1000);
+    r.bg = [];
+    hub.emitEvent({ type: "agent-bg", agentId: "a", bg: [] });
+    await settle(1000);
+    r.status = "running";
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "running" });
+    await settle(60_000);
+    expect(sent).toEqual([]);
+    after();
+  });
+
+  it("bg absent or empty: the notice comes at once, as before", async () => {
+    const { hub, sent } = setup(() => ({ status: "idle" }));
+    hub.emitEvent({ type: "agent-status", agentId: "a", status: "idle" });
+    await settle(0);
+    expect(sent).toHaveLength(1);
+    after();
+    const two = setup(() => ({ status: "idle", bg: [] }));
+    two.hub.emitEvent({ type: "agent-status", agentId: "b", status: "idle", bg: [] });
+    await settle(0);
+    expect(two.sent).toHaveLength(1);
+    after();
+  });
+});

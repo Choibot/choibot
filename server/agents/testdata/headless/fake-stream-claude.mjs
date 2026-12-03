@@ -21,24 +21,36 @@
 //   - /fake-noreplay (the fake's own): a local command with no replay (an input that only its
 //     command_lifecycle closes);
 //   - an interrupt: control_response success, "[Request interrupted by user]", then a result
-//     error_during_execution with no "result" key.
+//     error_during_execution with no "result" key;
+//   - set_model (seen in one real run of 2.1.335): control_response success with the model, or error
+//     with a text. The turn that runs goes on; the next init has the new model.
 // Knobs at the start of a message: "[fake sleep=<ms> split=<ms>]": the turn takes <ms>; the
 // result line is written in two parts, <ms> apart. "[fake limit]": the plan is at its limit: init,
-// the replay, an error result with claude's limit words, then exit 1.
+// the replay, an error result with claude's limit words, then exit 1. "[fake model=refuse]" and
+// "[fake model=silent]": each later set_model is refused, or gets no answer.
 // FAKE_SIGNED_OUT=1: the login is signed out: claude's sign-out words on stderr about 300 ms after
 // the start, before any init, then exit (FAKE_EXIT, else 1).
 // FAKE_EXIT=<code>: exit with that code about 300 ms after the start, with no output (with
 // FAKE_STDERR_JSON=<a JSON string>: that text on stderr just before the exit).
 // FAKE_LOG: each input line that it read, appended as one JSON line (for the tests).
 // FAKE_ENV_LOG: at start, {env, umask} of this process, as one JSON line.
-import { appendFileSync, readFileSync, writeSync } from "node:fs";
+// FAKE_TRANSCRIPT=1 (off without it): each replay of a message and each assistant text also goes,
+// as one line, into the session file where Claude keeps it:
+// <CLAUDE_CONFIG_DIR or $HOME/.claude>/projects/<cwd with each "/" and "." as "-">/<session id>.jsonl
+// (the lines that the console's thread reader takes: parentUuid first, uuid, timestamp, message).
+import { appendFileSync, mkdirSync, readFileSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join as pathJoin } from "node:path";
 
 const args = process.argv.slice(2);
+// --resume=<id> (the console's form), or --resume <id>.
 const at = args.indexOf("--resume");
-let sessionId = at >= 0 && args[at + 1] ? args[at + 1] : randomUUID();
-let model = "claude-haiku-5-5";
+const joined = args.find((a) => a.startsWith("--resume="));
+let sessionId = joined ? joined.slice("--resume=".length) : at >= 0 && args[at + 1] ? args[at + 1] : randomUUID();
+const startWord = args.includes("--model") ? args[args.indexOf("--model") + 1] : "haiku";
+let model = /^(fable|opus|sonnet|haiku)$/.test(startWord) ? `claude-${startWord}-5-5` : startWord;
 let lastText = "";
+let modelKnob = "";           // "refuse" or "silent": how set_model answers
 const queue = [];
 // While a message runs: { timer, uuids (its commands), turns, text, split, joinable }.
 let turn = null;
@@ -72,14 +84,24 @@ function init() {
     plugins: [], uuid: randomUUID(), user_message_uuids: [],
   });
 }
+// One line of the session file (FAKE_TRANSCRIPT=1).
+function transcript(type, message, uuid) {
+  if (process.env.FAKE_TRANSCRIPT !== "1") return;
+  const dir = pathJoin(process.env.CLAUDE_CONFIG_DIR || pathJoin(process.env.HOME ?? "", ".claude"), "projects", process.cwd().replace(/[/.]/g, "-"));
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(pathJoin(dir, `${sessionId}.jsonl`), `${JSON.stringify({ parentUuid: null, isSidechain: false, type, message, uuid, timestamp: new Date().toISOString(), sessionId, cwd: process.cwd() })}\n`);
+}
 const assistant = (text) => {
   lastText = text;
-  out({
-    type: "assistant", parent_tool_use_id: null, session_id: sessionId, uuid: randomUUID(),
-    message: { id: `msg_${randomUUID().slice(0, 8)}`, type: "message", role: "assistant", model, content: [{ type: "text", text }], stop_reason: null, usage },
-  });
+  const uuid = randomUUID();
+  const message = { id: `msg_${randomUUID().slice(0, 8)}`, type: "message", role: "assistant", model, content: [{ type: "text", text }], stop_reason: null, usage };
+  out({ type: "assistant", parent_tool_use_id: null, session_id: sessionId, uuid, message });
+  transcript("assistant", message, uuid);
 };
-const replay = (message, uuid) => out({ type: "user", message, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: new Date().toISOString(), isReplay: true });
+const replay = (message, uuid) => {
+  out({ type: "user", message, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: new Date().toISOString(), isReplay: true });
+  transcript("user", message, uuid);
+};
 // As 2.1.332: "type" is not the first key; an error result has no "result" key.
 const result = (subtype, text, turns, isError = false) => ({
   duration_api_ms: turns ? 10 : 0, stop_reason: isError ? null : "end_turn", session_id: sessionId, type: "result", subtype,
@@ -93,7 +115,8 @@ const command = (name, a) => `<command-name>${name}</command-name>\n            
 function knobs(text) {
   const m = /^\[fake([^\]]*)\]/.exec(text);
   const get = (k) => Number((new RegExp(`${k}=(\\d+)`).exec(m?.[1] ?? "") ?? [])[1] ?? 0);
-  return { sleep: get("sleep"), split: get("split"), limit: /(^|\s)limit(\s|$)/.test(m?.[1] ?? "") };
+  const model = /model=(refuse|silent)/.exec(m?.[1] ?? "")?.[1] ?? "";
+  return { sleep: get("sleep"), split: get("split"), model, limit: /(^|\s)limit(\s|$)/.test(m?.[1] ?? "") };
 }
 
 // The end of a turn: completed of the joined messages, the result line (whole or in two parts: a
@@ -148,6 +171,7 @@ function next() {
   const text = textOf(msg.message);
   if (LOCAL.has(text.trim().split(/\s+/)[0])) { local(msg, text); return; }
   const k = knobs(text);
+  if (k.model) modelKnob = k.model;
   const uuid = msg.uuid ?? randomUUID();
   lifecycle(uuid, "started");
   init();
@@ -184,6 +208,16 @@ function interrupt(requestId) {
   next();
 }
 
+function setModel(requestId, name) {
+  if (modelKnob === "silent") return;
+  if (modelKnob === "refuse") {
+    out({ type: "control_response", response: { subtype: "error", request_id: requestId, error: `Model ${name} is not\tavailable for this login` } });
+    return;
+  }
+  model = `claude-${name}-5-5`;
+  out({ type: "control_response", response: { subtype: "success", request_id: requestId, response: { model } } });
+}
+
 function onLine(line) {
   if (line.trim() === "") return;
   let msg;
@@ -193,6 +227,7 @@ function onLine(line) {
   }
   if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, `${JSON.stringify(msg)}\n`);
   if (msg?.type === "control_request" && msg.request?.subtype === "interrupt") { interrupt(msg.request_id); return; }
+  if (msg?.type === "control_request" && msg.request?.subtype === "set_model") { setModel(msg.request_id, msg.request.model); return; }
   if (msg?.type !== "user") return;
   lifecycle(msg.uuid ?? randomUUID(), "queued");
   if (turn?.joinable && !textOf(msg.message).startsWith("/") && queue.length === 0) { join(msg); return; }

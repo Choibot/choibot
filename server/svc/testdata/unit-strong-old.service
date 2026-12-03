@@ -1,0 +1,22 @@
+[Unit]
+Description=Service price-bot
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/sudo -n -u #1001 /usr/local/bin/choibot-agent-exec svc-run price-bot
+ExecStop=/usr/bin/sudo -n -u #1001 /usr/local/bin/choibot-agent-exec svc-stop
+ExecStopPost=/usr/bin/sudo -n -u #1001 /usr/local/bin/choibot-agent-exec svc-stop
+Slice=choibot-services.slice
+Restart=always
+RestartSec=10s
+TimeoutStopSec=20s
+MemoryMax=256M
+MemorySwapMax=0
+CPUQuota=50%
+TasksMax=64
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=default.target

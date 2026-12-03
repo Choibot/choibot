@@ -23,6 +23,8 @@ export const LinkIcon = () => <Icon><path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.5 2.5 
 export const RepeatIcon = () => <Icon><path d="M3 7.5v-1a2 2 0 0 1 2-2h7.5M10.5 2.5l2 2-2 2M13 8.5v1a2 2 0 0 1-2 2H3.5M5.5 13.5l-2-2 2-2" /></Icon>;
 // A pinned page: a window with its title bar.
 export const PageIcon = () => <Icon><rect x="2.5" y="3" width="11" height="10" rx="1.5" /><path d="M2.5 6h11" /></Icon>;
+// A terminal: a window with a prompt (Settings, Agents with no terminal).
+export const TerminalIcon = () => <Icon><rect x="2.5" y="3" width="11" height="10" rx="1.5" /><path d="m5.25 6.5 1.75 1.5-1.75 1.5M8.5 10h2.25" /></Icon>;
 export const PagesIcon = () => <Icon><rect x="4.5" y="2.5" width="9" height="8.5" rx="1.5" /><path d="M2.5 5.5v6.5a1.5 1.5 0 0 0 1.5 1.5h7" /></Icon>;
 export const ClockIcon = () => <Icon><circle cx="8" cy="8" r="5.5" /><path d="M8 5v3l2 1.5" /></Icon>;
 export const PlusIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 3v10M3 8h10" /></Icon>;
@@ -58,6 +60,7 @@ export const RefreshIcon = ({ size = 14 }: { size?: number }) => (
 );
 export const ArrowUpIcon = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="M8 13V3M4 7l4-4 4 4" /></Icon>;
 export const ArrowDownIcon = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="M8 3v10M4 9l4 4 4-4" /></Icon>;
+export const ArrowRightIcon = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="M3 8h10M9 4l4 4-4 4" /></Icon>;
 export const ExpandIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="M3 6.5V3h3.5M9.5 3H13v3.5M13 9.5V13H9.5M6.5 13H3V9.5" /></Icon>;
 export const CodeIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5" /></Icon>;
 // The drag handle of a sidebar row: two columns of three dots.

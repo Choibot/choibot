@@ -5,7 +5,7 @@
 // optimistic (lib/useQueueRun pin): a refusal (a full list, the agent or the widget gone) shows at
 // the buttons and the ticket stays open.
 "use client";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { fetchAgent } from "../lib/agents";
 import { detailActions, type DetailAction } from "../lib/queueDetail";
@@ -41,8 +41,9 @@ function useAgentTitle(agentId: string, skip: boolean): string | null {
 export type PinLook = { state: "loading" } | { state: "ok"; info: WidgetInfo } | { state: "gone" } | { state: "error"; text: string };
 
 // The widget's facts while the tab is visible. A 404 (the agent is deleted) means the widget is
-// gone; any other failure keeps the last look (the first one shows the error).
-function usePinLook(agentId: string, widgetId: string, visible: boolean): [PinLook, () => void] {
+// gone; any other failure keeps the last look (the first one shows the error). The tour's pin
+// card (setup/PinStep.tsx) reads the page with it too.
+export function usePinLook(agentId: string, widgetId: string, visible: boolean): [PinLook, () => void] {
   const [look, setLook] = useState<PinLook>({ state: "loading" });
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -69,11 +70,60 @@ function usePinLook(agentId: string, widgetId: string, visible: boolean): [PinLo
 // No header and no menu: the preview has no Refresh, Open large, Pin or Remove of its own.
 const noHead = (): null => null;
 
-// The live widget in the frame of a page (WidgetFrame size="large": sandbox="allow-scripts", PAGE_POLICY),
-// 360 px high on a desktop, 60% of the screen on a phone.
-export function PinFrame({ agentId, look, visible, onChanged }: { agentId: string; look: PinLook; visible: boolean; onChanged: () => void }) {
+// A page of parts that is taller than the frame's limit: the height at which the frame ends, at
+// the last whole row or part that fits. `ends`: the bottoms of the rows and the parts, from the
+// frame's top. Null: nothing whole fits, the limit stays.
+export function wholeHeight(limit: number, ends: number[]): number | null {
+  const fit = ends.filter((e) => e <= limit + 0.5);
+  return fit.length === 0 ? null : Math.max(...fit);
+}
+
+// The frame of a page of parts is as high as its content, up to the limit of the CSS (.fit
+// max-height). A taller page scrolls in the frame, and the frame ends at a whole row.
+function useWholeRows(ref: RefObject<HTMLDivElement | null>, on: boolean): void {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !on || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => snap());
+    function snap(): void {
+      if (!el) return;
+      el.style.height = "";
+      const part = el.querySelector("[data-part]");
+      if (!part?.parentElement) return;
+      ro.observe(part.parentElement); // the content: its height changes with the data and the width
+      let scroller: HTMLElement | null = part.parentElement;
+      while (scroller && scroller !== el && getComputedStyle(scroller).overflowY !== "auto") scroller = scroller.parentElement;
+      const box = el.getBoundingClientRect();
+      const top = box.top - (scroller && scroller !== el ? scroller.scrollTop : 0);
+      const ends = [...el.querySelectorAll("tr, [data-part]")].map((n) => n.getBoundingClientRect().bottom - top);
+      if (Math.max(0, ...ends) <= box.height + 0.5) return; // all of the page shows
+      const h = wholeHeight(box.height, ends);
+      if (h !== null) el.style.height = `${h}px`;
+    }
+    // The parts come after the frame, and a refresh can change the rows: the size of the frame is
+    // then the same (it is at its limit), so its content is watched too.
+    const mo = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => snap());
+    mo?.observe(el, { childList: true, subtree: true });
+    ro.observe(el);
+    window.addEventListener("resize", snap);
+    snap();
+    return () => { ro.disconnect(); mo?.disconnect(); window.removeEventListener("resize", snap); el.style.height = ""; };
+  }, [ref, on]);
+}
+
+// The live widget in the frame of a page (WidgetFrame size="large": sandbox="allow-scripts", PAGE_POLICY).
+// A page of html, and a wait: 360 px high on a desktop, 60% of the screen on a phone. A page of
+// parts (`data-fit`): as high as its content up to a limit, then whole rows (useWholeRows).
+// `phone`: a frame with no phone wrapper of its own (the tour's pin card on a phone stage);
+// PinPreview's wrapper says it for its frame.
+export function PinFrame({ agentId, look, visible, phone = false, onChanged }: {
+  agentId: string; look: PinLook; visible: boolean; phone?: boolean; onChanged: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const fit = look.state === "ok" && look.info.kind === "parts";
+  useWholeRows(ref, fit);
   return (
-    <div className={s.frame} data-pin-frame="">
+    <div ref={ref} className={[s.frame, fit ? s.fit : "", phone ? s.phoneFrame : ""].filter(Boolean).join(" ")} data-pin-frame="" data-fit={fit ? "" : undefined} data-phone={phone ? "" : undefined}>
       {look.state === "ok" ? (
         <WidgetFrame key={`${agentId}/${look.info.id}`} agentId={agentId} info={look.info} size="large" autoActive={visible} onChanged={onChanged} head={noHead} policy={PAGE_POLICY} />
       ) : (

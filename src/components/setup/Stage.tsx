@@ -12,6 +12,7 @@
 "use client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { canStage, endOptions, railParts, rowNote, stageKey, stageStep, startsAtOnce, type StageShown } from "../../lib/stage";
+import { OPEN_PAGE, PINNED_LINE, PINNED_TITLE, pinnedTicket, stageHead, stageLink } from "../../lib/mission";
 import { usePhoneBack } from "../../lib/phoneBack";
 import { headline, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
@@ -106,13 +107,15 @@ export function StageStep({ row, picked, phone, card, onBack, children }: {
   row: SetupRow; picked: boolean; phone: boolean; card: boolean; onBack: () => void; children: ReactNode;
 }) {
   // A part of the card can change its head in place (StepHead: the second way of "Connect GitHub").
+  // A tour card's head from the row (lib/mission stageHead) is there in the first frame.
   const [head, setHead] = useState<StepHeadView | null>(null);
-  const why = head ? head.why : row.why;
+  const h = head ?? stageHead(row);
+  const why = h ? h.why : row.why;
   return (
     <Card phone={phone} data-step={row.id} data-state={row.state}>
       <div className={s.intro}>
         <div className={s.cardHead}>
-          <h2 className={s.cardTitle}>{head?.title ?? row.title}</h2>
+          <h2 className={s.cardTitle}>{h?.title ?? row.title}</h2>
           {row.state !== "turn" && <span className={s.cardWord}>{stateWord(row)}</span>}
         </div>
         {!card && why && <p className={c.why}>{why}</p>}
@@ -132,7 +135,7 @@ function StageCard({ row, picked, auto, nav, phone, onDone, onBack }: {
   const [card, setCard] = useState(false);
   return (
     <StageStep row={row} picked={picked} phone={phone} card={card} onBack={onBack}>
-      <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage onCard={setCard} />
+      <StepAction row={row} nav={nav} onDone={onDone} auto={auto} stage phone={phone} onCard={setCard} />
     </StageStep>
   );
 }
@@ -158,10 +161,24 @@ function OptionLine({ r }: { r: SetupRow }) {
 }
 
 // Every required step passes: one calm line, the optional steps (a press puts one on the stage),
-// and the way to the console.
+// and the way to the console. The tour's page was pinned: the page is the one way on (the optional
+// steps stay in "All steps").
 function EndCard({ rows, nav, phone, onPick }: { rows: SetupRow[]; nav: SetupNav; phone: boolean; onPick: (id: StepId) => void }) {
   const [all, setAll] = useState(false);
   const { shown, more } = endOptions(rows, all ? Infinity : 3);
+  const page = pinnedTicket(rows);
+  if (page && nav.onOpenPage) {
+    const open = nav.onOpenPage;
+    return (
+      <Card phone={phone} data-end="">
+        <h2 className={s.endTitle}><span className={s.endMark} aria-hidden><CheckIcon size={12} /></span>{PINNED_TITLE}</h2>
+        <p className={c.why}>{PINNED_LINE}</p>
+        <div className={c.acts}>
+          <button type="button" className={`${k.btn} ${k.primary}`} data-pin-open="" onClick={() => open(page.agentId, page.widget)}>{OPEN_PAGE}</button>
+        </div>
+      </Card>
+    );
+  }
   return (
     <Card phone={phone} data-end="">
       <h2 className={s.endTitle}><span className={s.endMark} aria-hidden><CheckIcon size={12} /></span>Set-up is done</h2>
@@ -239,6 +256,7 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
   const [allOpen, setAllOpen] = useState(false);
   const shown: StageShown = stageStep(rows, picked);
   const auto = startsAtOnce(shown, pressed);
+  const link = nav.onOpenAll ? stageLink(shown, nav.skipOnly) : null;
   // A press is used once: when its card leaves the stage, the press is gone.
   useEffect(() => { if (pressed && !auto) setPressed(null); }, [pressed, auto]);
   const area = useRef<HTMLDivElement>(null);
@@ -269,7 +287,7 @@ export function SetupStage({ setup, nav, phone = false, tools, banner }: {
         <Rail rows={rows} still={!seen} />
         <div className={s.line}>
           <span className={s.lineText} role="status">{headline(rows)}</span>
-          {nav.onOpenAll && <button type="button" className={s.openAll} onClick={nav.onOpenAll}>Open all rooms</button>}
+          {link && <button type="button" className={s.openAll} onClick={nav.onOpenAll}>{link}</button>}
           {tools}
         </div>
         {banner}

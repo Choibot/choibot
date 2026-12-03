@@ -1,0 +1,20 @@
+[Unit]
+Description=Service price-bot
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/node /home/u/choibot/bin/svc-run.mjs /home/u/.local/share/choibot/service-units price-bot
+Slice=choibot-services.slice
+Restart=always
+RestartSec=10s
+TimeoutStopSec=20s
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=50%
+TasksMax=64
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=default.target

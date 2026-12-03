@@ -29,6 +29,9 @@ import { VersionSettings } from "./VersionSettings";
 // The build method (its own lines).
 import { FileIcon } from "../SideIcons";
 import { MethodSettings } from "./MethodSettings";
+// Agents with no terminal (its own lines).
+import { TerminalIcon } from "../SideIcons";
+import { NoTerminalSettings } from "./NoTerminalSettings";
 
 export type SettingsSection = {
   id: string;          // the page's key for it: lowercase, stable (a link opens it by id)
@@ -44,6 +47,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "repos", label: "Repos", group: "Agents", icon: <FolderIcon />, Body: ReposSettings },
   { id: "model", label: "Model", group: "Agents", icon: <DiamondIcon />, Body: ModelSettings },
   { id: "method", label: "Build method", group: "Agents", icon: <FileIcon />, Body: MethodSettings },
+  { id: "no-terminal", label: "Agents with no terminal", group: "Agents", icon: <TerminalIcon />, Body: NoTerminalSettings },
 
   // Add-ons (Telegram, GitHub) come here.
   { id: "telegram", label: "Telegram", group: "Add-ons", icon: <SendIcon />, Body: TelegramSettings },

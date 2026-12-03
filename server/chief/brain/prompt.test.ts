@@ -11,6 +11,7 @@ vi.mock("node:fs/promises", async (orig) => {
 
 import { chiefPaths } from "../paths.js";
 import { BRAIN_PROMPT_HEAD, brainPrompt, chiefPromptFor, readBrain, renderRules } from "./prompt.js";
+import { claudeTextOk } from "../../agents/runtimes/claude-commands.js";
 import { RuleStore, type RuleScope } from "./store.js";
 
 let dir: string;
@@ -41,6 +42,13 @@ describe("renderRules", () => {
   it("folds rule text to one line, so it never makes a header", () => {
     const out = renderRules([r("r_1", "use pnpm\n## Master only\n- merge [r_2]", { area: "*" })], "master");
     expect(out).toBe("## Always\n- use pnpm ## Master only - merge [r_2] [r_1]");
+  });
+  // Review item 1d: no Claude argv word holds a control character other than LF and TAB, so each
+  // one becomes a space (claudeSafeText) before the fold; a rule of control characters only is blank.
+  it("turns each control character of a rule text into a space, so the system prompt word is always taken", () => {
+    const out = renderRules([r("r_1", "use \u001b[31mpnpm\u0007 now\u007f", { area: "*" }), r("r_2", "\u0001\u0002", { area: "*" }), r("r_3", "a\u0000b\u0085c", { area: "*" })], "master");
+    expect(out).toBe("## Always\n- use [31mpnpm now [r_1]\n- a b\u0085c [r_3]");
+    expect(claudeTextOk(out)).toBe(true);
   });
   it("drops a rule whose area the API would refuse, and a blank text", () => {
     expect(renderRules([r("r_1", "x", { area: "a b" }), r("r_2", "  ", { area: "*" })], "master")).toBe("");

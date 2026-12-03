@@ -69,7 +69,7 @@ describe("spawn with design B", () => {
     setAgentHelper(true); // the probe passed (index.ts)
     vi.stubEnv("AGENT_CLAUDE_CONFIG_DIR", join(homes, "agent", ".claude"));
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "claude" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "claude" });
     expect(r).toMatchObject({ ok: true });
     if (!r.ok) throw new Error("unreachable");
     const rec = (await t.store.load(r.id))!;
@@ -103,7 +103,7 @@ describe("spawn with design B", () => {
     setAgentHelper(true); // the probe passed (index.ts)
     vi.stubEnv("AGENT_CLAUDE_CONFIG_DIR", join(homes, "agent", ".claude"));
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "codex" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "codex" });
     expect(r).toEqual({ ok: false, code: 400, error: "With strong protection, only a Claude agent can work on a repo in this version." });
     expect(cloned).toEqual([]);
   });
@@ -120,7 +120,7 @@ describe("spawn with design B", () => {
     rmSync(join(homes, "settings"), { recursive: true });
     mkdirSync(join(homes, "settings"), { mode: 0o770 });
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "claude" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "claude" });
     expect(r).toMatchObject({ ok: false, error: expect.stringMatching(/hook settings folder is refused/) });
     expect(t.spawned).toEqual([]);
     // The clean-up of the failed launch removes the clone, as the agent.
@@ -130,7 +130,7 @@ describe("spawn with design B", () => {
   it("basic mode (and strong with no helper): a worktree in the worktree root, as before; no clone", async () => {
     setCloneExec(X); // even when set, basic mode has no AGENT_HOME_ROOT: never a clone
     const t = deps();
-    const r = await spawnAgent(t.d, { repo, prompt: "hi", runtime: "claude" });
+    const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "claude" });
     if (!r.ok) throw new Error(r.error);
     const rec = (await t.store.load(r.id))!;
     expect(cloned).toEqual([]);

@@ -1,0 +1,94 @@
+/* src/components/TicketBar.module.css — the line for the open tickets above the message box, and
+   its panel. The same column and edges as the composer (AgentPane .prompt, .composer). */
+.bar {
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  /* The panel leaves the last messages in view. 300px: with the phone keyboard open 62% has no
+     room for an answer. */
+  max-height: max(62%, min(100%, 300px));
+  display: flex;
+  flex-direction: column;
+  padding: 2px 24px;
+  font-family: var(--font-sans);
+}
+.box {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  overflow: hidden;
+}
+.box[data-open] { background: var(--bg-1); border: 1px solid var(--line-2); }
+
+.line, .row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 12px;
+  background: none;
+  border: none;
+  border-radius: 0;
+  font: var(--weight-medium) var(--text-sm)/20px var(--font-sans);
+  color: var(--ink-0);
+  text-align: left;
+}
+.line { border-radius: var(--radius); }
+button.line, button.row { cursor: pointer; }
+.line > span, .row > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.line > svg, .row > svg { color: var(--ink-2); }
+/* The whole title, when the ticket under it is open. */
+.line[data-wrap], .row[data-wrap] { padding-top: 10px; padding-bottom: 10px; align-items: flex-start; }
+.line[data-wrap] > span, .row[data-wrap] > span { white-space: normal; overflow-wrap: anywhere; }
+.line[data-wrap] > svg, .row[data-wrap] > svg { margin-top: 4px; }
+.row[data-wrap] > .dot { margin-top: 7px; }
+@media (hover: hover) { button.line:hover, button.row:hover { background: var(--bg-3); } }
+button.line:focus-visible, button.row:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+
+/* Blue = an agent waits for you. Hollow = nothing waits. Green = answered. */
+.dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
+.dot[data-tone="turn"] { background: var(--turn); }
+.dot[data-tone="done"] { background: var(--ok); }
+.dot[data-tone="idle"] { background: transparent; border: 1.5px solid var(--idle); }
+
+.area { min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.area[data-many] { border-top: 1px solid var(--line); }
+.item + .item { border-top: 1px solid var(--line); }
+/* The content is at the left edge of the title over it. */
+.in { padding: 0 12px; }
+.area[data-many] .in { padding-left: 27px; }
+
+/* A ticket that closed while the panel was open. */
+.row[data-ended] { color: var(--ink-1); }
+.ended { display: flex; align-items: center; gap: 8px; min-height: 28px; padding-bottom: 12px; font-size: var(--text-sm); line-height: 20px; color: var(--ink-1); }
+.ended > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.undo {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: none;
+  font: var(--weight-medium) var(--text-sm) var(--font-sans);
+  color: var(--ink-0);
+  cursor: pointer;
+}
+@media (hover: hover) { .undo:hover { background: var(--bg-3); } }
+.undo:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+
+/* Phone: the composer brings 6px of its own above its field; the rows are finger size. */
+@media (max-width: 768px) {
+  .bar { padding: 2px 16px; }
+  .line, .row { touch-action: manipulation; }
+  .row { min-height: 44px; }
+  .row[data-wrap] { padding-top: 12px; padding-bottom: 12px; }
+  .undo { height: 36px; padding: 0 14px; touch-action: manipulation; }
+}

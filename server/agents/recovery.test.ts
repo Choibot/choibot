@@ -19,10 +19,12 @@ import {
   switchAccount,
   moveLeadHost,
   noTerminalOffer,
+  wantedHost,
   MOVE_IDLE_ERR,
   type RecoveryCtx,
 } from "./recovery.js";
 import { SessionStore, type AgentRecord } from "./store.js";
+import { resumeClosedWithPrompt } from "./closed.js";
 import { agentExitHandler } from "./exit.js";
 import { EventHub, type ConsoleEvent } from "../events.js";
 import { accountPaths, type AccountPaths } from "./accounts.js";
@@ -196,7 +198,94 @@ describe("resumeAgent", () => {
         await resumeAgent(r1, ctx, c.opts);
         if (c.want) expect(spawned[0].args.at(-1)).toBe(c.want);
         if (c.not) expect(spawned[0].args).not.toContain(c.not);
-        expect(spawned[0].args.includes("--resume")).toBe(c.resumes);
+        expect(spawned[0].args.some((w) => w.startsWith("--resume="))).toBe(c.resumes);
+      }
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  // A kept first message that the start check refuses (runtimes/claude-commands.ts; a one-word
+  // line kept for a waiting worker, or a record from before the check) is never an argument of
+  // claude: the start goes on with no prompt word and does not throw. The lead's word on N1
+  // (2026-11-30): the line is not dropped; it is typed in one time when the screen is ready, on a
+  // cold start and on a resume.
+  it("a kept first message that the start check refuses: no prompt word, then typed in one time when the screen is ready", async () => {
+    try {
+      for (const resumes of [false, true]) {
+        vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(resumes);
+        for (const fp of ["doctor", "continue", "cc://host", "--handle-uri"]) {
+          const r1 = rec({ id: "r1", sessionId: "11111111-1111-4111-8111-111111111111", firstPrompt: fp });
+          const { ctx, spawned } = fakeCtx([r1]);
+          const live = new Set<string>();
+          const typed: string[] = [];
+          const terminals = {
+            ...ctx.terminals, spawn: (o: Spawned) => { live.add(o.id); spawned.push(o); },
+            has: (id: string) => live.has(id), inputReady: (id: string) => live.has(id), write: (_id: string, d: string) => { typed.push(d); },
+          };
+          await resumeAgent(r1, { ...ctx, terminals, sleep: async () => {} } as unknown as RecoveryCtx);
+          expect([fp, spawned.length]).toEqual([fp, 1]);
+          expect(spawned[0].args.filter((w) => w === fp || w === "--")).toEqual([]);
+          expect(spawned[0].args.some((w) => w.startsWith("--resume="))).toBe(resumes);
+          for (let i = 0; i < 100 && typed.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+          expect([fp, typed]).toEqual([fp, [`\x1b[200~${fp}\x1b[201~`, "\r"]]);
+        }
+      }
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  // Review item 1c: a kept first message that no Claude argv word can hold (a control character
+  // other than LF and TAB, more than 131071 bytes: claudeTextProblem; a record from before that
+  // rule) is neither sent nor typed. The start goes on without it (no throw, no failed start), the
+  // record drops it, and the one log line names the agent's id only.
+  it("a kept first message with a control character or of more than 131071 bytes: no prompt word, nothing typed, dropped, a log line with the id only", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const resumes of [false, true]) {
+        vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(resumes);
+        for (const fp of ["\u001b[31m fix the secret bug", "two secret\rwords", "é".repeat(65536)]) {
+          warn.mockClear();
+          const r1 = rec({ id: "r1", sessionId: "11111111-1111-4111-8111-111111111111", firstPrompt: fp, firstPromptAt: 5 });
+          const { ctx, spawned } = fakeCtx([r1]);
+          const live = new Set<string>();
+          const typed: string[] = [];
+          const patches: Partial<AgentRecord>[] = [];
+          (ctx.store as { patch: unknown }).patch = async (_id: string, p: Partial<AgentRecord>) => { patches.push(p); };
+          const terminals = {
+            ...ctx.terminals, spawn: (o: Spawned) => { live.add(o.id); spawned.push(o); },
+            has: (id: string) => live.has(id), inputReady: (id: string) => live.has(id), write: (_id: string, d: string) => { typed.push(d); },
+          };
+          const what = `${resumes} ${JSON.stringify(fp.slice(0, 12))}`;
+          expect(await resumeAgent(r1, { ...ctx, terminals, sleep: async () => {} } as unknown as RecoveryCtx), what).toBe(resumes ? "resumed" : "cold");
+          expect(spawned, what).toHaveLength(1);
+          expect(spawned[0].args.filter((w) => w === fp || w === "--"), what).toEqual([]);
+          expect(spawned[0].args.some((w) => w.startsWith("--resume=")), what).toBe(resumes);
+          await new Promise((r) => setTimeout(r, 50));
+          expect(typed, what).toEqual([]);
+          const last = patches.at(-1)!;
+          expect([last.status, "firstPrompt" in last, last.firstPrompt, "firstPromptAt" in last, last.firstPromptAt], what).toEqual(["idle", true, undefined, true, undefined]);
+          const lines = warn.mock.calls.map((c) => c.join(" ")).filter((l) => l.startsWith("[recovery] r1:"));
+          expect(lines, what).toEqual(["[recovery] r1: its kept first message cannot go to Claude (a control character or too long); the start goes on without it"]);
+          expect(warn.mock.calls.flat().join(" ")).not.toContain("secret");
+        }
+      }
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  // Second read N1: a one-word line to a closed agent resumes it with the real argument list, and
+  // the word is no argument of claude (no "--" and no prompt). No throw, no 500.
+  it("a line to a closed agent that Claude can read as a command: the argument list has no prompt", async () => {
+    try {
+      for (const resumes of [true, false]) {
+        vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(resumes);
+        for (const line of ["continue", "yes", "ok", "cc://x", "-x"]) {
+          const r1 = rec({ id: "r1", sessionId: "11111111-1111-4111-8111-111111111111", closedAt: 5, status: "done" });
+          const { ctx, spawned } = fakeCtx([r1]);
+          const deps = { store: { load: async () => r1, patch: async () => {} }, emit: () => {}, isLive: async () => false,
+            resume: (r: AgentRecord, o: { prompt?: string }) => resumeAgent(r, ctx, o) };
+          expect([line, await resumeClosedWithPrompt(deps as never, "r1", line)]).toEqual([line, "starting"]);
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0].args.filter((w) => w === line || w === "--")).toEqual([]);
+          expect(spawned[0].args.some((w) => w.startsWith("--resume="))).toBe(resumes);
+        }
       }
     } finally { vi.restoreAllMocks(); }
   });
@@ -245,14 +334,13 @@ describe("resumeAgent", () => {
     const { ctx, spawned } = fakeCtx([fleet]);
     await resumeAgent(fleet, ctx);
     expect(spawned[0].cwd).toBe("/data/master/agent");
-    const i = spawned[0].args.indexOf("--append-system-prompt");
-    expect(i).toBeGreaterThanOrEqual(0);
-    expect(spawned[0].args[i + 1]).toMatch(/^You are the fleet master/);
-    expect(spawned[0].args[i + 1]).toContain(`${claudeRuntime.bin()} agents --json`);
+    const sp = spawned[0].args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length) ?? "";
+    expect(sp).toMatch(/^You are the fleet master/);
+    expect(sp).toContain(`${claudeRuntime.bin()} agents --json`);
     // The recurring tasks (cron jobs) it took over from the retired cron master, in the host time zone.
-    expect(spawned[0].args[i + 1]).toContain(`## Recurring tasks`);
-    expect(spawned[0].args[i + 1]).toContain(`host time zone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`);
-    expect(spawned[0].args[i + 1]).not.toContain("Console widgets:");
+    expect(sp).toContain(`## Recurring tasks`);
+    expect(sp).toContain(`host time zone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`);
+    expect(sp).not.toContain("Console widgets:");
   });
 
   it("gives repo agents docs + widgets text and workspace agents the widgets text only", async () => {
@@ -261,13 +349,9 @@ describe("resumeAgent", () => {
     const { ctx, spawned } = fakeCtx([repoAgent, wsAgent]);
     await reconcileAgents(ctx);
     const byId = Object.fromEntries(spawned.map((s) => [s.id, s.args]));
-    const i = byId.r1.indexOf("--append-system-prompt");
-    expect(i).toBeGreaterThanOrEqual(0);
     // The build method (method.ts) is on with no AGENT_SPEC_FIRST key.
-    expect(byId.r1[i + 1]).toBe(agentPrompt({ id: "r1", repo: "r" }, resolveWidgetsDataDir(), undefined, undefined, true));
-    const j = byId.w1.indexOf("--append-system-prompt");
-    expect(j).toBeGreaterThanOrEqual(0);
-    expect(byId.w1[j + 1]).toBe(widgetsPrompt(join(resolveWidgetsDataDir(), "w1")));
+    expect(byId.r1.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(agentPrompt({ id: "r1", repo: "r" }, resolveWidgetsDataDir(), undefined, undefined, true));
+    expect(byId.w1.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(widgetsPrompt(join(resolveWidgetsDataDir(), "w1"), { cli: chiefCli(process.cwd()) }));
   });
 
   it("re-applies the issue prompt after the shared-docs prompt when resuming an issue agent", async () => {
@@ -275,9 +359,7 @@ describe("resumeAgent", () => {
     const { ctx, spawned } = fakeCtx([issueAgent]);
     await resumeAgent(issueAgent, ctx);
     const args = spawned[0].args;
-    const i = args.indexOf("--append-system-prompt");
-    expect(i).toBeGreaterThanOrEqual(0);
-    expect(args[i + 1]).toBe(agentPrompt({ id: "i1", repo: "r", kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
+    expect(args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(agentPrompt({ id: "i1", repo: "r", kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
   });
 
   // The hook seam writes a settings FILE, which is a Claude-only shape. A Codex
@@ -314,7 +396,7 @@ describe("resumeAgent", () => {
       await resumeAgent(cx, ctx);
       const md = await readFile(join(spawned[0].env!.CODEX_HOME, "AGENTS.md"), "utf8");
       expect(md).toContain(SHARED_DOCS_PROMPT);
-      expect(md).toContain(widgetsPrompt(join(resolveWidgetsDataDir(), "cxw")));
+      expect(md).toContain(widgetsPrompt(join(resolveWidgetsDataDir(), "cxw"), { cli: chiefCli(process.cwd()) }));
     } finally {
       if (prev === undefined) delete process.env.CODEX_EXECUTABLE;
       else process.env.CODEX_EXECUTABLE = prev;
@@ -429,7 +511,7 @@ describe("resumeAgent chief identity", () => {
 
   it("flag on: workers get NO_MERGE_RULE, the fleet master does not", async () => {
     chiefOn();
-    const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
+    const promptOf = (a: string[]) => a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
     const mk = (id: string, kind: AgentRecord["kind"]) =>
       rec({ id, label: id, repo: "", worktree: `/d/${id}`, cwd: `/d/${id}`, kind, createdAt: 1 });
     const fleet = mk("fleet-master", "fleet-master");
@@ -438,7 +520,7 @@ describe("resumeAgent chief identity", () => {
     for (const r of [fleet, worker]) {
       const { ctx, spawned } = fakeCtx([r]);
       await resumeAgent(r, ctx);
-      got[r.id] = promptOf(spawned[0].args);
+      got[r.id] = promptOf(spawned[0].args) ?? "";
     }
     expect(got["fleet-master"]).not.toContain(NO_MERGE_RULE);
     expect(got.w1).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}`);
@@ -464,7 +546,7 @@ describe("resumeAgent chief identity", () => {
 
   it("flag on: a resumed worker of a role lead gets the role's rules; an unreadable areas.json throws", async () => {
     chiefOn();
-    const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
+    const promptOf = (a: string[]) => a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
     await roleWs(async ({ data, ws, w }) => {
       const { ctx, spawned } = inWs(fakeCtx([w]), ws);
       await resumeAgent(w, ctx);
@@ -692,7 +774,7 @@ describe("resumeAgent chief identity", () => {
       const { ctx, spawned } = fakeCtx([lead]);
       await resumeAgent(lead, ctx);
       const a = spawned[0].args;
-      const prompt = a[a.indexOf("--append-system-prompt") + 1];
+      const prompt = a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
       expect(prompt).toContain("You are the lead for the app-shop area");
       expect(prompt).toContain("CHARTER-X");
       expect(prompt).toContain("Spawn only in: app-shop, ui-kit.");
@@ -722,7 +804,7 @@ describe("resumeAgent chief identity", () => {
         const { ctx, spawned } = fakeCtx([lead]);
         await resumeAgent(lead, ctx);
         const a = spawned[0].args;
-        return a[a.indexOf("--append-system-prompt") + 1];
+        return a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
       };
       const role = roleById("research")!;
       const first = await promptOf();
@@ -746,7 +828,7 @@ describe("resumeAgent chief identity", () => {
       const { ctx, spawned } = fakeCtx([lead]);
       await resumeAgent(lead, ctx);
       const a = spawned[0].args;
-      expect(a[a.indexOf("--append-system-prompt") + 1]).not.toContain("You are the lead");
+      expect(a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).not.toContain("You are the lead");
       expect(warn).toHaveBeenCalledTimes(1);
     } finally { warn.mockRestore(); }
   });
@@ -926,7 +1008,7 @@ describe("two accounts: the core not active at one boot, active at the next", ()
         (one.ctx as { store: SessionStore }).store = store;
         const r1 = await reconcileAgents(one.ctx);
         expect(warm ? r1.resumed : r1.cold).toEqual(["fleet-master"]);
-        expect(one.spawned[0].args.includes("--resume")).toBe(warm);
+        expect(one.spawned[0].args.some((w) => w.startsWith("--resume="))).toBe(warm);
         const after1 = await store.load("fleet-master");
         expect(after1?.chiefRev).toBe(CHIEF_PROMPT_REV);
         expect(after1?.chiefAs).toBe("agent");
@@ -970,7 +1052,7 @@ describe("two accounts: the core not active at one boot, active at the next", ()
       const r1 = await reconcileAgents(off.ctx);
       expect(off.spawned.map((s) => s.id)).toEqual(["fleet-master"]);
       expect(warm ? r1.resumed : r1.cold).toEqual(["fleet-master"]);
-      expect(off.spawned[0].args.includes("--resume")).toBe(warm);
+      expect(off.spawned[0].args.some((w) => w.startsWith("--resume="))).toBe(warm);
       expect(r1.alive).toEqual([]);
       expect((await store.load("fleet-master"))?.chiefRev).toBeUndefined();
       expect((await store.load("lead-a"))?.chiefRev).toBe(CHIEF_PROMPT_REV - 1);
@@ -1033,7 +1115,7 @@ describe("resumeAgent: the project sources of the second account", () => {
         const { a, settings } = await start(persistent(id, kind, await dir()), resumes, await dir());
         const i = a.indexOf("--setting-sources");
         expect(a.slice(i - 2, i + 3)).toEqual(["--system-prompt-snapshot", "off", "--setting-sources", "user", "--settings"]);
-        expect(a.includes("--resume")).toBe(resumes);
+        expect(a.some((w) => w.startsWith("--resume="))).toBe(resumes);
         expect(settings.pluginConfigs).toEqual(NO_AGENTS_MD);
         expect(settings.skipDangerousModePermissionPrompt).toBe(true);
       }
@@ -1085,12 +1167,15 @@ describe("switchAccount", () => {
     };
   }
 
-  function ctxWith(terminals: ReturnType<typeof liveTerminals>, patches: Array<Partial<AgentRecord>>) {
+  function ctxWith(terminals: ReturnType<typeof liveTerminals>, patches: Array<Partial<AgentRecord>>, r?: AgentRecord) {
     return {
       port: 3100, workspaceDir: "/ws", accounts: paths,
       claudeHooksPathFor: () => "/tmp/h.json",
       writeClaudeHookSettings: async () => {},
-      store: { list: async () => [], patch: async (_id: string, f: Partial<AgentRecord>) => { patches.push(f); } },
+      store: {
+        list: async () => [], patch: async (_id: string, f: Partial<AgentRecord>) => { patches.push(f); },
+        load: async () => (r ? Object.assign({}, r, ...patches) as AgentRecord : null),
+      },
       terminals,
     } as unknown as RecoveryCtx;
   }
@@ -1099,7 +1184,7 @@ describe("switchAccount", () => {
     const r = rec({ id: "a1" });
     const t = liveTerminals(new Set(["a1"]));
     const patches: Array<Partial<AgentRecord>> = [];
-    const outcome = await switchAccount(r, "work", ctxWith(t, patches));
+    const outcome = await switchAccount(r, "work", ctxWith(t, patches, r));
     expect(outcome).toBe("cold"); // no session id → cold relaunch
     expect(t.killed).toEqual(["a1"]);
     expect(t.spawned).toHaveLength(1);
@@ -1111,7 +1196,7 @@ describe("switchAccount", () => {
     const r = rec({ id: "a2", account: "work" });
     const t = liveTerminals(new Set(), new Set(["a2"]));
     const patches: Array<Partial<AgentRecord>> = [];
-    await switchAccount(r, undefined, ctxWith(t, patches));
+    await switchAccount(r, undefined, ctxWith(t, patches, r));
     expect(t.killed).toEqual(["a2"]);
     expect(t.spawned[0].env).toBeUndefined(); // back to the default login
     expect(patches[0]).toEqual({ account: undefined });
@@ -1145,8 +1230,24 @@ describe("resumeAgent model", () => {
       await resumeAgent(own, t.ctx);
       await resumeAgent(none, t.ctx);
       expect(t.spawned.map((x) => modelOf(x.args))).toEqual(["fable", "sonnet"]);
-      expect(t.spawned[1].args.includes("--resume")).toBe(resumes);
+      expect(t.spawned[1].args.some((w) => w.startsWith("--resume="))).toBe(resumes);
     }
+  });
+
+  it("a start ends the wait for a new model", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const r = rec({ id: "m3", model: "haiku", sessionId: SID, modelWaits: true });
+    const t = fakeCtx([r]);
+    const patch = vi.spyOn(t.ctx.store, "patch");
+    await resumeAgent(r, t.ctx);
+    const last = patch.mock.calls.at(-1)![1];
+    expect([last.runModel, "modelWaits" in last, last.modelWaits]).toEqual(["haiku", true, undefined]);
+    // A start that read the record before the pick has the old model: the wait stays.
+    const old = rec({ id: "m4", model: "opus", sessionId: SID });
+    const t2 = fakeCtx([old]);
+    const patch2 = vi.spyOn(t2.ctx.store, "patch");
+    await resumeAgent(old, t2.ctx);
+    expect(patch2.mock.calls.some(([, f]) => "modelWaits" in f)).toBe(false);
   });
 
   it("a lead: no flag when it resumes its session (it keeps its model); the setting on a fresh start", async () => {
@@ -1303,7 +1404,7 @@ describe("resumeAgent: the host of a lead", () => {
     const term = fakeCtx([lead()]);
     expect(await resumeAgent(lead(), term.ctx)).toBe("resumed");
     const terminalArgs = term.spawned[0].args;
-    expect(terminalArgs).toEqual(expect.arrayContaining(["--resume", "SID", "--settings", "/tmp/h.json"]));
+    expect(terminalArgs).toEqual(expect.arrayContaining(["--resume=SID", "--settings", "/tmp/h.json"]));
     const { launch } = await wiring({ leads: true });
     const t = fakeCtx([lead()]);
     const patches = patchesOf(t.ctx);
@@ -1379,7 +1480,7 @@ describe("resumeAgent: the host of a lead", () => {
     const patches = patchesOf(t.ctx);
     expect(await resumeAgent(lead({ host: "headless" }), t.ctx)).toBe("resumed");
     expect(t.spawned).toHaveLength(1);
-    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume", "SID"]));
+    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume=SID"]));
     expect(t.spawned[0].args).not.toContain(LEAD_STREAM_FLAGS[0]);
     expect(patches.some((p) => "host" in p && p.host === undefined)).toBe(true);
     expect(existsSync(join(host.runDir, "lead-a"))).toBe(false);
@@ -1391,7 +1492,7 @@ describe("resumeAgent: the host of a lead", () => {
     const patches2 = patchesOf(t2.ctx);
     expect(await resumeAgent(lead({ host: "headless" }), t2.ctx)).toBe("resumed");
     expect(launch).not.toHaveBeenCalled();
-    expect(t2.spawned.map((x) => x.args.includes("SID"))).toEqual([true]);
+    expect(t2.spawned.map((x) => x.args.includes("--resume=SID"))).toEqual([true]);
     expect(patches2.some((p) => "host" in p && p.host === undefined)).toBe(true);
     expect(existsSync(join(h2.runDir, "lead-a"))).toBe(false);
   });
@@ -1479,7 +1580,7 @@ describe("resumeAgent: the host of a lead", () => {
     expect(await resumeAgent(lead({ terminal: true }), t.ctx)).toBe("resumed");
     expect(launch).not.toHaveBeenCalled();
     expect(t.spawned).toHaveLength(1);
-    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume", "SID"]));
+    expect(t.spawned[0].args).toEqual(expect.arrayContaining(["--resume=SID"]));
     expect(patches.some((p) => p.host === "headless")).toBe(false);
   });
 });
@@ -1541,6 +1642,33 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
     expect(noTerminalOffer(rec({ id: "fleet-master", kind: "fleet-master" }))).toBeNull();
   });
 
+  it("the record read under the relaunch's lock has a sub-agent at work: the move waits, nothing is killed", async () => {
+    await wiring(true);
+    const r = lead();
+    const cur = lead({ status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] });
+    const killed: string[] = [];
+    const ctx = {
+      ...fakeCtx([r]).ctx,
+      store: { list: async () => [cur], load: async () => cur, patch: async () => {} },
+      terminals: { has: () => true, reattach: async () => null, spawn: () => {}, kill: (id: string) => { killed.push(id); }, lastInputAt: () => undefined, lastOutputAt: () => undefined },
+      hub: { subscribe: () => () => {} }, relaunching: new Set<string>(), onRelaunch: () => {}, ensureFleet: async () => "",
+      masterHasDraft: () => false, afterRelaunch: async () => {}, now: () => 1_000_000, waitGone: async () => true, resume: async () => {},
+    } as unknown as ChiefRelaunchCtx;
+    ctx.relaunchLead = (id, when) => restartSession(id, ctx, { when });
+    expect(await moveLeadHost(r, "headless", ctx)).toEqual({ ok: false, why: MOVE_IDLE_ERR });
+    expect(killed).toEqual([]);
+  });
+
+  it("a lead with a sub-agent at work: the move says it waits for idle; an old command or no bg does not hold it", async () => {
+    await wiring(true);
+    const sub = lead({ status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] });
+    expect(noTerminalOffer(sub)).toEqual({ why: MOVE_IDLE_ERR });
+    expect(await moveLeadHost(sub, "headless", fakeCtx([sub]).ctx)).toEqual({ ok: false, why: MOVE_IDLE_ERR });
+    const old = lead({ status: "idle", bg: [{ id: "c", kind: "cmd", at: Date.now() - 61 * 60_000 }] });
+    expect(noTerminalOffer(old)).toEqual({});
+    expect(noTerminalOffer(lead({ status: "idle", bg: [] }))).toEqual({});
+  });
+
   // One idle rule: the move's (busyNow under the relaunch: input within 5 s, output within 10 s).
   // The leads row comes each 5 s and cannot follow those windows, so the item stays on for an idle
   // lead; a tap in such a window gets the move's 409 reason (the pane's one status line).
@@ -1579,16 +1707,34 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
     expect(await moveWhy(lead())).toBe(WHY_TERMINAL.noHelper);
   });
 
+  it("the switches on and basic protection with no user scope: a wiring that holds new starts, the lead starts in a terminal, the item with that reason", async () => {
+    vi.stubEnv("AGENT_HEADLESS", "1");
+    vi.stubEnv("AGENT_HEADLESS_LEADS", "1");
+    dir = await mkdtemp(join(tmpdir(), "recovery-offer-"));
+    const deps = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: () => {} };
+    const r = await setupHeadless({
+      env: { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(dir, "hl") }, deps,
+      scopeProbe: async () => ({ ok: false, why: "no bus" }),
+    });
+    expect(r.wiring?.hold).toBe("noScope");
+    expect(wantedHost(lead())).toBe("terminal");
+    expect(noTerminalOffer(lead())).toEqual({ why: WHY_TERMINAL.noScope });
+    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.noScope);
+    // The reason is plain: no path, no word of systemd's own answer.
+    expect(WHY_TERMINAL.noScope).not.toMatch(/\/|bus/);
+  });
+
   it("a lead of the second account on its helper: the item, held by that reason while the one sign-in is not active (main's reason with its switch off); no reason while it is", async () => {
     for (const [k, v] of Object.entries({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "4242", CHIEF_PERSISTENT_UID: "4243" })) vi.stubEnv(k, v);
     await wiring(true, "helper");
     expect(noTerminalOffer(lead())).toEqual({ why: "Leads of the second account keep their terminal for now." });
     expect(await moveWhy(lead())).toBe("Leads of the second account keep their terminal for now.");
     vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
-    expect(noTerminalOffer(lead())).toEqual({ why: WHY_TERMINAL.needsOneSignIn });
-    expect(await moveWhy(lead())).toBe(WHY_TERMINAL.needsOneSignIn);
-    setOneSignIn({ available: true, active: true });
+    setOneSignIn({ available: true, active: false });
     try {
+      expect(noTerminalOffer(lead())).toEqual({ why: WHY_TERMINAL.needsOneSignIn });
+      expect(await moveWhy(lead())).toBe(WHY_TERMINAL.needsOneSignIn);
+      setOneSignIn({ available: true, active: true });
       expect(noTerminalOffer(lead())).toEqual({});
       expect(await moveWhy(lead())).toBeNull();
     } finally { setOneSignIn({ available: false, active: false }); }

@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { basename, join } from "node:path";
 import { isAgentId } from "../ids.js";
 import { onChain } from "../chief/files.js";
+import type { BgTask } from "../../src/lib/bgWork.js";
 
 export type AgentRuntimeId = "claude" | "codex";
 
@@ -34,14 +35,21 @@ export type AgentRecord = {
   // Claude login the agent runs under (see accounts.ts). Absent = the box's
   // default login. Codex agents ignore it.
   account?: string;
-  // The model the agent starts and resumes on (`--model`, model.ts), set at spawn only.
-  // Absent = the console's setting (startModel). Codex agents never have one.
+  // The model the agent starts and resumes on (`--model`, model.ts): set at spawn, and by the pick
+  // of the user in its chat (POST /api/agents/:id/model). Absent = the console's setting
+  // (startModel). Codex agents never have one.
   model?: AgentModel;
-  // The model of the agent's last start: the --model the console passed (spawn.ts, recovery.ts).
+  // The model the agent runs on, which the page shows: the --model of its last start (spawn.ts,
+  // recovery.ts), then the pick of the user (the same route), and for an agent with no terminal
+  // the model that its program says at a turn (headless/wiring.ts).
   // A start with no --model (a lead or the fleet master that resumes its session) keeps it: the
   // session goes on on the model it was saved on. Absent = not known (a start from before this
   // field, a Codex agent): the page then shows no model.
   runModel?: string;
+  // The user picked the model while the agent worked in its terminal: its program has the old one
+  // until the relaunch that waits. Gone at the start that read it. The wait is in the memory of the console,
+  // so a boot sets it again from here (chief/relaunch.ts bootRelaunch).
+  modelWaits?: true;
   // Rail position set by drag-to-reorder. Absent = after every ordered agent,
   // by createdAt.
   order?: number;
@@ -105,6 +113,10 @@ export type AgentRecord = {
   // The agent keeps its terminal (the user's choice): never a headless start (headless/wiring.ts
   // eligible). Absent = no choice.
   terminal?: true;
+  // The background work of a Claude agent that waits for the user (sub-agents, workflows, commands
+  // that run), kept from its hooks (bghook.ts). Absent = not known (an agent from before this
+  // field, another runtime); [] = none. A write that ends the agent sets it to [].
+  bg?: BgTask[];
 };
 
 // The fleet master is an agent record but not a worker: no repo, no disposable
@@ -206,11 +218,23 @@ export class SessionStore {
   }
   // The load and the save are in the record's chain: two patches at one time keep both.
   async patch(id: string, fields: Partial<AgentRecord>): Promise<void> {
-    if (!isAgentId(id)) return;
+    await this.update(id, () => fields);
+  }
+  // Like patch, but `fn` gets the fresh record inside the same chain and gives the fields to
+  // set. Gives the saved record (null: no record). No fields: nothing is written.
+  async update(id: string, fn: (rec: AgentRecord) => Partial<AgentRecord>): Promise<AgentRecord | null> {
+    if (!isAgentId(id)) return null;
     const path = this.file(id);
-    await onChain(path, async () => {
+    return onChain(path, async () => {
       const rec = await this.read(path);
-      if (rec) await this.write(path, { ...rec, ...fields });
+      if (!rec) return null;
+      const fields = fn(rec);
+      if (!Object.keys(fields).length) return rec;
+      // An agent that ended has no background work.
+      const ends = (fields.status === "done" || fields.status === "error") && rec.bg?.length;
+      const saved = { ...rec, ...fields, ...(ends ? { bg: [] } : {}) };
+      await this.write(path, saved);
+      return saved;
     });
   }
   async delete(id: string): Promise<void> {

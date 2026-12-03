@@ -11,6 +11,7 @@ const dir = (mode: number, over: Partial<LayoutStat> = {}): LayoutStat => ({ uid
 const link = (): LayoutStat => ({ uid: 0, gid: 0, mode: 0o120777, link: true, dir: false });
 const file = (over: Partial<LayoutStat> = {}): LayoutStat => ({ uid: 0, gid: 0, mode: 0o100644, link: false, dir: false, ...over });
 const CONSOLE = 1000;
+const WORKERS = 4242; // the workers' account
 const enoent = (p: string) => Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
 
 // The default layout of strong-setup with the second account, after the fix: every folder root's.
@@ -126,10 +127,11 @@ describe("homesLayoutProblem: the entries of the homes folder", () => {
     [`${HOMES}/cron-spool`]: dir(0o2770, { uid: CONSOLE, gid: SHARED }),
     [`${HOMES}/cron-master`]: dir(0o2750, { uid: CONSOLE, gid: SHARED }),
     [`${HOMES}/lost+found`]: dir(0o700),
+    [`${HOMES}/.headless`]: dir(0o700, { uid: WORKERS, gid: WORKERS }),
   };
   const names = (...extra: string[]) => () => [...Object.keys(HOMES_ENTRIES), ...extra];
-  const withEntries = (over: Record<string, LayoutStat | null>, readdir: (p: string) => string[]) =>
-    homesLayoutProblem({ root: HOMES, real: HOMES, chiefDir: CHIEF_DIR, lstat: world({ ...made, ...over }), entries: { readdir, consoleUid: CONSOLE } });
+  const withEntries = (over: Record<string, LayoutStat | null>, readdir: (p: string) => string[], agentUid: number | null = WORKERS) =>
+    homesLayoutProblem({ root: HOMES, real: HOMES, chiefDir: CHIEF_DIR, lstat: world({ ...made, ...over }), entries: { readdir, consoleUid: CONSOLE, agentUid } });
 
   it("the entries that the set-up makes, each a real folder of its owner: no problem", () => {
     expect(withEntries({}, names())).toBeNull();
@@ -137,7 +139,7 @@ describe("homesLayoutProblem: the entries of the homes folder", () => {
   });
 
   it("cron-master (the console's) and lost+found (root's) are allowed; another owner is a problem", () => {
-    expect(Object.keys(HOMES_ENTRIES).sort()).toEqual(["chief", "clones", "cron-master", "cron-spool", "lost+found", "settings", "uploads"]);
+    expect(Object.keys(HOMES_ENTRIES).sort()).toEqual([".headless", "chief", "clones", "cron-master", "cron-spool", "lost+found", "settings", "uploads"]);
     expect(withEntries({}, () => ["cron-master", "lost+found"])).toBeNull();
     expect(withEntries({ [`${HOMES}/cron-master`]: dir(0o2750, { uid: 0 }) }, () => ["cron-master"]))
       .toEqual({ path: `${HOMES}/cron-master`, why: `owner uid 0, want the console (uid ${CONSOLE})` });
@@ -146,8 +148,23 @@ describe("homesLayoutProblem: the entries of the homes folder", () => {
     expect(withEntries({ [`${HOMES}/lost+found`]: link() }, () => ["lost+found"])).toEqual({ path: `${HOMES}/lost+found`, why: "a link" });
   });
 
+  it(".headless is the workers' account's: another owner, no workers' uid, a link or a file is a problem", () => {
+    expect(HOMES_ENTRIES[".headless"]).toBe("agent");
+    expect(withEntries({}, () => [".headless"])).toBeNull();
+    const want = `want the workers' account (uid ${WORKERS})`;
+    expect(withEntries({ [`${HOMES}/.headless`]: dir(0o700, { uid: CONSOLE }) }, () => [".headless"]))
+      .toEqual({ path: `${HOMES}/.headless`, why: `owner uid ${CONSOLE}, ${want}` });
+    expect(withEntries({ [`${HOMES}/.headless`]: dir(0o700) }, () => [".headless"])).toEqual({ path: `${HOMES}/.headless`, why: `owner uid 0, ${want}` });
+    expect(withEntries({}, () => [".headless"], null)).toEqual({ path: `${HOMES}/.headless`, why: `owner uid ${WORKERS}, want the workers' account (no uid known)` });
+    expect(withEntries({ [`${HOMES}/.headless`]: link() }, () => [".headless"])).toEqual({ path: `${HOMES}/.headless`, why: "a link" });
+    expect(withEntries({ [`${HOMES}/.headless`]: file({ uid: WORKERS }) }, () => [".headless"])).toEqual({ path: `${HOMES}/.headless`, why: "not a folder" });
+    // The console's entries do not take the workers' uid.
+    expect(withEntries({ [`${HOMES}/uploads`]: dir(0o2750, { uid: WORKERS, gid: SHARED }) }, names()))
+      .toEqual({ path: `${HOMES}/uploads`, why: `owner uid ${WORKERS}, want the console (uid ${CONSOLE})` });
+  });
+
   it("any other name is a problem, whatever it is", () => {
-    for (const n of ["package.json", "notes", ".x", "chief2", "Clones", "cron-master2", "lost+found.old"]) {
+    for (const n of ["package.json", "notes", ".x", "chief2", "Clones", "cron-master2", "lost+found.old", ".Headless", ".headless ", "headless"]) {
       expect(withEntries({ [`${HOMES}/${n}`]: file() }, names(n))).toEqual({ path: `${HOMES}/${n}`, why: "an entry that the set-up does not make" });
     }
     expect(withEntries({}, names("a\nb"))).toEqual({ path: `${HOMES}/a\\nb`, why: "an entry that the set-up does not make" });
@@ -207,6 +224,10 @@ describe("homesLayoutNow: only with the second account and a separate agent uid"
     expect(homesLayoutNow(strong(), { ...fake, lstat: world({ [`${HOMES}/x`]: file() }), readdir: () => ["chief", "x"] }))
       .toEqual({ path: `${HOMES}/x`, why: "an entry that the set-up does not make" });
     expect(homesLayoutNow(strong({ AGENT_HOME_ROOT: `${HOMES}/` }), { ...fake, lstat: world() })).toBeNull();
+    // .headless: the owner is CHIEF_AGENT_UID.
+    const headless = (uid: number) => ({ ...fake, lstat: world({ [`${HOMES}/.headless`]: dir(0o700, { uid }) }), readdir: () => ["chief", ".headless"] });
+    expect(homesLayoutNow(strong(), headless(WORKERS))).toBeNull();
+    expect(homesLayoutNow(strong(), headless(4343))).toEqual({ path: `${HOMES}/.headless`, why: `owner uid 4343, want the workers' account (uid ${WORKERS})` });
   });
 
   it("two accounts: the account files name the group of the second account", () => {

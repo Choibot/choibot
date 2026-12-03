@@ -96,6 +96,19 @@ describe("MasterInbox turn state", () => {
   });
 });
 
+describe("MasterInbox sub-agent hooks", () => {
+  it("SubagentStart and SubagentStop do not move the busy limit", () => {
+    const s = setup();
+    s.inbox.start("busy", { tickMs: 0 });
+    s.hook("UserPromptSubmit");
+    for (let i = 0; i < 3; i++) {
+      s.advance(60_000);
+      s.hook(i % 2 ? "SubagentStop" : "SubagentStart");
+    }
+    expect(s.inbox.turn()).toBe("idle");
+  });
+});
+
 describe("MasterInbox delivery rules", () => {
   it("delivers queued Telegram text after a turn-end, joined with a blank line", async () => {
     const s = setup();

@@ -58,6 +58,10 @@ const octal = (mode: number): string => "0" + (mode & 0o777).toString(8).padStar
 // A /proc read error that means the process exited since the scan.
 const isGone = (code: string): boolean => code === "ENOENT" || code === "ESRCH";
 
+// The sudo and the helper of strong protection when the config names none (AGENT_SUDO_BIN,
+// AGENT_EXEC_HELPER): one place for the console's check of the helper and for the services.
+export const AGENT_EXEC_DEFAULTS = { sudo: "/usr/bin/sudo", helper: "/usr/local/bin/choibot-agent-exec" } as const;
+
 // CHIEF_AGENT_UID: a decimal uid. Root (0) never counts: a root agent can
 // read and write everything the console can.
 export function parseAgentUid(raw: string | undefined): number | null {

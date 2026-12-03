@@ -1,11 +1,13 @@
 // server/agents/recovery.ts
 // Self-healing agent recovery: resume/reconcile dead agents (restoring their
 // full conversation via the runtime's resume path when the transcript survives).
-import { startModel } from "./model.js";
+import { startModel, type AgentModel } from "./model.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "./store.js";
 import type { TerminalManager } from "./terminal.js";
 import { pick } from "./runtimes/index.js";
 import { claudeAgentEnv, claudeRuntime, LEAD_STREAM_ENV, LEAD_STREAM_FLAGS, noProjectSources } from "./runtimes/claude.js";
+import { claudePromptProblem, claudeTextProblem } from "./runtimes/claude-commands.js";
+import { sendWhenReady } from "../issues/reply.js";
 import type { Preset } from "./runtimes/types.js";
 import { agentPrompt, type ChiefPromptOpts } from "./argv.js";
 import { specFirst } from "./method.js";
@@ -34,11 +36,13 @@ import type { ChiefWait } from "../chief/chiefwait.js";
 import type { LoginHold } from "./loginhold.js";
 import { hostOf } from "./host.js";
 import { chiefCurrent, sessionAccount } from "../chief/chiefaccount.js";
+import { onChain } from "../chief/files.js";
 import { HELD_WHY } from "./headless/host.js";
 import { CONSOLE_STOPS } from "./headless/transport.js";
-import { HEADLESS_HELD, WHY_TERMINAL, endLeftHeadless, headless, leadsHeadlessWanted, leftHeadless, type LaunchOutcome } from "./headless/wiring.js";
+import { HEADLESS_HELD, WHY_TERMINAL, endLeftHeadless, headless, headlessOffWhy, leadsHeadlessWanted, leftHeadless, type LaunchOutcome } from "./headless/wiring.js";
 import { helperLaunchOf } from "./launch.js";
 import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
+import { subsWork } from "../../src/lib/bgWork.js";
 
 // The Claude transcript helpers moved into the Claude runtime adapter;
 // re-exported here so existing imports keep working.
@@ -76,6 +80,9 @@ export interface RecoveryCtx {
   // The exit handler's set of the ids that strong protection stops (exit.ts `refused`): their
   // exit gives "error" in silence. Absent: such an exit is a usual one.
   refusedExits?: Set<string>;
+  // The wait of a kept line for the screen (typeKeptLine; issues/reply.ts sendWhenReady). Tests
+  // make it short; production leaves it unset.
+  sleep?: (ms: number) => Promise<void>;
   // A lead's move between its terminal and no terminal (moveLeadHost): chief/relaunch.ts
   // restartSession with its `when` (index.ts). Absent: a live lead does not move now.
   relaunchLead?: (id: string, when: (rec: AgentRecord, busy: boolean) => Promise<boolean>) => Promise<{ outcome: string; error?: string }>;
@@ -91,12 +98,13 @@ export function wantedHost(rec: AgentRecord): "terminal" | "headless" {
 export const MOVE_IDLE_ERR = "Possible when the lead is idle.";
 
 // Why a lead cannot run with no terminal from its next start (its terminal choice aside), or null:
-// it can. The wiring's whyTerminal; no wiring: the switch of the leads is off, else no helper takes
-// them. The move (moveLeadHost) and the leads row (noTerminalOffer) read this one answer.
+// it can. The wiring's whyTerminal; no wiring: the switch of the leads is off, else why the boot
+// made none (no systemd user scope, or no helper takes them). The move (moveLeadHost) and the leads
+// row (noTerminalOffer) read this one answer.
 function noTerminalWhy(rec: AgentRecord): string | null {
   const w = headless();
   if (w) return w.whyTerminal({ ...rec, terminal: undefined });
-  return leadsHeadlessWanted() ? WHY_TERMINAL.noHelper : WHY_TERMINAL.leadsOff;
+  return leadsHeadlessWanted() ? headlessOffWhy() ?? WHY_TERMINAL.noHelper : WHY_TERMINAL.leadsOff;
 }
 
 // The switch of the leads is on (the wiring's, else the env's): GET /api/leads tells the page.
@@ -112,7 +120,7 @@ export function noTerminalLeadsOn(): boolean {
 export function noTerminalOffer(rec: AgentRecord): { why?: string } | null {
   if (rec.kind !== "lead" || rec.host === "headless") return null;
   if (!noTerminalLeadsOn()) return null;
-  const why = rec.removedAt !== undefined ? LEAD_REMOVED_ERR : rec.status === "running" ? MOVE_IDLE_ERR : noTerminalWhy(rec);
+  const why = rec.removedAt !== undefined ? LEAD_REMOVED_ERR : rec.status === "running" || subsWork(rec) ? MOVE_IDLE_ERR : noTerminalWhy(rec);
   return why ? { why } : {};
 }
 // At boot only recent input holds a move: the output of a reattach is not a turn.
@@ -130,7 +138,7 @@ export async function moveLeadHost(
 ): Promise<{ ok: true; next?: true } | { ok: false; why: string }> {
   if (rec.kind !== "lead") return { ok: false, why: "Only a lead moves between a terminal and no terminal." };
   if (rec.removedAt !== undefined) return { ok: false, why: LEAD_REMOVED_ERR };
-  if (rec.status === "running") return { ok: false, why: MOVE_IDLE_ERR };
+  if (rec.status === "running" || subsWork(rec)) return { ok: false, why: MOVE_IDLE_ERR };
   const w = headless();
   if (to === "headless") {
     const why = noTerminalWhy(rec);
@@ -148,7 +156,7 @@ export async function moveLeadHost(
   }
   if (!ctx.relaunchLead) return { ok: false, why: "The console cannot move a live lead now." };
   const r = await ctx.relaunchLead(rec.id, async (cur, busy) => {
-    if (cur.status === "running" || cur.removedAt !== undefined) return false;
+    if (cur.status === "running" || subsWork(cur) || cur.removedAt !== undefined) return false;
     if (o.boot ? Date.now() - (ctx.terminals.lastInputAt?.(cur.id) ?? 0) < BOOT_INPUT_QUIET_MS : busy) return false;
     // No terminal: a turn, or a message that the program did not take yet.
     if (onHost && w && (w.inTurn(cur.id) || w.hostFor(cur.id).pending(cur.id).length > 0)) return false;
@@ -256,11 +264,14 @@ async function resumeAgentNow(
   // its kept first message: a restart, Resume or Reopen leaves it waiting.
   if (rec.waitsLogin) return "waits";
   // A lead: its host now (wantedHost). A headless worker (headless/wiring.ts) with the flag off:
-  // nothing is prepared or started.
+  // nothing is prepared or started. A headless worker whose scope is not live, on a console whose
+  // boot holds new starts (wiring.ts hold: no systemd user scope, a Claude below the floor of the
+  // stream path, or a helper that did not answer): it starts in a terminal, on its session.
   const lead = rec.kind === "lead";
-  const to = lead ? wantedHost(rec) : rec.host === "headless" ? "headless" : "terminal";
+  const workerOut = !lead && rec.host === "headless" && (headless()?.hold ?? null) !== null;
+  const to = lead ? wantedHost(rec) : rec.host === "headless" && !workerOut ? "headless" : "terminal";
   const hw = to === "headless" ? headless() : null;
-  if (!lead && rec.host === "headless" && !hw) throw new Error(`${rec.id} is a headless worker, and headless workers are off (AGENT_HEADLESS)`);
+  if (!lead && rec.host === "headless" && !hw && !workerOut) throw new Error(`${rec.id} is a headless worker, and headless workers are off (AGENT_HEADLESS)`);
   // A persistent agent of the second account waits for that account's sign-in (chief/
   // chiefwait.ts): no session starts, and its record keeps its status.
   if (ctx.chiefWait && !(await ctx.chiefWait.mayStart(rec.id))) return "waits";
@@ -268,9 +279,9 @@ async function resumeAgentNow(
   if (ctx.loginHold && !(await ctx.loginHold.mayStart(rec))) return "waits";
   // A lead that ran with no terminal starts in its terminal: the scope that is left stops first,
   // also when its record lost its host (the host that owns it still knows the id). A scope that
-  // does not stop: no start (a lead never runs twice).
-  if (lead && to === "terminal" && (rec.host === "headless" || leftHeadless(rec.id))) {
-    await stopLeftScope(rec.id, ctx);
+  // does not stop: no start (a lead never runs twice). The same for a worker of workerOut.
+  if ((lead && to === "terminal" && (rec.host === "headless" || leftHeadless(rec.id))) || workerOut) {
+    await stopLeftScope(rec.id, ctx, lead ? "lead" : "worker");
     await ctx.store.patch(rec.id, { host: undefined });
     rec = { ...rec, host: undefined };
   }
@@ -352,8 +363,24 @@ async function resumeAgentNow(
   const canResume = await runtime.canResume(rec, cwd);
   // A cold start of a Claude agent before its first turn: the task goes in again (a resume has
   // it in its session). Never for Codex or a headless worker (store.ts firstPrompt).
-  const resend = opts.prompt === undefined && !canResume && runtime.id === "claude" && !hw && rec.firstPrompt !== undefined;
+  // A first prompt that the start check refuses (runtimes/claude-commands.ts; a record from before
+  // that rule) is not sent again: the agent starts with no prompt, not with a failed start.
+  // A kept first prompt that no Claude argv word can hold (a control character other than LF and
+  // TAB, more than 131071 bytes: claudeTextProblem; a record from before that rule) is neither
+  // sent nor typed: the start goes on without it, the record drops it, and one log line names the
+  // agent's id (never the text).
+  const keptBad = opts.prompt === undefined && runtime.id === "claude" && !hw && rec.firstPrompt !== undefined
+    && claudeTextProblem(rec.firstPrompt) !== null;
+  if (keptBad) console.warn(`[recovery] ${rec.id}: its kept first message cannot go to Claude (a control character or too long); the start goes on without it`);
+  const resend = opts.prompt === undefined && !canResume && runtime.id === "claude" && !hw && rec.firstPrompt !== undefined
+    && !keptBad && !claudePromptProblem(rec.firstPrompt);
   const prompt = opts.prompt ?? (resend ? rec.firstPrompt : undefined);
+  // A kept line of the forms of claudePromptProblem is never dropped in silence: the agent starts
+  // with no prompt word, and the line is typed in one time when the screen takes a paste
+  // (typeKeptLine). Claude's UserPromptSubmit hook clears firstPrompt (api.ts), so a later start
+  // types it again only when it never went in. Also on a resume: such a line goes in only by typing.
+  const typeKept = opts.prompt === undefined && runtime.id === "claude" && !hw && rec.firstPrompt !== undefined
+    && !keptBad && claudePromptProblem(rec.firstPrompt) !== null;
   // The model (model.ts startModel), also on a resume: a resumed session keeps the model it was
   // saved on unless --model says another (code.claude.com/docs/en/model-config).
   const model = runtime.id === "claude" && !preset.model ? startModel(rec, { fresh: !canResume }) : undefined;
@@ -386,7 +413,7 @@ async function resumeAgentNow(
     // The helper found no Claude sign-in (78 before any start): the hold at once, with the task of
     // this start for a worker; no status step here, and the callers do none for "waits".
     if (started === "no-sign-in") { hw.held(rec.id, opts.prompt); return "waits"; }
-    await ctx.store.patch(rec.id, { status: "idle", chiefRev: chief ? CHIEF_PROMPT_REV : undefined, chiefAs: chief ? sessionAccount(rec.id) : undefined, ...(runModel ? { runModel } : {}), ...(lead ? { host: "headless" as const } : {}) });
+    await ctx.store.patch(rec.id, { status: "idle", chiefRev: chief ? CHIEF_PROMPT_REV : undefined, chiefAs: chief ? sessionAccount(rec.id) : undefined, ...(runModel ? { runModel } : {}), ...(rec.modelWaits ? { modelWaits: undefined } : {}), ...(lead ? { host: "headless" as const } : {}) });
     await hw.first(rec.id, opts.prompt);
     return canResume ? "resumed" : "cold";
   }
@@ -408,26 +435,37 @@ async function resumeAgentNow(
   // chiefRev and chiefAs ride in the same write: set when launched with the identity env,
   // cleared (undefined is dropped by JSON) when launched without it.
   await ctx.store.patch(rec.id, {
-    status: "idle", chiefRev: chief ? CHIEF_PROMPT_REV : undefined, chiefAs: chief ? sessionAccount(rec.id) : undefined, ...(runModel ? { runModel } : {}), ...(resend ? { firstPromptAt: Date.now() } : {}),
+    status: "idle", chiefRev: chief ? CHIEF_PROMPT_REV : undefined, chiefAs: chief ? sessionAccount(rec.id) : undefined, ...(runModel ? { runModel } : {}), ...(rec.modelWaits ? { modelWaits: undefined } : {}), ...(resend || typeKept ? { firstPromptAt: Date.now() } : {}),
+    ...(keptBad ? { firstPrompt: undefined, firstPromptAt: undefined } : {}),
   });
+  if (typeKept) typeKeptLine(ctx, rec.id, rec.firstPrompt!);
   return canResume ? "resumed" : "cold";
+}
+
+// The kept line of a start (typeKept above): one paste when the screen is ready, as a Telegram
+// reply to an agent that starts (issues/reply.ts sendWhenReady). Not ready in time or not live:
+// nothing is written, the line stays in the record, and the next start types it.
+function typeKeptLine(ctx: RecoveryCtx, id: string, line: string): void {
+  void sendWhenReady(ctx.terminals, id, line, ctx.sleep).catch(() => "not-live" as const).then((r) => {
+    if (r !== "sent") console.warn(`[recovery] ${id}: its kept first message was not typed in (${r}); the next start types it`);
+  });
 }
 
 // The scope of a lead that ran with no terminal, before a start in its terminal: it stops (its end
 // is taken) on the host that owns it, the user gets the messages that it did not take (the words
 // of a restart), and its folders go (hostOf then gives the terminal): wiring.ts endLeftHeadless.
-// A throw with a plain reason, and one log line. A run that did not stop (not one that another console
-// holds) puts the lead in "error" (noStartComes).
-async function stopLeftScope(id: string, ctx: Pick<RecoveryCtx, "store">): Promise<void> {
+// A throw with a plain reason, and one log line. A lead's run that did not stop (not one that another
+// console holds) puts the lead in "error" (noStartComes).
+async function stopLeftScope(id: string, ctx: Pick<RecoveryCtx, "store">, who: "lead" | "worker"): Promise<void> {
   try {
     await endLeftHeadless(id);
   } catch (e) {
     const held = e instanceof Error && e.message === HEADLESS_HELD;
-    console.warn(`[leads] ${id}: not started in its terminal: its run with no terminal did not end (${e instanceof Error ? e.message : String(e)})`);
-    if (!held) await noStartComes(id, ctx);
+    console.warn(`[${who === "lead" ? "leads" : "recovery"}] ${id}: not started in its terminal: its run with no terminal did not end (${e instanceof Error ? e.message : String(e)})`);
+    if (!held && who === "lead") await noStartComes(id, ctx);
     throw new Error(held
-      ? "Another console holds this lead. Try again when that console has stopped."
-      : "The lead's run with no terminal did not stop, so it does not start in its terminal. See the console's log.");
+      ? `Another console holds this ${who}. Try again when that console has stopped.`
+      : `The ${who}'s run with no terminal did not stop, so it does not start in its terminal. See the console's log.`);
   }
 }
 
@@ -450,19 +488,38 @@ export async function switchAccount(
   account: string | undefined,
   ctx: RecoveryCtx,
 ): Promise<"resumed" | "cold" | "patched"> {
-  await ctx.store.patch(rec.id, { account });
-  const next: AgentRecord = { ...rec, account };
-  const t = hostOf(rec.id) ?? ctx.terminals;
-  const live = t.has(rec.id) || (await hasPersistedSession(t, rec.id));
+  return onChain(restartKey(rec.id), () => restartWith(rec.id, { account }, ctx));
+}
+
+// One change of an agent at a time: a login move holds this chain, and the route of the model
+// holds it for the whole of its change (api.ts changeModel), so each start has both.
+export const restartKey = (id: string): string => `agent-restart:${id}`;
+
+// Give a worker with a terminal another model: its Claude reads --model once, at its start, so a
+// live one starts again as above. The caller holds the chain of restartKey, checks that the worker is
+// idle (a restart cuts a turn), and on a throw writes the old model back. A program with no terminal is asked (host.ts setModel).
+export async function switchModel(rec: AgentRecord, model: AgentModel, ctx: RecoveryCtx): Promise<"resumed" | "cold" | "patched"> {
+  return restartWith(rec.id, { model, runModel: model }, ctx);
+}
+
+async function restartWith(
+  id: string, fields: Pick<Partial<AgentRecord>, "account" | "model" | "runModel">, ctx: RecoveryCtx,
+): Promise<"resumed" | "cold" | "patched"> {
+  await ctx.store.patch(id, fields);
+  const t = hostOf(id) ?? ctx.terminals;
+  const live = t.has(id) || (await hasPersistedSession(t, id));
   if (!live) return "patched";
-  t.kill(rec.id);
-  if (!(await waitUntilGone(t, rec.id))) {
+  t.kill(id);
+  if (!(await waitUntilGone(t, id))) {
     // The old session would not end. Resuming now would just reattach it, still
-    // on the old login, while the record claims the new one — say so instead.
+    // on the old login or model, while the record claims the new one — say so instead.
     throw new Error("the running session did not end; try again");
   }
+  // Read after the kill: an agent that was closed or removed in that wait does not start again.
+  const next = await ctx.store.load(id);
+  if (!next || next.closedAt !== undefined || next.removedAt !== undefined) return "patched";
   const outcome = await resumeAgent(next, ctx);
-  // "waits": the record has its new login; the session starts after the second sign-in.
+  // "waits": the record has its new login or model; the session starts after the second sign-in.
   return outcome === "alive" || outcome === "waits" ? "patched" : outcome;
 }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { codexRuntime } from "./runtimes/codex.js";
 import { claudeRuntime } from "./runtimes/claude.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
+import { CLAUDE_CNTRL_LINE, CLAUDE_DASH_LINE, CLAUDE_LONG_LINE, CLAUDE_URL_LINE, CLAUDE_WORD_LINE } from "./runtimes/claude-commands.js";
 import type { HelperLaunch } from "./launch.js";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, BRAIN_PROMPT_HEAD } from "../chief/brain/prompt.js";
 import { AreaStore } from "../chief/leads/areas.js";
@@ -24,7 +25,7 @@ import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { RuleStore } from "../chief/brain/store.js";
 import { CHIEF_PROMPT_REV, chiefCli, chiefPaths } from "../chief/paths.js";
 import { chiefCurrent } from "../chief/chiefaccount.js";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 
 const run = promisify(execFile);
 
@@ -73,8 +74,8 @@ describe("spawnAgent", () => {
   it("records spawnedBy only when the request carries it", async () => {
     const t = await setup();
     try {
-      const withBy = await spawnAgent(t.deps, { prompt: "x", spawnedBy: "lead-app-shop" });
-      const without = await spawnAgent(t.deps, { prompt: "x" });
+      const withBy = await spawnAgent(t.deps, { prompt: "x y", spawnedBy: "lead-app-shop" });
+      const without = await spawnAgent(t.deps, { prompt: "x y" });
       if (!withBy.ok || !without.ok) throw new Error("spawn failed");
       expect((await t.store.load(withBy.id))!.spawnedBy).toBe("lead-app-shop");
       expect("spawnedBy" in (await t.store.load(without.id))!).toBe(false);
@@ -113,7 +114,7 @@ describe("spawnAgent", () => {
       const rec = await t.store.load(r.id);
       expect(rec).toMatchObject({ kind: "issue", issueId: "t42", label: "issue: login broken", runtime: "claude", repo: t.repo, baseBranch: "main" });
       const args = t.spawned[0].args;
-      expect(args[args.indexOf("--append-system-prompt") + 1])
+      expect(args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length))
         .toBe(agentPrompt({ id: r.id, repo: t.repo, kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
       expect(args[args.length - 1]).toBe("Fix this issue");
       expect(t.events).toContainEqual({ type: "agent-status", agentId: r.id, status: "running" });
@@ -130,7 +131,7 @@ describe("spawnAgent", () => {
       expect(rec?.issueId).toBeUndefined();
       expect(rec?.label).toBe("do it");
       const args = t.spawned[0].args;
-      expect(args[args.indexOf("--append-system-prompt") + 1])
+      expect(args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length))
         .toBe(agentPrompt({ id: r.id, repo: t.repo }, resolveWidgetsDataDir(), undefined, undefined, true));
     } finally { await t.cleanup(); }
   });
@@ -141,8 +142,8 @@ describe("spawnAgent", () => {
       const r = await spawnAgent(t.deps, { prompt: "look around" });
       if (!r.ok) throw new Error(r.error);
       const args = t.spawned[0].args;
-      expect(args[args.indexOf("--append-system-prompt") + 1])
-        .toBe(widgetsPrompt(`${resolveWidgetsDataDir()}/${r.id}`));
+      expect(args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length))
+        .toBe(widgetsPrompt(`${resolveWidgetsDataDir()}/${r.id}`, { cli: chiefCli(process.cwd()) }));
     } finally { await t.cleanup(); }
   });
 
@@ -152,7 +153,7 @@ describe("spawnAgent", () => {
     // Fail plugin registration fast instead of shelling out to the real CLI.
     process.env.CODEX_EXECUTABLE = `${t.deps.workspaceDir}/no-such-codex`;
     try {
-      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x", runtime: "codex" });
+      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
       if (!r.ok) throw new Error(r.error);
       const home = t.spawned[0].env?.CODEX_HOME;
       expect(home).toBeTruthy();
@@ -172,10 +173,10 @@ describe("spawnAgent", () => {
   it("model: one alias is stored and passed as --model; none: the setting (opus when not set); a bad one or a codex agent: 400 and no record", async () => {
     const t = await setup();
     try {
-      const withModel = await spawnAgent(t.deps, { prompt: "x", model: " sonnet " });
-      const without = await spawnAgent(t.deps, { prompt: "x", model: "" });
+      const withModel = await spawnAgent(t.deps, { prompt: "x y", model: " sonnet " });
+      const without = await spawnAgent(t.deps, { prompt: "x y", model: "" });
       vi.stubEnv("AGENT_MODEL", "haiku");
-      const onSetting = await spawnAgent(t.deps, { prompt: "x" });
+      const onSetting = await spawnAgent(t.deps, { prompt: "x y" });
       vi.unstubAllEnvs();
       if (!withModel.ok || !without.ok || !onSetting.ok) throw new Error("spawn failed");
       expect((await t.store.load(withModel.id))!.model).toBe("sonnet");
@@ -185,16 +186,59 @@ describe("spawnAgent", () => {
       expect(args(without.id).slice(0, 2)).toEqual(["--model", "opus"]);
       expect(args(onSetting.id).slice(0, 2)).toEqual(["--model", "haiku"]);
       for (const model of ["gpt-5", "claude-opus-5-5", 3]) {
-        expect(await spawnAgent(t.deps, { prompt: "x", model })).toEqual({ ok: false, code: 400, error: "model must be one of fable, opus, sonnet, haiku" });
+        expect(await spawnAgent(t.deps, { prompt: "x y", model })).toEqual({ ok: false, code: 400, error: "model must be one of fable, opus, sonnet, haiku" });
       }
-      expect(await spawnAgent(t.deps, { prompt: "x", model: "haiku", runtime: "codex" })).toEqual({ ok: false, code: 400, error: "model is for a Claude agent only" });
+      expect(await spawnAgent(t.deps, { prompt: "x y", model: "haiku", runtime: "codex" })).toEqual({ ok: false, code: 400, error: "model is for a Claude agent only" });
       expect(await t.store.list()).toHaveLength(3);
     } finally { await t.cleanup(); }
   });
+  it("a prompt of one plain word, an address or a hyphen at the start, a control character or more than 131071 bytes: 400 with one line for the user; no record, no worktree, no start", async () => {
+    const t = await setup();
+    try {
+      // Second read N2: the check comes before any side effect. A post-checkout hook of the repo
+      // (git worktree add runs it) writes a mark for each worktree that is made.
+      const marks = join(t.repo, ".git", "worktrees-made");
+      await writeFile(join(t.repo, ".git", "hooks", "post-checkout"), `#!/bin/sh\necho made >> '${marks}'\n`, { mode: 0o755 });
+      const cases: [string, string][] = [
+        ["doctor", CLAUDE_WORD_LINE], [" attach\n", CLAUDE_WORD_LINE], ["hi", CLAUDE_WORD_LINE],
+        ["cc://host", CLAUDE_URL_LINE], ["--handle-uri", CLAUDE_DASH_LINE],
+        // The text rule of the helper's text_ok (runtimes/claude-commands.ts), before the forms.
+        ["fix \u001b[31mthe bug", CLAUDE_CNTRL_LINE], ["two\r\nlines here", CLAUDE_CNTRL_LINE], ["doctor\u000b", CLAUDE_CNTRL_LINE],
+        ["a".repeat(131072), CLAUDE_LONG_LINE], ["é".repeat(65536), CLAUDE_LONG_LINE],
+      ];
+      for (const [prompt, line] of cases) {
+        expect(await spawnAgent(t.deps, { prompt }), JSON.stringify(prompt)).toEqual({ ok: false, code: 400, error: line });
+        expect(await spawnAgent(t.deps, { repo: t.repo, prompt }), JSON.stringify(prompt)).toEqual({ ok: false, code: 400, error: line });
+      }
+      expect(await t.store.list()).toEqual([]);
+      expect(t.spawned).toEqual([]);
+      const { stdout } = await run("git", ["-C", t.repo, "worktree", "list", "--porcelain"]);
+      expect(stdout.split("\n").filter((l) => l.startsWith("worktree "))).toHaveLength(1);
+      expect(existsSync(marks)).toBe(false);
+      // The mark works: a start in the repo with more than one word makes one worktree.
+      const ok = await spawnAgent(t.deps, { repo: t.repo, prompt: "doctor please" });
+      expect(ok.ok).toBe(true);
+      expect(existsSync(marks)).toBe(true);
+      // A codex agent reads its prompt in another way: not refused.
+      const c = await spawnAgent(t.deps, { prompt: "doctor", runtime: "codex" });
+      expect(c.ok).toBe(true);
+      const cc = await spawnAgent(t.deps, { prompt: "fix \u001b[31mthe bug", runtime: "codex" });
+      expect(cc.ok).toBe(true);
+      // The most that one argv word holds: a start.
+      const most = await spawnAgent(t.deps, { prompt: `${"é".repeat(65535)}a` });
+      if (!most.ok) throw new Error(most.error);
+      expect(t.spawned.at(-1)?.args.at(-1)).toBe(`${"é".repeat(65535)}a`);
+      // More than one word: a start, with the prompt after "--".
+      const r = await spawnAgent(t.deps, { prompt: "doctor please" });
+      if (!r.ok) throw new Error(r.error);
+      expect(t.spawned.at(-1)?.args.slice(-2)).toEqual(["--", "doctor please"]);
+    } finally { await t.cleanup(); }
+  });
+
   it("rejects an unknown repo with 400 and leaves no record", async () => {
     const t = await setup();
     try {
-      const r = await spawnAgent(t.deps, { repo: "/nope", prompt: "x" });
+      const r = await spawnAgent(t.deps, { repo: "/nope", prompt: "x y" });
       expect(r).toEqual({ ok: false, code: 400, error: "unknown repo" });
       expect(await t.store.list()).toEqual([]);
     } finally { await t.cleanup(); }
@@ -279,7 +323,7 @@ describe("spawnAgent chief identity", () => {
 
   // The build method (method.ts) is on with no AGENT_SPEC_FIRST key: a repo agent gets its text.
   it("--append-system-prompt: flag on carries NO_MERGE_RULE; flag off equals agentPrompt(rec, root) with the build method", async () => {
-    const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
+    const promptOf = (a: string[]) => a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
     const off = await setup();
     try {
       const r = await spawnAgent(off.deps, { repo: off.repo, prompt: "do it" });
@@ -311,7 +355,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
       if (!r.ok) throw new Error(r.error);
       const a = t.spawned[0].args;
-      const sp = a[a.indexOf("--append-system-prompt") + 1];
+      const sp = a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
       expect(sp).toContain(roleById("research")!.workerRules);
       expect(sp).toContain(NO_OUTWARD_RULE);
       expect(sp).not.toContain(NO_MERGE_RULE);
@@ -321,8 +365,9 @@ describe("spawnAgent chief identity", () => {
       const u = await spawnAgent(t.deps, { repo: "", prompt: "do it" });
       if (!u.ok) throw new Error(u.error);
       const b = t.spawned[1].args;
-      expect(b[b.indexOf("--append-system-prompt") + 1]).toContain(NO_MERGE_RULE);
-      expect(b[b.indexOf("--append-system-prompt") + 1]).not.toContain("Report to the agent that started you");
+      const usp = b.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
+      expect(usp).toContain(NO_MERGE_RULE);
+      expect(usp).not.toContain("Report to the agent that started you");
       await rm(chiefPaths(data).areas);
       mkdirSync(chiefPaths(data).areas); // EISDIR on read
       const f = await spawnAgent(t.deps, { repo: "", workDir, spawnedBy: "lead-research", prompt: "find out" });
@@ -401,7 +446,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "do it" });
       if (!r.ok) throw new Error(r.error);
       const a = t.spawned[0].args;
-      const sp = a[a.indexOf("--append-system-prompt") + 1];
+      const sp = a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length) ?? "";
       expect(sp).toContain(BRAIN_PROMPT_HEAD);
       expect(sp).toContain("WORKERLINE");
       expect(sp).not.toContain("MASTERLINE");
@@ -419,7 +464,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "do it" });
       if (!r.ok) throw new Error(r.error);
       const a = t.spawned[0].args;
-      const sp = a[a.indexOf("--append-system-prompt") + 1];
+      const sp = a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
       expect(sp).toContain(NO_MERGE_RULE);
       expect(sp).not.toContain(BRAIN_PROMPT_HEAD);
     } finally { await t.cleanup(); await rm(dir, { recursive: true, force: true }); }
@@ -432,7 +477,7 @@ describe("spawnAgent chief identity", () => {
     const prev = process.env.CODEX_EXECUTABLE;
     process.env.CODEX_EXECUTABLE = `${t.deps.workspaceDir}/no-such-codex`;
     try {
-      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x", runtime: "codex" });
+      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
       if (!r.ok) throw new Error(r.error);
       const md = await readFile(`${t.spawned[0].env?.CODEX_HOME}/AGENTS.md`, "utf8");
       expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
@@ -463,7 +508,7 @@ describe("spawnAgent chief identity", () => {
       chiefOn();
       const t = await setup();
       try {
-        const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x", runtime: "codex" });
+        const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
         if (!r.ok) throw new Error(r.error);
         const rec = await t.store.load(r.id);
         const env = t.spawned[0].env;

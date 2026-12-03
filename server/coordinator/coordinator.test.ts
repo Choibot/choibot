@@ -32,7 +32,7 @@ async function chiefOn() {
   vi.stubEnv("CHIEF_CONSOLE_URL", "http://127.0.0.1:4999");
   vi.stubEnv("CHIEF_DATA_DIR", await tmp("chief-"));
 }
-const promptOf = (a: string[]) => a[a.indexOf("--append-system-prompt") + 1];
+const promptOf = (a: string[]) => a.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length);
 
 describe("the Coordinator's kind", () => {
   it("is persistent (no list row, no stop, no close, no Telegram ping) and not a master", () => {

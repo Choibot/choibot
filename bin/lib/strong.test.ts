@@ -2,7 +2,7 @@
 // its run with a fake exec. Nothing here runs a real command as root: the exec is a fake that
 // records each argv and the account it runs as.
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,7 +10,7 @@ import { SUDO_ENV_KEEP } from "../../server/agents/terminal.js";
 import { checkHardened, type HardenedFs } from "../../server/chief/hardened.js";
 import { parseEnv } from "./env.js";
 import {
-  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath,
+  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath, openFolderAcl,
   oldLayoutRefusal, persistentRecords, planText, runStrongSetup, strongFacts, strongPlan, strongRefusal, sudoersText,
   type Action, type DirAction, type Exec, type StrongFacts, type Who,
 } from "./strong.js";
@@ -184,7 +184,7 @@ describe("the plan of strong-setup", () => {
     const shared = strongPlan(FACTS).find((x) => x.id === "shared")!.actions;
     const homesAt = shared.findIndex((a) => "run" in a && a.run.join(" ") === "chmod 2750 /srv/choibot/agent-homes");
     const straysAt = shared.findIndex((a) => "strays" in a);
-    expect(shared[straysAt]).toEqual({ strays: "/srv/choibot/agent-homes", owner: "choibot" });
+    expect(shared[straysAt]).toEqual({ strays: "/srv/choibot/agent-homes", owner: "choibot", agent: "choibot-agent" });
     expect(straysAt).toBe(homesAt + 1);
     const dirs = shared.map((a, i) => ({ a, i })).filter((x) => "dir" in x.a);
     expect(dirs.map((x) => x.a)).toEqual([
@@ -192,8 +192,14 @@ describe("the plan of strong-setup", () => {
       { dir: "/srv/choibot/agent-homes/uploads", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: "/srv/choibot/agent-homes/settings", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
       { dir: "/srv/choibot/agent-homes/cron-spool", owner: "choibot", group: "choibot-shared", mode: 0o2770 },
+      // The headless sessions of the workers: their own folder, 0700.
+      { dir: "/srv/choibot/agent-homes/.headless", owner: "choibot-agent", group: "choibot-agent", mode: 0o700, exact: true },
       // The second account's homes: root's, its group, 3770 (the workers cannot enter it).
       { dir: "/srv/choibot/agent-homes/chief", owner: "root", group: "choibot-chief", mode: 0o3770 },
+      // Its headless sessions: its own folder, 0700.
+      { dir: "/srv/choibot/agent-homes/chief/.headless", owner: "choibot-chief", group: "choibot-chief", mode: 0o700, exact: true },
+      // The services folder: the console's, the shared group, 2750.
+      { dir: "/srv/choibot/services", owner: "choibot", group: "choibot-shared", mode: 0o2750 },
     ]);
     for (const x of dirs) expect(x.i).toBeGreaterThan(straysAt);
     // Its socket folder: the tmpfiles line (each boot) AND made now.
@@ -220,9 +226,10 @@ describe("the plan of strong-setup", () => {
     const env = (action("settings", (a) => "env" in a) as Extract<Action, { env: Record<string, string> }>).env;
     expect(Object.fromEntries([...parseEnv(conf.text)])).toEqual({
       DTACH_DIR: env.AGENT_DTACH_DIR, DTACH_BIN: env.AGENT_DTACH_BIN, WORKTREE_ROOT: "/srv/choibot/workspace", WORKSPACE_DIR: "/srv/choibot/workspace",
-      AGENT_HOME_ROOT: env.AGENT_HOME_ROOT, AGENT_PATH: "/usr/local/lib/choibot/bin:/usr/local/lib/choibot/node/bin:/usr/local/bin:/usr/bin:/bin",
+      AGENT_HOME_ROOT: env.AGENT_HOME_ROOT, SERVICES_DIR: env.SERVICES_DIR, AGENT_PATH: "/usr/local/lib/choibot/bin:/usr/local/lib/choibot/node/bin:/usr/local/bin:/usr/bin:/bin",
       AGENT_UID: AGENT_UID_MARK, CHIEF_UID: CHIEF_UID_MARK, CHIEF_DTACH_DIR: env.AGENT_CHIEF_DTACH_DIR,
       CHIEF_TMP_DIR: "/home/choibot-chief/.tmp", CHIEF_TSCONFIG: "/opt/choibot/app/tsconfig.json",
+      HEADLESS_DIR: "/srv/choibot/agent-homes/.headless", CHIEF_HEADLESS_DIR: "/srv/choibot/agent-homes/chief/.headless",
     });
     // The config and the second account's temp folder before the helper (a helper that runs now
     // ignores the new keys; the new helper finds both), the sudoers file last.
@@ -250,10 +257,22 @@ describe("the plan of strong-setup", () => {
     expect(keep.join(" ")).not.toMatch(/TOKEN|SECRET|COOKIE|EXEC_CONF/);
   });
 
+  it("the sudoers text turns off sudo's input and output log for the helper (the token of `claude-token set` is on stdin), as the example file", () => {
+    const line = "Defaults!/usr/local/bin/choibot-agent-exec !log_input, !log_output";
+    expect(sudoersText("choibot", O).split("\n")).toContain(line);
+    expect(readFileSync(join(__dirname, "../../deploy/choibot-agent-exec.sudoers.example"), "utf8").split("\n")).toContain(line);
+  });
+
+  it("the sudoers text and the example file end with the same two lines: the core limit of the helper", () => {
+    const tail = (t: string) => t.split("\n").slice(-3);
+    expect(tail(sudoersText("choibot", O))).toEqual([expect.stringMatching(/^# A core limit of 1 byte: /), "Defaults!/usr/local/bin/choibot-agent-exec rlimit_core=1", ""]);
+    expect(tail(readFileSync(join(__dirname, "../../deploy/choibot-agent-exec.sudoers.example"), "utf8"))).toEqual(tail(sudoersText("choibot", O)));
+  });
+
   it("writes the console's settings for strong mode as the console user, with the agent's uid filled in when it runs", () => {
     expect(action("settings", (x) => "env" in x)).toEqual({
       env: {
-        CHIEF_AGENT_UID: AGENT_UID_MARK, AGENT_HOME_ROOT: "/srv/choibot/agent-homes", AGENT_CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude",
+        CHIEF_AGENT_UID: AGENT_UID_MARK, AGENT_HOME_ROOT: "/srv/choibot/agent-homes", SERVICES_DIR: "/srv/choibot/services", AGENT_CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude",
         AGENT_DTACH_DIR: "/run/choibot-dtach", AGENT_DTACH_BIN: "/usr/local/lib/choibot/bin/dtach", CLAUDE_CODE_EXECUTABLE: "/usr/local/lib/choibot/bin/claude",
         AGENT_EXEC_HELPER: "/usr/local/bin/choibot-agent-exec",
         CHIEF_PERSISTENT_UID: CHIEF_UID_MARK, AGENT_CHIEF_CLAUDE_CONFIG_DIR: "/home/choibot-chief/.claude", AGENT_CHIEF_DTACH_DIR: "/run/choibot-dtach-chief",
@@ -266,9 +285,11 @@ describe("the plan of strong-setup", () => {
     const steps = strongPlan(FACTS);
     expect(steps.find((s) => s.id === "agent-git")!.actions.every((a) => "run" in a && a.as === "choibot-agent")).toBe(true);
     expect(steps.slice(-2).map((s) => s.id)).toEqual(["check", "sessions"]);
-    expect(steps.at(-2)!.actions.slice(0, 2).map((a) => ("run" in a ? [a.as ?? "root", ...a.run] : []))).toEqual([
+    expect(steps.at(-2)!.actions.slice(0, 4).map((a) => ("run" in a ? [a.as ?? "root", ...a.run] : []))).toEqual([
       ["choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "probe"],
       ["choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "probe"],
+      ["choibot", "sudo", "-n", "-u", "choibot-agent", "/usr/local/bin/choibot-agent-exec", "core-check"],
+      ["choibot", "sudo", "-n", "-u", "choibot-chief", "/usr/local/bin/choibot-agent-exec", "core-check"],
     ]);
     // Before the copies: hard links are protected.
     expect(steps.find((s) => s.id === "packages")!.actions[0]).toMatchObject({ run: ["sh", "-c", "test \"$(sysctl -n fs.protected_hardlinks)\" = 1"] });
@@ -389,6 +410,47 @@ describe("ensureSharedDir: a folder in the homes' folder, never through a link",
   });
 });
 
+// A real access list (setfacl on a folder of this test's own account; tmp must take ACLs).
+const SETFACL = spawnSync("sh", ["-c", "command -v setfacl"], { encoding: "utf8" }).stdout.trim();
+describe.skipIf(!SETFACL)("ensureSharedDir: an exact folder with a real access list", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "strong-acl-")); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const me = { uid: process.getuid!(), gid: process.getgid!() };
+  const h = (name: string): DirAction => ({ dir: join(dir, name), owner: "choibot-agent", group: "choibot-agent", mode: 0o700, exact: true });
+  const plant = (name: string, acl: string[]) => {
+    mkdirSync(join(dir, name), { mode: 0o755 });
+    execFileSync(SETFACL, [...acl, join(dir, name)]);
+    expect(execFileSync("ls", ["-ld", join(dir, name)], { encoding: "utf8" })[10]).toBe("+");
+  };
+
+  it("a planted folder with an access entry, or with a default entry only: refused; the entry stays (no setfacl by the set-up)", () => {
+    plant(".headless", ["-m", "u:65534:rwx"]);
+    expect(ensureSharedDir(h(".headless"), me)).toMatch(/\/\.headless has an access list \(ACL\) beyond its owner, group and other entries/);
+    expect(execFileSync("getfacl", ["-cnp", join(dir, ".headless")], { encoding: "utf8" })).toMatch(/^user:65534:/m);
+    plant("other", ["-d", "-m", "u:65534:rwx"]);
+    expect(ensureSharedDir(h("other"), me)).toMatch(/\/other has an access list/);
+  });
+
+  it("a new folder, and one that is there with no ACL: made exact (0700), no refusal", () => {
+    expect(ensureSharedDir(h(".headless"), me)).toBeNull();
+    mkdirSync(join(dir, "old"), { mode: 0o2755 });
+    expect(ensureSharedDir(h("old"), me)).toBeNull();
+    for (const n of [".headless", "old"]) expect(lstatSync(join(dir, n)).mode & 0o7777).toBe(0o700);
+  });
+
+  it("openFolderAcl reads the open folder through its fd: true with an ACL, false with none", () => {
+    plant("x", ["-m", "u:65534:r-x"]);
+    mkdirSync(join(dir, "y"));
+    const fds = ["x", "y"].map((n) => openSync(join(dir, n), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
+    try {
+      expect(fds.map((fd) => openFolderAcl(fd))).toEqual([true, false]);
+    } finally {
+      for (const fd of fds) closeSync(fd);
+    }
+  });
+});
+
 describe("the run, with a fake exec", () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "strong-")); folders.length = 0; });
@@ -444,7 +506,7 @@ describe("the run, with a fake exec", () => {
     expect(written["/etc/sudoers.d/choibot-agent-exec.tmp-strong"]).toContain("NOPASSWD: /usr/local/bin/choibot-agent-exec");
     // A link as a tool source: the read runs as the user (runuser inside the command).
     expect(calls).toContain(`sh -c runuser -u "$1" -- cat -- "$2" > "$3" sh choibot ${FACTS.claude} /usr/local/lib/choibot/bin/claude.new`);
-    expect(folders).toEqual(["clones", "uploads", "settings", "cron-spool", "chief"].map((f) => `/srv/choibot/agent-homes/${f}`));
+    expect(folders).toEqual(["clones", "uploads", "settings", "cron-spool", ".headless", "chief", "chief/.headless"].map((f) => `/srv/choibot/agent-homes/${f}`).concat("/srv/choibot/services"));
     expect(calls).toContain("[choibot] sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe");
     // The restart, then the check of the state after it; the console's group is the last check.
     expect(calls.findIndex((c) => c.includes('systemctl restart "user@$1.service"'))).toBeLessThan(calls.indexOf("[choibot] sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe"));
@@ -532,6 +594,19 @@ describe("the run, with a fake exec", () => {
     expect(calls).toContain("rm -f /etc/sudoers.d/choibot-agent-exec.tmp-strong");
     expect(calls.some((c) => c.startsWith("mv -f /etc/sudoers.d/"))).toBe(false);
     expect(readFileSync(join(dir, ".env"), "utf8")).toBe("PORT=3100\n");
+  });
+
+  it("a new file whose owner, mode or place cannot be set is taken away again, and the file in place stays", () => {
+    const tmp = "/etc/sudoers.d/choibot-agent-exec.tmp-strong";
+    for (const cmd of [`chown root:root ${tmp}`, `chmod 440 ${tmp}`, `mv -f ${tmp}`]) {
+      writeFileSync(join(dir, ".env"), "PORT=3100\n");
+      const { exec, calls } = fakeExec({ fail: cmd });
+      const log: string[] = [];
+      expect(applyPlan(strongPlan(facts()), { exec, dir: folder, ...NO_FS, envFile: join(dir, ".env"), writeFile: () => {}, log: (s) => log.push(s) }), cmd).toBe(1);
+      expect(log.at(-1), cmd).toContain(`✖ helper: ${cmd}`);
+      const at = calls.findIndex((c) => c.startsWith(cmd));
+      expect(calls[at + 1], cmd).toBe(`rm -f ${tmp}`);
+    }
   });
 });
 
@@ -703,11 +778,13 @@ describe("the second account", () => {
     }
   });
 
-  it("the check reads the state after the start: both probes, the folders, a file of the console readable by it and not by the workers, the console's group", () => {
+  it("the check reads the state after the start: both probes, both core checks, the folders, a file of the console readable by it and not by the workers, the console's group", () => {
     const c = stepOf("check").actions.map(line);
     expect(c).toEqual([
       "choibot: sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec probe",
       "choibot: sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec probe",
+      "choibot: sudo -n -u choibot-agent /usr/local/bin/choibot-agent-exec core-check",
+      "choibot: sudo -n -u choibot-chief /usr/local/bin/choibot-agent-exec core-check",
       `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /srv/choibot/agent-homes root:choibot-shared 2750`,
       `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /srv/choibot/agent-homes/chief root:choibot-chief 3770`,
       `root: sh -c test ! -L "$1" && test "$(stat -c "%U:%G %a" -- "$1")" = "$2" sh /run/choibot-dtach-chief choibot:choibot-chief 3770`,

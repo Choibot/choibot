@@ -167,6 +167,9 @@ export const FIRST_DEVICE_LABEL = "first-device";
 
 // The hook route of an agent (agents/api.ts): it checks the agent's own secret itself.
 const AGENT_HOOK_ROUTE = "/api/agents/:id/hook";
+// The notice of a script (queue/api.ts): it checks the caller itself and refuses while no device is
+// paired, with the same words on an install that has no lock.
+const NOTICE_ROUTE = "/api/queue/notice";
 // What the pairing screen loads from the catch-all: the built files of the app and its icons.
 const PAGE_ASSET = /^\/(_next\/|favicon\.ico$|icon\.svg$|apple-icon\.png$)/;
 
@@ -209,7 +212,7 @@ export function registerFirstRun(app: FastifyInstance, d: FirstRunDeps): { locke
   app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!(await settle())) return undefined;
     const route = req.routeOptions.url;
-    if (route === FIRST_RUN_ROUTE || route === AGENT_HOOK_ROUTE || route === RELINK_ROUTE) return undefined;
+    if (route === FIRST_RUN_ROUTE || route === AGENT_HOOK_ROUTE || route === NOTICE_ROUTE || route === RELINK_ROUTE) return undefined;
     // Which version runs (no secret): the updater's check after a start, before any claim.
     if (route === VERSION_ROUTE && (req.method === "GET" || req.method === "HEAD")) return undefined;
     const socket = (req.headers.upgrade ?? "").toLowerCase() === "websocket";

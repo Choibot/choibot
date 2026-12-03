@@ -106,8 +106,9 @@ describe("the names at their use sites", () => {
 describe("no technical name outside server/names.mjs", () => {
   const NAME = /choibot\.service|choibot-cron-|CHOIBOT_(AGENT_ID|AGENT_PASS|WIDGET_DIR|CRON_SPOOL|USER_TOKEN)|\.choibot-hooks\.json|\.choibot-agents|choibot-dtach|"\.choibot"|\.choibot\/|\.config\/choibot|"choibot-"/;
   const COMMENT = /^\s*(\/\/|\*|\/\*)/;
-  // The file explorer refuses the token dir; one doc comment of a key.
-  const ALLOWED = new Set(["server/files/refused.ts", "bin/lib/env.ts"]);
+  // The file explorer refuses the token dir; one doc comment of a key; the chat finds the uploads of a
+  // message in the folder (a page cannot load names.mjs).
+  const ALLOWED = new Set(["server/files/refused.ts", "bin/lib/env.ts", "src/lib/sentFiles.ts"]);
 
   it("holds for every shipped .ts, .tsx and .mjs code line in server, bin and src", () => {
     const files = execFileSync("git", ["ls-files", "-z", "server", "bin", "src"], { cwd: ROOT, encoding: "utf8" }).split("\0")

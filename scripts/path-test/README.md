@@ -1,8 +1,8 @@
 # The new-server test
 
 One command runs the whole path of a new user on a clean install: from the install line to the
-first merged pull request, then the optional steps. It says pass or fail for each step. It is
-the release gate of the onboarding.
+first pinned page (or the first merged ticket), then the optional steps. It says pass or fail
+for each step. It is the release gate of the onboarding.
 
 ```
 CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path
@@ -23,41 +23,87 @@ Ctrl-C stops the run and removes its installs.
 Options: `--out <folder>` (the output folder), `--shots <folder>` (pictures of some screens of the
 path), `--until <step>` (stop after that step), `--only a`, `--only b` or `--only c` (one of the
 three installs), `--keep` (leave the installs running to look at them; the test then prints how
-to stop them),
-`--headless-leads` (the lead of install A runs with no terminal: see below).
+to stop them), `--terminal` (installs from before: see below). `--headless-leads` has no effect:
+each lead of the run with no option has no terminal. With `--terminal`, `--headless-leads` makes
+the test exit with code 2.
 
-## `--headless-leads`: the lead with no terminal
+## The run with no option: agents with no terminal
 
-```
-CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path --headless-leads
-```
+Each install is as set-up makes it: its settings file has `CLAUDE_ONE_SIGN_IN=1`,
+`AGENT_HEADLESS=1` and `AGENT_HEADLESS_LEADS=1` (steps a1, b2 and c1 check the three lines). Each
+lead and each helper runs as `claude -p` with a message stream. The fake agent is that session
+(`fakes/agent`, in stream mode).
 
-Install A gets `AGENT_HEADLESS_LEADS=1`. Its lead runs as `claude -p` with a message stream. The
-fake agent is that session (`fakes/agent`, in stream mode). From “Make my lead” to the first
-task, the test also checks these things:
+From “Make my lead” to the pin of the first page, the test checks these things for the lead:
 
-- the record of the lead says that it has no terminal;
+- its record says that it has no terminal (host “headless”);
+- its Claude has the message stream and no question tool (`--disallowedTools AskUserQuestion`);
+- its scope (below);
 - its pane has no Thread / Terminal switch, no terminal, and the ⋯ items of a lead with no
   terminal;
-- its Claude has the message stream and no question tool (`--disallowedTools AskUserQuestion`);
-- the first task comes to the session through the stream, whole;
+- the mission of the card S8 comes to its session through the stream, whole, one time;
 - the helper starts from that turn (agent.log: `[lead-hello] helper started (stream): …`) and
-  does its work (the commit, the push, the pull request and the ticket);
+  does its work (the page files and the pin ticket);
 - no dialog shows: no folder trust card and no login card on the page. The fake of a terminal
   session never starts for the lead, and the lead gets no key of a terminal.
 
-Install B keeps its lead in a terminal. The run with no option is the same as before.
+The test checks these things for each helper that the lead starts in steps a16, b12, b12a, b14m
+and c6, and with `--terminal` in step s7:
 
-The lead with no terminal runs in a REAL transient systemd scope of the user that runs the test
-(`agent-headless-lead-hello.scope`). The console starts it with `/usr/bin/systemd-run` by its full
-path (`server/agents/headless/local.ts`), not from the `PATH` of fakes, and it stops that unit
-only with `/usr/bin/systemctl --user stop agent-headless-lead-hello.scope`. A transient unit leaves
-no unit file, and the lists of step z4 do not count it. The name comes from the product's rule
-(`DEFAULT_UNIT_PREFIX` + the lead's id). The test refuses to start when a unit with that name is
-there, checks that the scope is there while the lead runs, and checks in step z3 that it is gone
-after the end. An error of `systemctl --user` (no user manager) is a failure, not "no scope". To
-clear a scope that a stopped run left: `systemctl --user stop agent-headless-lead-hello.scope`.
-Only one run with this option at a time on a machine: two runs would use the same unit name.
+- the helper is the one whose id the lead got from `agents spawn` (the last
+  `helper started (stream)` line of the lead), and it is a new one;
+- its Claude has the message stream;
+- its record says that it has no terminal (host “headless”);
+- its scope (below);
+- the fake of a terminal session never started for it.
+
+Each agent with no terminal runs in a REAL transient systemd scope of the user that runs the test.
+The console starts it with `/usr/bin/systemd-run` by its full path
+(`server/agents/headless/local.ts`), not from the `PATH` of fakes. Each console of the run has its
+own tag (`CHIEF_TEST_UNIT_TAG`, `server/testseams.ts`: "pt" + the run's tag (6 random hex
+characters) + the letter of the install), so the name is `agent-headless-<tag>-<agent id>.scope`,
+for example `agent-headless-pt3f9a1ca-lead-hello.scope`. Two runs, or a run and a real console of
+the machine, never use the same name, and they can run at the same time. A transient unit leaves
+no unit file, and the lists of step z4 do not count it.
+
+The tag is the only guard against a stop of a scope of another console. So:
+
+- before each install, the test checks that the env of the console (`state/service-env`) has
+  `CHIEF_TEST=1` and the tag of that install;
+- the fake agent writes the unit that its session really runs in, from its cgroup
+  (`claude-log/<id>.stream-scope`). The test checks that this name is the scope of the agent and
+  that the scope is live. A name with no tag of this console stops the run at once: each console
+  of the run stops, each later step is skipped, and the end steps run. The test does not stop
+  that unit (its name can be the name of a scope of another console): it prints the name;
+- step z3 waits up to 60 s until each scope that a step saw is gone (by its exact name). Then it
+  lists the units of each console of the run by the exact prefix of its tag
+  (`agent-headless-pt<tag>a-`, `…b-`, `…c-`; the list only reads) and requires none. The test
+  never stops a unit by a pattern.
+
+An error of `systemctl --user` (no user manager) is a failure, not "no scope". To clear a scope
+that a stopped run left: `systemctl --user stop <its name>`.
+
+The fake Claude answers `--version` with `2.1.332`, the floor of agents with no terminal
+(`STREAM_MIN_CLAUDE` in `server/agents/launch.ts`). Below it, the console starts each new agent
+in a terminal and Settings refuses the switches.
+
+## `--terminal`: installs from before
+
+```
+CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path --terminal
+```
+
+The state of an install from before. Set-up writes the three switches. The fake `systemctl`
+removes the three lines from the settings file before the first start of the console
+(`state/drop-env`, used once; for B, at the first start that succeeds, step b2). Steps a1, b2 and
+c1 check that the file then has none of them. Step a28 (a second run of the install line: the
+SHA-256 of the settings file stays) proves that a second set-up run keeps that state. Leads and
+helpers run in a terminal, as before. At the end, steps s1-s9 press the button of the row
+“No terminal” (Settings, section “Agents with no terminal”) on install A (as the paired device):
+the console writes the three switches, keeps each other line, and restarts; the
+helper from before keeps its terminal and takes a message; the idle lead moves to no terminal at
+the start of the console; a new helper has no terminal; a second save is “on already”; another
+body is refused. With no option, these steps are skipped with the reason.
 
 ## What it needs
 
@@ -78,14 +124,22 @@ The test is made for a machine that runs a live console under the same Linux use
 - Each install is in a throwaway folder `/tmp/choibot-it-<name>` with its own `HOME`. Its
   commands start with an empty environment and a `PATH` that holds only fakes and links to the
   plain tools of `/usr/bin` (scripts/install-test/run.sh). The real `systemctl`, `loginctl`,
-  `sudo`, `tailscale`, `crontab`, `claude`, `gh` and `systemd-run` are not on that `PATH`. (With
-  `--headless-leads`, the console starts the lead in a real transient scope: see above.)
+  `sudo`, `tailscale`, `crontab`, `claude`, `gh` and `systemd-run` are not on that `PATH`. (An
+  agent with no terminal runs in a real transient scope: see above.)
 - The fakes: `systemctl` (it starts the console as a plain process), `systemd-run`, `loginctl`,
   `sudo` (it runs nothing and counts the calls), `tailscale`, `curl`, `claude` (the login, the
   model of the guide, the session of the install agent, the lead of the tour that starts a
-  helper for each message, in a terminal or with a message stream, the helper), `gh` (the GitHub tool
-  and GitHub itself: bare git repos in the test folder), a Telegram Bot API on 127.0.0.1 and the
+  helper for each message, in a terminal or with a message stream, the helper: for the mission
+  it writes a page and adds its pin ticket, for an own task it makes a commit and a ticket),
+  `gh` (the GitHub tool and GitHub itself: bare git repos in the test folder), a Telegram Bot API on 127.0.0.1 and the
   private address (a TLS listener on 127.0.0.1).
+- The helper's mode `pin` (the page mission) takes each part from the prompt and the
+  instructions: the three fenced files, the ticket line, `widget check`, `queue add` and a widget
+  folder in the test folder. A part that is not there is a failure (exit 1, one line on stderr),
+  never a default file or ticket.
+- The hold files `state/lead-hold` and `state/pin-hold` make the lead or the pin helper wait in
+  its turn (at most 120 s), so the test sees the states "sent" and "helper". After a hold, a test
+  folder that is gone ends the fake: it makes nothing again.
 - A guard in each Node process of the test (the console and the commands) refuses a connection
   that does not go to a port of the test. So the test cannot reach Anthropic, Telegram, GitHub,
   or the port of another console. What the product tried is written down and checked.
@@ -105,21 +159,30 @@ Do not change `scripts/install-test/run.sh` or a fake while a run is in progress
 The install line → the Claude login → the console under the new names → both addresses show
 only the pairing screen → the first device pairs with the code of the script → the Set-up page
 is the home → the guide welcomes and answers → Connect GitHub with a code → the commit name →
-pick a repo → the lead with one press, and "Send" on its first task: the lead starts a helper
-(a real commit, a real push, a pull request and its ticket) → the ticket in the Queue → Merge
-from the row → the end card of the stage → Add a device with one press (one code for each
+pick a repo → the lead with one press ("Step 7 of 9", then "Step 8 of 9": the stage line has no
+title) → "Send" on the page mission: a second tab presses "Send" at the same time, and the lead gets ONE
+message (its input log has the ask one time) → the card goes "sent" → "helper" → "page", with
+no button while it runs, and a reload shows the same state → the pin card shows the page in its
+frame (its stat and a row of its data.json) → "Pin": the fold "All steps" shows S8 and S9 done
+with no reload → "Your page is pinned" → "Open my page" opens it, it is in Pages, all rooms are
+open, and the home is the normal console → Add a device with one press (one code for each
 press; a second browser, phone size) → Telegram (the token form, "Connect your chat", a ticket
 card, a tap) → the step of the lead names its room → the home is the normal console → the
-install line again.
+message box (the model, the commands, a long text, a picture to a helper) → the install line again.
 
 **B · laptop only, and things go wrong.** No Tailscale: the SSH tunnel address. A failed install
 step with no Claude login → the install line again with a login: the install agent (a fake
 session, each call through the REAL rule hook) → a wrong pairing code and a spent one → no Claude
 login: the guide is off and the rows work → the GitHub code runs out → the repo copy fails → the
-plan limit closes the guide → the helper stops with no pull request, the user tells the lead to
-try again → Merge →
-the end of the set-up with the tunnel only → Add a device at the tunnel address → Tailscale
-comes later: "Add a device" at the tunnel address pairs this browser at the private address →
+plan limit closes the guide → "Send" on the mission, and the helper stops with no page (mode
+`stop`): after the quiet window the card says "Your lead stopped with no page." with "Try
+again" → "Try again": 2 tries, the lead gets the mission a second time and starts a new helper
+→ "Skip" while that helper still makes the page: all rooms open → the pin ticket comes in the
+Queue, "Pin" there → Settings > Set-up: S8 and S9 are done, the set-up ends with the tunnel
+only, and the Set-up page shows the end card of the pinned page → a task typed to the lead: its
+helper pushes a commit with the commit name of the step and opens a pull request on the fake
+GitHub; "Merge PR #1" in the Queue squashes it into main and the ticket closes as merged → Add a device at the tunnel address
+→ Tailscale comes later: "Add a device" at the tunnel address pairs this browser at the private address →
 a hosted console: all devices are revoked and the test writes the first-start file that an image's
 first-boot step writes; a link that is too old names the dashboard and shows no code field, a
 wrong link is refused, the right link pairs a phone with one press ("This is my console"), the
@@ -131,9 +194,10 @@ that has no login; each call is one line in its log). The install line → the f
 on your server." (at desktop and phone size) → a folder with the name is there: the card says so
 and its button says "Try again" → the folder goes, "Try again" makes the repo: the branch main,
 one empty first commit with the name ChoiBot, no remote; the steps Connect GitHub and Pick a
-repo are done → the lead and "Send": the helper commits on its branch and adds its branch ticket
-with the command of its instructions (no push) → the set-up card and the Queue say "Branch …",
-with no GitHub words; the diff comes from git on the server → "Merge into main": the confirm
+repo are done → the lead, and an own task typed to it in place of "Send" (the way of a pull
+request): the helper commits on its branch and adds its branch ticket with the command of its
+instructions (no push) → the card S9 says "Answer your first ticket" and is the merge card →
+the set-up card and the Queue say "Branch …", with no GitHub words; the diff comes from git on the server → "Merge into main": the confirm
 names the head, the merge request sends that head, main gets the helper's commit and the ticket
 closes as "Branch merged" → the set-up is done → gh was called only to read the login, never for a repo,
 a push or a pull request. With `--shots <folder>` it also saves pictures of these screens
@@ -146,10 +210,10 @@ Each line is a thing that a fake stands for. Do these checks on the first real s
 | Not proven here | The check on the first real server |
 |---|---|
 | A real Claude login (the link, the code that is pasted back, a wrong code, the wrong account) | In the install, open the link, approve, paste the code. Read the line “Logged in as … Plan: …”: it must name your account and your plan. |
-| A real model: the guide, the install agent, the first agent | On the Set-up page, ask the guide “What is a ticket?”. Then start the first agent and wait for its pull request (3 to 6 minutes). The install agent starts only when a step of the install fails: when that occurs on a real server, read what it asks before each command. There is no checked way to make a step fail on purpose. |
+| A real model: the guide, the install agent, the first agent | On the Set-up page, ask the guide “What is a ticket?”. Then make the lead, press “Send” on the page mission and wait for the pin card (3 to 6 minutes). Pin the page and open it. The install agent starts only when a step of the install fails: when that occurs on a real server, read what it asks before each command. There is no checked way to make a step fail on purpose. |
 | A real service manager: start at boot, restart after a crash, the service after you log out, the restart after a save in Settings | Reboot the server. Wait 1 minute. Open the console: it must answer, and a running agent must be there again. Save the Telegram token in Settings: the page must come back after about 10 seconds. |
 | A real Tailscale: its install, the sign-in link, the HTTPS switch of the account, the address on a phone | Run `choibot access`, follow its 2 commands, and open the printed address on the laptop and on the phone (Tailscale on, the same account). |
-| A real GitHub: the code on github.com/login/device, an organisation that hides its repos, a repo that needs a review or has checks, a push that a branch rule refuses | Do the step “Connect GitHub” with your account. Pick a real repo. After the first agent, open the pull request on github.com and check that the commit carries your name. Merge from the row. |
+| A real GitHub: the code on github.com/login/device, an organisation that hides its repos, a repo that needs a review or has checks, a push that a branch rule refuses | Do the step “Connect GitHub” with your account. Pick a real repo. Give the lead an own task that changes code, open its pull request on github.com and check that the commit carries your name. Merge it from the Queue. |
 | A real Telegram: BotFather, a wrong token, the Start button, the card on a phone | Make a bot with @BotFather, paste its token, press “Connect your chat”, press Start in Telegram. The test message must arrive. Add a ticket (ask an agent a question) and tap an answer on the phone. |
 | sudo: the commands that only root can run (the tools, “stay on after logout”, Tailscale) | Use a server where `dtach` is not installed. The install line must show the one `sudo apt-get install` command, wait, and go on by itself after you run it in a second terminal. |
 | A server with little memory (2 GB) and a slow disk | Install on a 2 GB server. The step “Building” must end. Note the time of the whole install. |
@@ -192,11 +256,13 @@ CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> node scripts/path-test/onesi
   7. instance: switch off → today's boot
   8. instance: Claude says the new token is not signed in (mint 3) → failed, both cleared, no
      record write, no logout (the knob `$FAKE_STATE/token-refused` of the fake helper)
-- `FAKE_ARGV` sets the argv mode of the fake helper's `spawn-claude` and `hspawn-claude`:
-  `today` (the default) takes the forms of today's builder; `contract` takes only the forms of
-  the piece H contract (`--resume=<id>`, `--append-system-prompt=<text>`, `-- <prompt>`). After
-  piece H merges, run with `FAKE_ARGV=contract`. Step f0 checks both modes on the fake alone.
-  Before piece H, `contract` refuses today's `--append-system-prompt <text>`: p5 and p6 fail.
+- The fake helper's `spawn-claude` and `hspawn-claude` take only the forms of the piece H
+  contract (`--resume=<uuid>`, `--append-system-prompt=<text>`, `-- <prompt>`), as the real
+  helper's `claude_args` and the console's pre-check (`server/agents/launch.ts`). `FAKE_ARGV`
+  must be unset or `contract`; any other value (also the old `today`) exits 2. Step f0 checks the
+  contract mode on the fake alone, with `FAKE_ARGV` unset and with `contract`: the contract forms
+  pass; the two-word `--resume <id>` and `--append-system-prompt <text>` and a bare last prompt
+  are refused.
 - `--shots` takes the pictures `one-sign-in-1.png` (the set-up card that waits for the code),
   `one-sign-in-1-390.png` (the same at phone width), `one-sign-in-2.png` (the done card with
   "Not my account"), `one-sign-in-3.png` (Claude accounts with the one row) and

@@ -6,7 +6,6 @@
 // A probe gives facts, never a verdict: the checks in steps.ts decide. No probe gives a secret,
 // a file path or a settings key: the bot token and the logins stay in here.
 import { accessSync, constants } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { run, which } from "../../bin/lib/exec.js";
 import { accountPaths, listAccounts } from "../agents/accounts.js";
@@ -16,7 +15,7 @@ import { listLocalRepos } from "../agents/repos.js";
 import { isPersistentKind, type AgentRecord } from "../agents/store.js";
 import type { DeviceView } from "../chief/auth.js";
 import { deadline } from "../chief/deadline.js";
-import { leadId, type Areas } from "../chief/leads/areas.js";
+import type { Areas } from "../chief/leads/areas.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { resolveClaudeBin, resolveWorkspaceDir, type Env } from "../defaults.js";
 import type { AppTokenState } from "../gh/applogin.js";
@@ -27,6 +26,9 @@ import { parseIssuesUserId } from "../issues/paths.js";
 import { readProxySettings } from "../frontproxy.js";
 import type { TourFacts } from "./next.js";
 import { commitPair } from "./commitname.js";
+import { bgWorks } from "../../src/lib/bgWork.js";
+import type { MissionRecord, MissionView } from "./mission.js";
+import { LEAD_ID, isAnswered, missionParts, tourLead, type MissionParts } from "./missionFacts.js";
 import type { BoxFacts, Probes } from "./steps.js";
 
 // No tool call of a probe waits longer than this.
@@ -216,21 +218,38 @@ export type ConsoleDeps = {
   // Does this lead wait for a Claude login: the second sign-in or a hold after a sign-out
   // (index.ts waitsForLogin)? Only the tour's facts read it. Absent: no.
   leadWaits?: (id: string) => boolean;
+  // The first mission of the tour (mission.ts MissionStore): its record (the helpers and tickets
+  // of the mission: missionFacts.ts) and its view (the S8 line). Absent: no record.
+  mission?: { current(): Promise<MissionRecord | null>; view(): Promise<MissionView> };
 };
 
-// The record id of a lead: "lead-" and an area name (chief/leads/areas.ts AREA_RE, leadId).
-const LEAD_ID = /^lead-[a-z0-9][a-z0-9-]{0,31}$/;
 // A worker that a lead started (the record's spawnedBy is a lead id). A lead, the fleet master and
 // an agent the user started are not helpers. The step "agent" and the tour's watch (setup/tour.ts
 // watchTour) use this one rule.
 export const isLeadHelper = (r: Pick<AgentRecord, "kind" | "spawnedBy">): boolean => !isPersistentKind(r.kind) && LEAD_ID.test(r.spawnedBy ?? "");
 
-// One set per run of the list: the tickets are read one time for the probes that need them.
-export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "leadAgents" | "merged" | "answered" | "telegram" | "leads" | "tourFacts"> {
+// One set per run of the list: the tickets and the mission's parts are read one time for the
+// probes that need them.
+export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents" | "leadAgents" | "merged" | "answered" | "telegram" | "leads" | "tourFacts" | "missionState"> {
   const chiefRuns = !!d.chief && d.chief.problem === null;
   let items: Promise<QueueItem[]> | undefined;
-  const prTickets = async (): Promise<QueueItem[]> =>
-    (await (items ??= d.chief ? d.chief.queue.list() : Promise.resolve([]))).filter((i) => i.kind === "pr");
+  const allTickets = (): Promise<QueueItem[]> => (items ??= d.chief ? d.chief.queue.list() : Promise.resolve([]));
+  const prTickets = async (): Promise<QueueItem[]> => (await allTickets()).filter((i) => i.kind === "pr");
+  // The tour's lead (missionFacts.ts tourLead) and what it reads: the mission and the next line
+  // (tourFacts) take the same lead.
+  let base: Promise<{ records: AgentRecord[]; lead: { area: string; lead: string } | null; record: MissionRecord | null }> | undefined;
+  const leadOf = () => (base ??= (async () => {
+    const [records, areas, record] = await Promise.all([
+      d.agents.list(), d.areas ? d.areas.read() : Promise.resolve({} as Areas), d.mission ? d.mission.current() : Promise.resolve(null),
+    ]);
+    return { records, lead: tourLead(record, areas, records), record };
+  })());
+  // The helpers and the tickets of the mission (missionFacts.ts): the lead of the tour's area only.
+  let parts: Promise<MissionParts> | undefined;
+  const missionOf = (): Promise<MissionParts> => (parts ??= (async () => {
+    const [{ records, lead, record }, tickets] = await Promise.all([leadOf(), allTickets()]);
+    return missionParts({ record, lead: lead?.lead ?? null, records, items: tickets });
+  })());
 
   return {
     async devices() {
@@ -244,24 +263,27 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
       const workers = (await d.agents.list()).filter((r) => !isPersistentKind(r.kind));
       return {
         started: workers.length,
-        running: workers.filter((r) => r.status === "running" && r.closedAt === undefined).length,
+        running: workers.filter((r) => (r.status === "running" || bgWorks(r)) && r.closedAt === undefined).length,
         pullRequests: (await prTickets()).length,
         tickets: chiefRuns,
       };
     },
 
-    // The workers that a lead started (the record's spawnedBy is a lead id: chief/leads/areas.ts
-    // leadId), and the pull request tickets of those workers or of a lead (a lead adds the ticket
-    // of its helper's pull request; the ticket stays after the helper's record is gone). A lead,
-    // the fleet master and an agent the user started are not counted as helpers.
+    // The helpers of the mission (missionFacts.ts: workers that the tour's lead started; with a
+    // mission record, at or after the send), and the pull request tickets among the mission's
+    // tickets. A lead, the fleet master and an agent the user started are not helpers.
+    // tickets: the pin and pull request tickets of the mission (a withdrawn one is no ticket, a
+    // merged pull request and an answered one stay; one of the lead itself never counts); pins:
+    // the pin tickets among them.
     async leadAgents() {
-      const helpers = (await d.agents.list()).filter(isLeadHelper);
-      const ids = new Set(helpers.map((r) => r.id));
+      const m = await missionOf();
       return {
-        started: helpers.length,
-        running: helpers.filter((r) => r.status === "running" && r.closedAt === undefined && !r.waitsLogin).length,
-        waiting: helpers.filter((r) => r.waitsLogin && r.closedAt === undefined).length,
-        pullRequests: (await prTickets()).filter((i) => ids.has(i.agentId) || LEAD_ID.test(i.agentId)).length,
+        started: m.helpers.length,
+        running: m.helpers.filter((r) => (r.status === "running" || bgWorks(r)) && r.closedAt === undefined && !r.waitsLogin).length,
+        waiting: m.helpers.filter((r) => r.waitsLogin && r.closedAt === undefined).length,
+        pullRequests: m.items.filter((i) => i.kind === "pr").length,
+        tickets: m.tickets.length,
+        pins: m.tickets.filter((i) => i.pin !== undefined).length,
       };
     },
 
@@ -271,13 +293,11 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
       return { count: (await prTickets()).filter((i) => i.status === "withdrawn" && i.lastError === "merged").length };
     },
 
-    // Pull request tickets of a lead or of a lead's helper (the filter of leadAgents) that the user
-    // answered: an answer is set, the status is "answered", or GitHub says merged. A worker ticket
-    // that the user started does not count.
+    // The tickets of the mission (the tickets of leadAgents) that the user answered: a pull request
+    // ticket with an answer, status "answered", or that GitHub merged; a pin ticket answered Pin
+    // or No (both end the step). A worker ticket that the user started does not count.
     async answered() {
-      const ids = new Set((await d.agents.list()).filter(isLeadHelper).map((r) => r.id));
-      const isAnswered = (i: QueueItem) => !!i.answer || i.status === "answered" || (i.status === "withdrawn" && i.lastError === "merged");
-      return { count: (await prTickets()).filter((i) => (ids.has(i.agentId) || LEAD_ID.test(i.agentId)) && isAnswered(i)).length };
+      return { count: (await missionOf()).tickets.filter(isAnswered).length };
     },
 
     async telegram() {
@@ -296,37 +316,29 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
       };
     },
 
-    // What the tour's next line reads (next.ts). Each part that fails gives null or false.
+    // What the tour's next line reads (next.ts). Each part that fails gives null.
     async tourFacts() {
       const part = async <T>(read: () => Promise<T>, none: T): Promise<T> => { try { return await read(); } catch { return none; } };
       // A GitHub repo with push access first, else the first repo with no remote.
       const repo = await part(async () => (await (d.firstRepos ?? (() => pushRepos(d.env, { first: true })))()).names[0] ?? null, null)
         ?? await part(async () => (await (d.localRepos ?? (() => localRepos(d.env)))())[0]?.name ?? null, null);
-      const records = await part(() => d.agents.list(), [] as AgentRecord[]);
+      // The tour's lead: the one rule of the mission (missionFacts.ts tourLead).
       const lead = await part(async () => {
-        if (!d.areas) return null;
-        for (const [area, a] of Object.entries(await d.areas.read())) {
-          const id = a.leadId ?? leadId(area);
-          if (!records.some((r) => r.id === id)) continue;
-          let waits = false;
-          try { waits = d.leadWaits?.(id) === true; } catch { /* not known: it does not wait */ }
-          return { area, waits, repo: a.repos[0] ?? null };
-        }
-        return null;
+        const who = (await leadOf()).lead;
+        if (!who) return null;
+        let waits = false;
+        try { waits = d.leadWaits?.(who.lead) === true; } catch { /* not known: it does not wait */ }
+        return { area: who.area, waits };
       }, null);
-      const running = records.filter((r) => isLeadHelper(r) && r.status === "running" && r.closedAt === undefined);
-      const newest = running.sort((a, b) => b.createdAt - a.createdAt)[0];
+      // The newest helper of the mission that runs, and the newest ticket of the mission with no
+      // answer yet (missionFacts.ts: the cards of S8 and S9 read the same).
+      const m = await part(missionOf, null);
+      const running = (m?.helpers ?? []).filter((r) => (r.status === "running" || bgWorks(r)) && r.closedAt === undefined);
+      const newest = [...running].sort((a, b) => b.createdAt - a.createdAt)[0];
       const helper = newest ? { id: newest.id, title: newest.label } : null;
-      const ticket = await part(async () => {
-        const ids = new Set(records.filter(isLeadHelper).map((r) => r.id));
-        const t = (await prTickets()).find((i) => i.status === "open" && (ids.has(i.agentId) || LEAD_ID.test(i.agentId)));
-        return t ? { id: t.id } : null;
-      }, null);
-      const readme = await part(async () => {
-        if (!lead?.repo) return false;
-        return (await readdir(join(resolveWorkspaceDir(d.env), lead.repo))).some((n) => /^readme(\.|$)/i.test(n));
-      }, false);
-      const facts: TourFacts = { repo, lead: lead ? { area: lead.area, waits: lead.waits } : null, helper, ticket, readme };
+      const t = m?.tickets.find((i) => !isAnswered(i));
+      const ticket = t ? { id: t.id, kind: t.pin !== undefined ? "pin" as const : "pr" as const } : null;
+      const facts: TourFacts = { repo, lead: lead ? { area: lead.area, waits: lead.waits } : null, helper, ticket };
       return facts;
     },
 
@@ -336,5 +348,8 @@ export function consoleProbes(d: ConsoleDeps): Pick<Probes, "devices" | "agents"
       const live = await Promise.all(ids.map((id) => d.agents.exists(id)));
       return { on: true, live: live.filter(Boolean).length };
     },
+
+    // The state of the mission card (with its quiet window): the S8 line follows it.
+    ...(d.mission ? { missionState: async () => (await d.mission!.view()).state } : {}),
   };
 }

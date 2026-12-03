@@ -7,7 +7,7 @@ import { ROOMS_HINT_KEY } from "./tour";
 import { MOBILE_QUERY } from "./useIsMobile";
 import { ROOMS_HOLD_MS } from "./useRooms";
 import {
-  SHELL_BOOT, SHELL_HOLD_MS, SHELL_WAIT_ATTR, STAGE_MOVE_ATTR, TOUR_LEAD_HINT, HEADLESS_LEAD_HINT, BOOT_MOBILE_QUERY, BOOT_ROOMS_KEY,
+  SHELL_BOOT, SHELL_HOLD_MS, SHELL_WAIT_ATTR, STAGE_MOVE_ATTR, TOUR_LEAD_HINT, BOOT_MOBILE_QUERY, BOOT_ROOMS_KEY,
   leadComposerHint, leadToOpen, runMove, stageChange, stageFull, stageKnown,
 } from "./stageMove";
 
@@ -127,15 +127,6 @@ describe("leadComposerHint: the next act in the lead's empty thread after the mo
     expect(leadComposerHint([helper("turn", false)], "lead-shop")).toBeUndefined();
     expect(leadComposerHint([helper("turn")], "coordinator")).toBeUndefined();
     expect(leadComposerHint([], "lead-shop")).toBeUndefined();
-  });
-
-  it("a lead with no terminal: the commands that work in its box; the tour's line comes first", () => {
-    expect(HEADLESS_LEAD_HINT).toBe("/model /compact /clear work here");
-    expect(leadComposerHint([], "lead-shop", true)).toBe(HEADLESS_LEAD_HINT);
-    expect(leadComposerHint([helper("done")], "lead-shop", true)).toBe(HEADLESS_LEAD_HINT);
-    expect(leadComposerHint([helper("turn")], "lead-shop", true)).toBe(TOUR_LEAD_HINT);
-    expect(leadComposerHint([], "lead-shop", false)).toBeUndefined();
-    expect(leadComposerHint([], "coordinator", true)).toBeUndefined();
   });
 });
 

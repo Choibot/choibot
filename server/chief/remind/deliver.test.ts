@@ -18,6 +18,7 @@ import {
 import { withTypingLock } from "../../issues/reply.js";
 import { ReminderStore, type NewReminder, type Reminder } from "./store.js";
 import { SessionStore } from "../../agents/store.js";
+import { CLAUDE_CNTRL_LINE } from "../../agents/runtimes/claude-commands.js";
 
 let root: string;
 let clock: number;
@@ -43,7 +44,7 @@ function setup(o: {
   resume?: (rec: AgentRecord) => Promise<unknown>;
   // A closed worker's resume with the line as its first turn; the default
   // reopens it (closedAt gone), makes it live and answers true.
-  resumeClosed?: (agentId: string, line: string) => Promise<boolean | "kept">;
+  resumeClosed?: (agentId: string, line: string) => Promise<boolean | "kept" | { refused: string }>;
   noInbox?: boolean;
   orphansTo?: string;
   // A real inbox for every persistent agent (the surface test).
@@ -390,6 +391,19 @@ describe("a closed worker's reminder (closing keeps reminders)", () => {
     expect(t.inputs).toEqual([]);
   });
 
+  // Review item 1b: a line that no Claude start can take (agents/closed.ts { refused }). No later
+  // tick can send it: the reminder fails with the user's line, and nothing is typed.
+  it("a line that the closed agent's start cannot take: failed with the user's line, no other try", async () => {
+    const t = setup({ records: closedA1(), live: new Set([FLEET_MASTER_ID]), resumeClosed: async () => ({ refused: CLAUDE_CNTRL_LINE }) });
+    await t.add();
+    await t.deliverer.tick();
+    expect(await t.store.get("r_00000001")).toMatchObject({ state: "failed", lastError: CLAUDE_CNTRL_LINE });
+    await t.deliverer.tick();
+    expect(t.closedResumes).toHaveLength(1);
+    expect(t.resumed).toEqual([]);
+    expect(t.inputs).toEqual([]);
+  });
+
   it("a resume that did not send the line (reopened or live again meanwhile) puts it back to open for the usual path", async () => {
     const t = setup({ records: closedA1(), live: new Set([FLEET_MASTER_ID]), resumeClosed: async () => false });
     await t.add();
@@ -628,6 +642,13 @@ describe("resumeClosedFor (index.ts's resumeClosed dep)", () => {
     expect(t.events).toContainEqual({ type: "agent-reopened", agentId: "a1" });
   });
 
+  // Second read N1: "starting" (the session came up with no prompt) is not a line that went out.
+  it("a line that resumed the session with no prompt is not sent: false, the next tick types it", async () => {
+    const t = await deps();
+    expect(await t.resumeClosed("a1", "ok")).toBe(false);
+    expect(t.calls).toEqual([{ id: "a1", sessionId: "sess-a1", prompt: undefined }]);
+  });
+
   it("a cold start (transcript gone) also took the line as its first turn: true", async () => {
     const t = await deps({ outcome: "cold" });
     expect(await t.resumeClosed("a1", LINE)).toBe(true);
@@ -648,6 +669,14 @@ describe("resumeClosedFor (index.ts's resumeClosed dep)", () => {
     expect(await t.resumeClosed("a1", LINE)).toBe("kept");
     expect(t.calls).toEqual([]);
     expect((await t.store.load("a1"))?.waitsLogin?.prompt).toBe(`first task\n\n${LINE}`);
+  });
+
+  it("a line with a control character for a terminal Claude agent: { refused }, no resume, still closed", async () => {
+    const t = await deps();
+    expect(await t.resumeClosed("a1", "fix \u001b[31mthe bug")).toEqual({ refused: CLAUDE_CNTRL_LINE });
+    expect(t.calls).toEqual([]);
+    expect((await t.store.load("a1"))?.closedAt).toBe(5);
+    expect(t.events).toEqual([]);
   });
 
   it("runs under the agent's typing lock", async () => {

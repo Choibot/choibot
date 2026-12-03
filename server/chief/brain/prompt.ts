@@ -3,6 +3,7 @@ import type { ChiefPromptOpts } from "../../agents/argv.js";
 import { chiefActive, chiefCli, chiefPaths, resolveChiefDataDir, type Env } from "../paths.js";
 import { kindRunsAsChief } from "../chiefaccount.js";
 import { RuleStore, type Rule, type RuleScope } from "./store.js";
+import { claudeSafeText } from "../../agents/runtimes/claude-commands.js";
 
 // The fixed merge rule appended to worker prompts while the
 // chief of staff is active (spec §5.2). The fleet master has its own rule.
@@ -61,12 +62,15 @@ const FIXED_ORDER = ["Always", "Workers only", "Master only"];
 // list (pick A "Quiet rules", 2026-11-19). One "## <section>" per section the
 // audience may see (Always, Workers only, Master only, then each area in
 // first-seen order), each rule one line "- <text> [r_id]" in add order. The
-// text is folded to one line, so rule text never makes a header of its own.
+// text is folded to one line, so rule text never makes a header of its own. A control character
+// that no Claude argv word can hold (claude-commands.ts claudeSafeText) becomes a space first, so
+// the rendered brain is clean for each use; buildClaudeArgs does the same to the whole system
+// prompt, its one wall for every source.
 export function renderRules(rules: readonly Pick<Rule, "id" | "text" | "scope">[], audience: Audience): string {
   const sections = new Map<string, string[]>(FIXED_ORDER.map((n) => [n, []]));
   for (const r of rules) {
     const name = ruleSection(r.scope);
-    const text = r.text.replace(/\s+/g, " ").trim();
+    const text = claudeSafeText(r.text).replace(/\s+/g, " ").trim();
     if (name === null || !text || !kept(name, audience)) continue;
     const lines = sections.get(name) ?? [];
     lines.push(`- ${text} [${r.id}]`);

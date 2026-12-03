@@ -30,6 +30,9 @@ const plainRepo = (r: unknown): r is string => typeof r === "string" && /^[\w.-]
 // title the list shows the start of the prompt, and a lead's briefs all start the same way.
 export const WORKER_TITLE_RULE = 'Give each worker a title of 2 to 5 words that names its task: {"repo":"<repo>","title":"<2-5 words>","prompt":"..."}.';
 export const LEAD_MODEL_RULE = 'Leave out "model" for normal work (the console\'s setting, Opus by default). Give "fable" only for a hard task (a security review, a hard design, a bug that resisted). Give "sonnet" for a mechanical task and "haiku" for a search or a count. The same holds for helper sub-agents.';
+// Only for a lead with repos: a lead with none spawns no worker.
+export const LEAD_PAGE_RULE =
+  "A console page is a live view that the user pins in this console's sidebar (not a page of a product or a site) and only a worker can make one (a lead cannot), so give an ask for a console page to one worker in a repo of your area, pass the ask and its recipe on with no change, and for this ask only, plan no spec, no branch and no pull request.";
 
 // The CLI path is named once, in ## Agents: the commands here name only the verb.
 export function leadClosePrompt(): string {
@@ -72,7 +75,7 @@ function leadWorkParts(o: { cli: string; repos: string[]; env?: Env; role?: Role
     ];
   }
   return [
-    `## Agents\nRun \`${cli} agents spawn|list|stop|resume|close|rename\` to manage your workers. ${WORKER_TITLE_RULE} ${repos.length ? `Spawn only in: ${repos.join(", ")}.` : "Your area lists no repos yet: spawn no workers until the user starts the area with repos."} \`merge-pr\` and \`delete\` are refused for leads. ${LEAD_MODEL_RULE}${hardenedDeployment(o.env) ? ` ${workerFoldersRule(cli)}` : ""}\n\n${leadClosePrompt()}`,
+    `## Agents\nRun \`${cli} agents spawn|list|stop|resume|close|rename\` to manage your workers. ${WORKER_TITLE_RULE} ${repos.length ? `Spawn only in: ${repos.join(", ")}.` : "Your area lists no repos yet: spawn no workers until the user starts the area with repos."} \`merge-pr\` and \`delete\` are refused for leads. ${LEAD_MODEL_RULE}${repos.length ? ` ${LEAD_PAGE_RULE}` : ""}${hardenedDeployment(o.env) ? ` ${workerFoldersRule(cli)}` : ""}\n\n${leadClosePrompt()}`,
     NO_MERGE_RULE,
     `## Queue\n${queueAgentPrompt(cli)} ${workerItemsRule(cli, "repo")}`,
   ];

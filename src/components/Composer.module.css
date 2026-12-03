@@ -81,11 +81,14 @@
   color: var(--ink-2);
 }
 
-/* One rounded field: the paperclip, the text, the send button. */
+/* One rounded field: the paperclip, the text, the model and the send button in one row. The files of
+   the message are a row above them (ComposerFiles.module.css). */
 .field {
+  position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  gap: 10px;
+  gap: 4px 10px;
   padding: 6px 6px 6px 12px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
@@ -99,7 +102,7 @@
   min-width: 0;
   align-self: center;
   resize: none;
-  max-height: calc(6 * 1.45em + 8px);
+  max-height: calc(6 * 1.45em + 10px); /* six lines and the padding */
   padding: 5px 0;
   font-family: var(--font-sans);
   font-size: var(--text-base);
@@ -111,6 +114,18 @@
   overflow-y: auto;
 }
 .input::placeholder { color: var(--ink-2); }
+/* A text that does not fit beside the buttons (lib/composerForm): it has the full width, and the
+   buttons are under it. The field has less room at its right than at its left. */
+.field[data-tall] .input { order: -1; flex-basis: 100%; padding-right: 6px; }
+
+/* The model and Send: at the right in both forms, with an attach button or without. */
+.end {
+  flex: none;
+  margin-left: auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
 
 .icon {
   width: 16px;
@@ -166,10 +181,17 @@
     background: none;
   }
   .field { border-radius: 20px; padding: 5px 5px 5px 12px; }
+  /* Away from the round corners. */
+  .field[data-tall] .input { padding-left: 2px; padding-right: 9px; }
   /* 16px stops iOS from zooming the page when the box gets focus. */
   .input { font-size: var(--text-lg); }
-  /* The hint stays one line: the box must not grow for it. */
-  .input::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* The hint stays one line: the box must not grow for it. It is smaller than the text, so that it
+     has room beside the model button. */
+  .input::placeholder { font-size: var(--text-base); line-height: calc(1.45 * var(--text-lg)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .send { width: 32px; height: 32px; border-radius: 50%; touch-action: manipulation; }
   .attach { width: 34px; height: 34px; touch-action: manipulation; }
+  /* 44 px to press, at the free side of each button. */
+  .attach, .send { position: relative; }
+  .attach::after { content: ""; position: absolute; inset: -5px -2px -5px -8px; }
+  .send::after { content: ""; position: absolute; inset: -6px; }
 }

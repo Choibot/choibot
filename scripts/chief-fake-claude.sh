@@ -5,7 +5,7 @@
 #   $CHIEF_FAKE_LOG/<who>.argv.<n>  its argv, NUL-separated
 #   $CHIEF_FAKE_LOG/<who>.env.<n>   its CHOIBOT_* or CHOIBOT_* env lines (empty with the flag off)
 # where <who> is $CHOIBOT_AGENT_ID or $CHOIBOT_AGENT_ID, or pid<pid> when the env has no identity.
-# It takes the session id from `--resume <sid>` (else fake-<pid>), writes the
+# It takes the session id from `--resume=<sid>` or `--resume <sid>` (else fake-<pid>), writes the
 # transcript where canResume looks for it (so the next launch resumes), posts
 # SessionStart to the hook URL of its --settings file, turns bracketed paste
 # on like the real TUI, then appends each input line to <who>.input.
@@ -25,16 +25,18 @@
 # gives the error envelope of that kind and exit 1 (limit:<epoch>: the plan comes back then). Both knobs come from fake-claude.env, read at each call.
 #
 # `claude setup-token` (the one sign-in, server/agents/claudemint.ts) runs in a terminal: it prints
-# a made-up link as OSC 8 and as a plain line, reads one code line, prints it again (the echo of
-# the real terminal), then prints a made-up token. Its knobs come ONLY from fake-claude.env (the
-# mint gives the command no knob in its env): CHIEF_FAKE_MINT_NO_LINK=1 (no link, it waits),
-# CHIEF_FAKE_MINT_WRONG=1 (the code is not accepted, exit 1), CHIEF_FAKE_MINT_SPLIT=1 (a colour
-# code inside the token), CHIEF_FAKE_MINT_SLEEP=<s> (a wait before the token),
+# a made-up link as OSC 8 and as a plain line, reads one code, prints it again (an echo), then
+# prints a made-up token. As the real command, it takes the Enter only as a write of its own: in one
+# write with the code it is a part of the typed text, and nothing is sent. Its knobs come ONLY from
+# fake-claude.env (the mint gives the command no knob in its env): CHIEF_FAKE_MINT_NO_LINK=1 (no
+# link, it waits), CHIEF_FAKE_MINT_WRONG=1 (the code is not accepted; as the real command, it does
+# not end), CHIEF_FAKE_MINT_SPLIT=1 (a colour code inside the token), CHIEF_FAKE_MINT_SLEEP=<s> (a wait before the token),
 # CHIEF_FAKE_MINT_TOKEN=<token> (the token; a made-up default).
 set -euo pipefail
 
-# `claude --version`: the console asks for it before its first usage read (server/usage.ts).
-case ${1:-} in --version | -v) echo "2.1.203 (Claude Code)"; exit 0 ;; esac
+# `claude --version`: the console asks for it before its first usage read (server/usage.ts), and
+# for the floor of agents with no terminal (launch.ts STREAM_MIN_CLAUDE): at least that version.
+case ${1:-} in --version | -v) echo "2.1.332 (Claude Code)"; exit 0 ;; esac
 # `claude auth logout` ("Sign out" in Settings, server/agents/claudelogout.ts): as Claude Code, it
 # removes the login of its config folder (the credentials file and the account of .claude.json).
 # `auth login` (the sign-in of the page, server/agents/claudelogin.ts) prints a made-up link and
@@ -77,8 +79,9 @@ read_conf() {
 if [ "${1:-}" = setup-token ]; then
   unset CHIEF_FAKE_MINT_NO_LINK CHIEF_FAKE_MINT_WRONG CHIEF_FAKE_MINT_SPLIT CHIEF_FAKE_MINT_SLEEP CHIEF_FAKE_MINT_TOKEN
   read_conf
-  # The real command shows no typed text: the echo below is the only one.
-  stty -echo 2>/dev/null || true
+  # The real command does not show the code: the echo below is the only one. With no line mode a
+  # read gives what one write typed.
+  stty -echo -icanon -icrnl min 1 time 0 2>/dev/null || true
   # A wait that ends at once on a stop of the console (TERM or HUP).
   pause() { sleep "$1" & local p=$!; trap 'kill $p 2>/dev/null; exit 143' TERM HUP; wait $p || true; trap - TERM HUP; }
   echo "Starting the sign-in..."
@@ -87,9 +90,18 @@ if [ "${1:-}" = setup-token ]; then
   printf '\033]8;;%s\033\\Sign in to Claude\033]8;;\033\\\n' "$link"
   printf 'Use the url below to sign in:\n%s\n\n' "$link"
   printf 'Paste code here if prompted > '
-  IFS= read -r code || exit 1
+  code=
+  while :; do
+    part=$(dd bs=4096 count=1 2>/dev/null; printf x); part=${part%x}
+    [ -n "$part" ] || exit 1
+    if [ "$part" != $'\r' ]; then code+=${part//$'\r'/}; elif [ -n "$code" ]; then break; fi
+  done
   printf '%s\n' "$code"
-  if [ "${CHIEF_FAKE_MINT_WRONG:-}" = 1 ]; then echo "OAuth error: That code wasn't accepted."; exit 1; fi
+  if [ "${CHIEF_FAKE_MINT_WRONG:-}" = 1 ]; then
+    echo "OAuth error: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code."
+    echo "Press Enter to retry"
+    pause 600; exit 1
+  fi
   [ -z "${CHIEF_FAKE_MINT_SLEEP:-}" ] || pause "$CHIEF_FAKE_MINT_SLEEP"
   token=${CHIEF_FAKE_MINT_TOKEN:-sk-ant-oat01-fake-instance-marker-000000000000000000000000}
   echo "Long-lived authentication token created:"
@@ -106,7 +118,7 @@ print_mode=0 guide_mode=0
 for a in "$@"; do
   case $a in
     -p | --print) print_mode=1 ;;
-    --system-prompt) guide_mode=1 ;;
+    --system-prompt | --system-prompt=*) guide_mode=1 ;;
   esac
 done
 if [ $print_mode = 1 ]; then
@@ -165,6 +177,7 @@ args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case ${args[i]} in
     --resume) sid=${args[i + 1]:-} ;;
+    --resume=*) sid=${args[i]#--resume=} ;;
     --settings) settings=${args[i + 1]:-} ;;
   esac
 done

@@ -10,6 +10,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type K
 import DOMPurify from "dompurify";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
+import { isNotice, NOTICE_FROM } from "../../server/chief/queue/notice";
 import { isUndelivered } from "../../server/chief/queue/sections";
 import {
   delivery, EMPTY_TEXT, latestUndoable, metricsLine, openLink, pairingText, previewSrc, sections,
@@ -36,6 +37,7 @@ import { DeployPanel } from "./DeployPanel";
 import { QueueDoc } from "./QueueDoc";
 import { PinPreview } from "./PinPreview";
 import { LimitPanel } from "./LimitPanel";
+import { ServicePanel } from "./ServicePanel";
 import { askMerge, MergeButton, MergeHooksContext, MergeLine, MoreMenu, useMergeOff, type MoreItem } from "./QueueMerge";
 import { recentDeployed } from "../lib/deploy";
 import { endedPressTicket, updateTracker } from "../lib/updateProgress";
@@ -46,7 +48,7 @@ import { MESSAGE_PURIFY, renderMessageMarkdown } from "../lib/markdown";
 import { RichPart } from "./QueueRich";
 import { ShareHead, SharePanel } from "./QueueShare";
 import {
-  ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, openOrder, rowMeta,
+  ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, openOrder, rowMeta, serviceFrom,
   snoozedRows, whereParts, type MetaPart,
 } from "../lib/queueInbox";
 import { canUndo as ticketCanUndo, closedAt, closedMark, closedText, kindWord } from "../lib/threadTickets";
@@ -78,17 +80,26 @@ export function Md({ text }: { text: string }) {
   return <div className={s.md} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
+// The title and the text of a ticket. A notice is the text of a script: it shows as its signs, with
+// its own line ends, and nothing in it is a link or a format.
+function TicketText({ item: i }: { item: QueueItem }) {
+  if (isNotice(i)) return <><h2 className={s.title}>{i.title}</h2>{i.body && <p className={s.plain}>{i.body}</p>}</>;
+  return <><h2 className={s.title}><Linked text={i.title} /></h2>{i.body && <Md text={i.body} />}</>;
+}
+
 // The reading pane's head in words: "PR · For review", with the kind word of the thread's ticket
 // card (kindWord). The chip text stays the lib's (kindChip); only its first word is replaced.
 const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
-// The console's own tickets (deploy, usage limit): no share, no reply box.
-const isConsoleTicket = (i: QueueItem): boolean => i.kind === "deploy" || i.kind === "limit";
+// The console's own tickets (deploy, usage limit, service): no share, no reply box.
+const isConsoleTicket = (i: QueueItem): boolean => i.kind === "deploy" || i.kind === "limit" || i.kind === "service";
+// A notice has no share too: its text is for the person of this console.
+const canShare = (i: QueueItem): boolean => !isConsoleTicket(i) && !isNotice(i);
 const headWords = (i: QueueItem, chipText: string) => [kindWord(i), ...chipText.split(" · ").slice(1).map(cap)];
 // The dot of the head, as on the thread's ticket card: blue = the agent waits on you (and the
-// deploy ticket), amber = waits on a PR, green = answered, hollow = the rest.
+// console's own tickets), amber = waits on a PR, green = answered, hollow = the rest.
 function headTone(i: QueueItem, now: number): Tone | "ok" | "idle" {
   const live = i.status === "open" || (i.status === "snoozed" && (i.snoozedUntil ?? 0) <= now);
-  if (live) return prWait(i) ? "wait" : i.blocking || i.kind === "deploy" || i.kind === "limit" ? "turn" : "idle";
+  if (live) return prWait(i) ? "wait" : i.blocking || isConsoleTicket(i) ? "turn" : "idle";
   if (i.status === "snoozed") return "idle";
   return i.status === "answered" || i.status === "auto" || closedMark(i) === "✓" ? "ok" : "idle";
 }
@@ -99,7 +110,7 @@ type Tone = "turn" | "wait" | "err" | "run";
 function rowTone(i: QueueItem, now: number, open?: boolean): Tone {
   if (open && i.blocking) return "turn";
   if (rowMeta(i, now).some((p) => p.warn)) return "wait";
-  return open && i.kind === "deploy" ? "turn" : "run"; // the deploy ticket waits for your press
+  return open && (i.kind === "deploy" || i.kind === "service") ? "turn" : "run"; // these wait for your press
 }
 
 function Chevron() {
@@ -117,7 +128,7 @@ const HOLD_TEXT = "Item changed — keys paused. Press Esc to continue.";
 const NARROW_PX = 640;
 
 const SHORTCUTS: [string, string][] = [
-  ["j / k, ↓ / ↑", "select a ticket"], ["a", "looks good (preview) / I merged it: check now (pr)"], ["c", "changes requested"],
+  ["j / k, ↓ / ↑", "select a ticket"], ["a", "looks good (preview) / done (notice) / I merged it: check now (pr)"], ["c", "changes requested"],
   ["1–6", "pick option A–F"], ["r", "reply"], ["Enter", "accept the recommendation"], ["u", "undo the last answer"],
   ...(browserSpeech() ? [["v", "push to talk (fills the reply box)"] as [string, string]] : []),
   ["s", "snooze 1 h"], ["o", "open the link of the ticket"], ["m", "merge (asks first)"], ["g then q", "jump to the Queue"], ["?", "this sheet"],
@@ -759,10 +770,12 @@ function Row({ item: i, now, open }: { item: QueueItem; now: number; open?: bool
 function HeadInfo({ item: i, now }: { item: QueueItem; now: number }) {
   const hasLead = useLeadLooks().has(i.area);
   const own = hasLead && i.agentId === `lead-${i.area}`;
+  const from: MetaPart = own ? { text: agentWord(i.agentId), lead: true } : { text: agentWord(i.agentId) };
   const parts: MetaPart[] = [
     ...headWords(i, kindChip(i, now).text).map((text) => ({ text })),
-    ...whereParts(i, hasLead && !own),
-    own ? { text: agentWord(i.agentId), lead: true } : { text: agentWord(i.agentId) },
+    // A service belongs to no repo. Its ticket is the console's own, and names the agent that asks.
+    // A notice is of no repo and no agent: its head says what made it.
+    ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "service" ? serviceFrom(i).map((text) => ({ text })) : [...whereParts(i, hasLead && !own), from]),
     { text: ageText(now - i.createdAt) },
   ];
   return (
@@ -826,8 +839,8 @@ type DetailProps = PaneProps & {
 };
 
 // The reading pane of an open ticket (spec §8b). Its footer stays in place: the reply box and the
-// main action. Every item string but the body renders as a React text node.
-function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom }: DetailProps) {
+// main action. Every item string but the body renders as a React text node. (Exported for the tests.)
+export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom }: DetailProps) {
   const facts = prFacts(i);
   const rec = recommendLine(i);
   const actions = detailActions(i, readOnly);
@@ -849,6 +862,9 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
   const askWithdraw = () => { refocus.current = "no"; setConfirmWithdraw(true); };
   const backOut = () => { refocus.current = "withdraw"; setConfirmWithdraw(false); };
   const hasReply = actions.some((a) => a.id === "changes" || a.id === "reply");
+  // A notice: the answer is a text with no image, and the foot has one button at a time (Done, or Send).
+  const notice = isNotice(i);
+  const takesImages = hasReply && !notice;
   // A pin ticket: its buttons sit under the widget (PinPreview), so it has no foot.
   const pinAsk = isPin(i);
   const pinCls = { b: s.b, pri: s.pri, key: s.key, err: s.why, acts: s.footActs };
@@ -920,7 +936,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
     item: i, now, ...(onOpenAgent ? { onOpenAgent } : {}),
     children: (
       <>
-        {!onBack && !isConsoleTicket(i) && <ShareHead item={i} readOnly={readOnly} />}
+        {!onBack && canShare(i) && <ShareHead item={i} readOnly={readOnly} />}
         {canSnooze && (
           <button type="button" className={`${s.b} ${s.ghost}`} onClick={() => onAct("snooze")}>Snooze 1 h{!onBack && <kbd className={s.key}>s</kbd>}</button>
         )}
@@ -947,7 +963,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
     ),
   });
   // A review ticket's c key is on its Request changes button: the box holds no key hint.
-  const placeholder = review ? "What should change?" : i.kind === "choice" ? `Or reply with text…${keyHint("r")}` : `Your answer…${keyHint("r")}`;
+  const placeholder = review ? "What should change?" : i.kind === "choice" || notice ? `Or reply with text…${keyHint("r")}` : `Your answer…${keyHint("r")}`;
   // One screen at a time (phone): the diff is its own screen; the back arrow goes to the ticket.
   if (onBack && diffOpen && (pr || branch)) {
     return (
@@ -968,19 +984,14 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
     <section className={s.read} aria-label="Item detail" data-queue-detail="">
       {onBack ? <BackBar onBack={onBack}>{bar.acts}</BackBar> : <div className={s.rh}>{bar.info}{bar.acts}</div>}
       <div className={s.in}>
-        {onBack && <div className={s.top}>{bar.info}{!isConsoleTicket(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
-        {!isConsoleTicket(i) && <SharePanel item={i} readOnly={readOnly} />}
+        {onBack && <div className={s.top}>{bar.info}{canShare(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
+        {canShare(i) && <SharePanel item={i} readOnly={readOnly} />}
         {/* A pin ticket: the ask, the live widget, the agent's text, then Pin · No (PinPreview). */}
         {pinAsk ? (
           <PinPreview item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })}>
             {i.body && <Md text={i.body} />}
           </PinPreview>
-        ) : (
-          <>
-            <h2 className={s.title}><Linked text={i.title} /></h2>
-            {i.body && <Md text={i.body} />}
-          </>
-        )}
+        ) : <TicketText item={i} />}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
         {/* The console's own deploy ticket: its state and its one button. Shown read-only too
@@ -988,6 +999,7 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         {/* The usage-limit ticket: its rows and their buttons. It has no reply and no answer. */}
         {i.kind === "limit" && <LimitPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
+        {i.kind === "service" && <ServicePanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         <Thumbs item={i} onZoom={onZoom} />
         {/* The facts as one row of pills: merge state, checks, previews, then the size, which opens the diff. */}
         {(pr || previewUrl) && (
@@ -1060,21 +1072,21 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
         <div
           className={s.foot}
           // A dropped image goes with the reply (a dropped file elsewhere is stopped: lib/upload guardFileDrops).
-          onDragOver={hasReply ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } } : undefined}
-          onDrop={hasReply ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); addImages(filesOf(e.dataTransfer)); } } : undefined}
+          onDragOver={takesImages ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } } : undefined}
+          onDrop={takesImages ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); addImages(filesOf(e.dataTransfer)); } } : undefined}
         >
           {merges && !answering && <MergeLine item={i} />}
           {hasReply && (
             <div className={s.replyWrap}>
-              <AttachedRow itemId={i.id} />
+              {takesImages && <AttachedRow itemId={i.id} />}
               <div className={s.replyRow}>
-                <AttachImages itemId={i.id} />
+                {takesImages && <AttachImages itemId={i.id} />}
                 <textarea
                   ref={replyRef} data-queue-reply="" className={s.reply} rows={1} value={draft} maxLength={REPLY_MAX}
                   aria-label="Reply" placeholder={placeholder}
                   onChange={(e) => onDraft(e.target.value)} onFocus={(e) => onReplyFocus(e.currentTarget)}
                   // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
-                  onPaste={(e) => { const files = filesOf(e.clipboardData); if (files.length > 0) { e.preventDefault(); addImages(files); } }}
+                  onPaste={takesImages ? (e) => { const files = filesOf(e.clipboardData); if (files.length > 0) { e.preventDefault(); addImages(files); } } : undefined}
                   // Checked after the current task: a browser may fire blur while it removes the box, and a
                   // removal is the hold's case (I1). A window or browser-tab switch is not a real blur either:
                   // the box keeps document focus and must still count as focused while the user is away (F1).
@@ -1085,14 +1097,14 @@ function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, 
             </div>
           )}
           <div className={s.footActs}>
-            {main && answering && <button type="button" className={s.b} onClick={() => onAct(main.id)}>{mainLabel}</button>}
+            {main && answering && !notice && <button type="button" className={s.b} onClick={() => onAct(main.id)}>{mainLabel}</button>}
             {wait && answering && !merges && checkBtn(false)}
             {wait && answering && !merges && waitLink(s.b)}
             {merges && <MoreMenu phone={!!onBack} items={moreItems} />}
             {hasReply && review && !answering && (
               <button type="button" className={s.b} onClick={() => onAct("changes")}>Request changes{!onBack && <kbd className={s.key}>c</kbd>}</button>
             )}
-            {hasReply && (answering || i.kind === "question") && (
+            {hasReply && (answering || (i.kind === "question" && !notice)) && (
               <button type="button" className={answering || !main ? `${s.b} ${s.pri}` : s.b} disabled={!answering || imagesWait} onClick={onSend}>
                 {review ? "Send changes" : "Send"}{!onBack && <kbd className={s.key}>Enter</kbd>}
               </button>
@@ -1163,8 +1175,8 @@ type ClosedProps = PaneProps & {
 
 // The reading pane of a ticket that is not open (snoozed, answered, withdrawn): the ticket and
 // its answer, read-only. Its footer has Undo while the undo window is open, and the two delivery
-// actions when the answer did not reach the agent.
-function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo, onUndo, onDeliver, onZoom, onClose }: ClosedProps) {
+// actions when the answer did not reach the agent. (Exported for the tests.)
+export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo, onUndo, onDeliver, onZoom, onClose }: ClosedProps) {
   const snoozed = i.status === "snoozed";
   const stuck = isUndelivered(i);
   const picked = i.status !== "withdrawn" ? i.answer?.value : undefined;
@@ -1173,7 +1185,7 @@ function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo
     item: i, now, ...(onOpenAgent ? { onOpenAgent } : {}),
     children: (
       <>
-        {!onBack && !isConsoleTicket(i) && <ShareHead item={i} readOnly={readOnly} />}
+        {!onBack && canShare(i) && <ShareHead item={i} readOnly={readOnly} />}
         {onClose && <button type="button" className={`${s.b} ${s.ghost}`} onClick={onClose}>Close<kbd className={s.key}>Esc</kbd></button>}
       </>
     ),
@@ -1182,14 +1194,14 @@ function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo
     <section className={s.read} aria-label="Item detail">
       {onBack ? <BackBar onBack={onBack}>{bar.acts}</BackBar> : <div className={s.rh}>{bar.info}{bar.acts}</div>}
       <div className={s.in}>
-        {onBack && <div className={s.top}>{bar.info}{!isConsoleTicket(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
-        {!isConsoleTicket(i) && <SharePanel item={i} readOnly={readOnly} />}
-        <h2 className={s.title}><Linked text={i.title} /></h2>
-        {i.body && <Md text={i.body} />}
+        {onBack && <div className={s.top}>{bar.info}{canShare(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
+        {canShare(i) && <SharePanel item={i} readOnly={readOnly} />}
+        <TicketText item={i} />
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         {i.kind === "limit" && <LimitPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
+        {i.kind === "service" && <ServicePanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         <Thumbs item={i} onZoom={onZoom} />
         {i.kind === "choice" && i.choice && (
           <div className={s.options} role="list" aria-label="Options">

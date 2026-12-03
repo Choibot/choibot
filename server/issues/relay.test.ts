@@ -93,6 +93,13 @@ describe("IssueRelay.onTurnEnd", () => {
     expect((await t.store.get("t100"))?.status).toBe("needs-input");
   });
 
+  it("no PR with a sub-agent at work: the text is posted at once and the issue needs input", async () => {
+    const t = await setup({}, { agent: { status: "idle", bg: [{ id: "s", kind: "sub", at: Date.now() }] } });
+    await t.relay.onTurnEnd("agent-1", "Which browser?");
+    expect(posts(t.bot)).toEqual(["Which browser?"]);
+    expect((await t.store.get("t100"))?.status).toBe("needs-input");
+  });
+
   it("an empty last message posts the waiting notice", async () => {
     const t = await setup({ status: "needs-input" });
     await t.relay.onTurnEnd("agent-1", "   ");

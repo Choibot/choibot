@@ -14,7 +14,7 @@ const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 
 const NOW = 1_000_000_000;
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
-  id: "sales", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
+  id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
   hasRefresh: true, htmlMtime: NOW - 60 * 60_000, dataMtime: NOW - 2 * 60_000, status: null, ...over,
 });
 const page = (n: number, over: Partial<Page> = {}): Page => ({
@@ -38,10 +38,22 @@ describe("All pages", () => {
   it("a row: the title, the agent, the update time, and one action (Unpin for a pin, Pin for the others)", () => {
     const html = view([page(1)], [other("a2", "ads", "Ad spend", { dataMtime: null, htmlMtime: NOW - 3 * 60 * 60_000 })]);
     expect(html).toContain("Page 1");
-    expect(html).toContain("by agent &quot;Shop numbers&quot; · updated 2 min ago");
+    expect(html).toContain(">Shop numbers · updated 2 min ago<");
     expect(html).toContain("Ad spend");
-    expect(html).toContain("by agent &quot;Ads&quot; · updated 3 h ago");
+    expect(html).toContain(">Ads · updated 3 h ago<");
+    expect(html).not.toContain("by agent");
     expect([...html.matchAll(/>(Pin|Unpin)<\/button>/g)].map((m) => m[1])).toEqual(["Unpin", "Pin"]);
+  });
+
+  it("a row of a deleted agent: (deleted) · still updates; its widget gone: (deleted)", () => {
+    const html = view([page(1, { agentGone: true }), page(2, { agentGone: true, widget: null })], []);
+    expect(html).toContain(">Shop numbers (deleted) · still updates<");
+    expect(html).toContain(">Shop numbers (deleted)<");
+  });
+
+  it("an age under a minute in seconds, as in the page head", () => {
+    const html = view([page(1, { widget: widget({ id: "w1", dataMtime: NOW - 12_000 }) })], []);
+    expect(html).toContain(">Shop numbers · updated 12 s ago<");
   });
 
   it("a widget that is in the pinned list shows only as a pin", () => {

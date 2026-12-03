@@ -32,10 +32,10 @@
 import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import type { AgentHost, HostSendResult } from "../host.js";
+import type { AgentHost, HostSendResult, SetModelResult } from "../host.js";
 import { DEFAULT_UNIT_PREFIX, HOLDER_SCRIPT, LocalTransport } from "./local.js";
 import { SendLog, type SendEntry } from "./sendlog.js";
-import { HEADLESS_MAX_BYTES, frame, interruptLine, parseEvent, userLine, wellFormed, type StreamEvent } from "./stream.js";
+import { HEADLESS_MAX_BYTES, frame, interruptLine, parseEvent, setModelLine, userLine, wellFormed, type StreamEvent } from "./stream.js";
 import {
   BOOT_ID, CONSOLE_STOPS, SAFE_ID, atomicWrite, codeOf, messageOf, ownDir, processLives, sleep, warn,
   type Alive, type HolderTransport, type LaunchResult, type LaunchSpec,
@@ -57,6 +57,7 @@ export type HeadlessOpts = {
   tickMs?: number;          // how often the host reads out.jsonl and checks its programs (500)
   startTimeoutMs?: number;  // spawn() waits this long for the program's pid (10 s)
   sendWaitMs?: number;      // send() and interrupt() wait this long for their write (5 s), then the write goes on
+  modelWaitMs?: number;     // setModel() waits this long for the program's answer (15 s)
   writeStallMs?: number;    // a write that makes no progress this long stops (60 s): the resend gives it again
   resendMs?: number;        // an open message that the relay did not pass goes again after this long (30 s)
   outTrimBytes?: number;    // the read part of out.jsonl is freed each time it grows by this much (64 MiB)
@@ -113,11 +114,14 @@ export class HeadlessHost implements AgentHost {
   private serials = new Map<string, Promise<void>>();
   private wrote = new Map<string, Map<string, number>>(); // id → entry uuid → the time of its last write
   private resending = new Set<string>();                    // ids whose resend check reads the passed ids now
+  // id → request id → the end of its wait: the set_model requests with no answer yet.
+  private asks = new Map<string, Map<string, (r: SetModelResult) => void>>();
   private timer: NodeJS.Timeout | null = null;
   private closed = false;                                   // shutdown() ran
 
   constructor(private opts: HeadlessOpts) {
-    this.unitPrefix = opts.unitPrefix ?? DEFAULT_UNIT_PREFIX;
+    // A local transport given by the wiring names the units (localUnitPrefix): the host says the same.
+    this.unitPrefix = opts.unitPrefix ?? (opts.transport instanceof LocalTransport ? opts.transport.unitPrefix : DEFAULT_UNIT_PREFIX);
     if (!/^[A-Za-z0-9_-]*$/.test(this.unitPrefix)) throw new Error(`bad unit prefix ${JSON.stringify(this.unitPrefix)}`);
     this.stateDir = resolve(opts.stateDir);
     this.t = opts.transport ?? new LocalTransport(opts);
@@ -165,6 +169,13 @@ export class HeadlessHost implements AgentHost {
   // and its exit code go to onEvent and onExit, its scope is stopped, and the result is false.
   // Commands that the relay gave to an older program and that are still open (the last console
   // stopped in a start) are closed and go to onNotResent.
+  // A throw (a slow or lost answer of the helper) gets one more try in the same step, so no other
+  // step of the id comes between the two; then false. A clean false is final at once, and so is a
+  // throw of a host that was shut down (checkOpen). Before the second try, what the first one held
+  // goes as after a throw: its live entry and its lock (the second claim takes it again). The read
+  // place stays (no line comes twice); an end that the first try took stays in `ended` (its pid
+  // mark is gone, so the second try does not take it again) and is reported once; notResent is
+  // filled only after the last step that can throw.
   async reattach(id: string): Promise<boolean> {
     if (!SAFE_ID.test(id)) return false;
     const ended: { code?: number | null; killed?: boolean } = {};
@@ -172,33 +183,43 @@ export class HeadlessHost implements AgentHost {
     let ok = false;
     try {
       ok = await this.serial(id, async () => {
-        this.checkOpen();
-        if (this.has(id)) return true;
         // A program that kill() stopped and whose end the poll has not taken yet: its end says
-        // killed (a move to another login: kill, then a reattach in the resume).
+        // killed (a move to another login: kill, then a reattach in the resume). Read once, before
+        // the tries: a first try can put its own live entry there.
         const killed = this.live.get(id)?.killed ?? false;
-        if (!this.owns(id)) return false;
-        const a = await this.t.alive(id);
-        this.checkOpen();
-        if (!a.started || !this.claim(id)) return false;
-        if (a.tool) {
-          await this.t.attach(id);
+        const once = async (): Promise<boolean> => {
           this.checkOpen();
-          this.live.set(id, { killed: false });
-          await this.drainOut(id);
+          if (this.has(id)) return true;
+          if (!this.owns(id)) return false;
+          const a = await this.t.alive(id);
           this.checkOpen();
-          const passed = await this.t.passed(id);
-          this.checkOpen();
-          try { notResent = this.log(id).closePassedCommands(); } catch (err) { warn(id, "the send log", err); }
-          this.tick();
-          void this.resend(id, passed);
-          return true;
+          if (!a.started || !this.claim(id)) return false;
+          if (a.tool) {
+            await this.t.attach(id);
+            this.checkOpen();
+            this.live.set(id, { killed: false });
+            await this.drainOut(id);
+            this.checkOpen();
+            const passed = await this.t.passed(id);
+            this.checkOpen();
+            try { notResent = this.log(id).closePassedCommands(); } catch (err) { warn(id, "the send log", err); }
+            this.tick();
+            void this.resend(id, passed);
+            return true;
+          }
+          const code = await this.takeEnd(id, a);
+          ended.killed = killed;
+          ended.code = code;
+          await this.t.stop(id); // the end is taken (its pid file is gone): it is reported also after a shutdown
+          return false;
+        };
+        try { return await once(); } catch (err) {
+          if (this.closed) throw err;
+          warn(id, "reattach (one more try)", err);
+          this.live.delete(id);
+          this.release(id);
         }
-        const code = await this.takeEnd(id, a);
-        ended.killed = killed;
-        ended.code = code;
-        await this.t.stop(id); // the end is taken (its pid file is gone): it is reported also after a shutdown
-        return false;
+        return once();
       });
     } catch (err) {
       if (!this.closed) warn(id, "reattach", err);
@@ -270,6 +291,35 @@ export class HeadlessHost implements AgentHost {
     return within(w, wait, false, () => { late = true; });
   }
 
+  // Tells the program its model, and waits for its answer (modelWaitMs). Not in the send log: the
+  // next start has the model in its arguments. A write that did not start in this time is never
+  // done, so an old pick cannot come after a newer one. A program that ends, the close of the
+  // worker and the end of this console end the wait at once. With "no-answer" the program can have
+  // the model: its next init says which one it has.
+  async setModel(id: string, model: string): Promise<SetModelResult> {
+    if (!SAFE_ID.test(id) || !this.has(id)) return { ok: false, why: "not-live" };
+    const rid = `mod-${randomUUID()}`;
+    const none: SetModelResult = { ok: false, why: "no-answer" };
+    const open = this.asks.get(id) ?? new Map<string, (r: SetModelResult) => void>();
+    this.asks.set(id, open);
+    let over = false;
+    try {
+      const answer = new Promise<SetModelResult>((done) => { open.set(rid, done); });
+      this.write(id, frame(rid, setModelLine(rid, model)), () => over).catch((err: unknown) => {
+        if (!over) warn(id, "set_model", err);
+        open.get(rid)?.(none);
+      });
+      return await within(answer, this.opts.modelWaitMs ?? 15_000, none);
+    } catch (err) {
+      warn(id, "set_model", err); // the frame: a model text that is too long
+      return none;
+    } finally {
+      over = true;
+      open.delete(rid);
+      if (open.size === 0 && this.asks.get(id) === open) this.asks.delete(id);
+    }
+  }
+
   // As kill(), and waits until the scope is gone.
   async stop(id: string): Promise<void> {
     if (!SAFE_ID.test(id)) return;
@@ -288,6 +338,7 @@ export class HeadlessHost implements AgentHost {
         return "held";
       }
       this.live.delete(id);
+      this.endAsks(id);
       await this.t.stop(id);
       this.release(id);
       for (const m of [this.logs, this.reads, this.wrote]) m.delete(id);
@@ -385,6 +436,7 @@ export class HeadlessHost implements AgentHost {
     ownDir(this.paths(id).state);
     if (!this.claim(id)) return { ok: false, why: `${HELD_WHY} ${id}` };
     this.live.delete(id);
+    this.endAsks(id);
     await this.t.stop(id);
     this.checkOpen();
     await this.t.drainBefore(id);
@@ -568,8 +620,14 @@ export class HeadlessHost implements AgentHost {
     return false;
   }
 
+  // No answer comes any more: the program ended, or this console leaves it.
+  private endAsks(id: string): void {
+    for (const done of [...(this.asks.get(id)?.values() ?? [])]) done({ ok: false, why: "no-answer" });
+  }
+
   // The console's handles of the worker (local: its FIFO fd), then its lock.
   private release(id: string): void {
+    this.endAsks(id);
     this.t.detach(id);
     const mine = this.locks.get(id);
     this.locks.delete(id);
@@ -701,8 +759,17 @@ export class HeadlessHost implements AgentHost {
     if (e.kind === "lifecycle" && e.commandUuid && (e.state === "completed" || e.state === "cancelled")) {
       try { this.log(id).ackCommand(e.commandUuid); } catch (err) { warn(id, "ack", err); }
     }
+    // The answer to a set_model of this console (an interrupt's answer has no wait here).
+    if (e.kind === "control" && e.requestId !== null) this.asks.get(id)?.get(e.requestId)?.(answerOf(e));
     try { this.opts.onEvent?.(id, e); } catch (err) { warn(id, "onEvent", err); }
   }
+}
+
+// The text of a refusal goes to the page: one clean line of at most 200 characters.
+function answerOf(e: Extract<StreamEvent, { kind: "control" }>): SetModelResult {
+  if (e.ok) return { ok: true };
+  const text = cleanLogLine((e.error ?? "").replace(/\s+/g, " ")).trim().slice(0, 200);
+  return { ok: false, why: "refused", ...(text ? { text } : {}) };
 }
 
 // The start time of this process (field 22 of /proc/self/stat): with the pid, it names this

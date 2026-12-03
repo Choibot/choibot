@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HEADLESS_MAX_BYTES, frame, interruptLine, parseEvent, tooLargeWhy, userLine, wellFormed, type StreamEvent } from "./stream.js";
+import { HEADLESS_MAX_BYTES, frame, interruptLine, parseEvent, tooLargeWhy, userLine, wellFormed, type StreamEvent, setModelLine } from "./stream.js";
 import { SendLog } from "./sendlog.js";
 
 const fixture = (name: string) =>
@@ -83,9 +83,26 @@ describe("parseEvent on the captured lines of 2.1.332", () => {
     expect(parseEvent({ type: "user", isReplay: true })).toEqual({ kind: "ack", uuid: null, text: "", local: false });
     expect(parseEvent({ type: "user", isReplay: true, isSynthetic: true, message: { content: "x" } })).toBeNull();
     expect(parseEvent({ type: "control_response", response: { subtype: "error", error: "x" } }))
-      .toEqual({ kind: "control", requestId: null, ok: false });
+      .toEqual({ kind: "control", requestId: null, ok: false, error: "x" });
+    expect(parseEvent({ type: "control_response", response: { subtype: "error", request_id: "m1", error: { a: 1 } } }))
+      .toEqual({ kind: "control", requestId: "m1", ok: false });
     expect(parseEvent({ type: "control_response" })).toEqual({ kind: "control", requestId: null, ok: false });
     expect(parseEvent({ type: "command_lifecycle", command_uuid: 7, state: ["completed"] })).toEqual({ kind: "lifecycle", commandUuid: null, state: null });
+  });
+});
+
+describe("set_model", () => {
+  it("is one control request of printable ASCII", () => {
+    const line = setModelLine("mod-1", "sonnet");
+    expect(JSON.parse(line)).toEqual({ type: "control_request", request_id: "mod-1", request: { subtype: "set_model", model: "sonnet" } });
+    expect(frame("mod-1", line).toString("latin1")).toBe(`\n${line.length} mod-1 ${line}\n`);
+  });
+
+  it("gives the model of a success and the text of a refusal", () => {
+    expect(parseEvent({ type: "control_response", response: { subtype: "success", request_id: "mod-1", response: { model: "claude-sonnet-5-5" } } }))
+      .toEqual({ kind: "control", requestId: "mod-1", ok: true, model: "claude-sonnet-5-5" });
+    expect(parseEvent({ type: "control_response", response: { subtype: "error", request_id: "mod-1", error: "not available" } }))
+      .toEqual({ kind: "control", requestId: "mod-1", ok: false, error: "not available" });
   });
 });
 

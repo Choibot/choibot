@@ -1,0 +1,7 @@
+[Unit]
+Description=Services
+
+[Slice]
+MemoryMax=512M
+CPUQuota=50%
+CPUWeight=20

@@ -58,12 +58,13 @@ export function homesLayoutNow(env: Env = process.env, over: Partial<LayoutFs> =
   let real: string;
   try { real = fs.realpath(root); } catch { return null; }
   const text = (p: string): string => { try { return fs.readFile(p); } catch { return ""; } };
+  const workerUid = parseAgentUid(env.CHIEF_AGENT_UID);
   return homesLayoutProblem({
     root, real, chiefDir: join(real, CHIEF_HOMES), lstat: fs.lstat,
-    entries: { readdir: fs.readdir, consoleUid: fs.uid },
+    entries: { readdir: fs.readdir, consoleUid: fs.uid, agentUid: workerUid },
     accounts: {
       files: { passwd: text("/etc/passwd"), group: text("/etc/group") },
-      chiefUid: parseAgentUid(env.CHIEF_PERSISTENT_UID), workerUid: parseAgentUid(env.CHIEF_AGENT_UID),
+      chiefUid: parseAgentUid(env.CHIEF_PERSISTENT_UID), workerUid,
     },
   });
 }

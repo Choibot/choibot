@@ -388,7 +388,7 @@ describe("CliError status and the long call", () => {
   });
 });
 
-describe("the console's own account (strong protection): its token, a short list", () => {
+describe("the console's own account: its token, a short list", () => {
   const OWN = "o".repeat(43);
   it("sends the console token when it has no other identity, never with an agent marker", async () => {
     const w = world();
@@ -413,6 +413,15 @@ describe("the console's own account (strong protection): its token, a short list
     const nc = createConsoleClient({ fetch: n.fetch, env: envOf(), flags: {}, stderrIsTTY: false, readFile: files().readFile, consoleToken: () => undefined });
     await nc.call("GET", "/api/agents");
     expect(n.calls[0].headers).toEqual({});
+  });
+
+  it("a notice goes with the console token and never with a person's token", async () => {
+    const w = world();
+    const c = createConsoleClient({
+      fetch: w.fetch, env: envOf({ CHOIBOT_USER_TOKEN: "u".repeat(43) }), flags: { "user-token": "u".repeat(43) }, stderrIsTTY: true, readFile: files().readFile, consoleToken: () => OWN,
+    });
+    await c.callBare("POST", "/api/queue/notice", { title: "t", body: "b" });
+    expect(w.calls.map((x) => x.headers)).toEqual([{ [CONSOLE_HEADER]: OWN, "content-type": "application/json" }]);
   });
 
   it("`brain pair` (the pairing start) sends the console token; `brain claim` sends nothing", async () => {

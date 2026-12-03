@@ -109,7 +109,10 @@ export function alwaysSection(rules) {
   const sections = new Map([["Always", []], ["Workers only", []], ["Master only", []]]);
   for (const r of rules) {
     const name = ruleSection(r.scope);
-    const text = r.text.replace(/\s+/g, " ").trim();
+    // claudeSafeText of server/agents/runtimes/claude-commands.ts first: a control character that no
+    // Claude argv word can hold becomes a space (the helper's text_ok refuses it).
+    // eslint-disable-next-line no-control-regex
+    const text = r.text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
     if (name === null || !text || name.trim().toLowerCase() !== "always") continue;
     const lines = sections.get(name) ?? [];
     lines.push(`- ${text} [${r.id}]`);
@@ -138,11 +141,12 @@ function brainPart(env) {
   }
 }
 
-/** Extra claude argv for a cron job: none unless CHIEF_ENABLED=1. */
+/** Extra claude argv for a cron job: none unless CHIEF_ENABLED=1. The text goes in the word of
+ * its option: claude looks for some option words in its whole argv (a rule text could be one). */
 export function chiefCronArgs(env) {
   if (env.CHIEF_ENABLED !== "1") return [];
   const section = brainPart(env);
-  return ["--append-system-prompt", NO_MERGE_RULE + (section ? "\n\n" + BRAIN_PROMPT_HEAD + section : "")];
+  return [`--append-system-prompt=${NO_MERGE_RULE}${section ? "\n\n" + BRAIN_PROMPT_HEAD + section : ""}`];
 }
 
 // ---- hardened deployment (Phase 2c, ruling 2c-8-a) --------------------------

@@ -1,4 +1,5 @@
 import { chiefFetch } from "./chief";
+import type { CheckedParts } from "../../server/widgets/parts";
 // src/lib/widgets.ts — client side of agent widgets (spec 2026-10-22): fetch
 // helpers for /api/agents/:id/widgets, the bootstrap script that runs inside
 // each widget frame, and the parent half of the postMessage protocol. Pure
@@ -7,13 +8,16 @@ import { chiefFetch } from "./chief";
 
 export type WidgetWidth = number | "wide";
 export type WidgetStatus = { at: number; ok: boolean; mode: "script" | "agent"; error?: string };
+// Mirrors server/widgets/store.ts. kind: "parts" when the folder has parts.json, else "html".
+// htmlMtime: the mtime of the look file (parts.json for kind parts, else widget.html).
 export type WidgetInfo = {
-  id: string; title: string; width: WidgetWidth; height: number; chrome: boolean;
+  id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
   htmlMtime: number; dataMtime: number | null; status: WidgetStatus | null;
 };
 export type HistoryEntry = { at: number; data: unknown };
-export type WidgetPayload = { html?: string; data: unknown; history: HistoryEntry[]; state: unknown };
+// A full GET has kind, and html (kind html) or the checked parts (kind parts); a `since` GET has neither.
+export type WidgetPayload = { kind?: "html" | "parts"; html?: string; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
 export type RefreshReply = { mode: "script"; data: unknown; status: WidgetStatus } | { mode: "agent" };
 
 // "asked agent…" gives up after this long with no new data.json.
@@ -57,8 +61,10 @@ export function refreshWidget(agentId: string, wid: string, body: { args?: unkno
   return request<RefreshReply>(url(agentId, wid, "/refresh"), send("POST", body));
 }
 
-export async function widgetAction(agentId: string, wid: string, name: string, args?: unknown): Promise<unknown> {
-  return (await request<{ result: unknown }>(url(agentId, wid, "/action"), send("POST", { name, args }))).result;
+// confirmed goes in the body only when the caller gives it (a parts widget sends it after Run).
+export async function widgetAction(agentId: string, wid: string, name: string, args?: unknown, opts?: { confirmed?: boolean }): Promise<unknown> {
+  const body = opts?.confirmed === undefined ? { name, args } : { name, args, confirmed: opts.confirmed };
+  return (await request<{ result: unknown }>(url(agentId, wid, "/action"), send("POST", body))).result;
 }
 
 export async function askWidget(agentId: string, wid: string, body: { text: string; confirmed?: true }): Promise<void> {
@@ -346,11 +352,4 @@ export function writeCollapsed(storage: Pick<Storage, "setItem" | "removeItem"> 
     if (collapsed) storage?.removeItem(OPEN_PREFIX + agentId);
     else storage?.setItem(OPEN_PREFIX + agentId, "1");
   } catch { /* private mode: the choice is not kept */ }
-}
-
-export function formatUpdated(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }

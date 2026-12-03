@@ -67,7 +67,8 @@ export type ReminderDelivererDeps = {
   // A closed worker whose session is stopped: reopen it and resume the same
   // session with `line` as its first turn (resumeClosedFor). True only when
   // the line went out that way. "kept": a worker that waits for a login keeps it for its start.
-  resumeClosed: (agentId: string, line: string) => Promise<boolean | "kept">;
+  // { refused }: no Claude start can take the line (agents/closed.ts): the reminder fails with it.
+  resumeClosed: (agentId: string, line: string) => Promise<boolean | "kept" | { refused: string }>;
   // A closed worker whose session is still up: clear closedAt
   // (agents/closed.ts reopenIfClosed; the rail moves it on agent-reopened).
   reopen: (agentId: string) => Promise<unknown>;
@@ -286,13 +287,16 @@ export class ReminderDeliverer {
     }
     const cur = await this.markDelivering(r.id, { keepFailures: true });
     if (!cur) return;
-    let sent: boolean | "kept";
+    let sent: boolean | "kept" | { refused: string };
     try {
       sent = await this.d.resumeClosed(rec.id, formatReminderLine(cur, rec.id));
     } catch (e) {
       await this.countResumeFailure(cur.id, rec.id, `resume failed: ${errText(e)}`);
       return;
     }
+    // A line that no Claude start can take (a control character, too long): never typed, and no
+    // later tick can send it. The reminder fails with the user's line.
+    if (typeof sent === "object") return this.fail(cur.id, sent.refused);
     if (!sent) return this.back(cur.id, "the agent was reopened or live again before its resume");
     // A worker that waits for a login: the line is in its first task, and no session starts now.
     if (sent === "kept") {
@@ -423,11 +427,13 @@ export function resumeFor(d: {
 // (or cold-started) session: a session another path brought back meanwhile
 // ("alive") got no prompt, so false, and the next tick types the line into it.
 // "kept": a closed worker that waits for a login keeps the line for its start (closed.ts).
-export function resumeClosedFor(d: ResumeClosedDeps): (agentId: string, line: string) => Promise<boolean | "kept"> {
+// { refused }: no Claude start can take the line (closed.ts); nothing started.
+export function resumeClosedFor(d: ResumeClosedDeps): (agentId: string, line: string) => Promise<boolean | "kept" | { refused: string }> {
   return (agentId, line) => withTypingLock(agentId, async () => {
     let outcome: Awaited<ReturnType<ResumeClosedDeps["resume"]>> | undefined;
     const done = await resumeClosedWithPrompt({ ...d, resume: async (rec, o) => (outcome = await d.resume(rec, o)) }, agentId, line);
-    if (done === "kept") return "kept";
-    return done && outcome !== "alive";
+    if (done === "kept" || typeof done === "object") return done;
+    // "starting": the session came up with no prompt (closed.ts); the next tick types the line.
+    return done === true && outcome !== "alive";
   });
 }

@@ -84,6 +84,9 @@ ENVF=$ROOT/env
   printf '%s\n' "PORT=$PORT" HOST=127.0.0.1 "WORKSPACE_DIR=$ROOT/ws" "AGENT_WORKTREE_ROOT=$ROOT/wt"
   for k in AGENT MASTER ISSUES CRON CHIEF WIDGETS SERVICES BOT; do printf '%s_DATA_DIR=%s\n' "$k" "$ROOT/$(tr '[:upper:]' '[:lower:]' <<< "$k")"; done
   printf '%s\n' AGENT_SCOPE=0 "AGENT_DTACH_DIR=$ROOT/dtach" "AGENT_DTACH_BIN=$DTACH_BIN" CHIEF_ENABLED=1 CHIEF_TEST=1 CHIEF_USER_AUTH=log
+  # The tag of its scope names (server/testseams.ts): an agent with no terminal runs in
+  # agent-headless-rt<8 hex of this root's SHA-256>-<id>.scope, never the name of another console's.
+  printf '%s\n' "CHIEF_TEST_UNIT_TAG=rt$(printf '%s' "$ROOT" | sha256sum | cut -c1-8)"
   printf '%s\n' "CHIEF_CONSOLE_URL=http://127.0.0.1:$PORT" BOT_ENABLED=0 "CONSOLE_COOKIE_SECRET=$SECRET"
   printf '%s\n' "CLAUDE_CODE_EXECUTABLE=$ROOT/bin/claude" "CHIEF_FAKE_LOG=$ROOT/log" CODE_SERVER_BIND=127.0.0.1:1
   printf '%s\n' npm_config_offline=true NEXT_TELEMETRY_DISABLED=1

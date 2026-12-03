@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { withResultInstruction } from "./cron-result.mjs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp, rm, writeFile, mkdir, stat } from "node:fs/promises";
@@ -67,6 +68,18 @@ describe("validateSpec", () => {
   it("rejects an empty prompt", () => reject({ prompt: "   " }, /prompt is required/));
   it("rejects a prompt starting with a dash (would bind as a claude flag)", () =>
     reject({ prompt: "--help me out" }, /must not start with "-"/));
+  it("rejects a prompt that no Claude argv word can hold: a control character other than LF and TAB, more than 131071 bytes", () => {
+    for (const prompt of ["check \x1b[0m logs", "a\rb", "x\x7f", "x\x00y"]) reject({ prompt }, /prompt: Remove the control characters/);
+    reject({ prompt: "é".repeat(65536) }, /prompt: Make the text shorter/);
+    expect(validateSpec({ ...base, prompt: "line one\n\tline two" }, OPTS).ok).toBe(true);
+    // The runner adds the result paragraph: the whole word is at most 131071 bytes.
+    const room = 131071 - Buffer.byteLength(withResultInstruction(""));
+    expect(validateSpec({ ...base, prompt: "a".repeat(room) }, OPTS).ok).toBe(true);
+    reject({ prompt: "a".repeat(room + 1) }, /prompt: Make the text shorter/);
+  });
+  it("rejects a prompt that starts with an address (scheme://), also after white space", () => {
+    for (const prompt of ["cc://host/s do it", "  cc://x", "Web+x.y-z://a b"]) reject({ prompt }, /must not start with an address/);
+  });
   it("rejects an empty schedule", () => reject({ schedule: "  " }, /schedule is required/));
   it("rejects a schedule containing a newline (unit-file injection)", () =>
     reject({ schedule: "daily\nExecStart=/bin/evil" }, /control character/));

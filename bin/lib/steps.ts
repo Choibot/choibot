@@ -19,6 +19,7 @@ import { firstDeviceLines } from "./pair.js";
 import { checkoutInWorkspace, defaultWorkspaceDir } from "./layout.js";
 import { CLI_NAME, DISPLAY_NAME } from "../../server/brand.js";
 import { NO_CHECK_SWITCH } from "../../server/buildcheck.mjs";
+import { NO_TERMINAL_KEYS } from "../../server/agents/switches.mjs";
 import { cli, stepOf, type Probes } from "../../server/setup/steps.js";
 import { installKind, versionInfo } from "../../server/release.js";
 import { settingsFile } from "../../server/layout.js";
@@ -351,6 +352,10 @@ async function setupSteps({ repoDir, auto }: { repoDir: string; auto?: AutoOpts 
   // A new install: agents get only what they need to run (bin/lib/agent-env.mjs).
   // A .env from before keeps its mode: setup never adds this key to it.
   if (!existed) set("AGENT_ENV_PASS", "");
+  // A new install: agents with no terminal (workers and leads) and one Claude sign-in for both agent
+  // accounts (server/agents/switches.mjs). A .env from before keeps its state: its owner turns them
+  // on with one button in Settings (server/settings/noterminal.ts).
+  if (!existed) for (const k of NO_TERMINAL_KEYS) set(k, "1");
 
   if (needs("WORKSPACE_DIR")) {
     // Default out of the checkout's way, so agents do not work next to its .env.
