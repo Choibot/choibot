@@ -37,8 +37,12 @@ export const DRAIN_MS = 500;
 export const KILL_GRACE_MS = 2_000;
 const PASS_ENV = ["PATH", "HOME", "USER", "LANG", "TZ"] as const;
 // What sudo itself gets on a run through the helper: no HOME or USER (the
-// helper sets the agent user's) and never a console secret.
-const SUDO_RUN_ENV: readonly string[] = ["PATH", "LANG", "TZ", envKey("WIDGET_DIR"), envKey("AGENT_ID")];
+// helper sets the agent user's) and never a console secret. The run pass of
+// the secrets and PORT only when scriptEnv set them. The helper's RUN_ENV_KEEP
+// (deploy/choibot-agent-exec) is this list with both spellings, less PATH.
+export const SUDO_RUN_ENV: readonly string[] = [
+  "PATH", "LANG", "TZ", envKey("WIDGET_DIR"), envKey("AGENT_ID"), envKey("AGENT_PASS"), "PORT",
+];
 
 // The real path of `rel` when it is a regular file with an execute bit inside
 // the widget folder (no symlink out of it); else null → 400 "not runnable".
@@ -55,10 +59,19 @@ export async function resolveRunnable(dir: string, rel: string): Promise<string 
   }
 }
 
-// Hygiene, not a security boundary (agents already get the console's full
-// env): it keeps console tokens out of script output by accident.
+// The env of a widget script: the PASS_ENV keys of the console's env, the
+// widget's folder and the agent's id. No other key of the console's env, so a
+// console token does not come out in the output of a script by accident.
+// pass: a run pass of the secrets (server/secrets/pass.ts, owner
+// "widget:<agentId>/<widgetId>"). With it the script also gets the agent-pass
+// key and PORT (the console's port, as server/index.ts reads it): with the
+// two, `<cli> secret run` in the script gets the values of the user's secrets.
+// So the pass is a credential: it goes in the env of the script, and it ends
+// after the run (store.ts runWithPass). With strong protection the exec helper
+// starts the script through `env KEY=value …`, so for a short time the pass is
+// also on the argv of that `env` process, as an agent's own pass is.
 export function scriptEnv(
-  widgetDir: string, agentId: string, base: Record<string, string | undefined> = process.env,
+  widgetDir: string, agentId: string, base: Record<string, string | undefined> = process.env, pass?: string,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of PASS_ENV) {
@@ -67,6 +80,10 @@ export function scriptEnv(
   }
   env[envKey("WIDGET_DIR")] = widgetDir;
   env[envKey("AGENT_ID")] = agentId;
+  if (pass !== undefined) {
+    env[envKey("AGENT_PASS")] = pass;
+    env.PORT = String(Number(base.PORT ?? 3000));
+  }
   return env;
 }
 

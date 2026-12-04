@@ -82,7 +82,7 @@ beforeAll(() => {
 });
 afterAll(() => { rmSync(T, { recursive: true, force: true }); });
 
-function app(o: { gate?: boolean; du?: Parameters<typeof registerBrowseApi>[1]["du"] } = {}) {
+function app(o: { gate?: boolean; du?: Parameters<typeof registerBrowseApi>[1]["du"]; wide?: Wide } = {}) {
   const a = Fastify();
   const agents = { load: async (id: string) => (["w1", "lead-app", "fleet-master"].includes(id)
     ? { id, hookToken: HOOK, kind: id === "lead-app" ? "lead" : id === "fleet-master" ? "fleet-master" : undefined } as never : null) };
@@ -90,7 +90,7 @@ function app(o: { gate?: boolean; du?: Parameters<typeof registerBrowseApi>[1]["
     misconfigured: null, userAuth: "log",
     deps: { devices: { verify: async (t: string) => (t === USER ? { label: "laptop", createdAt: 1, lastUsedAt: 1 } : null) }, agents },
   });
-  registerBrowseApi(a, { gate: o.gate === false ? undefined : gate, wide, workDir: join(home, "workspace"), du: o.du, now: () => 5000 });
+  registerBrowseApi(a, { gate: o.gate === false ? undefined : gate, wide: o.wide ?? wide, workDir: join(home, "workspace"), du: o.du, now: () => 5000 });
   return a;
 }
 const asUser = { [USER_HEADER]: USER };
@@ -130,6 +130,9 @@ describe("the refusal list (wide.ts)", () => {
     ["key", () => join(T, "checkout/.env")], ["key", () => join(T, "checkout/.env.local")], ["key", () => join(T, "checkout/.agent-data/a1.json")],
     ["console", () => join(T, "checkout/.widgets-data/a1/w/key")], ["console", () => join(T, "data/choibot/chief/devices.json")],
     ["console", () => join(T, "data/choibot/default-login.json")], ["console", () => join(T, "dtach/choibot-a1.scrollback")],
+    // The folder of the secrets and its two files.
+    ["console", () => join(T, "data/choibot/chief/secrets")], ["console", () => join(T, "data/choibot/chief/secrets/secrets.json")],
+    ["console", () => join(T, "data/choibot/chief/secrets/audit.jsonl")],
     // Other users, the owner's private place.
     ["other-user", () => join(T, "home/other/file.txt")], ["other-user", () => join(T, "home/other")], ["other-user", () => "/root"], ["other-user", () => "/root/.profile"],
     ["other-user", () => "/home/somebody-else/x"], ["private", () => join(T, "private-place/x.txt")],
@@ -143,6 +146,33 @@ describe("the refusal list (wide.ts)", () => {
 
   it.each(REFUSED.map(([why, p]) => [why, p] as const))("refuses (%s) %#", (why, path) => {
     expect([path(), whyRefused(path(), wide)]).toEqual([path(), why]);
+  });
+
+  it("the chief folder in a place of its own (CHIEF_DATA_DIR): the folder of the secrets, its two files and a left-over temp file are refused", async () => {
+    const own = join(T, "own-chief");
+    const left = put("own-chief/secrets/secrets.json.tmp-4242");
+    put("own-chief/secrets/secrets.json");
+    put("own-chief/secrets/audit.jsonl");
+    const w = wideFor({ env: { HOME: home, XDG_DATA_HOME: join(T, "data"), CHIEF_DATA_DIR: own }, checkout: join(T, "checkout"), passwd: "" });
+    for (const p of [own, join(own, "secrets"), join(own, "secrets/secrets.json"), join(own, "secrets/audit.jsonl"), left, join(own, "secrets/secrets.json.tmp-1"), join(own, "devices.json")]) {
+      expect([p, whyRefused(p, w)]).toEqual([p, "key"]);
+    }
+    // The same paths with the other wall (no CHIEF_DATA_DIR) are plain files: the refusal comes from the variable.
+    expect(whyRefused(left, wide)).toBeNull();
+    // Through the routes: no content, and the folder is a locked row.
+    const b = app({ wide: w });
+    try {
+      for (const p of [left, join(own, "secrets/secrets.json"), join(own, "secrets")]) {
+        const r = await b.inject({ method: "GET", url: `/api/server/files/content?path=${q(p)}`, headers: asUser });
+        expect([r.statusCode, r.json()]).toEqual([403, expect.objectContaining({ error: "refused", why: "key" })]);
+      }
+      const l = await b.inject({ method: "GET", url: `/api/server/files/list?path=${q(join(own, "secrets"))}`, headers: asUser });
+      expect(l.statusCode).toBe(403);
+      const up = await b.inject({ method: "GET", url: `/api/server/files/list?path=${q(T)}`, headers: asUser });
+      expect(row((up.json() as { items: Entry[] }).items, "own-chief")).toMatchObject({ locked: "key" });
+    } finally {
+      await b.close();
+    }
   });
 
   it("serves what is not a secret", () => {

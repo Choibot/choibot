@@ -14,6 +14,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { maskDeep, maskSecrets } from "../../secrets/mask.js";
 import { docRenderCheck, type DocRenderResult } from "./docRender.js";
 import { buildShareFile } from "./shareDoc.js";
 import {
@@ -161,21 +162,25 @@ export class QueueShare {
     try { return await fn(); } finally { this.running.delete(id); }
   }
 
+  // The mask of secrets (server/secrets/mask.ts) at share time: a ticket stored before a secret was
+  // added holds the raw value. Each text part (title, body, page, document) gets it before it goes
+  // into the HTML, so the mask sees the text and not an escaped form.
   private async build(item: QueueItem): Promise<{ ok: true; html: string } | { ok: false; code: 422 | 503; error: string }> {
     let source: string | null = null;
     if (item.html) {
-      try { source = await readFile(this.d.store.pagePath(item.id), "utf8"); } catch { return { ok: false, code: 422, error: "The page of this ticket cannot be read." }; }
+      try { source = maskSecrets(await readFile(this.d.store.pagePath(item.id), "utf8")); } catch { return { ok: false, code: 422, error: "The page of this ticket cannot be read." }; }
     }
     let docText: string | null = null;
     if (item.doc) {
       docText = await this.d.store.docText(item.id).catch(() => null);
       if (docText === null) return { ok: false, code: 422, error: "The document of this ticket cannot be read." };
+      docText = maskSecrets(docText);
       // The stored text renders on this thread below: the same check as at add time first (the
       // file can change after the add).
       const c = await (this.d.docCheck ?? docRenderCheck)(docText);
       if (!c.ok) return c.status === 400 ? { ok: false, code: 422, error: DOC_SLOW } : { ok: false, code: 503, error: DOC_NOT_RUN };
     }
-    const built = await buildShareFile(item, source, docText);
+    const built = await buildShareFile(maskDeep({ title: item.title, body: item.body }), source, docText);
     return built.ok ? built : { ok: false, code: 422, error: built.error };
   }
 

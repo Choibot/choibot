@@ -6,7 +6,7 @@ import { chiefFetch, refusalSentence } from "./chief";
 type Deps = { fetch?: typeof fetch; storage?: Pick<Storage, "getItem"> | null; save?: (name: string, blob: Blob) => void };
 
 // The browser's save: a hidden link with `download`, as the share's file (lib/share downloadShare).
-function saveFile(name: string, blob: Blob): void {
+export function saveFile(name: string, blob: Blob): void {
   const href = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = href; a.download = name; a.rel = "noopener";

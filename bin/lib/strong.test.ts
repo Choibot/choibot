@@ -4,9 +4,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SUDO_ENV_KEEP } from "../../server/agents/terminal.js";
+import { resolveChiefDataDir } from "../../server/chief/paths.js";
+import { secretsDirOf } from "../../server/secrets/store.js";
 import { checkHardened, type HardenedFs } from "../../server/chief/hardened.js";
 import { parseEnv } from "./env.js";
 import {
@@ -86,6 +88,22 @@ describe("the facts of the console user", () => {
       expect(f.privateDirs).toEqual(expect.arrayContaining([join(repo, ".agent-data"), join(repo, ".services-data"), join(repo, ".pages-data")]));
       expect(f.privateDirs).not.toContain(f.widgetsDir);
       expect(strongFacts(repo, { ...env, PAGES_DATA_DIR: "/srv/kept/pages" }).privateDirs).toContain("/srv/kept/pages");
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it("the secrets' folder is inside the chief data folder, a private folder that the plan closes (0700, as the console user); never in the widget folder or the workspace", () => {
+    const repo = mkdtempSync(join(tmpdir(), "strong-facts-"));
+    try {
+      const home = join(repo, "home");
+      for (const env of [{ HOME: home, PATH: "" }, { HOME: home, PATH: "", CHIEF_DATA_DIR: join(repo, "kept", "chief") }]) {
+        const f = strongFacts(repo, env);
+        const chief = resolveChiefDataDir(env);
+        const secrets = secretsDirOf(chief);
+        expect(secrets.startsWith(chief + sep)).toBe(true);
+        expect(f.privateDirs).toContain(chief);
+        for (const open of [f.widgetsDir, f.workspace]) expect(secrets === open || secrets.startsWith(open + sep)).toBe(false);
+        expect(has(["chmod", "0700", chief], FACTS.user, strongPlan({ ...FACTS, privateDirs: f.privateDirs }))).toBe(true);
+      }
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 });

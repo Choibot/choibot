@@ -6,8 +6,13 @@
 import { execFile } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { chiefCronArgs, chiefCronEnv, hardenedCronArgs, hardenedRunRefusal, strongTask, strongTaskCall } from "./lib/chief-cron.mjs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  askRunPass, chiefCronArgs, chiefCronEnv, cronPrompt, endRunPass, hardenedCronArgs, hardenedRunRefusal, maskPairs,
+  strongTask, strongTaskCall,
+} from "./lib/chief-cron.mjs";
+import { maskText } from "./lib/secret-mask.mjs";
 import { agentEnv } from "./lib/agent-env.mjs";
 import { runFailure } from "./lib/cron-failure.mjs";
 import { runModel } from "./lib/cron-model.mjs";
@@ -20,6 +25,10 @@ const TAIL_CHARS = 4000;
 // Telegram (4096-char message limit) as a visible tldr + expandable details.
 const SUMMARY_CHARS = 3900;
 const DEFAULT_TIMEOUT_MIN = 30; // matches validateSpec()'s default in cronspec.ts
+// The longest prompt word, in UTF-8 bytes: one argv word of the system, and the helper's text_ok
+// (server/agents/runtimes/claude-commands.ts CLAUDE_TEXT_MAX).
+const PROMPT_WORD_MAX = 131071;
+const TOO_LONG = "The task's text is too long to start. Make it shorter.";
 
 const name = process.argv[2];
 const dataDir = process.env.CRON_DATA_DIR;
@@ -37,16 +46,16 @@ if (!spec) { console.error(`no spec for job ${name}`); process.exit(2); }
 if (!spec.enabled) process.exit(0);
 
 const claudeBin = process.env.CLAUDE_CODE_EXECUTABLE || "claude";
-// The task's instructions end with the fixed result paragraph (lib/cron-result.mjs): the
-// answer then ends with one line that says if a person must look at it.
-const args = ["-p", withResultInstruction(spec.prompt), "--dangerously-skip-permissions"];
+const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+// The flags after the prompt; the prompt goes in front of them when the run starts (below).
+const flags = ["--dangerously-skip-permissions"];
 // A task with no model of its own runs on Settings → Model (lib/cron-model.mjs).
-args.push("--model", runModel(spec, process.env));
-if (spec.effort) args.push("--effort", spec.effort);
-args.push(...chiefCronArgs(process.env));
+flags.push("--model", runModel(spec, process.env));
+if (spec.effort) flags.push("--effort", spec.effort);
+flags.push(...chiefCronArgs(process.env));
 // Hardened deployment only (ruling 2c-8-a): no project settings, hooks or MCP
 // servers from the cwd. Otherwise nothing is added.
-args.push(...hardenedCronArgs(process.env));
+flags.push(...hardenedCronArgs(process.env));
 // Bill the box's subscription login, same as interactive agents (terminal.ts).
 let env = { ...process.env };
 delete env.ANTHROPIC_API_KEY;
@@ -90,6 +99,8 @@ const cwd = spec.workdir || process.env.WORKSPACE_DIR || process.cwd();
 // Strong with the agents' login: the task runs as the agents' account, so these checks of a
 // console-uid run do not apply; the helper checks the cwd against its roots.
 const refused = account.error || strong ? null : hardenedRunRefusal(env, cwd);
+// The run pass of this run (chief core on): only a run that starts asks one. finish() ends it.
+let runPass = null;
 
 if (account.error) {
   // Running under the wrong login is the failure this check exists to stop, so a job naming a
@@ -103,19 +114,36 @@ if (account.error) {
   // keeps the console env: the checks above and the Telegram fallback read it.
   // Strong: sudo runs the helper as the agents' account; a stop is SIGTERM to sudo, which relays
   // it (SIGKILL would end sudo alone), and the helper ends the task a little later in any case.
-  const call = strong
-    ? strongTaskCall(strong, cwd, timeoutMinutes, args, agentEnv(env), one.oneSignIn)
-    : { bin: claudeBin, args, env: agentEnv(env) };
-  const child = execFile(call.bin, call.args, {
-    cwd,
-    env: call.env, timeout: timeoutMinutes * 60_000, killSignal: strong ? "SIGTERM" : "SIGKILL",
-    maxBuffer: 16 * 1024 * 1024,
-  }, finish);
+  // The pass lets the task's commands use a secret; with no pass the run goes on (one stderr line).
+  runPass = await askRunPass(process.env, name, timeoutMinutes);
+  env = chiefCronEnv(env, name, runPass);
+  let child;
+  try {
+    // The task's instructions end with the fixed result paragraph (lib/cron-result.mjs): the
+    // answer then ends with one line that says if a person must look at it. With a run pass the
+    // secrets block goes in front of them.
+    const args = ["-p", withResultInstruction(cronPrompt(spec.prompt, REPO_DIR, runPass)), ...flags];
+    // A word over the limit never starts. The spec check counts the block, so only a spec from
+    // before it, or one written by hand, gets here: one fixed reason, no part of the text.
+    if (Buffer.byteLength(args[1], "utf8") > PROMPT_WORD_MAX) throw Object.assign(new Error(TOO_LONG), { code: "E2BIG" });
+    const call = strong
+      ? strongTaskCall(strong, cwd, timeoutMinutes, args, agentEnv(env), one.oneSignIn)
+      : { bin: claudeBin, args, env: agentEnv(env) };
+    child = execFile(call.bin, call.args, {
+      cwd,
+      env: call.env, timeout: timeoutMinutes * 60_000, killSignal: strong ? "SIGTERM" : "SIGKILL",
+      maxBuffer: 16 * 1024 * 1024,
+    }, finish);
+  } catch (e) {
+    // A start that throws at once (the word above, a NUL byte in a word) never calls back: the
+    // same end as a failed run, so the run is kept, the console is told and the pass ends.
+    finish(e, "", "");
+  }
   // claude -p inherits a piped stdin — close it immediately so the run starts
   // promptly. claude still prints a "no stdin data received in 3s" warning to
   // stderr regardless (and execFile ignores any stdio option, so stdin can't be
   // /dev/null); the success notify path below excludes stderr for this reason.
-  child.stdin?.end();
+  child?.stdin?.end();
 }
 
 function finish(err, stdout, stderr) {
@@ -124,14 +152,21 @@ function finish(err, stdout, stderr) {
   // is a *string* for spawn failures (ENOENT/EACCES) and absent on timeout.
   const exitCode = err && typeof err.code === "number" ? err.code : err ? null : 0;
   const ok = !err;
+  // Each value of the secrets file (and the run pass) becomes [secret NAME] in the task's texts
+  // before anything is cut, read, kept or sent: so outputTail, the result, the summary and the
+  // Telegram fallback have no value, and no cut leaves a part of one.
+  const pairs = maskPairs(process.env, runPass);
+  const hide = (t) => maskText(String(t ?? ""), pairs);
+  stdout = hide(stdout);
+  stderr = hide(stderr);
   // A spawn failure or a timeout produces no output at all — without the error
   // message the run record would be an empty, undebuggable husk.
   let output = `${stdout}\n${stderr}`.trim();
-  if (err && !output) output = String(err.message ?? "").trim();
+  if (err && !output) output = hide(err.message).trim();
   const outputTail = output.slice(-TAIL_CHARS);
   // What the task said of its own run (the last line of its answer). Only a run that finished
   // keeps it: a run that failed or ran out of time is never "all clear", whatever it printed.
-  const said = ok ? readResultLine(String(stdout)) : { result: null, text: "" };
+  const said = ok ? readResultLine(stdout) : { result: null, text: "" };
   const failure = ok ? null : runFailure(err, exitCode, { strong: !!strong, oneSignIn: !!one?.oneSignIn, timeoutMinutes, output });
   const why = failure?.why ?? null;
   const result = {
@@ -141,14 +176,24 @@ function finish(err, stdout, stderr) {
   };
 
   const runDir = join(dataDir, "runs", name);
-  rmSync(runningFile, { force: true });
-  mkdirSync(join(runDir, "ring"), { recursive: true });
-  atomicWrite(join(runDir, "last.json"), result);
-  atomicWrite(join(runDir, "ring", `${startedAt}.json`), result);
-  const ring = readdirSync(join(runDir, "ring")).filter((f) => f.endsWith(".json")).sort();
-  for (const f of ring.slice(0, Math.max(0, ring.length - RING_KEEP))) {
-    rmSync(join(runDir, "ring", f), { force: true });
-  }
+  // last.json first, then the ring: a part that fails does not skip the next one, the notify or the
+  // end of the pass. One fixed line per failure: no error text (it can hold a path or a word of the task).
+  const part = (write) => {
+    try { write(); } catch { console.error(`[cron-runner] ${name}: the run record was not written`); }
+  };
+  part(() => {
+    rmSync(runningFile, { force: true });
+    mkdirSync(runDir, { recursive: true });
+    atomicWrite(join(runDir, "last.json"), result);
+  });
+  part(() => {
+    mkdirSync(join(runDir, "ring"), { recursive: true });
+    atomicWrite(join(runDir, "ring", `${startedAt}.json`), result);
+    const ring = readdirSync(join(runDir, "ring")).filter((f) => f.endsWith(".json")).sort();
+    for (const f of ring.slice(0, Math.max(0, ring.length - RING_KEEP))) {
+      rmSync(join(runDir, "ring", f), { force: true });
+    }
+  });
 
   // Every run notifies the console: the reader of the runs (the Coordinator, or the fleet
   // master) gets its state and adds a ticket when it needs the user. `result` (state and
@@ -170,7 +215,8 @@ function finish(err, stdout, stderr) {
   const sent = { name, ok, summary, telegram,
     ...(said.result ? { result: { state: said.result.state, sentence: said.result.sentence } } : {}),
     ...(why ? { why } : {}) };
-  void notify(sent).finally(() => process.exit(0));
+  // The pass ends with the run, also after a failure or a time limit (a failure of the end is ignored).
+  void Promise.allSettled([endRunPass(process.env, runPass), notify(sent)]).finally(() => process.exit(0));
 }
 
 // The Bot API: a fake of a test instance (CHIEF_TEST=1 and a loopback address, as

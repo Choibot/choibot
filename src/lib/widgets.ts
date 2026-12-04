@@ -1,5 +1,6 @@
 import { chiefFetch } from "./chief";
 import type { CheckedParts } from "../../server/widgets/parts";
+import { faultScript, faultsSeen, type FaultsSeen } from "./widgetFaults";
 // src/lib/widgets.ts — client side of agent widgets (spec 2026-10-22): fetch
 // helpers for /api/agents/:id/widgets, the bootstrap script that runs inside
 // each widget frame, and the parent half of the postMessage protocol. Pure
@@ -13,11 +14,14 @@ export type WidgetStatus = { at: number; ok: boolean; mode: "script" | "agent"; 
 export type WidgetInfo = {
   id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
-  htmlMtime: number; dataMtime: number | null; status: WidgetStatus | null;
+  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null;
 };
+// The css and the js of the widget kit (server/widgets/kit.ts).
+export type WidgetKit = { css: string; js: string };
 export type HistoryEntry = { at: number; data: unknown };
 // A full GET has kind, and html (kind html) or the checked parts (kind parts); a `since` GET has neither.
-export type WidgetPayload = { kind?: "html" | "parts"; html?: string; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
+// kit: only with html, and only when the widget's meta.json asks for the kit.
+export type WidgetPayload = { kind?: "html" | "parts"; html?: string; kit?: WidgetKit; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
 export type RefreshReply = { mode: "script"; data: unknown; status: WidgetStatus } | { mode: "agent" };
 
 // "asked agent…" gives up after this long with no new data.json.
@@ -73,6 +77,10 @@ export async function askWidget(agentId: string, wid: string, body: { text: stri
 
 export async function putWidgetState(agentId: string, wid: string, state: unknown): Promise<void> {
   await request(url(agentId, wid, "/state"), send("PUT", { state }));
+}
+
+export async function putWidgetFaults(agentId: string, wid: string, report: FaultsSeen): Promise<void> {
+  await request(url(agentId, wid, "/faults"), send("PUT", report));
 }
 
 export async function putWidgetUi(agentId: string, wid: string, ui: { width?: unknown; height?: unknown; autoRefresh?: unknown }): Promise<void> {
@@ -164,7 +172,8 @@ export function bootstrapScript(nonce: string): string {
 })();`;
 }
 
-// The Content-Security-Policy of a pinned page's frame and of the pin preview (the strip has none).
+// The Content-Security-Policy of a pinned page's frame and of the pin preview, and of each frame of a
+// page with the widget kit (framePolicy). A page with no kit has none in the strip.
 // Scripts, styles and fonts come inline or from three CDNs (fonts also from Google Fonts); images
 // and media from data: and blob: only. With the frame's sandbox, the page's document has no fetch,
 // socket, form, popup or outside image: it gets its data from the console (the refresh script,
@@ -197,8 +206,10 @@ const attr = (v: string): string => v.replace(/&/g, "&amp;").replace(/"/g, "&quo
 // A policy: its <meta> goes before every element of the page, after the doctype if there is one,
 // else at the start. No doctype is added, so the page keeps its mode. The bootstrap keeps its place,
 // but never comes before the meta.
-export function injectBootstrap(html: string, js: string, policy?: string): string {
-  const tag = `<script>${js}</script>`;
+// A kit: its css and then its js come right after the bootstrap, so before the page's own rules and
+// scripts. With no kit the output is the same as before the kit, byte for byte.
+export function injectBootstrap(html: string, js: string, policy?: string, kit?: WidgetKit): string {
+  const tag = `<script>${js}</script>${kit ? `<style>${kit.css}</style><script>${kit.js}</script>` : ""}`;
   const m = /<head(\s[^>]*)?>/i.exec(html);
   let at: number;
   if (m) at = m.index + m[0].length;
@@ -217,7 +228,24 @@ export function injectBootstrap(html: string, js: string, policy?: string): stri
   return html.slice(0, metaAt) + meta + html.slice(metaAt, at) + tag + html.slice(at);
 }
 
-export type FrameMessage = { type: "ready" } | { type: "call"; reqId: number; method: string; args: unknown };
+// A page with the kit always has PAGE_POLICY, also in the strip. With no kit: the policy as given.
+export function framePolicy(policy: string | undefined, kit: boolean): string | undefined {
+  return kit ? PAGE_POLICY : policy;
+}
+
+// The whole document of a widget's frame. `fontCss` (the console's letters, lib/consoleFont) goes
+// before the kit's css in the same <style>; with no kit it is not used. A page with the kit also gets the
+// script that looks for faults (lib/widgetFaults), after the bootstrap.
+export function frameDoc(o: { html: string; nonce: string; policy?: string; kit?: WidgetKit; fontCss?: string }): string {
+  const kit = o.kit && { css: (o.fontCss ?? "") + o.kit.css, js: o.kit.js };
+  const js = bootstrapScript(o.nonce) + (kit ? `\n${faultScript(o.nonce)}` : "");
+  return injectBootstrap(o.html, js, framePolicy(o.policy, !!kit), kit);
+}
+
+export type FrameMessage =
+  | { type: "ready" }
+  | { type: "call"; reqId: number; method: string; args: unknown }
+  | { type: "faults"; report: FaultsSeen };
 export type FrameReply = { choibot: 1; type: "reply"; reqId: number; ok: boolean; value?: unknown; error?: string };
 
 // Spec "postMessage protocol": accept only from this frame's window, with
@@ -233,7 +261,8 @@ export function acceptFrameMessage(
   if (d.type === "call" && typeof d.reqId === "number" && typeof d.method === "string") {
     return { type: "call", reqId: d.reqId, method: d.method, args: d.args };
   }
-  return null;
+  const report = d.type === "faults" ? faultsSeen(d) : null;
+  return report && { type: "faults", report };
 }
 
 // Navigation guard: load 1 is the srcdoc; any later load means the widget

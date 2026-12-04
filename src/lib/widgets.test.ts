@@ -1,15 +1,16 @@
 import { afterEach, describe, it, expect } from "vitest";
 import vm from "node:vm";
 import {
-  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, handleFrameCall,
+  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, frameDoc, framePolicy, handleFrameCall,
   injectBootstrap, mergeHistory, newNonce, onFrameLoad, PAGE_POLICY, readCollapsed, stripVisible, writeCollapsed,
   WidgetApiError, widgetAction, type RefreshReply, type WidgetApi, type WidgetInfo,
 } from "./widgets";
+import { faultScript } from "./widgetFaults";
 
 function info(over: Partial<WidgetInfo> = {}): WidgetInfo {
   return {
     id: "w", kind: "html", title: "W", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0,
-    hasRefresh: false, htmlMtime: 1, dataMtime: null, status: null, ...over,
+    hasRefresh: false, htmlMtime: 1, dataMtime: null, kit: null, status: null, ...over,
   };
 }
 
@@ -141,6 +142,71 @@ describe("injectBootstrap with no policy", () => {
   });
 });
 
+describe("injectBootstrap with a kit", () => {
+  const P = "default-src 'none'";
+  const kit = { css: ":where(p){margin:0}", js: "window.k=1" };
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${P}">`;
+  const tags = "<script>window.x=1</script><style>:where(p){margin:0}</style><script>window.k=1</script>";
+  const put = (html: string, policy?: string) => injectBootstrap(html, "window.x=1", policy, kit);
+  it("the order: policy, bootstrap, the kit's css, the kit's js, then the page", () => {
+    expect(put("<!doctype html><html><head><title>t</title></head><body></body></html>", P))
+      .toBe(`<!doctype html>${meta}<html><head>${tags}<title>t</title></head><body></body></html>`);
+    expect(put("<!doctype html><p>x</p>", P)).toBe(`<!doctype html>${meta}${tags}<p>x</p>`);
+    expect(put("<p>x</p>", P)).toBe(`${meta}${tags}<p>x</p>`);
+  });
+  it("before every style and script of the page, so the page's own rules win", () => {
+    const out = put('<head><style>p{margin:9px}</style><script>window.own=1</script></head><p>x</p>', P);
+    expect(out.indexOf("<style>p{margin:9px}")).toBeGreaterThan(out.indexOf("window.k=1"));
+    expect(out.startsWith(meta)).toBe(true);
+  });
+  it("with no policy the kit still comes right after the bootstrap", () => {
+    expect(put("<head></head>")).toBe(`<head>${tags}</head>`);
+    expect(put("<!doctype html><p>x</p>")).toBe(`<!doctype html>${tags}<p>x</p>`);
+    expect(put("<p>x</p>")).toBe(`${tags}<p>x</p>`);
+  });
+  it("a text with $& or $1 in the kit goes in as it is", () => {
+    expect(injectBootstrap("<p>x</p>", "a", undefined, { css: "$&", js: "'$1$`'" })).toBe("<script>a</script><style>$&</style><script>'$1$`'</script><p>x</p>");
+  });
+});
+
+describe("framePolicy", () => {
+  it("a page with the kit always has PAGE_POLICY, also in the strip", () => {
+    expect(framePolicy(undefined, true)).toBe(PAGE_POLICY);
+    expect(framePolicy(PAGE_POLICY, true)).toBe(PAGE_POLICY);
+    expect(framePolicy("default-src *", true)).toBe(PAGE_POLICY);
+  });
+  it("a page with no kit: the policy as given", () => {
+    expect(framePolicy(undefined, false)).toBeUndefined();
+    expect(framePolicy(PAGE_POLICY, false)).toBe(PAGE_POLICY);
+  });
+});
+
+describe("frameDoc", () => {
+  const html = "<!doctype html><html><head><title>t</title></head><body><p>x</p></body></html>";
+  const nonce = "n1";
+  it("a page with no kit: byte for byte the document of before, in the strip and on a page", () => {
+    for (const page of [html, "<p>x</p>", "<!-- c --><!doctype html><p>x</p>", ""]) {
+      expect(frameDoc({ html: page, nonce })).toBe(injectBootstrap(page, bootstrapScript(nonce)));
+      expect(frameDoc({ html: page, nonce })).toBe(injectBefore(page, bootstrapScript(nonce)));
+      expect(frameDoc({ html: page, nonce, policy: PAGE_POLICY })).toBe(injectBootstrap(page, bootstrapScript(nonce), PAGE_POLICY));
+    }
+  });
+  it("a font with no kit changes nothing", () => {
+    expect(frameDoc({ html, nonce, fontCss: "@font-face{}" })).toBe(injectBootstrap(html, bootstrapScript(nonce)));
+  });
+  it("a page with the kit: PAGE_POLICY also in the strip, and the font before the kit's css in one <style>", () => {
+    const kit = { css: "KITCSS", js: "KITJS" };
+    const want = injectBootstrap(html, `${bootstrapScript(nonce)}\n${faultScript(nonce)}`, PAGE_POLICY, { css: "@font-face{}KITCSS", js: "KITJS" });
+    expect(frameDoc({ html, nonce, kit, fontCss: "@font-face{}" })).toBe(want);
+    expect(frameDoc({ html, nonce, kit, fontCss: "@font-face{}", policy: PAGE_POLICY })).toBe(want);
+    expect(want).toContain("</script><style>@font-face{}KITCSS</style><script>KITJS</script><title>");
+  });
+  it("a font that could not be read: the kit's css alone", () => {
+    expect(frameDoc({ html, nonce, kit: { css: "KITCSS", js: "KITJS" }, fontCss: "" })).toContain("<style>KITCSS</style>");
+    expect(frameDoc({ html, nonce, kit: { css: "KITCSS", js: "KITJS" } })).toContain("<style>KITCSS</style>");
+  });
+});
+
 describe("newNonce", () => {
   it("is 32 hex chars and new each time", () => {
     const a = newNonce();
@@ -229,6 +295,15 @@ describe("acceptFrameMessage", () => {
     expect(acceptFrameMessage({ source: frame, data: { choibot: 1, type: "ready" } }, ctx)).toBeNull();
     expect(acceptFrameMessage({ source: frame, data: { nonce: "n", type: "ready" } }, ctx)).toBeNull();
     expect(acceptFrameMessage({ source: frame, data: "ready" }, ctx)).toBeNull();
+  });
+  it("a fault report: from this frame with this nonce only, and nothing of it but known kinds and numbers", () => {
+    const data = { choibot: 1, nonce: "n", type: "faults", size: "box", theme: "dark", width: 260, height: 180, agentId: "other", widgetId: "other", faults: [{ kind: "wide", over: 9, html: "<b>" }] };
+    const report = { size: "box", theme: "dark", width: 260, height: 180, faults: [{ kind: "wide", over: 9 }] };
+    expect(acceptFrameMessage({ source: frame, data }, ctx)).toEqual({ type: "faults", report });
+    expect(acceptFrameMessage({ source: {}, data }, ctx)).toBeNull();
+    expect(acceptFrameMessage({ source: frame, data: { ...data, nonce: "x" } }, ctx)).toBeNull();
+    expect(acceptFrameMessage({ source: frame, data }, { ...ctx, navigated: true })).toBeNull();
+    expect(acceptFrameMessage({ source: frame, data: { ...data, faults: "all" } }, ctx)).toBeNull();
   });
   it("refuses a call with no numeric reqId or no method, and unknown types", () => {
     expect(acceptFrameMessage({ source: frame, data: { choibot: 1, nonce: "n", type: "call", reqId: "1", method: "ask" } }, ctx)).toBeNull();

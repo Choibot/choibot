@@ -21,9 +21,9 @@ describe("buildMethodWorker", () => {
   const on = buildMethodWorker({ chief: true });
   const off = buildMethodWorker({ chief: false });
 
-  it("both variants: at most 230 words, one heading, the three skills, the repo folder", () => {
+  it("both variants: at most 260 words, one heading, the three skills, the repo folder", () => {
     for (const t of [on, off]) {
-      expect(words(t)).toBeLessThanOrEqual(230);
+      expect(words(t)).toBeLessThanOrEqual(260);
       expect(t.startsWith("## Build method\n")).toBe(true);
       for (const s of SKILLS) expect(t).toContain(s);
       expect(t).toContain(`\`${names().repoFolder}/specs/\``);
@@ -91,10 +91,11 @@ describe("BUILD_METHOD_LEAD and FIRST_TASK_DIRECT", () => {
     expect(BUILD_METHOD_LEAD).toContain("Approve the spec yourself");
   });
   it("the lead reads the code itself, starts a reviewer only for safety code, runs the full tests one time", () => {
-    expect(words(BUILD_METHOD_LEAD)).toBeLessThanOrEqual(120);
+    expect(words(BUILD_METHOD_LEAD)).toBeLessThanOrEqual(170);
     expect(BUILD_METHOD_LEAD).toContain("Read the code of each pull request yourself.");
     expect(BUILD_METHOD_LEAD).toContain("Start an independent reviewer only for safety code (root parts, secrets and tokens, access walls, money): one read, and a second read only after a blocking finding.");
-    expect(BUILD_METHOD_LEAD).toContain("Run the full tests one time for each pull request, on its last head.");
+    expect(BUILD_METHOD_LEAD).toContain("Ask in each brief for ONE full test run on the last head, with the head sha and the counts in the report.");
+    expect(BUILD_METHOD_LEAD).toContain("do not run them again, also for safety code.");
     expect(BUILD_METHOD_LEAD).toContain("Put no extra review rounds in a brief.");
   });
   it("the first task line", () => {

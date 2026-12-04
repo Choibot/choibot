@@ -17,6 +17,7 @@ import {
 } from "./terminal.js";
 import { Scrollback } from "./scrollback.js";
 import type { AgentExec, Attachment } from "./terminal.js";
+import { SUDO_RUN_ENV } from "../widgets/runner.js";
 import { resumeAgent, switchAccount, type RecoveryCtx } from "./recovery.js";
 import type { AgentRecord } from "./store.js";
 import { ChiefWait } from "../chief/chiefwait.js";
@@ -825,6 +826,21 @@ describe("helper argv and env (Phase 2c)", () => {
     expect(sudoers?.[1].split(" ")).toEqual(both);
     const helper = /^readonly ENV_KEEP=\(([^)]+)\)$/m.exec(readFileSync(HELPER, "utf8"));
     expect(helper?.[1].split(" ")).toEqual(both);
+  });
+
+  it("the helper's RUN_ENV_KEEP is what sudo gets for a widget script (SUDO_RUN_ENV, both spellings, PATH set by the helper); sudoers keeps each key", () => {
+    const helper = /^readonly RUN_ENV_KEEP=\(([^)]+)\)$/m.exec(readFileSync(HELPER, "utf8"));
+    const runKeep = helper?.[1].split(" ") ?? [];
+    const spell = (k: string) => (k.startsWith("CHOIBOT_") ? [k, k.replace(/^CHOIBOT_/, "CHOIBOT_")] : [k]);
+    const fromConsole = SUDO_RUN_ENV.filter((k) => k !== "PATH").flatMap(spell);
+    expect(new Set(runKeep)).toEqual(new Set(fromConsole));
+    expect(runKeep).toHaveLength(new Set(runKeep).size);
+    expect(runKeep).toEqual(expect.arrayContaining(["CHOIBOT_AGENT_PASS", "CHOIBOT_AGENT_PASS", "PORT"]));
+    // PATH: sudo's own (secure_path), and the helper sets the agent's; every other key crosses sudo.
+    const sudoers = new Set(/env_keep \+= "([^"]+)"/.exec(readFileSync(SUDOERS, "utf8"))?.[1].split(" "));
+    for (const k of runKeep) expect(sudoers.has(k), k).toBe(true);
+    // A run through the helper: what the console gives sudo is in SUDO_ENV_KEEP (the agents' list).
+    for (const k of SUDO_RUN_ENV.filter((k) => k !== "PATH")) expect(SUDO_ENV_KEEP, k).toContain(k);
   });
 
   it("helperArgv: sudo -n -u #<uid> <helper> <verb>, no --preserve-env (sudo logs its values) and no env value", () => {

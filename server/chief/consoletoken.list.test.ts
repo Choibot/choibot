@@ -1,6 +1,7 @@
 // The list of what the token of the console's own account opens (consoletoken.ts). Each start of the
-// console writes it, with or without strong protection; with none it opens ONE route, the notice of
-// a script. Two proofs: who names the token or takes its level in the source, and each route asked.
+// console writes it, with or without strong protection; with none it opens TWO routes, the notice of
+// a script and the run pass of a recurring task. Two proofs: who names the token or takes its level
+// in the source, and each route asked.
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -16,13 +17,17 @@ import { chiefPaths } from "./paths.js";
 import type { QueueActions } from "./queue/actions.js";
 import { registerQueueApi, type QueueApiDeps } from "./queue/api.js";
 import { registerRelaunchRoute, type ChiefRelaunchCtx } from "./relaunch.js";
+import { registerSecretsApi, SECRETS_API_ERR } from "../secrets/api.js";
+import { RunPassStore } from "../secrets/pass.js";
+import { SecretStore, secretsDirOf } from "../secrets/store.js";
 
 const SERVER = fileURLToPath(new URL("..", import.meta.url));
 const NOTICE = "POST /api/queue/notice";
+const PASS = "POST /api/secrets/pass";
 const WHAT_TO_CHECK = [
   'A place that names the console token or takes the level "console" is new or gone.',
   "The token is there on each install, also with no strong protection, where a program of the person's own account can read it.",
-  "Check a new one: with no strong protection the gate gets no console token (boot.ts), and the place opens nothing but the notice.",
+  "Check a new one: with no strong protection the gate gets no console token (boot.ts), and the place opens nothing but the notice and the run pass.",
   "Then write it in this list.",
 ].join(" ");
 
@@ -61,9 +66,10 @@ describe("who names the console token or takes its level (server/, no tests)", (
       "chief/auth.ts": { CONSOLE_HEADER: 2, "x-choibot": 1, consoleToken: 2 },
       // Made at each start; given to the gate with strong protection only.
       "chief/boot.ts": { makeConsoleToken: 2, noticeToken: 3, writeConsoleToken: 2, consoleToken: 2 },
-      // The notice route: the one route that takes the token with no strong protection.
-      "index.ts": { noticeToken: 1, writeConsoleToken: 1 },
+      // The two routes that take the token with no strong protection: the notice and the run pass.
+      "index.ts": { noticeToken: 2, writeConsoleToken: 1 },
       "chief/queue/api.ts": { CONSOLE_HEADER: 2, consoleToken: 1, "notice?.token": 1, '!== "console"': 1 },
+      "secrets/api.ts": { CONSOLE_HEADER: 2, consoleToken: 1, '!== "console"': 1 },
       // With strong protection: its short list of routes.
       "chief/access.ts": { CONSOLE_RULES: 2, '=== "console"': 1, "console:": 2 },
       // A refusal: this level has no agent, so it has no messages.
@@ -81,9 +87,10 @@ describe("who names the console token or takes its level (server/, no tests)", (
   });
 });
 
-// The routes of the chief (pairing, devices, brain, Queue), on a real core, each asked two times: with
-// no credential and with the console token alone. A start per walk, so that neither sees the other's.
-describe("with no strong protection the console token opens the notice route and nothing else", () => {
+// The routes of the chief (pairing, devices, brain, Queue, secrets), on a real core, each asked two
+// times: with no credential and with the console token alone. A start per walk, so that neither sees
+// the other's.
+describe("with no strong protection the console token opens the notice route and the run pass route, and nothing else", () => {
   const dirs: string[] = [];
   // A pairing link is printed for the person who starts the console.
   beforeEach(() => { vi.spyOn(console, "warn").mockImplementation(() => {}); });
@@ -118,6 +125,10 @@ describe("with no strong protection the console token opens the notice route and
       weekMetrics: () => weekCounts(core), hardened: () => core.hardened(), prWatch: { refreshSoon: () => {} }, previewEnabled: true,
       autoAnswer: part, merge: part, share: part, work: part, notice: { devices: core.devices, token: () => core.noticeToken }, log: vi.fn(),
     } as QueueApiDeps);
+    registerSecretsApi(app, {
+      gate: core.gate, store: new SecretStore(secretsDirOf(root)), passes: new RunPassStore(), agents,
+      runner: { devices: core.devices, token: () => core.noticeToken }, log: vi.fn(),
+    });
     await app.ready();
     const { id } = await core.queue.add({ kind: "question", agentId: "a1", createdBy: { agentId: "a1", kind: "worker" }, repo: "app", area: "app", title: "t", body: "b", blocking: false });
     const answers: Record<string, string> = {};
@@ -125,7 +136,7 @@ describe("with no strong protection the console token opens the notice route and
       const url = route.replace(":id", route.startsWith("/api/queue/") ? id : "a1").replace(/:\w+/g, "x");
       const res = await app.inject({
         method: method as "GET", url, headers: withToken ? { [CONSOLE_HEADER]: own } : {},
-        ...(method === "GET" ? {} : { payload: route === "/api/queue/notice" ? { title: "t", body: "b" } : { label: "x", value: "approve", minutes: 60 } }),
+        ...(method === "GET" ? {} : { payload: route === "/api/queue/notice" ? { title: "t", body: "b" } : route === "/api/secrets/pass" ? { job: "x", minutes: 60 } : { label: "x", value: "approve", minutes: 60 } }),
       });
       const error = (res.headers["content-type"] ?? "").toString().includes("json") ? (res.json() as { error?: unknown }).error : undefined;
       answers[`${method} ${route}`] = `${res.statusCode} ${typeof error === "string" ? error : ""}`.trim();
@@ -139,7 +150,9 @@ describe("with no strong protection the console token opens the notice route and
     const own = await walk(env, true);
     expect(none[NOTICE]).toBe("403 only a script of the console's own account");
     expect(own[NOTICE]).toBe("200");
-    expect(own).toEqual({ ...none, [NOTICE]: "200" });
+    expect(none[PASS]).toBe(`403 ${SECRETS_API_ERR.passOnly}`);
+    expect(own[PASS]).toBe("200");
+    expect(own).toEqual({ ...none, [NOTICE]: "200", [PASS]: "200" });
     // The walk is not empty: these routes are there, and most refuse a caller with no credential.
     expect(Object.values(none).length).toBeGreaterThanOrEqual(40);
     expect(Object.values(none).filter((a) => a.startsWith("403 ")).length).toBeGreaterThanOrEqual(29);

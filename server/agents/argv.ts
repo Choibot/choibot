@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { envKey, names } from "../names.mjs";
 import { buildMethodWorker } from "./method.js";
 import { chiefCli } from "../chief/paths.js";
+import { secretsBrief, widgetKeyLine } from "../../bin/lib/secret-brief.mjs";
 
 // Standing instruction appended to every worktree (repo) agent's system
 // prompt: how to surface docs/artifacts in the console's Docs view. Workspace
@@ -46,19 +47,22 @@ export function repoAgentPrompt(kind?: string): string {
 export const PIN_TICKET_LINE =
   'To keep a widget as a page in the sidebar, ask with a pin ticket. Only the user pins. The form: `{"kind":"question","title":"…","body":"…","pin":{"widget":"<widget id>"}}`.';
 
-export function widgetsPrompt(dir: string, opts: { cli: string; pin?: boolean }): string {
+// The key sentence of a refresh script: with the chief core (opts.secrets) a key comes through
+// `secret run` (bin/lib/secret-brief.mjs); without it, the sentence of before.
+export function widgetsPrompt(dir: string, opts: { cli: string; pin?: boolean; secrets?: boolean }): string {
   const cli = opts.cli;
   return [
     "Console widgets: you can show the user small live UIs in a strip above your terminal. Your widget folder is " +
       dir + "/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars).",
     "Files in a widget folder:",
     '- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.',
-    `- refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, ${envKey("WIDGET_DIR")}, ${envKey("AGENT_ID")}): read keys from files, not from env.`,
-    "- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json or status.json: the console owns them.",
+    `- refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, ${envKey("WIDGET_DIR")}, ${envKey("AGENT_ID")}): ${opts.secrets ? widgetKeyLine(cli) : "read keys from files, not from env"}.`,
+    "- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json, status.json or faults.json: the console owns them.",
     "Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.",
     "Make a widget when the user asks for a page to pin in the sidebar, or asks to watch or track a number or a state over time.",
-    `Widgets: prefer parts. Write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run \`${cli} widget parts\` one time for the list, and \`${cli} widget check <id>\` before you tell the user. Write widget.html only for a drawing that parts cannot make.`,
-    `Before you write a widget.html, run \`${cli} widget html\` for its rules and the frame API.`,
+    `Use parts for a state, a form or a button: write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run \`${cli} widget parts\` one time for the list, and \`${cli} widget check <id>\` after each change.`,
+    `Use a page with the kit (widget.html, and "kit": 1 in meta.json) when the user will look at it. Before you write a widget.html, run \`${cli} widget html\` for the kit, its rules and the frame API.`,
+    `Last step for each widget: run \`${cli} widget look <id>\`, open each picture, repair what you see, and only then say that it is done.`,
     ...(opts.pin ? [PIN_TICKET_LINE] : []),
   ].join("\n");
 }
@@ -117,7 +121,7 @@ export function agentPrompt(
   repo?: { noRemote?: boolean },
 ): string {
   const noRemote = repo?.noRemote === true && !!rec.repo;
-  const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { cli: chief?.cli ?? chiefCli(process.cwd()), pin: !!chief });
+  const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { cli: chief?.cli ?? chiefCli(process.cwd()), pin: !!chief, secrets: !!chief });
   const withMethod = method === true && !!rec.repo;
   // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
   const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;
@@ -126,12 +130,13 @@ export function agentPrompt(
     ? `${withDocs}\n\n${noRemote ? cloneLocalPrompt(chief.cli, baseBranch) : clonePushPrompt(chief.cli, baseBranch)}`
     : noRemote && chief && rec.repo ? `${withDocs}\n\n${localRepoPrompt(chief.cli, baseBranch)}` : withDocs;
   // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> messages
-  // -> build method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents.
+  // -> secrets -> build method -> brain. The queue paragraph replaces ISSUE_AGENT_PROMPT for issue agents.
   // Without the chief the build method comes last, and there are no messages (they need the core).
   if (!chief) return withMethod ? `${base}\n\n${buildMethodWorker({ chief: false, noRemote })}` : base;
   // The report line only for a starter that the worker may write to (the master or its lead).
   const report = workerMsgLineFor(chief.cli, rec.spawnedBy);
-  const messages = `## Messages\n${msgPrompt(chief.cli)}${report ? `\n${report}` : ""}`;
+  // The secrets block follows the messages as a paragraph of its own (its commands need the core).
+  const messages = `## Messages\n${msgPrompt(chief.cli)}${report ? `\n${report}` : ""}\n\n${secretsBrief(chief.cli)}`;
   // A role lead's worker: the rule against outward acts in the merge rule's slot, the role's
   // rules, and the role queue text (the doc item form, no word of code work). It has no repo,
   // so no build method.

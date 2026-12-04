@@ -5,6 +5,7 @@
 //   GET  /api/queue/:id/media/:name         any session (a preview's image)
 //   GET  /api/queue/:id/page                any session (the checked rich part, as JSON)
 //   GET  /api/queue/:id/doc                 USER only: the text of a doc item (the one route that carries it)
+//   GET  /api/queue/:id/files/:n            USER only: file n of an item, as a download (files.ts)
 //   POST /api/queue                         AGENT | LEAD | MASTER | COORDINATOR
 //   POST /api/queue/notice                  CONSOLE (a script of the console's own account, from this
 //                                           server): a plain ticket (notice.ts), with limits
@@ -22,7 +23,7 @@
 // A non-USER caller of a USER route gets 403 pair-required (decision 12). A
 // request with agent headers is never USER (callerOf), so no agent request
 // can produce an answer with by: "user".
-import { readFile } from "node:fs/promises";
+import { open, readFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -41,6 +42,7 @@ import type { AutoAnswer } from "./auto.js";
 import type { QueueMerge } from "./merge.js";
 import type { QueueShare } from "./share.js";
 import { createdByOf, QueueAddError, type CreatedBy } from "./add.js";
+import { fileName } from "./files.js";
 import { MEDIA_NAME_RE } from "./media.js";
 import { ANSWER_IMAGE_RE, answerKeeps } from "./answerImages.js";
 import { MAX_UPLOAD_BYTES } from "../../agents/upload.js";
@@ -52,10 +54,11 @@ import { isRecentAuto, isUndelivered } from "./sections.js";
 import { parseAddInput, type AddInputValue } from "./schema.js";
 import type { QueueStore } from "./store.js";
 import { isAgentItem, type QueueItem } from "./types.js";
+import { maskDeep } from "../../secrets/mask.js";
 
 export type QueueApiDeps = {
   gate: ChiefGate; undoMs: number; store: QueueStore; actions: QueueActions;
-  add: (agentId: string, input: AddInputValue, createdBy: CreatedBy) => Promise<{ id: string; created: boolean }>;
+  add: (agentId: string, input: AddInputValue, createdBy: CreatedBy) => Promise<{ id: string; created: boolean; note?: string }>;
   events: Pick<EventQueue, "addQueue">; agents: Pick<SessionStore, "load">;
   weekMetrics: () => Promise<Counts>; hardened(): boolean;
   prWatch: Pick<PrWatch, "refreshSoon">; previewEnabled: boolean;
@@ -249,6 +252,34 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
       .header("x-content-type-options", "nosniff").header("cache-control", "private, no-store").send(text);
   }));
 
+  // File n of an item (files.ts), as the queue stored it: for the paired user only (gateUser), as
+  // the document. Any bytes of an agent, so never a page of the console and never a type that a
+  // browser shows: an attachment of type application/octet-stream, no sniffing, in a sandbox with
+  // no source allowed. Sent as a stream (a file has up to 50 MB). The name was made safe at the
+  // add, and is made safe again here (the item's file could be edited by hand).
+  app.get("/api/queue/:id/files/:n", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    const n = (req.params as { n: string }).n;
+    const item = /^\d$/.test(n) ? await d.store.get(idOf(req)) : null;
+    const file = item?.files?.[Number(n)];
+    if (!item || !file) return reply.code(404).send({ error: ERR.notFound });
+    let fh: FileHandle;
+    try {
+      fh = await open(d.store.filePath(item.id, Number(n)), "r");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return reply.code(404).send({ error: ERR.notFound });
+      throw e;
+    }
+    let size: number;
+    try { size = (await fh.stat()).size; } catch (e) { await fh.close(); throw e; }
+    return reply.header("content-type", "application/octet-stream")
+      .header("content-length", size)
+      .header("content-disposition", `attachment; filename="${fileName(file.name)}"`)
+      .header("content-security-policy", "sandbox; default-src 'none'")
+      .header("x-content-type-options", "nosniff").header("cache-control", "private, no-store")
+      .send(fh.createReadStream());
+  }));
+
   app.post("/api/queue", guard(async (req, reply) => {
     if (!gateRoute(gate, reply)) return reply;
     const caller = await gate.caller(req);
@@ -267,10 +298,11 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     const v = parseAddInput(body, { previewEnabled: d.previewEnabled });
     if (!v.ok) return reply.code(400).send({ error: v.error });
     const rec = await d.agents.load(agentId);
-    const { id, created } = await d.add(agentId, v.value, createdByOf(caller, rec));
+    const { id, created, note } = await d.add(agentId, v.value, createdByOf(caller, rec));
     if (workItem) await d.work!.link(agentId, workItem, id);
     if (created) await digest(id);
-    return { id };
+    // An open ticket for the same PR took the add's place: the note says what was not taken.
+    return { id, ...(note ? { note } : {}) };
   }));
 
   // A notice (notice.ts): a plain ticket of a script that runs as the console's own account, on this
@@ -296,7 +328,9 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
       const live = notices.filter(isLive);
       // The same text while it still waits is the same notice. Once it is closed, the same text is a
       // new ticket: a problem that comes back must not be silent.
-      const same = live.find((i) => i.title === v.value.title && i.body === v.value.body);
+      // The stored copy has the mask of secrets (store.ts), so the new text gets it before the compare.
+      const m = maskDeep({ title: v.value.title, body: v.value.body });
+      const same = live.find((i) => i.title === m.title && i.body === m.body);
       if (same) return { id: same.id };
       if (live.length >= NOTICE_LIMITS.open) return reply.code(429).send({ error: ERR.noticeOpen });
       const since = now() - NOTICE_LIMITS.hourMs;

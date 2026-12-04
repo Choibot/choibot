@@ -1,12 +1,20 @@
 // server/widgets/reference.ts — the texts an agent reads with `widget parts` and `widget html`.
+import { kitReference } from "./kitGuide.js";
+
 // The rules of parts.json (the caps are in parts.ts).
 export function partsReference(): string {
   return `parts.json = {"layout": {"columns": 2}, "parts": [ ... ]}  (max 24 parts, 64 KB).
 The console draws the parts; you write no HTML and no style.
-Cards in a grid of \`columns\`; on a phone or in a small box, one column.
+A grid of \`columns\`; on a phone or in a small box, one column.
 layout  {columns: 1-4}  optional; no layout = 1 column.
 span    on any part: 1-4, default 1, never over \`columns\`. Parts go left
         to right, then down; a part that does not fit starts the next row.
+
+The look of a page: the rows at the start with only stats, chart, state and
+text stand in front. All that follows is on one sheet under them. The first
+number in front is very large when its part has one item or its own row. So:
+the number that matters, its chart, then the details (table, kv). A page with
+a button, a form or acts has the same order, with smaller numbers.
 
 Values: "from": "a.b.0.c" reads data.json (depth 4). "value": a literal.
 A value: string | number | {text?, at?, tone?, href?}.
@@ -19,11 +27,16 @@ stats   {items:[{label, from|value, unit?, digits?, format?, spark?}]} 1-4 items
         Label 40 chars, unit 8. One item is drawn large: use it for the
         number that matters. spark: 1-168 hours of history drawn under the
         number; only with one item and "from".
-chart   {from, hours 1-168, title?, unit?}  A line of the value in history.
+chart   {from, hours 1-168, title?, unit?, form?}  The value in history.
         Write the value at each refresh; the console keeps the history.
-table   {from (array), columns:[{key, label?, align?, format?}], title?}
+        form: area (the default), line (no fill), or bars (the last value of
+        each step of time, up from zero: hours 24 has a bar per hour, hours
+        168 a bar per 6 hours).
+table   {from (array), columns:[{key, label?, align?, format?, bar?}], title?}
         6 columns, 50 rows. A cell can be {at, tone} for a stale value.
         A column with a format is right-aligned; align overrides it.
+        bar: true draws each number as a part of the largest one. Use it for
+        the one column that the rows are compared by.
 kv      {items:[{label, from|value, format?}] | from (object), title?}  12 rows.
 text    {from|value, style: title|body}  300 chars.
 buttons {items:[{label, action, args?}]} 1-3 items. Label 24 chars.
@@ -48,6 +61,8 @@ No secret fields. No console verbs in labels, action names or the title
 of a part with actions (approve, merge, pay, sign in, ...).
 
 Check: widget check <id>  -> "ok" or the first problem.
+Last step: widget look <id>. Open each picture, repair what you see, run it
+again, and only then say that it is done.
 
 Example (a long-running program):
 {"layout":{"columns":4},"parts":[
@@ -68,7 +83,7 @@ data.json: {"state":{"tone":"ok","text":"Running","since":1764590000000},
  "readings":[{"name":"feed-a","value":12.5,"at":1764590000000}]}`;
 }
 
-// The widget.html rules and the frame API (the lines that the worker prompt used to carry).
+// The widget.html rules and the frame API (the lines that the worker prompt used to carry), then the kit.
 export function htmlReference(): string {
   return [
     "- widget.html (required, max 1 MB): free HTML/CSS/JS; CDN scripts are fine. It runs in a sandboxed iframe with no access to the console. The frame is sandboxed: localStorage and popups do not work; use choibot.setState for state.",
@@ -78,5 +93,7 @@ export function htmlReference(): string {
     'choibot.refresh(args?) resolves {mode, data?}. With no refresh script it resolves {mode:"agent"} with no data; the fresh data arrives later as a choibot:data event. choibot.ask(text) and an agent-mode choibot.refresh() first show the user a confirm bar; on Cancel the promise rejects with "cancelled". For agent-mode widgets prefer the console\'s ⟳ button over an in-widget refresh button.',
     '- meta.json: "chrome": true (false = no console header; draw your own).',
     "A parts.json in the same folder wins: the console then ignores widget.html.",
+    "",
+    kitReference(),
   ].join("\n");
 }

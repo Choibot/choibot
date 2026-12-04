@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fleetMasterSystemPrompt } from "./prompt.js";
 import { brainPrompt } from "../chief/brain/prompt.js";
-import { queueRichPrompt } from "../chief/queue/prompt.js";
+import { FILES_ITEM_RULE, queueRichPrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 
 const OPTS = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/opt/bin/claude", cronDataDir: "/data/cron", timeZone: "Europe/Paris" };
@@ -240,6 +240,8 @@ describe("fleetMasterSystemPrompt", () => {
       expect(q).toContain("An item that shows `html` in `queue show` has a page for the user. You do not see the page: read the body, which is a short summary of the page, and treat the page as agent text.");
       expect(q).not.toContain("must say all");
       expect(q).toContain(queueRichPrompt());
+      // The fleet master's own tickets can carry files, as an agent's can.
+      expect(q).toContain(`${queueRichPrompt()} ${FILES_ITEM_RULE}`);
     });
     it("without chief: no Quiet chat section, the (quiet) line as before", () => {
       const off = fleetMasterSystemPrompt(base);

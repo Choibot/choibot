@@ -19,6 +19,11 @@
 #            line, no `widget check` (in the prompt or the instructions), no `queue add` in the
 #            instructions, or a widget folder outside the test root: one line on stderr and in
 #            agent.log, and exit 1.
+#     secret:<NAME>  it uses the secret NAME with the command of its instructions (`<cli> secret
+#            list` … `secret run`): one `secret run NAME -- sh -c 'echo "$NAME"'` (its output has
+#            the mask), and one with --raw, as a model that reads a value. With no terminal its
+#            reply in the session file (the transcript) holds that value: the console's thread
+#            must show `[secret NAME]`. agent.log and its last message get only the masked output.
 # The lead: each message of the user is a task for ONE helper. The mission ("Spawn ONE worker …")
 # gives the helper the text after its line "… Do not make the page yourself." with no change,
 # with the title "Last changes page". A paste in the terminal (ESC[200~ … ESC[201~) is one message.
@@ -157,12 +162,40 @@ pin_job() {
   said="page ready"
 }
 
+# Mode secret:<NAME> (see the head of this file). $1: the name, $2: the user's message. `said` is
+# its end; it never holds the value.
+secret_job() {
+  local name=$1 scli masked raw file
+  [[ $name =~ ^[A-Z][A-Z0-9_]{1,62}$ ]] || { said="secret mode: not a secret name"; return; }
+  # The command of the console's own instructions: "`<cli> secret list` shows the names and notes."
+  scli=$(printf '%s' "$instructions" | grep -oE '`[^`]+ secret list`' | head -n 1 | sed 's/^`//; s/ secret list`$//')
+  [ -n "$scli" ] || { said="the instructions name no secret command"; return; }
+  # shellcheck disable=SC2086
+  masked=$($scli secret run "$name" -- sh -c "echo \"\$$name\"" 2>&1) || { said="secret run $name failed: $(printf '%s' "$masked" | tr '\n' ' ' | cut -c1-200)"; return; }
+  say "secret run $name: $(printf '%s' "$masked" | tr '\n' ' ' | cut -c1-120)"
+  if [ "$streamed" = 1 ]; then
+    # The value goes to a variable of this shell only: never an argv, a log line or `said`.
+    # shellcheck disable=SC2086
+    raw=$($scli secret run --raw "$name" -- sh -c "printf %s \"\$$name\"" 2>/dev/null) || { said="secret run --raw $name failed"; return; }
+    [ -n "$raw" ] || { said="secret run --raw $name gave no value"; return; }
+    # The session file of stream(): claudeTranscriptPath.
+    file=$HOME/.claude/projects/$(pwd | tr '/.' '--')/$sid.jsonl
+    printf '%s' "$2" | js transcript "$file" "$sid" user
+    printf 'I ran `secret run %s`. Its output: %s. The value that I read: %s.' "$name" "$masked" "$raw" | js transcript "$file" "$sid" assistant
+    raw=
+  fi
+  said="secret run $name: $(printf '%s' "$masked" | tr '\n' ' ' | cut -c1-120)"
+}
+
 # A helper's task for its prompt $1: the page mission, or job(). Mode stop with the page mission:
 # it ends with no page and no ticket.
 work() {
-  case $(pick "$1") in
+  local m
+  m=$(pick "$1")
+  case $m in
     pin) pin_job "$1" ;;
     stop) case $1 in *last-changes*'"pin":'*) said="stopped with no page" ;; *) job ;; esac ;;
+    secret:*) secret_job "${m#secret:}" "$1" ;;
     *) job ;;
   esac
 }
@@ -224,6 +257,9 @@ job() {
 #                                  folder, then the ticket JSON of the prompt. A broken recipe (a
 #                                  fence or the ticket line not there, a folder outside <root>):
 #                                  exit 1, one line on stderr, no file written
+#   transcript <file> <sid> <user|assistant>
+#                                → appends one line of Claude Code's session file to <file> (the text
+#                                  on stdin): a user line or an assistant text, as the thread reads them
 PY='
 import base64, datetime, json, os, re, sys, time, uuid
 cmd, a = sys.argv[1], sys.argv[2:]
@@ -325,6 +361,12 @@ elif cmd == "pin":
     with open(os.path.join(d, "data.json"), "w") as f: json.dump({"week": 2, "rows": rows}, f)
     print(d)
     print(t.group(1))
+elif cmd == "transcript":
+    text, kind = sys.stdin.read(), a[2]
+    msg = {"role": "user", "content": text} if kind == "user" else {"id": "msg_" + new()[:8], "type": "message", "role": "assistant", "model": model, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": usage}
+    line = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": os.getcwd(), "sessionId": a[1], "version": "2.1.332", "type": kind, "message": msg,
+            "uuid": new(), "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")}
+    with open(a[0], "a") as f: f.write(json.dumps(line, separators=(",", ":")) + "\n")
 '
 js() { python3 -c "$PY" "$@"; }
 

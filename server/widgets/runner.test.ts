@@ -1,12 +1,14 @@
 // server/widgets/runner.test.ts — tests for the widget script runner.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { tmpdir, userInfo } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SUDO_ENV_KEEP, helperArgv, type AgentExec } from "../agents/terminal.js";
+import { RunPassStore } from "../secrets/pass.js";
 import { readStatus } from "./history.js";
-import { resolveRunnable, runScript, scriptEnv, type RunOpts } from "./runner.js";
+import { KILL_GRACE_MS, resolveRunnable, runScript, scriptEnv, type RunOpts } from "./runner.js";
 import { WidgetStore } from "./store.js";
 
 let base: string;
@@ -58,10 +60,30 @@ describe("resolveRunnable", () => {
   });
 });
 
+// A made-up run pass in the form of the routes (server/secrets/pass.ts PASS_RE).
+const PASS = "test-run-pass-".padEnd(43, "x");
+
+// The key names (never the values) of the env that a script sees: it prints them as JSON.
+const PRINT_KEYS = "keys=$(tr '\\0' '\\n' < /proc/$$/environ | cut -d= -f1 | tr '\\n' ' ')\nprintf '{\"keys\":\"%s\"}' \"$keys\"";
+const keysOf = (value: unknown): string[] => String((value as { keys: string }).keys).split(" ").filter(Boolean).sort();
+
 describe("scriptEnv", () => {
   it("passes only PATH, HOME, USER, LANG, TZ plus the widget vars", () => {
     const env = scriptEnv("/d", "a1", { PATH: "/bin", HOME: "/h", USER: "u", LANG: "C", TZ: "UTC", CONSOLE_COOKIE_SECRET: "s" });
     expect(env).toEqual({ PATH: "/bin", HOME: "/h", USER: "u", LANG: "C", TZ: "UTC", CHOIBOT_WIDGET_DIR: "/d", CHOIBOT_AGENT_ID: "a1" });
+  });
+  it("with a run pass: also the agent-pass key and PORT (the console's port), 9 keys", () => {
+    const env = scriptEnv("/d", "a1", { PATH: "/bin", HOME: "/h", USER: "u", LANG: "C", TZ: "UTC", PORT: "4123", CONSOLE_COOKIE_SECRET: "test-cookie" }, PASS);
+    expect(env).toEqual({
+      PATH: "/bin", HOME: "/h", USER: "u", LANG: "C", TZ: "UTC", CHOIBOT_WIDGET_DIR: "/d", CHOIBOT_AGENT_ID: "a1", CHOIBOT_AGENT_PASS: PASS, PORT: "4123",
+    });
+  });
+  it("with a run pass and no PORT in the console's env: the port that the console listens on with no PORT (3000)", () => {
+    expect(scriptEnv("/d", "a1", {}, PASS)).toEqual({ CHOIBOT_WIDGET_DIR: "/d", CHOIBOT_AGENT_ID: "a1", CHOIBOT_AGENT_PASS: PASS, PORT: "3000" });
+  });
+  it("with no pass: no pass key and no PORT, also when the console's env has them", () => {
+    const env = scriptEnv("/d", "a1", { PORT: "4123", CHOIBOT_AGENT_PASS: "test-pass-of-the-console", CHOIBOT_AGENT_PASS: "test-pass-new" });
+    expect(env).toEqual({ CHOIBOT_WIDGET_DIR: "/d", CHOIBOT_AGENT_ID: "a1" });
   });
 });
 
@@ -142,6 +164,17 @@ describe("runScript", () => {
     const r = await runScript({ file: join(base, "nope"), cwd: base, args: {}, env: scriptEnv(base, "a1"), maxOut: 1024 });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toMatch(/^spawn failed/);
+  });
+  it("a run pass is in the script's env only, never in its argv", async () => {
+    const s = await script(`cat /proc/$$/cmdline > "$CHOIBOT_WIDGET_DIR/cmdline"\ncat /proc/$$/environ > "$CHOIBOT_WIDGET_DIR/environ"\n${PRINT_KEYS}`);
+    const env = scriptEnv(s.dir, "a1", { PATH: process.env.PATH, PORT: "4123" }, PASS);
+    const r = await run(s, { env });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(keysOf(r.value)).toEqual(["CHOIBOT_AGENT_ID", "CHOIBOT_AGENT_PASS", "CHOIBOT_WIDGET_DIR", "PATH", "PORT"]);
+    const cmdline = await readFile(join(s.dir, "cmdline"), "utf8");
+    expect(cmdline.split("\0").filter(Boolean)).toEqual(["/bin/sh", s.file]);
+    expect(cmdline).not.toContain(PASS);
+    expect(parseEnviron(await readFile(join(s.dir, "environ"), "utf8"))).toMatchObject({ CHOIBOT_AGENT_PASS: PASS, PORT: "4123" });
   });
 });
 
@@ -354,5 +387,65 @@ describe("runScript through choibot-agent-exec run (hardened deployment)", () =>
     expect(r).toEqual({ ok: true, value: { argv0: s.file, argc: 0, cwd: await realpath(ws) } });
     expect(parseEnviron(await readFile(join(s.dir, "environ"), "utf8"))).toEqual(env);
     expect(await sudoCalls()).toEqual([]);
+  });
+
+  // ---- The run pass of the secrets (spec §2.6): the agent-pass key and PORT cross the hop.
+
+  it("with a run pass: sudo gets the agent-pass key and PORT in its env, never on argv; the script gets exactly these two keys more", async () => {
+    const s = await widgetScript(`cat /proc/$$/cmdline > "$CHOIBOT_WIDGET_DIR/cmdline"\ncat /proc/$$/environ > "$CHOIBOT_WIDGET_DIR/environ"\n${PRINT_KEYS}`);
+    const base = { PATH: "/usr/bin:/bin", HOME: "/home/console", USER: "console", LANG: "C.UTF-8", TZ: "UTC", PORT: "4123" };
+    const without = await hrun(s, { env: scriptEnv(s.dir, "a1", base) });
+    const withPass = await hrun(s, { env: scriptEnv(s.dir, "a1", base, PASS) });
+    expect(without.ok && withPass.ok).toBe(true);
+    if (!without.ok || !withPass.ok) return;
+    expect(keysOf(without.value)).toEqual(["HOME", "CHOIBOT_AGENT_ID", "CHOIBOT_WIDGET_DIR", "LANG", "PATH", "TZ", "USER"]);
+    expect(keysOf(withPass.value)).toEqual(["HOME", "CHOIBOT_AGENT_ID", "CHOIBOT_AGENT_PASS", "CHOIBOT_WIDGET_DIR", "LANG", "PATH", "PORT", "TZ", "USER"]);
+    expect(keysOf(withPass.value).filter((k) => !keysOf(without.value).includes(k))).toEqual(["CHOIBOT_AGENT_PASS", "PORT"]);
+    expect(parseEnviron(await readFile(join(s.dir, "environ"), "utf8"))).toMatchObject({ CHOIBOT_AGENT_PASS: PASS, PORT: "4123" });
+    // Never on an argv: not sudo's, not the helper's (sudo's argv after its options), not the script's.
+    const calls = await sudoCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].argv).toEqual(["-n", "-u", `#${x.uid}`, HELPER, "run", s.file, ws]);
+    expect(calls[1].argv.join("\0")).not.toContain(PASS);
+    expect(calls[1].env).toEqual({
+      PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TZ: "UTC", CHOIBOT_WIDGET_DIR: s.dir, CHOIBOT_AGENT_ID: "a1", CHOIBOT_AGENT_PASS: PASS, PORT: "4123",
+    });
+    expect(calls[0].env).toEqual({ PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TZ: "UTC", CHOIBOT_WIDGET_DIR: s.dir, CHOIBOT_AGENT_ID: "a1" });
+    const cmdline = await readFile(join(s.dir, "cmdline"), "utf8");
+    expect(cmdline.split("\0").filter(Boolean)).toEqual(["/bin/sh", s.file]);
+    expect(cmdline).not.toContain(PASS);
+  });
+
+  it("an install with the new names: the helper gives the script CHOIBOT_AGENT_PASS and PORT too", async () => {
+    const s = await widgetScript(PRINT_KEYS);
+    const argv = helperArgv(x, "run", [s.file, ws]);
+    const env: Record<string, string> = { PATH: "/usr/bin:/bin", LANG: "C", TZ: "UTC", CHOIBOT_WIDGET_DIR: s.dir, CHOIBOT_AGENT_ID: "a1", CHOIBOT_AGENT_PASS: PASS, PORT: "4123" };
+    const r = spawnSync(argv[0], argv.slice(1), { env: env as NodeJS.ProcessEnv, input: "{}", encoding: "utf8", timeout: 10_000 });
+    expect(r.status).toBe(0);
+    expect(keysOf(JSON.parse(r.stdout))).toEqual(["CHOIBOT_AGENT_ID", "CHOIBOT_AGENT_PASS", "CHOIBOT_WIDGET_DIR", "HOME", "LANG", "PATH", "PORT", "TZ", "USER"]);
+    expect((await sudoCalls())[0].argv.join("\0")).not.toContain(PASS);
+  });
+
+  it("a refresh through the store with a run pass: the script uses it through the helper; it ends after a run killed at its time limit", async () => {
+    const passes = new RunPassStore();
+    const made: { owner: string; ttlMs: number; pass: string }[] = [];
+    const ended: string[] = [];
+    const runPass = {
+      make(owner: string, ttlMs: number) { const pass = passes.make(owner, ttlMs); made.push({ owner, ttlMs, pass }); return pass; },
+      end(pass: string) { ended.push(pass); return passes.end(pass); },
+    };
+    const store = new WidgetStore(join(root, "widgets"), { timeoutMs: 300, drainMs: 200, agentExec: x, runPass });
+    const dir = store.dir("a1", "hang");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "widget.html"), "<p>x</p>");
+    await exe(join(dir, "refresh"), "#!/bin/sh\ncat /proc/$$/environ > \"$CHOIBOT_WIDGET_DIR/environ\"\nsleep 30\n");
+    const r = await store.refreshScript("a1", "hang", ws, undefined);
+    expect(r.status).toMatchObject({ ok: false, mode: "script", error: "timed out after 0.3 s" });
+    expect(made).toHaveLength(1);
+    expect(made[0]).toMatchObject({ owner: "widget:a1/hang", ttlMs: 300 + 200 + KILL_GRACE_MS });
+    expect(parseEnviron(await readFile(join(dir, "environ"), "utf8"))).toMatchObject({ CHOIBOT_AGENT_PASS: made[0].pass, CHOIBOT_AGENT_ID: "a1" });
+    expect(ended).toEqual([made[0].pass]);
+    expect(passes.ownerOf(made[0].pass)).toBeNull();
+    expect((await sudoCalls())[0].argv.join("\0")).not.toContain(made[0].pass);
   });
 });

@@ -1,0 +1,44 @@
+/* src/components/QueueFiles.module.css — the files of a ticket: one framed list, one row for each
+   file. A row: the kind icon in a tile, the name over a quiet line (type · size), one icon at the
+   right. The whole row is the button. */
+.files { min-width: 0; font-family: var(--font-sans); }
+.list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.item + .item { border-top: 1px solid var(--line); }
+.row {
+  position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; margin: 0; padding: 10px 12px 10px 10px;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent; transition: background-color 0.12s ease;
+}
+.row:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+.row[aria-busy="true"] { cursor: progress; }
+.row:active { background: var(--bg-3); }
+.kind { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 9px; background: var(--bg-2);
+  color: var(--ink-1); transition: background-color 0.12s ease, color 0.12s ease; }
+.text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+/* A long name wraps (shortName keeps it to 64 characters, so its end always shows). */
+.name { color: var(--ink-0); font-size: var(--text-sm); font-weight: 500; line-height: 18px; overflow-wrap: anywhere; }
+.meta { color: var(--ink-2); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; }
+.type { letter-spacing: 0.02em; }
+.sep { margin: 0 6px; }
+.size { font-variant-numeric: tabular-nums; }
+.act { display: grid; place-items: center; flex: none; width: 32px; height: 32px; color: var(--ink-2); transition: color 0.12s ease; }
+.row[data-state="busy"] .act, .row[data-state="done"] .act { color: var(--ink-0); }
+.row[data-state="error"] .act { color: var(--ink-1); }
+/* The part of a download that is done: a thin line at the foot of the row. */
+.bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--ink-1); transform-origin: left; transition: transform 0.2s linear; }
+.spin { animation: spin 0.9s linear infinite; }
+.arc { transition: stroke-dashoffset 0.2s linear; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* A refusal: one sentence under the file, in line with its name. */
+.error { display: flex; align-items: center; margin: -4px 0 0; padding: 0 12px 10px 58px; color: var(--ink-1); font-size: var(--text-sm); line-height: 18px; }
+.dot { flex: none; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%; background: var(--err); }
+@media (hover: hover) {
+  .row:hover { background: var(--bg-2); }
+  .row:hover .kind { background: var(--bg-3); color: var(--ink-0); }
+  .row:hover .act { color: var(--ink-0); }
+  .row:active { background: var(--bg-3); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+  .row, .kind, .act, .bar, .arc { transition: none; }
+}

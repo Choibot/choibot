@@ -1,5 +1,5 @@
-// src/components/parts/parts.css.test.ts — static checks of the parts look (look B) and of the rule
-// "every agent value is a text node": the fold, the card, the strip box, the number fit and the top line.
+// src/components/parts/parts.css.test.ts — static checks of the parts look and of the rule "every agent
+// value is a text node": the fold, the layers of a page, the strip box, the number fit and the top line.
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
@@ -42,7 +42,7 @@ describe("parts code: every class is in the CSS file", () => {
   // The test run names any class of a CSS module; the app build gives undefined for a class the file
   // does not have. So the names are read from the code here.
   it("uses only classes that parts.module.css has", () => {
-    const code = ["PartsView.tsx", "Parts.tsx", "Line.tsx", "Actions.tsx"].map((f) => read(f)).join("\n");
+    const code = ["PartsView.tsx", "Parts.tsx", "Line.tsx", "Robot.tsx", "Actions.tsx"].map((f) => read(f)).join("\n");
     const used = new Set([...code.matchAll(/\bs\.([A-Za-z_]\w*)/g)].map((m) => m[1]));
     expect(code).toContain("s[`t_${tone}`]");
     for (const tone of ["ok", "warn", "err", "run", "idle"]) used.add(`t_${tone}`);
@@ -121,50 +121,87 @@ describe("parts look: the grid and the fold", () => {
   });
 });
 
-describe("parts look: the card and the strip box", () => {
-  it("a card: one step above the page, a hairline, radius 12, padding 16", () => {
-    const card = rule(".card");
-    expect(decl(card, "background")).toBe("var(--bg-1)");
-    expect(decl(card, "border")).toBe("1px solid var(--line)");
-    expect(decl(card, "border-radius")).toBe("var(--radius)");
-    expect(decl(card, "padding")).toBe("16px");
-    expect(read("../../app/globals.css")).toMatch(/--radius:\s*12px;/);
+describe("parts look: the layers of a page and the strip box", () => {
+  it("a part has no box: only the stage and the sheet have a fill", () => {
+    for (const { sel, body } of blocks().filter((b) => /\.(cell|stats|stat|grid)(?![\w-])/.test(b.sel) && !/\.(label|num|robot)/.test(b.sel))) {
+      expect(body, sel).not.toMatch(/(^|[;\s])(background|border|border-radius|box-shadow|outline):/);
+    }
+    // The room of a part: 16 px and the 1 px line that a card had, so a control keeps its place.
+    expect(decl(rule(".page .cell"), "padding")).toBe("17px");
   });
 
-  it("the strip box: no card rule on a bare part, space divides them, 12 px around", () => {
+  it("the stage is the page's floor with its light; one sheet stands over it with a round top", () => {
+    expect(decl(rule(".page"), "background")).toBe("var(--stage)");
+    expect(decl(rule(".page"), "grid-template-rows")).toBe("auto 1fr");
+    expect(decl(rule(".stage", wideCss), "background")).toBe("var(--stage-light)");
+    const sheet = rule(".sheet", wideCss);
+    expect(decl(sheet, "background")).toBe("var(--sheet)");
+    expect(decl(sheet, "border-radius")).toBe("var(--round) var(--round) 0 0");
+    expect(decl(sheet, "box-shadow")).toBe("var(--sheet-edge)");
+    // The stage goes on under the round corners, and gives that room back.
+    expect(decl(rule(".stage", wideCss), "margin-bottom")).toBe("calc(var(--round) * -1)");
+    expect(decl(rule(".stage", wideCss), "padding")).toMatch(/ var\(--round\)$/);
+    // Dark and light have each value of the layers.
+    const globals = read("../../app/globals.css");
+    for (const name of ["stage", "stage-light", "sheet", "sheet-flat", "sheet-edge", "digits", "line-light", "fill-light", "well", "well-edge"]) {
+      expect(globals.match(new RegExp(`--${name}:`, "g")), name).toHaveLength(2);
+    }
+  });
+
+  it("a page with controls: the same room over the sheet as between two rows, so no control moves", () => {
+    expect(decl(rule(".sheet", wideCss), "padding")?.split(" ")[0]).toBe(decl(rule(".grid", wideCss), "gap"));
+    expect(decl(rule(".sheet:only-child", wideCss), "padding-top")).toBe("var(--page-parts-top, 0)");
+    for (const { sel, body } of blocks().filter((b) => /\.still(?![\w-])/.test(b.sel) && !/robot|snore/.test(b.sel))) {
+      expect(body, sel).not.toMatch(/padding|margin|gap|height|width/);
+    }
+  });
+
+  it("the robot: whole pixels, no pointer, one hop under 1 second, none with reduced motion", () => {
+    expect(decl(rule(".robot"), "pointer-events")).toBe("none");
+    expect(decl(rule(".robot"), "width")).toBe("calc(var(--px) * 12)");
+    for (const sel of [".still .robot", ".roomy .robot"]) expect(decl(rule(sel, wideCss), "--px")).toMatch(/^\dpx$/);
+    expect(decl(rule(".robot svg"), "shape-rendering")).toBe("crispEdges");
+    expect(Number(/^partsHop (\d+)ms steps\(1\)$/.exec(decl(rule(".hop"), "animation") ?? "")?.[1])).toBeLessThan(1000);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{ \.hop \{ animation: none; \} \}/);
+    // Nothing else moves but the dot of a running state.
+    expect(css.match(/@keyframes \w+/g)).toEqual(["@keyframes partsHop", "@keyframes partsPulse"]);
+    expect(css).not.toMatch(/transition/);
+  });
+
+  it("the strip box: space divides the parts, 12 px around", () => {
     const bare = rule(".bare");
     expect(decl(bare, "padding")).toBe("12px");
     for (const prop of ["border", "border-radius"]) expect(decl(bare, prop)).toBeUndefined();
     const grid = rule(".bare .grid");
     expect(decl(grid, "row-gap")).toBe("16px");
     expect(decl(grid, "column-gap")).toBe("20px");
-    // The card look is on .card only: a cell has no fill, border, radius or padding of its own.
+    // Only a page gives a part room of its own.
     const cell = rule(".cell");
     for (const prop of ["background", "border", "border-radius", "padding"]) expect(decl(cell, prop)).toBeUndefined();
   });
 
-  it("lead point 2: a card is as tall as its row, with its content at the top, never centred or stretched", () => {
+  it("lead point 2: a part is as tall as its row, with its content at the top, never centred or stretched", () => {
     const cell = rule(".cell");
     expect(decl(cell, "display")).toBe("flex");
     expect(decl(cell, "flex-direction")).toBe("column");
     expect(decl(cell, "justify-content")).toBe("flex-start");
-    for (const sel of [".cell", ".card", ".grid", ".root", ".cards", ".bare"]) {
+    for (const sel of [".cell", ".page .cell", ".roomy .cell", ".grid", ".root", ".page", ".stage", ".sheet", ".bare"]) {
       const block = rule(sel);
       expect(block).not.toMatch(/align-items:\s*center/);
       expect(block).not.toMatch(/justify-content:\s*center/);
       expect(block).not.toMatch(/align-self:\s*center/);
       expect(block).not.toMatch(/place-(items|content|self):/);
     }
-    // No child of a card grows to fill it.
+    // No child of a part grows to fill it.
     expect(css).not.toMatch(/flex-grow/);
     expect(css).not.toMatch(/flex:\s*1/);
     expect(css).not.toMatch(/align-self:\s*stretch/);
   });
 
-  it("lead point 2: no block that names a cell or a card (compound ones too) can change its height or move its content", () => {
-    const named = blocks().filter((b) => /\.(cell|card)(?![\w-])/.test(b.sel));
-    // .cell and .card, wide; .cell, narrow.
-    expect(named.length).toBeGreaterThanOrEqual(3);
+  it("lead point 2: no block that names a cell (compound ones too) can change its height or move its content", () => {
+    const named = blocks().filter((b) => /\.cell(?![\w-])/.test(b.sel));
+    // .cell and .page .cell, wide; .cell and .roomy .cell, narrow.
+    expect(named.length).toBeGreaterThanOrEqual(4);
     for (const { sel, body } of named) {
       for (const prop of ["align-self", "height", "min-height", "max-height", "block-size", "place-items", "place-content", "place-self", "align-content"]) {
         expect(decl(body, prop), `${sel} { ${prop} }`).toBeUndefined();
@@ -174,7 +211,7 @@ describe("parts look: the card and the strip box", () => {
         if (value !== undefined) expect(["flex-start", "stretch"], `${sel} { ${prop} }`).toContain(value);
       }
     }
-    // An auto margin moves a box to the middle or to the end of its card.
+    // An auto margin moves a box to the middle or to the end of its part.
     expect(css).not.toMatch(/margin[\w-]*:[^;{}]*\bauto\b/);
   });
 
@@ -207,7 +244,7 @@ describe("parts look: the top line (lead point 3)", () => {
     expect(decl(rule(".state"), "align-items")).toBe("flex-start");
   });
 
-  it("nothing moves the first line: only the card has padding, on a state card and on a stat card", () => {
+  it("nothing moves the first line: only the cell has padding, for a state and for a stat", () => {
     for (const sel of [".label", ".state", ".stateText", ".stats", ".stat", ".single", ".sparked", ".multi"]) {
       const block = rule(sel);
       expect(block).not.toMatch(/padding/);
@@ -231,14 +268,14 @@ describe("parts look: the number fit (lead point 1)", () => {
     expect(decl(num, "font-size")).toBe("clamp(13px, calc(100cqi / (var(--n) * 0.62)), var(--size))");
     expect(decl(num, "overflow-wrap")).toBe("anywhere");
     expect(decl(num, "min-width")).toBe("0");
-    expect(decl(num, "font-weight")).toBe("500");
+    expect(decl(num, "font-weight")).toBe("600");
     expect(decl(num, "font-variant-numeric")).toBe("tabular-nums");
     expect(decl(num, "color")).toBe("var(--ink-0)");
     expect(decl(rule(".unit", wideCss), "color")).toBe("var(--ink-1)");
   });
 
-  it("a number, a stat and a card are never cut", () => {
-    for (const sel of [".num", ".unit", ".numline", ".stat", ".stats", ".single", ".sparked", ".multi", ".label", ".cell", ".card"]) {
+  it("a number, a stat and a part are never cut", () => {
+    for (const sel of [".num", ".digits", ".still .digits", ".unit", ".numline", ".stat", ".stats", ".single", ".sparked", ".multi", ".label", ".cell", ".page .cell", ".stage", ".sheet"]) {
       const block = rule(sel);
       expect(block).not.toMatch(/text-overflow/);
       expect(block).not.toMatch(/overflow(-x|-y)?:\s*(hidden|clip)/);
@@ -267,6 +304,28 @@ describe("parts look: the number fit (lead point 1)", () => {
     expect(rule(".stats", narrowCss)).toBe("");
   });
 
+  it("the digits: larger than their line on a still page, with the unit in the same line; one very large number on another page", () => {
+    // line-height 0: the line of .num gives the height, so larger digits move nothing.
+    const digits = rule(".digits", wideCss);
+    expect(decl(digits, "line-height")).toBe("0");
+    expect(decl(digits, "background")).toBe("var(--digits)");
+    expect(decl(digits, "background-clip")).toBe("text");
+    // The padding for the last digit takes no width.
+    expect(decl(digits, "margin-right")).toBe(`-${decl(digits, "padding-right")}`);
+    // High contrast colours: no gradient, so the number is there.
+    expect(css).toMatch(/@media \(forced-colors: active\) \{ \.digits \{ background: none; color: inherit; \} \}/);
+    // Never smaller than the line, and with the factor of the line.
+    expect(decl(rule(".still .digits", wideCss), "font-size")).toBe(`max(1em, min(var(--big), calc((100cqi - var(--u) * 9.6px) / (var(--n) * ${perChar}))))`);
+    for (const [sel, wide, narrow] of [[".single", 40, 34], [".sparked", 44, 40], [".multi", 34, undefined]] as const) {
+      expect(px(decl(rule(sel, wideCss), "--big")), sel).toBe(wide);
+      if (narrow) expect(px(decl(rule(sel, narrowCss), "--big")), sel).toBe(narrow);
+    }
+    expect(decl(rule(".roomy .hero .stat:first-child", wideCss), "--size")).toBe("104px");
+    expect(decl(rule(".roomy .hero .stat:first-child", narrowCss), "--size")).toBe("76px");
+    expect(decl(rule(".roomy .stats", wideCss), "--size")).toBe("36px");
+    expect(decl(rule(".roomy .stats", narrowCss), "--size")).toBe("30px");
+  });
+
   // The three tests below are model checks, not proof: they compute the rule with its own factor (one
   // character = 0.62 of the font size). The proof that no digit is cut is the measure in a browser.
   // The size the rule gives a number of n characters in a box of this width, and the width of that number.
@@ -275,11 +334,10 @@ describe("parts look: the number fit (lead point 1)", () => {
   const sizeAt = (width: number, n: number, max: number): number => Math.min(max, Math.max(floor, width / (n * perChar)));
   const N = "123,456,789,012".length;
 
-  it("model: 12 digits in a half-row card at 390 px keep on one line, at 13 px or more", () => {
+  it("model: 12 digits in a half-row part at 390 px keep on one line, at 13 px or more", () => {
     expect(fit).not.toBeNull();
-    // 390 px screen, 12 px each side, a 12 px gap, two cards; each has a 1 px border and 16 px padding.
-    const cardPad = px(decl(rule(".card"), "padding"));
-    const inner = (390 - 2 * 12 - px(decl(rule(".grid", wideCss), "gap"))) / 2 - 2 - 2 * cardPad;
+    // 390 px screen, 12 px each side, a 12 px gap, two parts; each has 17 px of room.
+    const inner = (390 - 2 * 12 - px(decl(rule(".grid", wideCss), "gap"))) / 2 - 2 * px(decl(rule(".page .cell"), "padding"));
     expect(inner).toBe(143);
     const size = sizeAt(inner, N, px(decl(rule(".single", narrowCss), "--size")));
     expect(size).toBeGreaterThanOrEqual(13);
@@ -287,17 +345,17 @@ describe("parts look: the number fit (lead point 1)", () => {
     expect(N * perChar * size).toBeLessThanOrEqual(inner + 1e-9);
   });
 
-  it("model: 4 stats in a span-1 card of 4 columns go 2 by 2, and 12 digits keep on one line", () => {
+  it("model: 4 stats in a span-1 part of 4 columns go 2 by 2, and 12 digits keep on one line", () => {
     const stats = rule(".stats", wideCss);
     expect(decl(stats, "display")).toBe("grid");
-    // 112 px at least for a column, but never more than the card: a column wider than its card would
-    // carry its number out of the card.
+    // 112 px at least for a column, but never more than the part: a column wider than its part would
+    // carry its number out of it.
     const cols = /^repeat\(auto-fit, minmax\(min\((\d+)px, 100%\), 1fr\)\)$/.exec(decl(stats, "grid-template-columns") ?? "");
     expect(cols?.[1]).toBe("112");
     const gap = px(decl(stats, "gap"));
     expect(gap).toBe(12);
-    // 1200 px, 4 columns, 12 px gaps; a 1 px border and 16 px padding.
-    const inner = (1200 - 3 * 12) / 4 - 2 - 32;
+    // 1200 px, 4 columns, 12 px gaps; 17 px of room.
+    const inner = (1200 - 3 * 12) / 4 - 2 * 17;
     expect(inner).toBe(257);
     const perRow = Math.floor((inner + gap) / (112 + gap));
     expect(perRow).toBe(2);
@@ -315,14 +373,14 @@ describe("parts look: the number fit (lead point 1)", () => {
   });
 });
 
-describe("parts look: a narrow card (under 112 px inside) keeps its text inside", () => {
+describe("parts look: a narrow part (under 112 px inside) keeps its text inside", () => {
   it("the unit wraps: it can break anywhere and can be narrower than its text", () => {
     const unit = rule(".unit", wideCss);
     expect(decl(unit, "overflow-wrap")).toBe("anywhere");
     expect(decl(unit, "min-width")).toBe("0");
   });
 
-  it("the scale of a line wraps: no nowrap, and its column takes half of the card at most", () => {
+  it("the scale of a line wraps: no nowrap, and its column takes half of the part at most", () => {
     const scale = rule(".scale", wideCss);
     expect(decl(scale, "white-space")).toBeUndefined();
     expect(decl(scale, "overflow-wrap")).toBe("anywhere");
@@ -363,7 +421,10 @@ describe("parts look: a narrow card (under 112 px inside) keeps its text inside"
 
 describe("parts look: the owner's rules", () => {
   it("no text under 13 px", () => {
-    const sizes = [...css.matchAll(/font-size:\s*([^;]+);/g)].map((m) => m[1].trim());
+    // The digits of a still page are as large as their line or larger (the test above), and the line is checked here.
+    const digits = decl(rule(".still .digits"), "font-size");
+    expect(digits).toMatch(/^max\(1em, /);
+    const sizes = [...css.matchAll(/font-size:\s*([^;]+);/g)].map((m) => m[1].trim()).filter((size) => size !== digits);
     expect(sizes.length).toBeGreaterThan(5);
     for (const size of sizes) {
       const first = /(\d+(?:\.\d+)?)px/.exec(size);
@@ -382,7 +443,9 @@ describe("parts look: the owner's rules", () => {
   it("only the console tokens colour a part; a tone colours a dot only", () => {
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(css).not.toMatch(/\brgba?\(|\bhsla?\(/);
-    const allowed = new Set(["--bg-0", "--bg-1", "--bg-2", "--bg-3", "--line", "--line-2", "--ink-0", "--ink-1", "--ink-2", "--radius", "--radius-sm", "--ok", "--warn", "--err", "--run", "--idle", "--cols", "--span", "--nspan", "--n", "--size", "--part-bg"]);
+    const allowed = new Set(["--bg-0", "--bg-1", "--bg-2", "--bg-3", "--line", "--line-2", "--ink-0", "--ink-1", "--ink-2", "--radius", "--radius-sm", "--ok", "--warn", "--err", "--run", "--idle", "--cols", "--span", "--nspan", "--n", "--size", "--part-bg",
+      "--stage", "--stage-light", "--sheet", "--sheet-flat", "--sheet-edge", "--digits", "--line-light", "--fill-light", "--well", "--well-edge",
+      "--page-parts-top", "--page-parts-side", "--page-parts-bottom", "--round", "--px", "--big", "--u", "--k"]);
     for (const m of css.matchAll(/var\((--[a-z0-9-]+)/g)) expect(allowed.has(m[1]), m[1]).toBe(true);
     for (const tone of ["ok", "warn", "err", "run", "idle"]) {
       const uses = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => m[2].includes(`var(--${tone})`));
@@ -391,18 +454,43 @@ describe("parts look: the owner's rules", () => {
     }
   });
 
-  it("the line: 1.5 px in the ink colour, no fill; 48 and 140 px high, 40 and 110 narrow", () => {
+  it("the line: 2 px in the ink colour, with its light and its area; 48 and 140 px high, 40 and 110 narrow", () => {
     const path = rule(".plot path");
     expect(decl(path, "stroke")).toBe("var(--ink-0)");
-    expect(decl(path, "stroke-width")).toBe("1.5px");
+    expect(decl(path, "stroke-width")).toBe("2px");
     expect(decl(path, "fill")).toBe("none");
+    expect(decl(rule(".plot .fill path"), "fill")).toBe("var(--ink-0)");
+    expect(decl(rule(".plot .fill path"), "stroke")).toBe("none");
+    expect(decl(rule(".plot .fill"), "opacity")).toBe("var(--fill-light)");
+    expect(decl(rule(".plot .glow"), "opacity")).toBe("var(--line-light)");
+    // The area is FOOT (Line.tsx) higher than the plot: one scale for the line and its area.
+    const foot = Number(/const FOOT = (\d+);/.exec(read("Line.tsx"))?.[1]);
+    expect(decl(rule(".plot .fill"), "height")).toBe(`calc(${100 + foot}% + 28px)`);
+    // A page with no controls has room for a higher chart.
+    expect(decl(rule(".roomy .chart .plot", wideCss), "height")).toBe("180px");
+    expect(decl(rule(".roomy .stage .chart .plot", wideCss), "height")).toBe("260px");
+    expect(decl(rule(".roomy .chart .plot", narrowCss), "height")).toBe("160px");
+    expect(decl(rule(".roomy .stage .chart .plot", narrowCss), "height")).toBe("200px");
     expect(decl(rule(".spark .plot", wideCss), "height")).toBe("48px");
     expect(decl(rule(".chart .plot", wideCss), "height")).toBe("140px");
     expect(decl(rule(".spark .plot", narrowCss), "height")).toBe("40px");
     expect(decl(rule(".chart .plot", narrowCss), "height")).toBe("110px");
     const scale = rule(".scale");
     expect(decl(scale, "font-size")).toBe("13px");
-    expect(decl(scale, "color")).toBe("var(--ink-2)");
+    expect(decl(scale, "color")).toBe("var(--ink-1)");
+  });
+
+  it("bars: the last one has the full light; the bar of a table cell lies in its groove", () => {
+    expect(decl(rule(".bar"), "background")).toBe("color-mix(in srgb, var(--ink-0) 30%, transparent)");
+    expect(decl(rule(".bar.now"), "background")).toBe("var(--ink-0)");
+    expect(decl(rule(".groove"), "background")).toBe("var(--well)");
+    for (const part of [wideCss, narrowCss]) {
+      const [height, pad] = ["height", "padding"].map((p) => px(decl(rule(".groove", part), p)));
+      expect(px(decl(rule(".groove i", part), "height"))).toBe(height - 2 * pad);
+    }
+    // Narrow: one column, the bar under its number.
+    expect(decl(rule(".barValue", narrowCss), "grid-template-columns")).toBe("minmax(40px, 1fr)");
+    expect(decl(rule(".groove", narrowCss), "order")).toBe("1");
   });
 
   it("a table: 38 px rows with a hairline; narrow with over 3 columns it scrolls, the first column stays", () => {
@@ -419,7 +507,10 @@ describe("parts look: the owner's rules", () => {
     expect(decl(first, "position")).toBe("sticky");
     expect(decl(first, "left")).toBe("0");
     expect(decl(first, "background")).toBe("var(--part-bg)");
-    expect(decl(rule(".cards"), "--part-bg")).toBe("var(--bg-1)");
+    // --part-bg is the one plain colour behind the part: the sheet has no gradient when it is narrow.
+    expect(decl(rule(".sheet", wideCss), "--part-bg")).toBe("var(--sheet-flat)");
+    expect(decl(rule(".sheet", narrowCss), "background")).toBe("var(--sheet-flat)");
+    expect(decl(rule(".page"), "--part-bg")).toBe("var(--stage)");
     expect(decl(rule(".bare"), "--part-bg")).toBe("var(--bg-0)");
   });
 

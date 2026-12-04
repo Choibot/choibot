@@ -11,6 +11,7 @@ import { runQueue } from "./lib/queue.js";
 import { runRemind } from "./lib/remind.js";
 import { runService } from "./lib/service.js";
 import { runMsg } from "./lib/msg.js";
+import { runSecret, secretArgs } from "./lib/secret.js";
 import { runDoctor } from "./lib/doctor.js";
 import { runPair } from "./lib/pair.js";
 import { runLogin } from "./lib/login.js";
@@ -50,9 +51,13 @@ Usage: pnpm ${CLI_NAME} <command>     (short: pnpm ${CLI_SHORT_NAME})
   remind <sub>      reminders an agent sets for itself: add, list, cancel
   service <sub>     long-running programs an agent proposes: add, update, status, logs, list (\`pnpm ${CLI_NAME} service\` for help)
   msg <sub>         messages to other agents: send, peers, log
+  secret list       the names and notes of the secrets that the user keeps in Settings › Secrets
+  secret run [--raw] NAME [NAME…] -- <command> [args…]
+                    run the command with each NAME as an env variable. Its output shows
+                    [secret NAME] in place of each value (--raw: no change of the output)
   leads <sub>       area leads: start, report, show, list
   work <sub>        the lead's work list: list, add, set, link, done, drop, dismiss
-  widget <sub>      widget texts for agents: parts, html, check <id>
+  widget <sub>      widgets for agents: parts, html, check <id>, look <id>
   fleet [part]      the state of the fleet in short lines (read-only): queue, agents, leads, cron, work
   coordinator       the Coordinator's state; \`coordinator tell\` gives it a task (the fleet master or the user)
   names             the technical names of this install (unit, data dir, env prefix, folders) and why
@@ -120,6 +125,11 @@ async function main(): Promise<number> {
     const words = process.argv.slice(3);
     const cut = words.indexOf("--");
     return runService(cut < 0 ? words : words.slice(0, cut), cut < 0 ? [] : words.slice(cut + 1));
+  }
+  // `secret` too: the words after the first `--` are the command to run, unchanged.
+  if (process.argv[2] === "secret") {
+    const { sub, rest, command } = secretArgs(process.argv.slice(3));
+    return runSecret(sub, rest, { command });
   }
   const cli = parseCli(process.argv.slice(2));
   if (cli.help || !Object.hasOwn(commands, cli.command)) { console.log(HELP); return cli.help ? 0 : 2; }

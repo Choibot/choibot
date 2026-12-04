@@ -89,8 +89,10 @@ describe("the route walk: every registered route, for each caller level (strong 
     }
   });
 
-  it("none (no credential): ONLY the front proxy's pairing routes and the three routes with their own token", async () => {
-    expect([...NONE_ROUTES].sort()).toEqual([...PAIRING_ROUTES, "POST /api/agents/:id/hook", "POST /api/agents/:id/work-context", "POST /api/cron/notify"].sort());
+  it("none (no credential): ONLY the front proxy's pairing routes and the five routes with their own token", async () => {
+    expect([...NONE_ROUTES].sort()).toEqual([
+      ...PAIRING_ROUTES, "POST /api/agents/:id/hook", "POST /api/agents/:id/work-context", "POST /api/cron/notify", "GET /api/secrets/names", "POST /api/secrets/use",
+    ].sort());
     expect(await allowedFor("none")).toEqual([...NONE_ROUTES].sort());
     // Not the pairing start of log mode: its link would make any process the user.
     expect(await allowedFor("none")).not.toContain("POST /api/chief/pair/start");
@@ -140,14 +142,35 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(got).not.toContain("POST /api/master");
   });
 
-  it("the Coordinator: its gate as it is (every read, its 5 writes)", async () => {
+  it("the Coordinator: its gate as it is (every read, its 6 writes)", async () => {
     const want = API.filter((k) => k.startsWith("GET ") || COORDINATOR_WRITES.has(k) || NONE_ROUTES.has(k));
     expect(await allowedFor("coordinator")).toEqual(want.sort());
   });
 
-  it("the console's own account: the steps for doctor, the pairing start for `brain pair`, a notice of a script, nothing else", async () => {
+  it("the console's own account: the steps for doctor, the pairing start for `brain pair`, a notice of a script, a run pass of a recurring task, nothing else", async () => {
     expect(await allowedFor("console")).toEqual([...new Set([...NONE_ROUTES, ...keys(CONSOLE_RULES)])].sort());
-    expect(keys(CONSOLE_RULES)).toEqual(["GET /api/setup/steps", "POST /api/chief/pair/start", "POST /api/queue/notice"]);
+    expect(keys(CONSOLE_RULES)).toEqual(["GET /api/setup/steps", "POST /api/chief/pair/start", "POST /api/queue/notice", "POST /api/secrets/pass"]);
+  });
+
+  it("the secrets (secrets/api.ts): each level reaches only its part; the routes check the rest themselves", async () => {
+    const SECRETS = ["DELETE /api/secrets/:name", "GET /api/secrets", "GET /api/secrets/names", "POST /api/secrets", "POST /api/secrets/pass", "POST /api/secrets/use", "PUT /api/secrets/:name"];
+    expect(API.filter((k) => k.split(" ")[1].startsWith("/api/secrets"))).toEqual(SECRETS);
+    const of = async (level: CallerLevel) => (await allowedFor(level)).filter((k) => k.split(" ")[1].startsWith("/api/secrets"));
+    const USE = ["GET /api/secrets/names", "POST /api/secrets/use"];
+    // No credential (a run pass is none here): the two use routes, which check the pass and the
+    // peer themselves. Never the list of Settings, a write or the pass route.
+    expect(await of("none")).toEqual(USE);
+    for (const level of ["agent", "lead", "master"] as const) expect(await of(level), level).toEqual(USE);
+    // The Coordinator: every read and the use. The wall lets it reach the list of Settings; the
+    // route refuses it (gateUser: the paired device only, secrets/api.test.ts).
+    expect(await of("coordinator")).toEqual(["GET /api/secrets", ...USE]);
+    // The console's account: the pass for one run of a recurring task (the use routes are open to
+    // every level on this listener, and refuse it themselves).
+    expect(await of("console")).toEqual(["GET /api/secrets/names", "POST /api/secrets/pass", "POST /api/secrets/use"]);
+    expect(await of("user")).toEqual(SECRETS);
+    // No list of a level names a write or the list of Settings.
+    const listed = [...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(WORKER_RULES), ...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(CONSOLE_RULES), ...COORDINATOR_WRITES];
+    for (const k of ["GET /api/secrets", "POST /api/secrets", "PUT /api/secrets/:name", "DELETE /api/secrets/:name"]) expect(listed, k).not.toContain(k);
   });
 
   it("the user: every route", async () => {
@@ -476,7 +499,7 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
     expect((await app.inject({ method: "POST", url: "/api/gh/pr/merge", headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode).toBe(403);
   });
 
-  it("the console's account on every registered route: its three answer, those open to each caller on this server too, and no other", async () => {
+  it("the console's account on every registered route: its own list answers, those open to each caller on this server too, and no other", async () => {
     const { app } = await build(HARD, API);
     const got: string[] = [];
     for (const k of API) {

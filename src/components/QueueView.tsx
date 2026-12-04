@@ -35,6 +35,7 @@ import { BackIcon, CheckIcon, ChevronIcon, DiamondIcon, ExternalIcon, Mark } fro
 import { PrDiffPanel } from "./PrDiffPanel";
 import { DeployPanel } from "./DeployPanel";
 import { QueueDoc } from "./QueueDoc";
+import { QueueFiles } from "./QueueFiles";
 import { PinPreview } from "./PinPreview";
 import { LimitPanel } from "./LimitPanel";
 import { ServicePanel } from "./ServicePanel";
@@ -994,6 +995,7 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
         ) : <TicketText item={i} />}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
+        {i.files && <QueueFiles item={i} />}
         {/* The console's own deploy ticket: its state and its one button. Shown read-only too
             (the button then says "Pair this device to deploy"). It has no reply and no answer. */}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
@@ -1199,6 +1201,7 @@ export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
         <TicketText item={i} />
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
+        {i.files && <QueueFiles item={i} />}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         {i.kind === "limit" && <LimitPanel item={i} readOnly={readOnly} userAuth={userAuth} />}
         {i.kind === "service" && <ServicePanel item={i} readOnly={readOnly} userAuth={userAuth} />}

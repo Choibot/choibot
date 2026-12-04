@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agentRef, dropAgentRefs, fetchAgentBranch } from "../agents/agentclone.js";
 import { BASE_FETCH_GAP_MS, ClonePrError, clonePrInput, clonePushAndPr, fetchBaseFromGitHub, githubRemote, resetBaseFetches } from "./clonepr.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 const HELPER = fileURLToPath(new URL("../../deploy/choibot-agent-exec", import.meta.url));
 const DTACH_BIN = (() => { try { return execFileSync("/bin/sh", ["-c", "command -v dtach || echo /home/dev/.local/bin/dtach"], { encoding: "utf8" }).trim(); } catch { return "/usr/bin/dtach"; } })();
@@ -256,6 +258,33 @@ describe("the console fetches the agent's branch through upload-pack as the agen
     await fetchAgentBranch(X, folders, repo, ID, BRANCH);
     await dropAgentRefs(repo, ID);
     expect(git(repo, "for-each-ref", "refs/agents/")).toBe("");
+  });
+});
+
+// The mask of secrets (server/secrets/mask.ts) on the title (argv) and the body (stdin) that go
+// to gh. The branch, the base and the repo are not masked.
+describe("clonePushAndPr: the mask of secrets", () => {
+  const V = "fake-rpc-value-0001";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  const input = { title: `Use ${V}`, body: `The key ${V}\nline 2`, draft: false };
+  const call = (title: string, body: string) => ({
+    args: ["pr", "create", "--repo=acme/myrepo", `--head=${BRANCH}`, "--base=main", `--title=${title}`, "--body-file=-"],
+    cwd: join(dir, "data"), input: body,
+  });
+  beforeEach(async () => { await new SecretStore(join(dir, "secrets")).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" }); });
+  afterEach(() => configureMask(null));
+
+  it("the title and the body on stdin hold the token, not the value; the branch, the base and the repo are unchanged", async () => {
+    agentCommit();
+    configureMask(join(dir, "secrets"));
+    await clonePushAndPr(rec(), input, deps());
+    expect(ghCalls).toEqual([call(`Use ${TOKEN}`, `The key ${TOKEN}\nline 2`)]);
+  });
+
+  it("with the mask off, gh gets the title and the body as given", async () => {
+    agentCommit();
+    await clonePushAndPr(rec(), input, deps());
+    expect(ghCalls).toEqual([call(`Use ${V}`, `The key ${V}\nline 2`)]);
   });
 });
 

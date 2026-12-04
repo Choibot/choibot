@@ -10,6 +10,8 @@ import { SessionStore, type AgentRecord } from "./store.js";
 import { SubList } from "./sublist.js";
 import { clearSubagentSummaries } from "./subagents.js";
 import type { ChiefGate } from "../chief/gate.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 let base: string;
 let root: string;
@@ -254,5 +256,23 @@ describe("GET /api/agents/:id/subagents", () => {
     expect(denied.statusCode).toBe(403);
     expect(denied.json()).toMatchObject({ error: "pair-required" });
     await anon.close();
+  });
+});
+
+describe("GET /api/agents/:id/subagents: the mask of secrets", () => {
+  afterEach(() => configureMask(null));
+
+  it("masks the rows; with the mask off they are as before", async () => {
+    const V = "fake-dune-value-0003";
+    const secrets = join(await mkdtemp(join(tmpdir(), "subsroute-secrets-")), "secrets");
+    await new SecretStore(secrets).add({ name: "DUNE_API_KEY", value: V, by: "device:Test phone" });
+    await subFile(A);
+    await writeFile(join(subDir("sess-1"), `agent-${A}.meta.json`), JSON.stringify({ agentType: "general-purpose", description: `Query ${V}` }));
+    await subs.note("a1", start(A), 1000);
+    expect((await get("/api/agents/a1/subagents")).json().rows[0].description).toBe(`Query ${V}`);
+    configureMask(secrets);
+    const res = await get("/api/agents/a1/subagents");
+    expect(res.body).not.toContain(V);
+    expect(res.json().rows[0]).toMatchObject({ id: A, description: "Query [secret DUNE_API_KEY]" });
   });
 });

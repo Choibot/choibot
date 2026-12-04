@@ -9,6 +9,7 @@ import { SessionStore } from "./store.js";
 import { EventHub, type ConsoleEvent } from "../events.js";
 import { agentPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
+import { secretsBrief } from "../../bin/lib/secret-brief.mjs";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { codexRuntime } from "./runtimes/codex.js";
 import { claudeRuntime } from "./runtimes/claude.js";
@@ -470,7 +471,7 @@ describe("spawnAgent chief identity", () => {
     } finally { await t.cleanup(); await rm(dir, { recursive: true, force: true }); }
   });
 
-  it("flag on: a codex agent's AGENTS.md has the queue, reminder and messages paragraphs, the build method, then the brain, after the merge rule", async () => {
+  it("flag on: a codex agent's AGENTS.md has the queue, reminder and messages paragraphs, the secrets block, the build method, then the brain, after the merge rule", async () => {
     chiefOn();
     const dir = await brainDir();
     const t = await setup();
@@ -480,7 +481,7 @@ describe("spawnAgent chief identity", () => {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
       if (!r.ok) throw new Error(r.error);
       const md = await readFile(`${t.spawned[0].env?.CODEX_HOME}/AGENTS.md`, "utf8");
-      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
+      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n\n${secretsBrief(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
       expect(md).toContain("WORKERLINE");
     } finally {
       if (prev === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = prev;

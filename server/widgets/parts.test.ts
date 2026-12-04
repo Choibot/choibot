@@ -317,6 +317,13 @@ describe("caps", () => {
     expect(problemOf(stat({ label: "A", value: 1, digits: 1.5 }))).toBe("part 1 (stats): items.0.digits: not a whole number");
     expect(problemOf(stat({ label: "A", value: 1, digits: -1 }))).toBe("part 1 (stats): items.0.digits: under 0");
   });
+  it("chart form is one of the three; a table column can have a bar", () => {
+    for (const form of ["area", "bars", "line"]) expect(slot({ type: "chart", from: "c", hours: 6, form }).ok).toBe(true);
+    expect(problemOf({ type: "chart", from: "c", hours: 6, form: "pie" })).toBe("part 1 (chart): form: not one of area, bars, line");
+    expect(slot({ type: "table", from: "t", columns: [{ key: "a", bar: true }] }).ok).toBe(true);
+    expect(problemOf({ type: "table", from: "t", columns: [{ key: "a", bar: "yes" }] })).toMatch(/^part 1 \(table\): columns\.0\.bar: /);
+  });
+
   it("chart hours is an integer 1-168", () => {
     expect(slot({ type: "chart", from: "c", hours: 168, title: "T", unit: "USD" }).ok).toBe(true);
     expect(problemOf({ type: "chart", from: "c", hours: 169 })).toBe("part 1 (chart): hours: over 168");

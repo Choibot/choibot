@@ -1,7 +1,9 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { withResultInstruction } from "./cron-result.mjs";
+import { cronSecretsBlock } from "./chief-cron.mjs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { mkdtemp, rm, writeFile, mkdir, stat } from "node:fs/promises";
 import {
   validateSpec, jobUnitNames, resolveCronDataDir, cronPaths,
@@ -72,10 +74,15 @@ describe("validateSpec", () => {
     for (const prompt of ["check \x1b[0m logs", "a\rb", "x\x7f", "x\x00y"]) reject({ prompt }, /prompt: Remove the control characters/);
     reject({ prompt: "é".repeat(65536) }, /prompt: Make the text shorter/);
     expect(validateSpec({ ...base, prompt: "line one\n\tline two" }, OPTS).ok).toBe(true);
-    // The runner adds the result paragraph: the whole word is at most 131071 bytes.
-    const room = 131071 - Buffer.byteLength(withResultInstruction(""));
+    // The runner adds the result paragraph, and (chief core on, with a run pass) the secrets block
+    // of this repo in front: the whole word is at most 131071 bytes.
+    const block = Buffer.byteLength(cronSecretsBlock(join(dirname(fileURLToPath(import.meta.url)), "..", "..")));
+    expect(block).toBeGreaterThan(500);
+    const room = 131071 - Buffer.byteLength(withResultInstruction("")) - block;
     expect(validateSpec({ ...base, prompt: "a".repeat(room) }, OPTS).ok).toBe(true);
     reject({ prompt: "a".repeat(room + 1) }, /prompt: Make the text shorter/);
+    // A prompt that fits with no block, but not with it: refused at save time, not at each run.
+    reject({ prompt: "a".repeat(room + block) }, /prompt: Make the text shorter/);
   });
   it("rejects a prompt that starts with an address (scheme://), also after white space", () => {
     for (const prompt of ["cc://host/s do it", "  cc://x", "Web+x.y-z://a b"]) reject({ prompt }, /must not start with an address/);

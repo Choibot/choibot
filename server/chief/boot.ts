@@ -55,9 +55,10 @@ export type ChiefCore = {
   reminders: ReminderStore;
   // The messages between agents (piece 2); the folder is made on the first use.
   messages: MessageStore;
-  // The token of the console's own account, for ONE route only: POST /api/queue/notice
-  // (registerQueueApi `notice`). No other route takes it from here: with no strong protection the
-  // gate has no token. Absent: not active, or the file was not written.
+  // The token of the console's own account, for TWO routes only: POST /api/queue/notice
+  // (registerQueueApi `notice`) and POST /api/secrets/pass (registerSecretsApi `runner`). No other
+  // route takes it from here: with no strong protection the gate has no token. Absent: not active,
+  // or the file was not written.
   noticeToken?: ConsoleToken;
   // Puts the token in its file. index.ts calls it when the console has its port (consoletoken.ts).
   // Strong protection needs the file, so a failed write stops the start. Else only the notice route

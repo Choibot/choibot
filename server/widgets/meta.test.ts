@@ -22,6 +22,10 @@ describe("parseMeta", () => {
       .toEqual({});
     expect(parseMeta(j({ title: "ok", width: "big" }))).toEqual({ title: "ok" });
   });
+  it("kit: only the number 1; any other value is no kit", () => {
+    expect(parseMeta(j({ kit: 1 }))).toEqual({ kit: 1 });
+    for (const kit of ["1", true, 2, 0, 1.5, null, [1], { v: 1 }]) expect(parseMeta(j({ title: "T", kit })), j(kit)).toEqual({ title: "T" });
+  });
   it("cuts a long title to 80 chars and drops a blank one", () => {
     expect(parseMeta(j({ title: "t".repeat(100) })).title).toHaveLength(80);
     expect(parseMeta(j({ title: "   " }))).toEqual({});
@@ -40,7 +44,7 @@ describe("parseUi", () => {
     expect(parseUi(j({ autoRefresh: 45 }))).toEqual({ autoRefresh: 45 });
   });
   it("ignores meta-only keys", () => {
-    expect(parseUi(j({ title: "x", chrome: false, order: 2 }))).toEqual({});
+    expect(parseUi(j({ title: "x", chrome: false, order: 2, kit: 1 }))).toEqual({});
   });
   it("uiFromObject takes a request body as is", () => {
     expect(uiFromObject({ width: 100 })).toEqual({ width: 160 });
@@ -51,8 +55,13 @@ describe("parseUi", () => {
 describe("resolveLayout", () => {
   it("uses defaults and the id as title", () => {
     expect(resolveLayout("w1", {}, {})).toEqual({
-      title: "w1", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0, historyMax: 500,
+      title: "w1", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0, historyMax: 500, kit: null,
     });
+  });
+  it("kit: from meta.json only, else null", () => {
+    expect(resolveLayout("w", { kit: 1 }, {}).kit).toBe(1);
+    expect(resolveLayout("w", { kit: 1 }, { width: 300 }).kit).toBe(1);
+    expect(resolveLayout("w", { title: "T" }, {}).kit).toBeNull();
   });
   it("lets ui.json win over meta.json", () => {
     expect(resolveLayout("w", { width: 300, height: 100, autoRefresh: 60 }, { width: "wide", height: 400, autoRefresh: null }))

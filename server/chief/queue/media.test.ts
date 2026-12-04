@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { open, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MEDIA_MAX_BYTES, MEDIA_MAX_FILES, acceptMedia, sniffImage } from "./media.js";
+import { MEDIA_MAX_BYTES, MEDIA_MAX_FILES, acceptMedia, copyAgentFile, sniffImage } from "./media.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png-body")]);
 const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("jpg-body")]);
@@ -273,5 +274,88 @@ describe("acceptMedia hard links and agent roots", () => {
   it("a missing agent folder is still 'agent folder not found' (checked before the roots)", async () => {
     expect(await acceptMedia({ roots: [], cwd: join(root, "gone"), images: ["a.png"], destDir }))
       .toEqual({ ok: false, error: "agent folder not found" });
+  });
+});
+
+// A ticket's file (files.ts): the boundary of readAgentFile, copied in chunks to a new file.
+describe("copyAgentFile", () => {
+  const dest = () => join(root, "copy");
+  const copy = (path: string, o: Partial<Parameters<typeof copyAgentFile>[0]> = {}) =>
+    copyAgentFile({ roots: [root], cwd, path, maxBytes: 1024 * 1024, maxText: "1 MB", dest: dest(), room: async () => null, ...o });
+  const sha = (b: Buffer): string => createHash("sha256").update(b).digest("hex");
+
+  it("copies the same bytes to a new file (0600), in chunks of 64 KB; room gets the size before any byte is written", async () => {
+    const data = randomBytes(200 * 1024 + 7);
+    put("out/v.bin", data);
+    const room = vi.fn(async () => {
+      expect(existsSync(dest())).toBe(false);
+      return null;
+    });
+    const chunks: number[] = [];
+    expect(await copy("out/v.bin", { room, onChunk: async (n) => { chunks.push(n); } })).toEqual({ ok: true, bytes: data.length });
+    expect(room.mock.calls).toEqual([[data.length]]);
+    expect(chunks).toEqual([65536, 131072, 196608, data.length]);
+    expect(sha(readFileSync(dest()))).toBe(sha(data));
+    expect(mode(dest())).toBe(0o600);
+  });
+
+  it("a refusal of room: its reason after the path, and no copy", async () => {
+    put("v.bin", "12345");
+    expect(await copy("v.bin", { room: async (size) => `no room for ${size}` })).toEqual({ ok: false, error: '"v.bin": no room for 5' });
+    expect(existsSync(dest())).toBe(false);
+  });
+
+  it("refuses a symlink, a file with another hard link, a path outside and a file over the limit: no copy, room not asked", async () => {
+    put("v.bin", "data");
+    symlinkSync(join(cwd, "v.bin"), join(cwd, "link.bin"));
+    put("hard.bin", "data");
+    linkSync(join(cwd, "hard.bin"), join(outside, "hard.bin"));
+    writeFileSync(join(outside, "secret.bin"), "secret");
+    put("big.bin", Buffer.alloc(11));
+    const room = vi.fn(async () => null);
+    expect(await copy("link.bin", { room })).toEqual({ ok: false, error: '"link.bin": is a symlink' });
+    expect(await copy("hard.bin", { room })).toEqual({ ok: false, error: '"hard.bin": has other hard links' });
+    expect(await copy("../outside/secret.bin", { room })).toEqual({ ok: false, error: '"../outside/secret.bin": outside the agent folder' });
+    expect(await copy("big.bin", { room, maxBytes: 10, maxText: "10 bytes" })).toEqual({ ok: false, error: '"big.bin": larger than 10 bytes' });
+    expect(await copy("v.bin", { roots: [] })).toEqual({ ok: false, error: "agent folder outside the agent roots" });
+    expect(room).not.toHaveBeenCalled();
+    expect(existsSync(dest())).toBe(false);
+  });
+
+  it("refuses a file that grows during the copy: changed while reading, and the part copied is removed", async () => {
+    put("grow.bin", randomBytes(100 * 1024));
+    const onChunk = vi.fn(async () => { appendFileSync(join(cwd, "grow.bin"), "more"); });
+    expect(await copy("grow.bin", { onChunk })).toEqual({ ok: false, error: '"grow.bin": changed while reading' });
+    expect(onChunk).toHaveBeenCalledTimes(1);
+    expect(existsSync(dest())).toBe(false);
+  });
+
+  it("a full disk of the server (ENOSPC): a plain text, marked diskFull, and the part copied is removed", async () => {
+    put("v.bin", randomBytes(100 * 1024));
+    const onChunk = async () => { throw Object.assign(new Error("no space"), { code: "ENOSPC" }); };
+    expect(await copy("v.bin", { onChunk })).toEqual({
+      ok: false, diskFull: true,
+      error: "could not copy the file: the disk of the server is full. Send a smaller file, or name its path in the body.",
+    });
+    expect(existsSync(dest())).toBe(false);
+  });
+
+  it("refuses an empty file, and one emptied during the copy: no copy", async () => {
+    put("empty.bin", "");
+    const room = vi.fn(async () => null);
+    expect(await copy("empty.bin", { room })).toEqual({ ok: false, error: '"empty.bin": is empty' });
+    expect(room).not.toHaveBeenCalled();
+    put("gone.bin", "data");
+    // fstat reports 4 bytes; the file is empty by the time it is read.
+    const room2 = async () => { writeFileSync(join(cwd, "gone.bin"), ""); return null; };
+    expect(await copy("gone.bin", { room: room2 })).toEqual({ ok: false, error: '"gone.bin": is empty' });
+    expect(existsSync(dest())).toBe(false);
+  });
+
+  it("never opens a file that is there at dest", async () => {
+    put("v.bin", "new");
+    writeFileSync(dest(), "old");
+    expect(await copy("v.bin")).toEqual({ ok: false, error: "could not copy the file (EEXIST)" });
+    expect(readFileSync(dest(), "utf8")).toBe("old");
   });
 });

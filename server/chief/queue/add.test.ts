@@ -8,6 +8,9 @@ import type { Caller } from "../auth.js";
 import { QueueStore } from "./store.js";
 import { ALREADY_PAGE } from "../../pages/store.js";
 import { addItem, createdByOf, LOCAL_PR_OWN_BRANCH, QueueAddError, type AddDeps } from "./add.js";
+import { FILE_HELPER_MAX_BYTES, FILE_MAX_BYTES, withFileLock } from "./files.js";
+import { setCloneExec, type Run } from "../../agents/agentclone.js";
+import { createHash } from "node:crypto";
 
 const URL1 = "https://github.com/example-org/app-shop/pull/7";
 const rec = (o: Partial<AgentRecord> = {}): AgentRecord => ({
@@ -443,7 +446,10 @@ describe("addItem with a rich part (html)", () => {
     const { d } = withCwd();
     const first = await addItem(d, "a1", { kind: "pr", ...base, pr: { url: URL1 }, html: { file: "t.html" } }, cb);
     const again = await addItem(d, "a1", { kind: "pr", ...base, pr: { url: URL1 }, html: { file: "t.html" } }, cb);
-    expect(again).toEqual({ id: first.id, created: false });
+    expect(again).toEqual({
+      id: first.id, created: false,
+      note: `An open ticket for this PR exists (${first.id}): this add made no ticket, and its page was not taken. To give it, withdraw ${first.id} (queue withdraw ${first.id}), then add the pr item again.`,
+    });
     expect(readdirSync(join(root, "queue", "media"))).toEqual([first.id]);
   });
 });
@@ -489,5 +495,260 @@ describe("addItem: a pin ticket", () => {
     const e = await addItem(none.d, "a1", ask, cb).catch((x) => x);
     expect(e).toMatchObject({ status: 503 });
     expect(await none.store.list()).toEqual([]);
+  });
+});
+
+describe("addItem files (files for the user to save)", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const wt = () => join(root, "wt");
+  const write = (rel: string, data: string | Buffer) => {
+    const p = join(wt(), rel);
+    mkdirSync(join(p, ".."), { recursive: true });
+    writeFileSync(p, data);
+  };
+  const q = (...files: string[]) => ({ kind: "question" as const, title: "The video", body: "The MP4 of the post.", files: files.map((file) => ({ file })) });
+  const noFolders = () => !existsSync(join(root, "queue", "media")) || readdirSync(join(root, "queue", "media")).length === 0;
+  const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypmp42"), Buffer.from([0xff, 0x00, 0xfe])]);
+
+  it("stores each name and size in the item and a copy of the bytes beside it (0600), by index", async () => {
+    write("out/My post.mp4", MP4);
+    write("notes.pdf", "%PDF-1.7");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const { id, created } = await addItem(d, "a1", q("out/My post.mp4", "notes.pdf"), cb);
+    expect(created).toBe(true);
+    expect((await store.get(id))!.files).toEqual([{ name: "My_post.mp4", bytes: MP4.length }, { name: "notes.pdf", bytes: 8 }]);
+    expect(readdirSync(join(root, "queue", "media", id, "files")).sort()).toEqual(["0", "1"]);
+    expect(readFileSync(store.filePath(id, 0)).equals(MP4)).toBe(true);
+    expect(readFileSync(store.filePath(id, 1), "utf8")).toBe("%PDF-1.7");
+    expect(statSync(store.filePath(id, 0)).mode & 0o777).toBe(0o600);
+  });
+  it("the copy does not change when the agent's file changes or goes", async () => {
+    write("post.mp4", MP4);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const { id } = await addItem(d, "a1", q("post.mp4"), cb);
+    writeFileSync(join(wt(), "post.mp4"), "other");
+    expect(readFileSync(store.filePath(id, 0)).equals(MP4)).toBe(true);
+    rmSync(join(wt(), "post.mp4"));
+    expect(readFileSync(store.filePath(id, 0)).equals(MP4)).toBe(true);
+  });
+  it("goes with a document and with screenshots in one ticket; a removed item takes its files with it", async () => {
+    write("plan.md", "# Plan");
+    write("shot.png", PNG);
+    write("post.mp4", MP4);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const a = await addItem(d, "a1", { kind: "doc", title: "t", body: "b", doc: { file: "plan.md" }, files: [{ file: "post.mp4" }] }, cb);
+    expect(await store.get(a.id)).toMatchObject({ doc: { name: "plan.md" }, files: [{ name: "post.mp4" }] });
+    const b = await addItem(d, "a1", { kind: "preview", title: "t", body: "b", preview: { images: ["shot.png"] }, files: [{ file: "post.mp4" }] }, cb);
+    expect(readdirSync(join(root, "queue", "media", b.id)).sort()).toEqual(["1.png", "files"]);
+    await store.withItem(b.id, () => store.remove(b.id));
+    expect(existsSync(join(root, "queue", "media", b.id))).toBe(false);
+  });
+  it("each refused file: 400 \"files.<n>: <reason>\", and nothing is stored (not the files before it either)", async () => {
+    mkdirSync(wt(), { recursive: true });
+    writeFileSync(join(root, "secret.bin"), "secret");
+    write("ok.mp4", MP4);
+    symlinkSync(join(wt(), "ok.mp4"), join(wt(), "in-link.mp4"));
+    symlinkSync(join(root, "secret.bin"), join(wt(), "out-link.mp4"));
+    symlinkSync(root, join(wt(), "up"));
+    mkdirSync(join(wt(), "dir.mp4"));
+    execFileSync("ln", [join(wt(), "ok.mp4"), join(root, "hard.mp4")]);
+    write("alone.mp4", MP4);
+    write("empty.mp4", "");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const cases: [string[], string][] = [
+      [["in-link.mp4"], 'files.0: "in-link.mp4": is a symlink'],
+      [["alone.mp4", "out-link.mp4"], 'files.1: "out-link.mp4": outside the agent folder'],
+      [["../secret.bin"], 'files.0: "../secret.bin": outside the agent folder'],
+      [[join(root, "secret.bin")], `files.0: ${JSON.stringify(join(root, "secret.bin"))}: outside the agent folder`],
+      [["up/secret.bin"], 'files.0: "up/secret.bin": outside the agent folder'],
+      [["dir.mp4"], 'files.0: "dir.mp4": not a regular file'],
+      [["ok.mp4"], 'files.0: "ok.mp4": has other hard links'],
+      [["alone.mp4", "alone.mp4", "empty.mp4"], 'files.2: "empty.mp4": is empty'],
+      [["gone.mp4"], 'files.0: "gone.mp4": not found'],
+    ];
+    for (const [files, msg] of cases) {
+      const e = await addItem(d, "a1", q(...files), cb).catch((x) => x);
+      expect(e, msg).toBeInstanceOf(QueueAddError);
+      expect(e.status, msg).toBe(400);
+      expect(e.message).toBe(msg);
+      expect(noFolders(), msg).toBe(true);
+    }
+    expect(await store.list()).toEqual([]);
+  });
+  it("the size limit: 50 MB passes, one byte more is refused", async () => {
+    write("max.bin", Buffer.alloc(FILE_MAX_BYTES, 1));
+    write("big.bin", Buffer.alloc(FILE_MAX_BYTES + 1, 1));
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const { id } = await addItem(d, "a1", q("max.bin"), cb);
+    expect((await store.get(id))!.files).toEqual([{ name: "max.bin", bytes: FILE_MAX_BYTES }]);
+    expect(statSync(store.filePath(id, 0)).size).toBe(FILE_MAX_BYTES);
+    const e = await addItem(d, "a1", q("big.bin"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e.message).toBe('files.0: "big.bin": larger than 50 MB (the limit of a file)');
+    expect(readdirSync(join(root, "queue", "media"))).toEqual([id]);
+  });
+  it("the store's add fails: the copies are removed", async () => {
+    write("post.mp4", MP4);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    vi.spyOn(store, "add").mockRejectedValue(new Error("disk full"));
+    await expect(addItem(d, "a1", q("post.mp4"), cb)).rejects.toThrow("disk full");
+    expect(noFolders()).toBe(true);
+  });
+
+  const MB = 1024 * 1024;
+  const NO_ROOM = (n: number, path: string, used: string, size: string) =>
+    `files.${n}: ${JSON.stringify(path)}: no room: the files of all tickets may use 1 GB; ${used} are in use and this file has ${size}. ` +
+    "Send a smaller file, or name its path in the body. Room comes back when old tickets with files go (30 days after their close).";
+
+  it("the cap of all tickets' files: 507 with the sizes, and no copy of this add stays (the files before it count too)", async () => {
+    write("a.bin", Buffer.alloc(MB, 1));
+    write("b.bin", Buffer.alloc(MB, 2));
+    write("c.bin", Buffer.alloc(1.5 * MB, 3));
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), filesMaxBytes: 3 * MB });
+    const first = await addItem(d, "a1", q("a.bin"), cb);
+    const e = await addItem(d, "a1", q("b.bin", "c.bin"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e.status).toBe(507);
+    expect(e.message).toBe(NO_ROOM(1, "c.bin", "2.0 MB", "1.5 MB"));
+    expect(readdirSync(join(root, "queue", "media"))).toEqual([first.id]);
+    expect((await store.list()).map((i) => i.id)).toEqual([first.id]);
+    // Exactly at the cap: room.
+    write("d.bin", Buffer.alloc(2 * MB, 4));
+    const { id } = await addItem(d, "a1", q("d.bin"), cb);
+    expect((await store.get(id))!.files).toEqual([{ name: "d.bin", bytes: 2 * MB }]);
+  });
+
+  it("an add that waits past the limit for another copy: 503, and nothing is kept", async () => {
+    write("post.mp4", MP4);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), fileLockWaitMs: 50 });
+    let release!: () => void;
+    const holder = withFileLock(() => new Promise<void>((r) => { release = r; }));
+    try {
+      const e = await addItem(d, "a1", q("post.mp4"), cb).catch((x) => x);
+      expect(e).toBeInstanceOf(QueueAddError);
+      expect(e.status).toBe(503);
+      expect(e.message).toBe("files.0: another ticket's files are being copied, and this add waited 0.05 s. Nothing was kept: run the same add again in a minute.");
+      expect(noFolders()).toBe(true);
+      expect(await store.list()).toEqual([]);
+    } finally {
+      release();
+      await holder;
+    }
+    expect((await addItem(d, "a1", q("post.mp4"), cb)).created).toBe(true);
+  });
+
+  it("a pr add on an open PR ticket: no ticket, and a note that names the parts not taken", async () => {
+    write("post.mp4", MP4);
+    write("shot.png", PNG);
+    write("t.html", "<p>The change.</p>");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const pr = { kind: "pr" as const, ...base, pr: { url: URL1 } };
+    const first = await addItem(d, "a1", pr, cb);
+    const plain = await addItem(d, "a1", pr, cb);
+    expect(plain).toEqual({ id: first.id, created: false });
+    expect(plain).not.toHaveProperty("note");
+    const note = (what: string) =>
+      `An open ticket for this PR exists (${first.id}): this add made no ticket, and its ${what} were not taken. To give them, withdraw ${first.id} (queue withdraw ${first.id}), then add the pr item again.`;
+    expect(await addItem(d, "a1", { ...pr, files: [{ file: "post.mp4" }] }, cb)).toEqual({ id: first.id, created: false, note: note("files") });
+    expect(await addItem(d, "a1", { ...pr, files: [{ file: "post.mp4" }], preview: { images: ["shot.png"] } }, cb))
+      .toEqual({ id: first.id, created: false, note: note("files and screenshots") });
+    expect(await addItem(d, "a1", { ...pr, files: [{ file: "post.mp4" }], preview: { images: ["shot.png"] }, html: { file: "t.html" } }, cb))
+      .toEqual({ id: first.id, created: false, note: note("files, screenshots and page") });
+    expect(noFolders()).toBe(true);
+    expect((await store.list()).map((i) => i.id)).toEqual([first.id]);
+  });
+  it("a pr add on an open PR ticket copies no file: no 507 at the cap, the note", async () => {
+    write("post.mp4", MP4);
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), filesMaxBytes: 1 });
+    const pr = { kind: "pr" as const, ...base, pr: { url: URL1 } };
+    const first = await addItem(d, "a1", pr, cb);
+    const r = await addItem(d, "a1", { ...pr, files: [{ file: "post.mp4" }] }, cb);
+    expect(r).toMatchObject({ id: first.id, created: false });
+    expect(r.note).toContain("its files were not taken");
+    expect(noFolders()).toBe(true);
+    expect((await store.list()).map((i) => i.id)).toEqual([first.id]);
+  });
+});
+
+// Strong protection: the console opens no path in the agent's folder; the helper reads each file
+// as the agent and gives at most 8 MB in one answer.
+describe("addItem files with strong protection (read through the helper)", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const wt = () => join(root, "wt");
+  const asked: string[][] = [];
+  // The helper's read-file verb: argv is -n -u #uid helper read-file <path> <max>.
+  const fakeRun: Run = (_bin, args, _o, done) => {
+    const [, , , , verb, path, max] = args;
+    asked.push([verb, path, max]);
+    if (verb !== "read-file") return done(new Error("exit 2"), Buffer.alloc(0), Buffer.from("choibot-agent-exec: unknown verb\n"));
+    const data = readFileSync(path);
+    if (data.length > Number(max)) return done(new Error("exit 1"), Buffer.alloc(0), Buffer.from(`choibot-agent-exec: read-file: larger than ${max} bytes\n`));
+    done(null, data, Buffer.alloc(0));
+  };
+  beforeEach(() => {
+    asked.length = 0;
+    mkdirSync(wt(), { recursive: true });
+    setCloneExec({ sudo: "/usr/bin/sudo", helper: "/x/choibot-agent-exec", uid: 4242 }, fakeRun);
+  });
+  afterEach(() => { setCloneExec(null); });
+  const q = (...files: string[]) => ({ kind: "question" as const, title: "The video", body: "The MP4 of the post.", files: files.map((file) => ({ file })) });
+  const sha = (b: Buffer): string => createHash("sha256").update(b).digest("hex");
+  const mediaDirs = () => existsSync(join(root, "queue", "media")) ? readdirSync(join(root, "queue", "media")) : [];
+
+  it("a copy that does not end in its turn is stopped: 503, no folder, the next add runs, and no late file comes", async () => {
+    writeFileSync(join(wt(), "slow.bin"), Buffer.alloc(4096, 3));
+    writeFileSync(join(wt(), "ok.bin"), Buffer.alloc(4096, 4));
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    // The read of slow.bin hangs (a slow or special file) until release().
+    setCloneExec({ sudo: "/usr/bin/sudo", helper: "/x/choibot-agent-exec", uid: 4242 }, (bin, args, o, done) => {
+      if (args[5] === join(wt(), "slow.bin")) { void held.then(() => fakeRun(bin, args, o, done)); return; }
+      return fakeRun(bin, args, o, done);
+    });
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), fileCopyMaxMs: 50 });
+    const e = await addItem(d, "a1", q("slow.bin"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e.status).toBe(503);
+    expect(e.message).toBe("files.0: the copy of this file did not end in 0.05 s, so it was stopped. Nothing was kept: " +
+      "run the same add again; if it fails again, name the file's path in the body.");
+    expect(mediaDirs()).toEqual([]);
+    const next = await addItem(d, "a1", q("ok.bin"), cb); // the line is free while the read still hangs
+    expect((await store.get(next.id))!.files).toEqual([{ name: "ok.bin", bytes: 4096 }]);
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(mediaDirs()).toEqual([next.id]);
+    expect(readdirSync(join(root, "queue", "media", next.id, "files"))).toEqual(["0"]);
+  });
+
+  it("8 MB passes with the same bytes (0600); 8 MB and one byte is refused with the 8 MB text", async () => {
+    const max = Buffer.alloc(FILE_HELPER_MAX_BYTES, 7);
+    max.write("start", 0);
+    max.write("end", FILE_HELPER_MAX_BYTES - 3);
+    writeFileSync(join(wt(), "max.bin"), max);
+    writeFileSync(join(wt(), "big.bin"), Buffer.alloc(FILE_HELPER_MAX_BYTES + 1, 1));
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    const { id } = await addItem(d, "a1", q("max.bin"), cb);
+    expect(asked).toEqual([["read-file", join(wt(), "max.bin"), String(FILE_HELPER_MAX_BYTES)]]);
+    expect((await store.get(id))!.files).toEqual([{ name: "max.bin", bytes: FILE_HELPER_MAX_BYTES }]);
+    expect(sha(readFileSync(store.filePath(id, 0)))).toBe(sha(max));
+    expect(statSync(store.filePath(id, 0)).mode & 0o777).toBe(0o600);
+    const e = await addItem(d, "a1", q("big.bin"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e.status).toBe(400);
+    expect(e.message).toBe('files.0: "big.bin": larger than 8 MB (the limit of a file on a console with strong protection)');
+    expect(readdirSync(join(root, "queue", "media"))).toEqual([id]);
+  });
+
+  it("the cap of all tickets' files applies too", async () => {
+    writeFileSync(join(wt(), "a.bin"), Buffer.alloc(FILE_HELPER_MAX_BYTES, 1));
+    writeFileSync(join(wt(), "b.bin"), Buffer.alloc(1024 * 1024, 2));
+    const { d } = mk({ rec: rec({ cwd: wt() }), filesMaxBytes: FILE_HELPER_MAX_BYTES + 1024 });
+    const first = await addItem(d, "a1", q("a.bin"), cb);
+    const e = await addItem(d, "a1", q("b.bin"), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e.status).toBe(507);
+    expect(e.message).toBe('files.0: "b.bin": no room: the files of all tickets may use 1 GB; 8.0 MB are in use and this file has 1.0 MB. ' +
+      "Send a smaller file, or name its path in the body. Room comes back when old tickets with files go (30 days after their close).");
+    expect(readdirSync(join(root, "queue", "media"))).toEqual([first.id]);
   });
 });

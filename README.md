@@ -463,6 +463,50 @@ outside request), built from the ticket's stored and checked copy. The console k
 the page id, the time and the device; never the password. No other output of the tool is shown
 as a link.
 
+### Secrets
+
+Keep API keys and other secret values in Settings, **Secrets**. An agent, a recurring task or
+a widget script uses a secret by its name: `choibot secret run NAME -- command` gives the value
+to the command as the env variable `NAME`. The page shows the name, the note and the last use of
+each secret, and never shows a value. Only a paired device can add, replace or delete a secret
+on the page and through the console. On an install with no strong protection, the agents run in
+the console's own account: an agent can read and change the file of the secrets, and the console
+keeps no line for that.
+
+The console changes each exact value into `[secret NAME]` in these places:
+
+- the output of `secret run` (`--raw` stops this for one run);
+- the thread of an agent;
+- a Queue ticket when the console keeps it, and a share of that ticket;
+- each text message to Telegram;
+- the result of a recurring task;
+- the error text of a widget script;
+- the text of a pull request or a comment that the console sends.
+
+An agent that can use a secret can also read it and can send it out. The console does not
+change these:
+
+- what an agent sends by itself (`git push`, `gh`, `curl`, a file, a share page);
+- the terminal view, the agent's session file and what goes to the model provider;
+- branch names, commits, pictures, files and widget data;
+- the views that only your own paired browser reads. Examples are an agent's log, its changed
+  files and the messages between agents;
+- a value in a changed form: a part, base64, URL encoding, other letter case, a line break in it;
+- an old value after Replace or Delete;
+- a ticket that the console kept before you added the secret. It keeps the value in the Queue.
+
+A value must have 8 characters or more. It must not start or end with a space. A note must not
+contain the value.
+
+If the file of the secrets is damaged, the page says so when you open it, and no agent gets a
+value. The console then changes the values of its last good read of the file, until the file is
+good again. After a restart of the console with a damaged file, it has no such values.
+
+With strong protection, agents cannot open the file of the secrets. They get a value only when
+they ask for it by name. The console keeps a record of the uses: one line for each name and
+caller in 60 seconds, and only the last 5000 lines. On a hosted server, the operator of the
+server and the server provider's backups can read the secrets.
+
 ## Upgrading an install that still uses the old names
 
 An install made before the product got the name ChoiBot keeps working with no change. It keeps

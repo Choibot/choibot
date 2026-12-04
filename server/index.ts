@@ -68,7 +68,7 @@ import { DRAFT_MODEL } from "./cron/draft.js";
 import { ensureSpoolDir, spoolRoutes } from "./cron/spool.js";
 import { retireCronMaster } from "./cron/retire.js";
 import { recurringRunsNow } from "./cron/running.js";
-import { resolveCronDataDir } from "../bin/lib/cronspec.js";
+import { cronPaths, readJsonSafe, resolveCronDataDir } from "../bin/lib/cronspec.js";
 import { makeSpawnDeps, spawnAgent } from "./agents/spawn.js";
 import { listRepos } from "./agents/repos.js";
 import { removeWorktree, worktreeHeadBranch } from "./agents/worktree.js";
@@ -189,6 +189,10 @@ import { QueueActions } from "./chief/queue/actions.js";
 import { AuditLog } from "./chief/queue/auto.js";
 import { addItem } from "./chief/queue/add.js";
 import { registerQueueApi } from "./chief/queue/api.js";
+import { registerSecretsApi } from "./secrets/api.js";
+import { configureMask } from "./secrets/mask.js";
+import { RunPassStore } from "./secrets/pass.js";
+import { SecretStore, secretsDirOf } from "./secrets/store.js";
 import { Deliverer } from "./chief/queue/deliver.js";
 import { resumeClosedFor, resumeFor } from "./chief/remind/deliver.js";
 import { setupReminders } from "./chief/remind/setup.js";
@@ -519,7 +523,13 @@ async function main() {
   // passed) widget scripts run as the agent uid through the helper's `run`.
   // The pin list of the pages (server/pages): a pinned widget folder stays when its agent is deleted.
   const pages = new PinStore(join(pagesDataDir(process.env, process.cwd()), "pages.json"));
-  const widgets = new WidgetStore(resolveWidgetsDataDir(), { agentExec, keep: (id) => pages.pinnedOf(id) });
+  // The run passes of the secrets (server/secrets/pass.ts): in memory, one store for the pass route
+  // (the runner of recurring tasks) and the widget scripts. A widget run gets a pass only on an
+  // active chief core (the use routes are the chief's).
+  const runPasses = new RunPassStore();
+  const widgets = new WidgetStore(resolveWidgetsDataDir(), {
+    agentExec, keep: (id) => pages.pinnedOf(id), ...(chief?.active ? { runPass: runPasses } : {}),
+  });
   // Lead areas (spec §13): areas.json, on an active core only. Flag off and
   // misconfigured have none, so an item's area is its repo. Flag off: no lead
   // check runs at all (no chief deps: no area spawn limit, no merge gate).
@@ -1384,6 +1394,19 @@ async function main() {
       previewEnabled: true, ...(workItems ? { work: workItems } : {}),
       notice: { devices: chief.devices, token: () => chief.noticeToken },
     });
+    // The secrets (server/secrets): the routes of Settings, the use by name for an agent or a run
+    // pass, and the pass route of the runner of recurring tasks (it checks the console token
+    // itself, as the notice route). The mask reads the same folder, at each call.
+    const secrets = new SecretStore(secretsDirOf(chief.paths.root));
+    configureMask(secrets.dir);
+    registerSecretsApi(app, {
+      gate: chief.gate, store: secrets, passes: runPasses, agents: store,
+      runner: {
+        devices: chief.devices, token: () => chief.noticeToken,
+        // The route checked the name's pattern (no path part): the spec file of the task.
+        hasJob: async (name) => (await readJsonSafe(join(cronPaths(resolveCronDataDir()).jobsDir, `${name}.json`))) !== null,
+      },
+    });
     // The lead routes (spec §13), whenever chief is set (as the queue's): a
     // misconfigured core answers 503 before any dep below is touched, so
     // there the deps are throwing stubs.
@@ -1627,6 +1650,13 @@ async function main() {
   // Not started in a hardened deployment (editorOff, overview decision 45).
   startCodeServer();
   const HOST = process.env.HOST ?? "0.0.0.0";
+  // Before the first add: the media folders of adds that crashed (no item file) go. A failure is
+  // one line, and the console starts.
+  if (chief) {
+    await chief.queue.sweepOrphans().catch((e: unknown) => {
+      console.warn(`[chief] queue media sweep failed: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }
   await app.listen({ port: PORT, host: HOST });
   chief?.writeConsoleToken();
   console.log(`${DISPLAY_NAME} on http://${HOST}:${PORT}`);

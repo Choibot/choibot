@@ -27,7 +27,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   Fail, PRIVATE_NAME, Root, Steps, findPlaywright, freePort, haveOpenssl, listenersOf, must, mustBePlain, mustHave,
@@ -1355,6 +1355,330 @@ async function pathA() {
     await tab.close();
     S.pages.delete("message box");
   }, { needs: ["a18", "a25s"] });
+
+  // ---- Secrets (Settings > Secrets, server/secrets/). Four made-up secrets: each value has the
+  // words "fake" and "test" and a random part. A value goes to the console from the page's form,
+  // or to a command on its stdin; never in an argv, a step name or a log line of the test. The
+  // text and the pictures of a failed step go through hide(): a page that shows a value gets no
+  // picture.
+  const SECRET_NAMES = ["HELIUS_RPC_URL", "COINGECKO_API_KEY", "DUNE_API_KEY", "ALCHEMY_API_KEY"];
+  const SECRET_NOTES = { HELIUS_RPC_URL: "RPC address of the price page", COINGECKO_API_KEY: "Prices", DUNE_API_KEY: "Query numbers", ALCHEMY_API_KEY: "" };
+  const MADE_UP = new Map(SECRET_NAMES.map((n) => [n, `fake-${n.toLowerCase().replace(/_/g, "-")}-test-${randomBytes(6).toString("hex")}`]));
+  const holdsValue = (t) => [...MADE_UP.values()].some((v) => String(t ?? "").includes(v));
+  const hide = (t) => { let s = String(t ?? ""); for (const [n, v] of MADE_UP) s = s.split(v).join(`<the value of ${n}>`); return s; };
+  const mustNoValue = (t, where) => must(!holdsValue(t), `${where} holds the value of a secret.`);
+  const masked = (n) => `[secret ${n}]`;
+  const hiddenPage = (pg) => ({
+    isClosed: () => pg.isClosed(),
+    url: () => pg.url(),
+    screenshot: async (o) => {
+      if (holdsValue(await pg.locator("body").innerText({ timeout: 5000 }).catch(() => ""))) throw new Error("the page shows the value of a secret: no picture");
+      return pg.screenshot(o);
+    },
+    locator: (sel) => ({ innerText: async (o) => hide(await pg.locator(sel).innerText(o)) }),
+  });
+  // The pages of a secrets step: the step's own tabs close at its end, also after a failure.
+  class HiddenPages extends Map {
+    opened = [];
+    set(name, pg) { if (this.opened) this.opened.push(pg); return super.set(name, hiddenPage(pg)); }
+  }
+  async function secretStep(id, title, fn, o) {
+    const pages = S.pages, logs = S.logs, hidden = new HiddenPages(pages);
+    S.pages = hidden;
+    S.logs = new Map([...logs].map(([name, tail]) => [name, () => hide(tail())]));
+    try {
+      return await S.step(id, title, async () => {
+        try { return await fn(); } catch (e) { throw new Fail(hide(e instanceof Fail ? e.message : `${e?.message ?? e}`)); }
+      }, o);
+    } finally {
+      S.pages = pages; S.logs = logs;
+      for (const pg of hidden.opened) await pg.close().catch(() => {});
+    }
+  }
+  // The folder of the secrets of an install (the chief folder: CHIEF_DATA_DIR, else
+  // <data home>/<name>/chief), and its audit lines {at, act, name, by}.
+  const secretsDir = (root) => {
+    const set = /^CHIEF_DATA_DIR=["']?([^"'\n]+)/m.exec(root.read("home/choibot/app/.env"))?.[1];
+    const dirs = [...(set ? [join(set, "secrets")] : []), ...["choibot", "choibot"].map((n) => join(root.home, ".local/share", n, "chief/secrets"))];
+    return dirs.find((d) => existsSync(join(d, "secrets.json"))) ?? null;
+  };
+  const auditOf = (root) => {
+    const dir = secretsDir(root);
+    const t = dir && existsSync(join(dir, "audit.jsonl")) ? readFileSync(join(dir, "audit.jsonl"), "utf8") : "";
+    return t.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  };
+  const audited = (root, act, name, by) => auditOf(root).some((l) => l.act === act && l.name === name && (typeof by === "string" ? l.by === by : by.test(l.by)));
+  const firstTask = async (pg) => {
+    const a = ((await api(pg, "/api/agents")).body?.sessions ?? []).find((x) => !x.kind && x.label === "First task" && (x.status === "idle" || x.status === "running"));
+    must(a, "No live helper “First task” is in the list of agents.");
+    return a;
+  };
+  const SECRETS_NOTE = "An agent that can use a secret can also read it and can send it out.";
+  // Each section of Settings stays in the page, hidden when another one is open: the test waits
+  // until the note of Secrets is visible.
+  async function openSecrets(tab) {
+    const nav = tab.locator('nav[aria-label="Settings sections"] button', { hasText: /^Secrets$/ });
+    await press(tab.getByRole("button", { name: "Settings", exact: true }).first(), async () => (await nav.count()) > 0, "Settings has no section Secrets");
+    await press(nav.first(), () => tab.getByText(SECRETS_NOTE).first().isVisible(), "The section Secrets does not open");
+  }
+  const secretRow = (tab, n) => tab.locator("[title]", { has: tab.locator("span", { hasText: new RegExp(`^${n}$`) }) }).last();
+
+  await secretStep("a26k", "A · Settings > Secrets: a secret added on the page shows by its name, and after Save its value is not in the page", async () => {
+    const tab = await page.context().newPage();
+    S.pages.set("secrets", tab);
+    await tab.goto(P, { waitUntil: "load" });
+    await openSecrets(tab);
+    await see(tab.locator("body"), "No secrets", "Settings > Secrets does not say “No secrets” before the first secret");
+    const form = tab.locator('form[aria-label="Add secret"]');
+    for (const [n, v] of MADE_UP) {
+      await press(tab.locator("button", { hasText: /^Add secret$/ }).first(), async () => (await form.count()) === 1, "“Add secret” does not open the form");
+      // The person types the name in small letters: the field shows capitals.
+      await form.getByLabel("Name").pressSequentially(n.toLowerCase());
+      must((await form.getByLabel("Name").inputValue()) === n, `The Name field does not show ${n} in capitals.`);
+      await form.getByLabel("Value").fill(v);
+      if (SECRET_NOTES[n]) await form.getByLabel("Note").fill(SECRET_NOTES[n]);
+      await form.locator('button[type="submit"]').click();
+      await until(async () => (await form.count()) === 0 && (await secretRow(tab, n).count()) === 1 || false, `After Save the list does not show ${n}`);
+    }
+    mustNoValue(await tab.content(), "The page after Save");
+    mustNoValue((await tab.evaluate(() => [...document.querySelectorAll("input")].map((i) => i.value))).join("\n"), "A field of the page after Save");
+    must((await tab.locator('input[type="password"]').count()) === 0, "The value field is still in the page after Save.");
+    const said = await body(tab);
+    for (const n of SECRET_NAMES) must((await text(secretRow(tab, n))).includes("Not used"), `The row of ${n} does not say “Not used”.`);
+    mustHave(said, "4 secrets", "Settings > Secrets after four Saves");
+    mustHave(said, SECRETS_NOTE, "Settings > Secrets");
+    const list = await api(tab, "/api/secrets");
+    must(list.status === 200, `The list of secrets answered ${list.status}.`);
+    mustNoValue(JSON.stringify(list.body), "The list of secrets (GET /api/secrets)");
+    const names = (list.body?.secrets ?? []).map((s) => s.name).sort();
+    must(names.join() === [...SECRET_NAMES].sort().join(), `The list of secrets has the names ${names.join(", ")}.`);
+    for (const n of SECRET_NAMES) must(audited(A, "add", n, /^device:/), `The audit has no line “add ${n}” by the paired device.`);
+    mustNoValue(JSON.stringify(auditOf(A)), "The audit of the secrets");
+    await tab.close();
+    S.pages.delete("secrets");
+  }, { needs: ["a25"] });
+
+  await secretStep("a26t", "A · An agent runs `secret run NAME -- sh -c 'echo $NAME'`: the output and the thread show [secret NAME], never the value", async () => {
+    if (!NO_TERMINAL) return "with --terminal the fake agent of a terminal runs no command for a message";
+    const n = "HELIUS_RPC_URL";
+    const tab = await page.context().newPage();
+    S.pages.set("secret thread", tab);
+    await tab.setViewportSize({ width: 1280, height: 900 });
+    await tab.goto(P, { waitUntil: "load" });
+    const ag = await firstTask(tab);
+    const box = tab.locator("[data-composer] textarea");
+    const head = tab.locator(`[data-open-agent="${ag.id}"] button`, { hasText: "First task" }).first();
+    await press(head, async () => (await box.count()) === 1 && (await tab.locator("button[data-model-button]").getAttribute("aria-label", { timeout: 1000 })).includes("First task"), "The helper has no message box");
+    const from = A.read("state/agent.log").length;
+    // fakes/agent mode secret:<NAME>: the helper runs the secret command of its instructions for
+    // the message, and writes what it read (the value itself) into its session file.
+    A.set("agent-mode", `secret:${n}`);
+    try {
+      await box.fill("Check the RPC address of the price page");
+      await box.press("Enter");
+      const said = await until(() => /secret run [^\n]*|secret mode: [^\n]*|the instructions name no secret command/.exec(A.read("state/agent.log").slice(from))?.[0] ?? false,
+        `The helper did not run \`secret run ${n}\`${f.agentLog()}`, 60_000);
+      must(said === `secret run ${n}: ${masked(n)}`, `The helper said: ${said}`);
+      const thread = await until(async () => {
+        const t = JSON.stringify((await api(tab, `/api/agents/${ag.id}/thread`)).body ?? "");
+        return t.includes(`The value that I read: ${masked(n)}`) ? t : false;
+      }, `The thread of the helper does not show the value that it read as ${masked(n)}${f.agentLog()}`, 60_000);
+      mustNoValue(thread, "The thread of the helper (GET /api/agents/<id>/thread)");
+    } finally { A.set("agent-mode"); }
+    // The session file has the value: so the console masked it on its way to the page.
+    const rec = JSON.parse(A.read(`home/choibot/app/.agent-data/${ag.id}.json`));
+    const session = join(A.home, ".claude/projects", (rec.cwd ?? rec.worktree).replace(/[/.]/g, "-"), `${rec.sessionId}.jsonl`);
+    must(existsSync(session) && readFileSync(session, "utf8").includes(MADE_UP.get(n)), "The session file of the helper does not have the value that it read: this step proves nothing.");
+    await tab.reload({ waitUntil: "load" });
+    await press(head, async () => (await box.count()) === 1, "The helper has no message box after a reload");
+    await see(tab.locator("body"), `The value that I read: ${masked(n)}`, `The thread on the page does not show ${masked(n)}`);
+    mustNoValue(await tab.content(), "The page of the helper's thread");
+    must(audited(A, "use", n, `agent:${ag.id}`), `The audit has no line “use ${n}” by the helper.`);
+    await tab.close();
+    S.pages.delete("secret thread");
+  }, { needs: ["a26k", "a18"] });
+
+  await secretStep("a26q", "A · A ticket with the value of a secret in its body: the Queue and the Telegram card show [secret NAME]", async () => {
+    const n = "HELIUS_RPC_URL", title = "Which RPC address for the price page?";
+    const spec = JSON.stringify({ kind: "choice", title, body: `The page reads its prices from ${MADE_UP.get(n)} now. Keep it?`, options: [{ key: "A", label: "Keep" }, { key: "B", label: "Change" }] });
+    // The agent asks with its own identity; the ticket goes on stdin.
+    const r = await A.sh(`set -a; . ${helper.env}; set +a; PATH=${A.home}/choibot/node/bin:$PATH PORT=${A.port} ${A.home}/choibot/app/node_modules/.bin/tsx ${A.home}/choibot/app/bin/choibot.ts queue add`, spec);
+    const id = /"id":\s*"([a-z0-9]+)"/.exec(r.out)?.[1] ?? "";
+    must(r.code === 0 && id, `The agent could not add the ticket:\n${r.out}`);
+    const item = (await api(page, `/api/queue/${id}`)).body;
+    mustNoValue(JSON.stringify(item), "The ticket in the Queue");
+    must(item?.body?.includes(masked(n)), `The ticket in the Queue has the body “${item?.body}”.`);
+    const card = await until(() => tg.sent.find((m) => m.method === "sendMessage" && Number(m.chat_id) === TG_USER.id && (m.text ?? "").includes(title)), "No card of the ticket came to the private chat");
+    mustNoValue(JSON.stringify(card), "The Telegram card of the ticket");
+    mustHave(card.text, masked(n), "The Telegram card of the ticket");
+    // One tap answers it: the Queue is as before for the later steps.
+    tg.tap(card, card.reply_markup.inline_keyboard.flat().find((b) => b.text === "Keep").callback_data);
+    await until(async () => (await api(page, `/api/queue/${id}`)).body?.status === "answered", "The ticket is not answered after the tap");
+    await until(() => existsSync(helper.input) && readFileSync(helper.input, "utf8").includes(`[queue ${id}] choice: A`), "The agent did not get the answer in its session");
+  }, { needs: ["a26k", "a21", "a17"] });
+
+  await secretStep("a26r", "A · A recurring task uses a secret with the pass of its run: the audit names the task, and its result shows [secret NAME]", async () => {
+    const settings = A.read("home/choibot/app/.env");
+    if (!/^CHIEF_ENABLED=1$/m.test(settings)) return "the console of A has no chief core: a task run gets no pass";
+    must(new RegExp(`^PORT=${A.port}$`, "m").test(settings), `The settings file of A has no line PORT=${A.port}: a task run would call another console.`);
+    const n = "COINGECKO_API_KEY", job = "price-check";
+    // The Claude program of the run (CLAUDE_CODE_EXECUTABLE): it runs the secret command of its
+    // instructions two times, with and without the mask, and says what it read.
+    const bin = join(A.dir, "tmp/task-claude");
+    writeFileSync(bin, [
+      "#!/bin/sh",
+      `[ "$PORT" = "${A.port}" ] || { echo "not the port of the test"; exit 9; }`,
+      `cli=$(printf '%s' "$*" | grep -oE '\`[^\`]+ secret list\`' | head -n 1 | sed 's/^\`//; s/ secret list\`$//')`,
+      `[ -n "$cli" ] || { echo "RESULT: needs | The instructions name no secret command."; exit 0; }`,
+      `out=$($cli secret run ${n} -- sh -c 'echo "$${n}"' 2>&1) || { echo "secret run failed: $out"; exit 3; }`,
+      `raw=$($cli secret run --raw ${n} -- sh -c 'printf %s "$${n}"' 2>/dev/null)`,
+      `[ -n "$raw" ] || { echo "secret run --raw gave no value"; exit 3; }`,
+      `echo "The key check: secret run said $out."`,
+      `echo "RESULT: all-clear | The key check read $raw."`,
+      "",
+    ].join("\n"));
+    chmodSync(bin, 0o755);
+    const envFile = join(A.state, "service-env"), envWas = readFileSync(envFile, "utf8");
+    const tab = await page.context().newPage();
+    S.pages.set("recurring", tab);
+    let made = false;
+    try {
+      // The fake service manager adds state/service-env to the env of each unit that it starts.
+      writeFileSync(envFile, `${envWas}CLAUDE_CODE_EXECUTABLE=${bin}\n`);
+      await tab.goto(P, { waitUntil: "load" });
+      const saved = await apiPost(tab, "/api/cron/tasks", { name: job, repo: null, what: "Check the price feed and say what you found.", when: { kind: "days", days: [1], times: ["03:00"] }, tell: "always" });
+      must(saved.status < 300 && saved.body?.ok, `The task was not saved (${saved.status} ${JSON.stringify(saved.body)}).`);
+      made = true;
+      const sentBefore = tg.sent.length;
+      const ran = await apiPost(tab, `/api/cron/jobs/${job}/run`, {});
+      must(ran.status === 200 && ran.body?.ok, `“Run now” answered ${ran.status} ${JSON.stringify(ran.body)}.`);
+      const unitLog = () => readdirSync(A.state).filter((n) => n.includes(job) && n.endsWith(".service.log")).map((n) => `--- state/${n}:\n${A.read(`state/${n}`).slice(-600)}`).join("\n") || "(no log of its unit)";
+      const run = await until(async () => (await api(tab, `/api/cron/jobs/${job}/runs`)).body?.runs?.[0] ?? false, "The task did not end a run", 90_000, 1000)
+        .catch((e) => { throw new Fail(`${e.message.split("\n")[0]}\n${unitLog()}`); });
+      mustNoValue(JSON.stringify(run), "The run of the task");
+      must(run.ok && run.outputTail.includes(`The key check: secret run said ${masked(n)}.`) && run.outputTail.includes(`The key check read ${masked(n)}.`),
+        `The run of the task ended with ok=${run.ok}: ${run.outputTail.slice(-500)}`);
+      must(audited(A, "use", n, `task:${job}`), `The audit has no line “use ${n}” by the task ${job}.`);
+      // The notice of a run goes to the chat for notices (TELEGRAM_CHAT_ID). The connect with a
+      // one-time code (a21) sets only the private chat of the ticket cards: then the console
+      // sends no notice of a run, and the mask of that notice has its proof in
+      // server/agents/notifier.test.ts and bin/cron-runner.test.ts.
+      if (/^TELEGRAM_CHAT_ID=./m.test(settings)) {
+        const told = await until(() => tg.sent.slice(sentBefore).find((m) => m.method === "sendMessage" && (m.text ?? "").includes(job)), "No notice of the task's run came to Telegram");
+        mustNoValue(JSON.stringify(told), "The Telegram notice of the task's run");
+        mustHave(told.text, masked(n), "The Telegram notice of the task's run");
+      } else {
+        S.note("a26r: the install has no chat for run notices, so the Telegram notice of the run was not checked.");
+      }
+    } finally {
+      writeFileSync(envFile, envWas);
+      if (made) await apiPost(tab, `/api/cron/jobs/${job}/delete`, {}).catch(() => null);
+    }
+    await tab.close();
+    S.pages.delete("recurring");
+  }, { needs: ["a26k"] });
+
+  await secretStep("a26w", "A · A widget's refresh script uses a secret with the pass of its run: the data shows [secret NAME], and the audit names the widget", async () => {
+    const n = "DUNE_API_KEY", wid = "secret-check";
+    // The folder of the helper's page (step a17): <widgets>/<agent id>/last-changes.
+    const pageDir = [...A.read("state/agent.log").matchAll(/page files in (\S+)/g)].at(-1)?.[1];
+    must(pageDir, "The fake's log does not say where the helper wrote its page.");
+    const id = basename(dirname(pageDir)), dir = join(dirname(pageDir), wid);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "widget.html"), "<p>Key check</p>\n");
+    writeFileSync(join(dir, "refresh"), [
+      "#!/bin/sh",
+      `[ "$PORT" = "${A.port}" ] || { echo '{"said":"not the port of the test"}'; exit 9; }`,
+      "export CHIEF_TEST=1",
+      `PATH=${A.home}/choibot/node/bin:$PATH`,
+      `out=$(${A.home}/choibot/app/node_modules/.bin/tsx ${A.home}/choibot/app/bin/choibot.ts secret run ${n} -- sh -c 'echo "$${n}"' 2>&1)`,
+      `printf '%s' "$out" | node -e 'let s = ""; process.stdin.on("data", (d) => { s += d; }).on("end", () => process.stdout.write(JSON.stringify({ said: s.trim() })))'`,
+      "",
+    ].join("\n"));
+    chmodSync(join(dir, "refresh"), 0o755);
+    const r = await apiPost(page, `/api/agents/${id}/widgets/${wid}/refresh`, {});
+    mustNoValue(JSON.stringify(r.body), "The answer of the refresh");
+    must(r.status === 200 && r.body?.mode === "script" && r.body?.data?.said === masked(n), `The refresh answered ${r.status}: ${JSON.stringify(r.body).slice(0, 500)}`);
+    must(audited(A, "use", n, `widget:${id}/${wid}`), `The audit has no line “use ${n}” by the widget ${wid}.`);
+    for (const name of readdirSync(dir)) mustNoValue(readFileSync(join(dir, name), "utf8"), `The file ${name} of the widget`);
+  }, { needs: ["a26k", "a17"] });
+
+  await secretStep("a26f", "A · The Server page shows the folder that holds the secrets as a locked row, and does not open it", async () => {
+    const share = join(A.home, ".local/share"), store = secretsDir(A);
+    must(store, "The test finds no folder of the secrets.");
+    const tab = await page.context().newPage();
+    S.pages.set("server files", tab);
+    await tab.setViewportSize({ width: 1280, height: 900 });
+    await tab.goto(P, { waitUntil: "load" });
+    const list = await api(tab, `/api/server/files/list?path=${encodeURIComponent(share)}`);
+    must(list.status === 200, `The list of ${share} answered ${list.status}.`);
+    const row = (list.body?.items ?? []).find((e) => /^(choibot|choibot)$/.test(e.name));
+    must(row?.locked === "console", `The folder of the console's data in ${share} is ${JSON.stringify(row)}.`);
+    must(store.startsWith(`${join(share, row.name)}/`), `The secrets are in ${store}, not in the locked folder ${join(share, row.name)}.`);
+    for (const [what, path] of [["list", store], ["content", join(store, "secrets.json")], ["content", join(store, "audit.jsonl")]]) {
+      const got = await api(tab, `/api/server/files/${what}?path=${encodeURIComponent(path)}`);
+      mustNoValue(JSON.stringify(got.body), `The answer for ${path}`);
+      must(got.status === 403 && got.body?.error === "refused", `The Files tab may open ${path}: ${got.status} ${JSON.stringify(got.body)}.`);
+    }
+    // The page: Server > Files > .local > share has the folder as a locked row (no button).
+    const files = tab.getByRole("group", { name: "Part of the Server page" }).getByRole("button", { name: "Files", exact: true });
+    await press(tab.locator("[data-server-row] button").first(), async () => (await files.count()) > 0, "The Server row does not open the Server page");
+    const crumbs = tab.getByRole("navigation", { name: "Folder" });
+    await press(files, async () => (await crumbs.count()) > 0, "The Files tab does not open");
+    for (const name of [".local", "share"]) {
+      const open = tab.locator("button", { has: tab.locator("span", { hasText: new RegExp(`^${name.replace(".", "\\.")}$`) }) }).first();
+      await press(open, async () => (await crumbs.innerText()).trim().endsWith(name), `The Files tab does not open the folder ${name}`);
+    }
+    const dataName = new RegExp(`^${row.name}$`);
+    const locked = tab.locator('div[title^="Not shown:"]', { has: tab.locator("span", { hasText: dataName }) });
+    await until(async () => (await locked.count()) === 1, `The Files tab does not show ${row.name} as a locked row`);
+    mustHave(await locked.getAttribute("title"), "own records and settings", "The locked row");
+    must((await tab.locator("button", { has: tab.locator("span", { hasText: dataName }) }).count()) === 0, `${row.name} is a row that opens.`);
+    await tab.close();
+    S.pages.delete("server files");
+  }, { needs: ["a26k"] });
+
+  await secretStep("a26n", "A · An agent's id and pass cannot read the list of secrets; no value is in a log, the audit or Telegram; the list names each use", async () => {
+    // A command of the agent: a call of its console with its own id and pass.
+    writeFileSync(join(A.dir, "tmp/agent-call.mjs"), [
+      "const env = process.env;",
+      "const id = env.CHOIBOT_AGENT_ID ?? env.CHOIBOT_AGENT_ID ?? \"\", pass = env.CHOIBOT_AGENT_PASS ?? env.CHOIBOT_AGENT_PASS ?? \"\";",
+      "const r = await fetch(`http://127.0.0.1:${env.PORT}${process.argv[2]}`, { headers: { \"x-choibot-agent\": id, \"x-choibot-agent-token\": pass } });",
+      "process.stdout.write(JSON.stringify({ id: !!id, pass: !!pass, status: r.status, body: await r.text() }) + \"\\n\");",
+      "",
+    ].join("\n"));
+    const asAgent = async (path) => {
+      const r = await A.sh(`set -a; . ${helper.env}; set +a; PORT=${A.port} ${A.home}/choibot/node/bin/node ${A.dir}/tmp/agent-call.mjs ${path}`);
+      try { return JSON.parse(r.out.trim().split("\n").at(-1)); } catch { throw new Fail(`The call of ${path} as the agent printed:\n${r.out.slice(-400)}`); }
+    };
+    const all = await asAgent("/api/secrets");
+    must(all.id && all.pass, "The env lines of the helper have no agent id or no pass.");
+    mustNoValue(all.body, "The answer to the agent");
+    must(all.status === 401 || all.status === 403, `GET /api/secrets with the helper's id and pass answered ${all.status}: ${all.body.slice(0, 300)}`);
+    const names = await asAgent("/api/secrets/names");
+    mustNoValue(names.body, "The list of names for the agent");
+    must(names.status === 200 && SECRET_NAMES.every((n) => names.body.includes(`"${n}"`)), `GET /api/secrets/names as the agent answered ${names.status}: ${names.body.slice(0, 300)}`);
+    // No value in a file of the fakes' and the console's logs, the audit or Telegram.
+    const under = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? under(join(d, e.name)) : e.isFile() ? [join(d, e.name)] : []));
+    for (const file of under(A.state)) mustNoValue(readFileSync(file, "utf8"), `The file ${file.slice(A.dir.length + 1)}`);
+    mustNoValue(JSON.stringify(auditOf(A)), "The audit of the secrets");
+    mustNoValue(JSON.stringify(tg.sent), "A message to Telegram");
+    // The list: each real use of the steps before, with who used it; a secret with no use says so.
+    const tab = await page.context().newPage();
+    S.pages.set("secrets list", tab);
+    await tab.goto(P, { waitUntil: "load" });
+    await openSecrets(tab);
+    const uses = [["HELIUS_RPC_URL", "a26t", "by First task"], ["COINGECKO_API_KEY", "a26r", "by price-check"], ["DUNE_API_KEY", "a26w", "by widget secret-check"]];
+    for (const [n, id, by] of uses) {
+      if (!S.ok(id)) { S.note(`a26n: step ${id} did not pass, so the row of ${n} was not checked for its use.`); continue; }
+      await see(secretRow(tab, n), by, `The row of ${n} does not say who used it`);
+      mustHave(await text(secretRow(tab, n)), "Used", `The row of ${n}`);
+    }
+    mustHave(await text(secretRow(tab, "ALCHEMY_API_KEY")), "Not used", "The row of ALCHEMY_API_KEY");
+    mustNoValue(await tab.content(), "Settings > Secrets");
+    await tab.close();
+    S.pages.delete("secrets list");
+  }, { needs: ["a26k", "a17"] });
 
   await S.step("a27", "A · A command in a person's shell talks to its own console (the port is not the default one)", async () => {
     const log = A.read("state/net.log").length;

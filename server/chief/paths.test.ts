@@ -53,7 +53,7 @@ describe("chief paths", () => {
     expect(chiefCli("/a b/c'd", true)).toBe(
       "env -C '/a b/c'\\''d' TSX_DISABLE_CACHE=1 '/a b/c'\\''d'/node_modules/.bin/tsx --tsconfig '/a b/c'\\''d'/tsconfig.json '/a b/c'\\''d'/bin/choibot.ts");
     expect(chiefCli("/a b")).toBe("'/a b'/node_modules/.bin/tsx '/a b'/bin/choibot.ts");
-    expect(CHIEF_PROMPT_REV).toBe(21);
+    expect(CHIEF_PROMPT_REV).toBe(24);
     expect(agentIdentityEnv({ id: "a", hookToken: "h" })).toEqual({ CHOIBOT_AGENT_ID: "a", CHOIBOT_AGENT_PASS: "h" });
   });
 });

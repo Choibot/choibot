@@ -18,6 +18,8 @@ import { MOVE_IDLE_ERR } from "./recovery.js";
 import { WHY_TERMINAL, endHeadless, setHeadlessOffHost } from "./headless/wiring.js";
 import { HelperTransport } from "./headless/helper.js";
 import { helperRig } from "./testdata/headless/helper-rig.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 const run = promisify(execFile);
 
@@ -1061,6 +1063,41 @@ describe("agents api", () => {
       { type: "agent-turn-end", agentId: "te1", lastMessage: "Which browser?" },
       { type: "agent-turn-end", agentId: "te1", lastMessage: "" },
     ]);
+  });
+
+  // The mask of secrets (server/secrets/mask.ts) where the event is made: each reader (the browser
+  // stream, the issue relay, a master) gets the token.
+  describe("agent-turn-end: the mask of secrets", () => {
+    const V = "fake-rpc-value-0001";
+    let secrets = "";
+    beforeEach(async () => {
+      secrets = join(await mkdtemp(join(tmpdir(), "api-secrets-")), "secrets");
+      await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+    });
+    afterEach(() => configureMask(null));
+    const turnEnds = async (): Promise<unknown[]> => {
+      const app = Fastify();
+      const hub = new EventHub();
+      const events: Array<{ type: string }> = [];
+      hub.subscribe((e) => events.push(e));
+      registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub, workspaceDir: "/tmp" });
+      await store.save({
+        id: "te2", label: "G", repo: "/tmp", worktree: "/tmp/w",
+        branch: "agent/te2", baseBranch: "main", sessionId: null, hookToken: "sekret",
+        status: "running", createdAt: 1,
+      });
+      await app.inject({ method: "POST", url: "/api/agents/te2/hook?token=sekret", payload: { hook_event_name: "Stop", session_id: "s1", last_assistant_message: `The key is ${V}.` } });
+      return events.filter((e) => e.type === "agent-turn-end");
+    };
+
+    it("the last message holds the token, not the value", async () => {
+      configureMask(secrets);
+      expect(await turnEnds()).toEqual([{ type: "agent-turn-end", agentId: "te2", lastMessage: "The key is [secret HELIUS_RPC_URL]." }]);
+    });
+
+    it("with the mask off, the last message is as the agent wrote it", async () => {
+      expect(await turnEnds()).toEqual([{ type: "agent-turn-end", agentId: "te2", lastMessage: `The key is ${V}.` }]);
+    });
   });
 
   it("POST /api/agents/:id/hook emits agent-hook for every hook, SessionStart included", async () => {

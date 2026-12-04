@@ -8,9 +8,11 @@ import { prSlug } from "../../gh/status.js";
 import { repoNameOf } from "../../master/events.js";
 import type { Caller } from "../auth.js";
 import { readDoc, type DocPart } from "./doc.js";
+import { copyTicketFile, FILE_COPY_MAX_MS, FILE_LOCK_WAIT_MS, FileCopyTooLong, FileLockTimeout, filesInUse, noRoomText, TICKET_FILES_MAX_BYTES, withFileLock } from "./files.js";
 import { docRenderCheck, type DocRenderResult } from "./docRender.js";
 import { acceptMedia, readAgentFile } from "./media.js";
 import { checkRich, RICH_MAX_BYTES, RICH_MAX_TEXT } from "./rich.js";
+import { maskSecrets } from "../../secrets/mask.js";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AddInputValue } from "./schema.js";
@@ -37,9 +39,12 @@ export type AddDeps = {
   // A pin ticket (server/pages/pin.ts pinAskCheck): why the agent cannot ask to keep this widget as
   // a page (ALREADY_PAGE, pages/store.ts: it is one), or null. Absent: no pin ticket is made.
   pinCheck?: (agentId: string, widgetId: string) => Promise<string | null>;
+  // Tests only: a smaller cap of all tickets' files, a shorter wait for the copy lock, a shorter
+  // turn of one copy (files.ts).
+  filesMaxBytes?: number; fileLockWaitMs?: number; fileCopyMaxMs?: number;
 };
 export class QueueAddError extends Error {
-  constructor(readonly status: 400 | 404 | 409 | 503, message: string) { super(message); this.name = "QueueAddError"; }
+  constructor(readonly status: 400 | 404 | 409 | 503 | 507, message: string) { super(message); this.name = "QueueAddError"; }
 }
 export const PIN_TICKET_OFF = "pin tickets are not available on this console";
 // A branch ticket names the branch of the filer's own record only (the merge binds to that record).
@@ -73,7 +78,7 @@ async function urlPr(d: AddDeps, url: string): Promise<NonNullable<NewItem["pr"]
   } catch { return pr; } // a gh failure stores the item without checks
 }
 
-export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean }> {
+export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean; note?: string }> {
   const rec = await d.agents.load(agentId);
   if (!rec) throw new QueueAddError(404, "unknown agent");
   // A pin ticket names a widget of the agent's own that is not a page yet. Fail closed: with no
@@ -106,6 +111,7 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     const f = await readAgentFile({ roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, path: input.html.file, maxBytes: RICH_MAX_BYTES, maxText: `${RICH_MAX_TEXT} (the limit of a ticket page)`, ...asAgentOpt(rec) });
     if (!f.ok) throw new QueueAddError(400, `html: ${f.error}`);
     try { page = new TextDecoder("utf-8", { fatal: true }).decode(f.data); } catch { throw new QueueAddError(400, "html: the file is not UTF-8 text"); }
+    page = maskSecrets(page); // the mask of secrets (server/secrets/mask.ts) before the check: the stored copy has it
     const c = checkRich(page);
     if (!c.ok) throw new QueueAddError(400, `html: ${c.error}`);
   }
@@ -116,10 +122,11 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
   if (input.doc) {
     const r = await readDoc({ roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, path: input.doc.file, ...asAgentOpt(rec) });
     if (!r.ok) throw new QueueAddError(400, `doc: ${r.error}`);
-    // Both forms of the document render within the limit, else no ticket (docRender.ts).
-    const c = await (d.docCheck ?? docRenderCheck)(r.doc.text);
+    // Both forms of the document render within the limit, else no ticket (docRender.ts). The
+    // mask of secrets comes first: the stored copy has it.
+    doc = { ...r.doc, text: maskSecrets(r.doc.text) };
+    const c = await (d.docCheck ?? docRenderCheck)(doc.text);
     if (!c.ok) throw new QueueAddError(c.status, `doc: ${c.error}`);
-    doc = r.doc;
   }
   // The images of a preview item, or of a pr item that carries screenshots
   // (overview decision 65), are copied before the item exists, into a folder
@@ -135,14 +142,17 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     images = r.names;
   }
   // Best effort, but a folder left behind is logged (no other path removes it).
+  // maxRetries: a copy stopped at its turn limit can make its file in the folder while the folder
+  // goes (an open that was under way); the copy then removes that file at once, and a retry ends.
   const dropFolder = async (mediaId: string): Promise<void> => {
-    await rm(join(d.store.mediaDir, mediaId), { recursive: true, force: true }).catch((err: unknown) => {
+    await rm(join(d.store.mediaDir, mediaId), { recursive: true, force: true, maxRetries: 3 }).catch((err: unknown) => {
       console.warn(`[chief] queue add: media cleanup failed for ${mediaId}: ${(err as NodeJS.ErrnoException | undefined)?.code ?? "error"}`);
     });
   };
   // The copy of the page, or of the document, in the item's own folder: the ticket does not change
-  // when the agent's file does. Written as the agent gave it; every read of a page checks it again.
-  const keep = async (path: (id: string) => string, text: string): Promise<void> => {
+  // when the agent's file does. A page or a document is written with the mask of secrets; a file for
+  // the user to save is written as the agent gave it (its bytes have no mask). Every read of a page checks it again.
+  const keep = async (path: (id: string) => string, text: string | Buffer): Promise<void> => {
     id ??= newItemId();
     const p = path(id);
     try {
@@ -155,6 +165,61 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
   };
   if (page !== undefined) await keep((i) => d.store.pagePath(i), page);
   if (doc) await keep((i) => d.store.docPath(i), doc.text);
+  // The answer of a pr add that made no ticket (the store's dedup: an open pr item for the same PR
+  // exists): it names the parts that were not taken.
+  const notTaken = (r: { id: string; created: boolean }): { id: string; created: boolean; note?: string } => {
+    const parts = [input.files && "files", images?.length && "screenshots", page !== undefined && "page", doc && "document"].filter((s): s is string => typeof s === "string");
+    if (r.created || parts.length === 0) return r;
+    const what = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0];
+    const one = parts.length === 1 && !parts[0].endsWith("s"); // "page" or "document"
+    return { ...r, note: `An open ticket for this PR exists (${r.id}): this add made no ticket, and its ${what} ${one ? "was" : "were"} not taken. To give ${one ? "it" : "them"}, withdraw ${r.id} (queue withdraw ${r.id}), then add the pr item again.` };
+  };
+  // The files for the user to save (files.ts): each is copied in chunks, one copy at a time for the
+  // whole console, and only while the files of all tickets stay within the cap. A refused file: no
+  // ticket, and no copy stays. A pr add for a PR with an open ticket copies none (the dedup below
+  // would drop them).
+  if (input.files && pr) {
+    const open = await d.store.openPrId(pr);
+    if (open !== null) {
+      if (id !== undefined) await dropFolder(id);
+      return notTaken({ id: open, created: false });
+    }
+  }
+  let files: { name: string; bytes: number }[] | undefined;
+  if (input.files) {
+    files = [];
+    for (const [n, f] of input.files.entries()) {
+      id ??= newItemId();
+      const dest = d.store.filePath(id, n);
+      let full = false;
+      let r: Awaited<ReturnType<typeof copyTicketFile>>;
+      try {
+        await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+        r = await withFileLock(async (signal) => {
+          const used = await filesInUse(d.store.mediaDir);
+          return copyTicketFile({
+            roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, path: f.file, dest, ...asAgentOpt(rec), signal,
+            room: async (size) => {
+              if (used + size <= (d.filesMaxBytes ?? TICKET_FILES_MAX_BYTES)) return null;
+              full = true;
+              return noRoomText(used, size);
+            },
+          });
+        }, d.fileLockWaitMs, d.fileCopyMaxMs);
+      } catch (e) {
+        // Also at the turn limit: the copy stops at its next step and writes only into this folder.
+        await dropFolder(id);
+        if (e instanceof FileLockTimeout) throw new QueueAddError(503, `files.${n}: another ticket's files are being copied, and this add waited ${(d.fileLockWaitMs ?? FILE_LOCK_WAIT_MS) / 1000} s. Nothing was kept: run the same add again in a minute.`);
+        if (e instanceof FileCopyTooLong) throw new QueueAddError(503, `files.${n}: the copy of this file did not end in ${(d.fileCopyMaxMs ?? FILE_COPY_MAX_MS) / 1000} s, so it was stopped. Nothing was kept: run the same add again; if it fails again, name the file's path in the body.`);
+        throw e;
+      }
+      if (!r.ok) {
+        await dropFolder(id);
+        throw new QueueAddError(full || r.diskFull ? 507 : 400, `files.${n}: ${r.error}`);
+      }
+      files.push({ name: r.name, bytes: r.bytes });
+    }
+  }
   const item: NewItem = {
     kind: input.kind, agentId, createdBy, repo, area, title: input.title, body: input.body,
     blocking: input.blocking ?? (input.kind === "question" || input.kind === "choice"),
@@ -163,6 +228,7 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     ...(input.pin ? { pin: { widget: input.pin.widget } } : {}),
     ...(input.preview ? { preview: images ? { ...input.preview, images } : input.preview } : {}),
     ...(doc ? { doc: { name: doc.name, bytes: Buffer.byteLength(doc.text, "utf8") } } : {}),
+    ...(files ? { files } : {}),
     ...(page !== undefined ? { html: { bytes: Buffer.byteLength(page, "utf8"), ...(input.html?.height !== undefined ? { height: input.html.height } : {}) } } : {}),
   };
   if (id === undefined) return d.store.add(item);
@@ -170,8 +236,8 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     const r = await d.store.add(item, { id });
     // An open pr item for the same PR exists (the store's dedup): this add made no item, so its
     // folder has no owner.
-    if (r.id !== id) await dropFolder(id);
-    return r;
+    if (!r.created) await dropFolder(id);
+    return notTaken(r);
   } catch (e) {
     await dropFolder(id);
     throw e;

@@ -340,3 +340,40 @@ describe("the pin ticket", () => {
     expect(err(parseRecommend(pinItem, { value: "Pin it.", why: "w", ruleIds: ["r_abc12"] }))).toBe("a pin item takes no recommend");
   });
 });
+
+describe("parseAddInput files (files for the user to save)", () => {
+  const q = { kind: "question", title: "The video", body: "The MP4 of the post." };
+  const yes = { previewEnabled: true };
+  it("takes one to four files on any kind of item", () => {
+    expect(parseAddInput({ ...q, files: [{ file: "out/post.mp4" }] }, noPreview)).toEqual({ ok: true, value: { ...q, files: [{ file: "out/post.mp4" }] } });
+    const four = [1, 2, 3, 4].map((n) => ({ file: `f${n}.bin` }));
+    const kinds = [
+      { kind: "choice", options: [{ key: "A", label: "a" }, { key: "B", label: "b" }] },
+      { kind: "pr", pr: { url: "https://github.com/o/r/pull/1" } },
+      { kind: "preview", preview: { images: ["a.png"] } },
+      { kind: "doc", doc: { file: "a.md" } },
+    ];
+    for (const k of kinds) {
+      const r = parseAddInput({ title: "t", body: "b", ...k, files: four }, yes);
+      expect(r, k.kind).toMatchObject({ ok: true, value: { files: four } });
+    }
+  });
+  it("refuses no file, more than four, and a list that is not a list", () => {
+    expect(parseAddInput({ ...q, files: [] }, noPreview).ok).toBe(false);
+    expect(parseAddInput({ ...q, files: [1, 2, 3, 4, 5].map((n) => ({ file: `f${n}` })) }, noPreview).ok).toBe(false);
+    expect(parseAddInput({ ...q, files: { file: "a.mp4" } }, noPreview).ok).toBe(false);
+    expect(parseAddInput({ ...q, files: ["a.mp4"] }, noPreview).ok).toBe(false);
+  });
+  it("refuses a path that is empty, too long, not a string or with a NUL, and an unknown key", () => {
+    for (const file of ["", "a".repeat(513), 7, null, "a\0b.mp4"]) {
+      const r = parseAddInput({ ...q, files: [{ file }] }, noPreview);
+      expect(r.ok, String(file).slice(0, 20)).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/^files\.0\.file: /);
+    }
+    expect(parseAddInput({ ...q, files: [{ file: "a.mp4", name: "x" }] }, noPreview).ok).toBe(false);
+    expect(parseAddInput({ ...q, files: [{}] }, noPreview).ok).toBe(false);
+  });
+  it("refuses files on a pin ticket", () => {
+    expect(parseAddInput({ ...q, pin: { widget: "rate-x" }, files: [{ file: "a.mp4" }] }, noPreview)).toEqual({ ok: false, error: "files: is not for pin tickets" });
+  });
+});

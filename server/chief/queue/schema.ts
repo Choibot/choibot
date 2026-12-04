@@ -6,6 +6,7 @@ import { PR_URL_RE } from "../../master/events.js";
 import { oneLine } from "../../text.js";
 import { isWidgetId } from "../../widgets/paths.js";
 import type { QueueKind } from "../kinds.js";
+import { FILES_MAX } from "./files.js";
 import { isNotice } from "./notice.js";
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN } from "./rich.js";
 import type { QueueItem } from "./types.js";
@@ -45,6 +46,7 @@ export type AddInputValue = {
   preview?: { images: string[]; url?: string };
   html?: { file: string; height?: number };
   doc?: { file: string };
+  files?: { file: string }[];
   pin?: { widget: string };
 };
 
@@ -72,6 +74,11 @@ const htmlBody = z.object({
 }).strict();
 // The document of a doc item: one Markdown file of the agent's folder (doc.ts reads it).
 const docBody = z.object({ file: z.string().min(1).max(IMAGE_MAX) }).strict();
+// The files of any kind of item, for the user to save: paths in the agent's folder (files.ts reads
+// each one; add.ts copies it).
+const filesBody = z.array(z.object({
+  file: z.string().min(1).max(IMAGE_MAX).refine((p) => !p.includes("\0"), "is not a path"),
+}).strict()).min(1).max(FILES_MAX);
 // A pin ticket: one widget of the agent's own (add.ts checks that it is there and not a page yet).
 const pinBody = z.object({ widget: z.unknown().refine(isWidgetId, "pin.widget must be a widget id") }).strict();
 const addBody = z.object({
@@ -85,6 +92,7 @@ const addBody = z.object({
   preview: previewBody.optional(),
   html: htmlBody.optional(),
   doc: docBody.optional(),
+  files: filesBody.optional(),
   pin: pinBody.optional(),
 }).superRefine((b, ctx) => {
   // One main form per ticket. With a page, the page carries the content and the body is its short
@@ -129,6 +137,7 @@ const addBody = z.object({
   if (b.pin !== undefined) {
     if (b.kind !== "question") ctx.addIssue({ code: "custom", path: ["pin"], message: "pin is only for question items" });
     if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for pin tickets" });
+    if (b.files !== undefined) ctx.addIssue({ code: "custom", path: ["files"], message: "is not for pin tickets" });
   }
   b.options?.forEach((o, i) => {
     if (o.key !== KEYS[i]) ctx.addIssue({ code: "custom", path: ["options", i, "key"], message: `must be ${KEYS[i]} (keys run A.. in order)` });
@@ -149,6 +158,7 @@ export function parseAddInput(body: unknown, o: { previewEnabled: boolean }): Re
   if (d.preview) v.preview = d.preview.url === undefined ? { images: d.preview.images } : { images: d.preview.images, url: d.preview.url };
   if (d.html) v.html = d.html.height === undefined ? { file: d.html.file } : { file: d.html.file, height: d.html.height };
   if (d.doc) v.doc = { file: d.doc.file };
+  if (d.files) v.files = d.files.map((f) => ({ file: f.file }));
   if (d.pin) v.pin = { widget: d.pin.widget as string };
   return { ok: true, value: v };
 }

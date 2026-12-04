@@ -22,6 +22,8 @@ import { registerQueueApi } from "./api.js";
 import { isNotice, NOTICE_LIMITS, NOTICE_PLACE } from "./notice.js";
 import { QueueStore, type NewItem } from "./store.js";
 import type { QueueItem } from "./types.js";
+import { configureMask } from "../../secrets/mask.js";
+import { SecretStore, secretsDirOf } from "../../secrets/store.js";
 
 // The real answer, until a test says that a request came over the front proxy.
 vi.mock("../../frontproxy.js", async (load) => {
@@ -297,6 +299,22 @@ describe("the same notice again", () => {
     const id = await made();
     for (let i = 0; i < NOTICE_LIMITS.hour + 5; i++) expect(await made()).toBe(id);
     expect(await made(n(1))).not.toBe(id);
+  });
+
+  it("a text that holds a stored secret: the stored copy has the mask, and the same text again is the same ticket", async () => {
+    const V = "fake-rpc-value-0001";
+    const secrets = secretsDirOf(mkdtempSync(join(tmpdir(), "notice-secrets-")));
+    await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+    configureMask(secrets);
+    try {
+      const ask = { title: "Feed down", body: `The address ${V} gives 500.` };
+      const id = await made(ask);
+      expect(await made(ask)).toBe(id);
+      expect(await store.list()).toHaveLength(1);
+      expect((await store.get(id))!.body).toBe("The address [secret HELIUS_RPC_URL] gives 500.");
+    } finally {
+      configureMask(null);
+    }
   });
 
   it("a ticket of an agent with the same text is no match", async () => {

@@ -11,6 +11,9 @@
 // frame's refresh, the age of the last update and the failed state.
 // `policy`: the Content-Security-Policy of the frame's document (a page and the pin preview pass
 // PAGE_POLICY). None: the widget's HTML as it is (the strip).
+// A page with the widget kit ("kit": 1 in meta.json): the console puts its font and the kit's css and js
+// before the widget's HTML, and the frame always has PAGE_POLICY (lib/widgets frameDoc). The font is part
+// of the payload here: the frame waits for it and loads one time. On a page it fills the whole page area.
 //
 // A parts widget (kind "parts", widget parts spec §3): the console draws the checked parts.json in
 // React (parts/PartsView) in place of the iframe: no agent HTML, no bootstrap, no frame messages, so
@@ -28,29 +31,41 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { Args, CheckedParts } from "../../server/widgets/parts";
 import { AGENT_GONE, FULL_ERR, UNPIN_FIRST, headParts, updatedAgo, type PinState } from "../lib/pages";
 import type { ActCtx } from "../lib/partsActions";
+import { consoleFontFace } from "../lib/consoleFont";
 import { agentKey, agentMemory } from "../lib/viewCache";
 import { useTheme } from "../lib/theme";
 import {
-  ASK_TIMEOUT_MS, acceptFrameMessage, autoRefreshSeconds, bootstrapScript, deleteWidget,
-  getWidget, handleFrameCall, injectBootstrap, mergeHistory, newNonce,
-  onFrameLoad, refreshWidget, widgetAction, type HistoryEntry, type RefreshReply, type WidgetInfo,
+  ASK_TIMEOUT_MS, acceptFrameMessage, autoRefreshSeconds, deleteWidget, frameDoc,
+  getWidget, handleFrameCall, mergeHistory, newNonce,
+  onFrameLoad, putWidgetFaults, refreshWidget, widgetAction, type HistoryEntry, type RefreshReply, type WidgetInfo,
+  type WidgetKit, type WidgetPayload,
 } from "../lib/widgets";
+import { faultSender } from "../lib/widgetFaults";
 import { PartsBoundary, PartsView, useNow } from "./parts/PartsView";
 import { MoreIcon, RefreshIcon } from "./SideIcons";
 import s from "./WidgetStrip.module.css";
 
 type Kind = WidgetInfo["kind"];
-// The look of the payload: the widget's html (kind html) or its checked parts (kind parts).
-type Loaded = ({ kind: "html"; html: string } | { kind: "parts"; parts: CheckedParts }) & { data: unknown; history: HistoryEntry[]; state: unknown };
+// The look of the payload: the widget's html (kind html; with a kit also the kit and the console's font)
+// or its checked parts (kind parts).
+type Loaded = ({ kind: "html"; html: string; kit?: WidgetKit; fontCss?: string } | { kind: "parts"; parts: CheckedParts }) & { data: unknown; history: HistoryEntry[]; state: unknown };
 // A full GET of a parts widget always has its parts (server/widgets/store); this is only a guard.
 const NO_PARTS: CheckedParts = { ok: false, problem: "The reply has no parts." };
 // The last payload of each widget (lib/viewCache): a strip that opens again shows the frame at
 // once, and keeps it when the fresh payload is the same (no second load of the frame).
 const framesSeen = agentMemory<Loaded>(12);
-const sameLook = (a: Loaded, b: Loaded): boolean => (a.kind === "html"
-  ? b.kind === "html" && a.html === b.html
+// The payload of a full GET as the frame keeps it. Only a page with a kit reads the font, and waits for
+// it: a frame that got the font later would load two times, and a second load counts as a navigation.
+export async function loadedOf(p: WidgetPayload, font: () => Promise<string>): Promise<Loaded> {
+  const rest = { data: p.data, history: p.history, state: p.state };
+  if (p.kind === "parts") return { kind: "parts", parts: p.parts ?? NO_PARTS, ...rest };
+  const html = p.html ?? "";
+  return p.kit ? { kind: "html", html, kit: p.kit, fontCss: await font(), ...rest } : { kind: "html", html, ...rest };
+}
+export const sameLook = (a: Loaded, b: Loaded): boolean => (a.kind === "html"
+  ? b.kind === "html" && a.html === b.html && a.kit?.css === b.kit?.css && a.kit?.js === b.kit?.js && a.fontCss === b.fontCss
   : b.kind === "parts" && JSON.stringify(a.parts) === JSON.stringify(b.parts));
-const samePayload = (a: Loaded, b: Loaded): boolean =>
+export const samePayload = (a: Loaded, b: Loaded): boolean =>
   sameLook(a, b) && JSON.stringify([a.data, a.history, a.state]) === JSON.stringify([b.data, b.history, b.state]);
 
 // What the body draws: the payload's kind when it is the widget's kind; else nothing yet (null: the
@@ -193,16 +208,16 @@ export function WidgetFrame({
   const isParts = info.kind === "parts";
 
   // The full payload: the look (the html, or the checked parts), data, history and state. On mount, on
-  // each change of the look file (htmlMtime: widget.html or parts.json) and of the kind.
+  // each change of the look file (htmlMtime: widget.html or parts.json), of the kind and of the kit
+  // ("kit" in meta.json, also when widget.html stays).
   useEffect(() => {
     let live = true;
+    const font = () => consoleFontFace("Console Sans");
+    if (info.kit) void font(); // at the same time as the payload; it is kept for the next frame
     getWidget(agentId, info.id)
-      .then((p) => {
+      .then((p) => loadedOf(p, font))
+      .then((next) => {
         if (!live) return;
-        const rest = { data: p.data, history: p.history, state: p.state };
-        const next: Loaded = p.kind === "parts"
-          ? { kind: "parts", parts: p.parts ?? NO_PARTS, ...rest }
-          : { kind: "html", html: p.html ?? "", ...rest };
         framesSeen.set(agentKey(agentId, info.id), next);
         setLoadError(null);
         const cur = loadedRef.current;
@@ -212,7 +227,7 @@ export function WidgetFrame({
       })
       .catch((e: unknown) => { if (live) setLoadError(e instanceof Error ? e.message : String(e)); });
     return () => { live = false; };
-  }, [agentId, info.id, info.htmlMtime, info.kind]);
+  }, [agentId, info.id, info.htmlMtime, info.kind, info.kit]);
 
   // New data.json: fetch only the new history entries and post them in.
   // Before the first full fetch returns there is nothing to update: the change
@@ -292,6 +307,9 @@ export function WidgetFrame({
     onChangedRef.current();
   }, []);
 
+  const faults = useMemo(() => faultSender({ agentId, widgetId: info.id, put: putWidgetFaults }), [agentId, info.id]);
+  useEffect(() => () => faults.stop(), [faults]);
+
   // Frame → parent. acceptFrameMessage checks the source window, this mount's
   // nonce and the navigation guard. A parts widget has no frame: nothing listens.
   useEffect(() => {
@@ -311,6 +329,11 @@ export function WidgetFrame({
         });
         return;
       }
+      if (msg.type === "faults") {
+        // Only a page with the kit looks for its faults. The ids are this component's own.
+        if (loadedRef.current?.kind === "html" && loadedRef.current.kit) faults.push(m.key, msg.report);
+        return;
+      }
       void handleFrameCall(msg, { agentId, widgetId: info.id, confirm: askConfirm, onRefreshed, onUiChanged: () => onChangedRef.current() })
         .then((reply) => {
           // A page whose agent is deleted: its ask and its agent refresh are refused. The line
@@ -322,7 +345,7 @@ export function WidgetFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [agentId, info.id, size, post, askConfirm, onRefreshed, isParts]);
+  }, [agentId, info.id, size, post, askConfirm, onRefreshed, isParts, faults]);
 
   // Navigation guard: a second load means the widget navigated away.
   const onLoad = () => {
@@ -436,8 +459,12 @@ export function WidgetFrame({
     ? { width: info.width === "wide" ? "100%" : `${info.width}px`, height: `${info.height}px` }
     : undefined;
   const body = frameBody(loaded?.kind ?? null, info.kind);
-  // The bootstrap and the iframe are for html only.
-  const srcDoc = loaded?.kind === "html" && body === "html" ? injectBootstrap(loaded.html, bootstrapScript(mount.nonce), policy) : undefined;
+  // The bootstrap and the iframe are for html only. The kit and the font come from the payload, as the
+  // html does: one mount has one document.
+  const page = loaded?.kind === "html" && body === "html" ? loaded : null;
+  const srcDoc = page ? frameDoc({ html: page.html, nonce: mount.nonce, policy, kit: page.kit, fontCss: page.fontCss }) : undefined;
+  // The room of a kit page (.kitWrap): as the drawn page says, and before it as the list says.
+  const hasKit = page ? !!page.kit : !!info.kit;
   // On a page (PageView, PinPreview: they draw their own head): the page look, and the parts as cards.
   const paged = !!head;
 
@@ -462,7 +489,7 @@ export function WidgetFrame({
         <div className={s.cornerMenu}>{menu}</div>
       )}
       {notice && <FrameNotice text={notice} />}
-      <div className={isParts ? `${s.frameWrap} ${s.partsWrap}` : s.frameWrap}>
+      <div className={isParts ? `${s.frameWrap} ${s.partsWrap}` : hasKit ? `${s.frameWrap} ${s.kitWrap}` : s.frameWrap}>
         {loadError ? (
           <div className={s.empty}>{loadError}</div>
         ) : loaded?.kind === "parts" && body === "parts" ? (

@@ -26,15 +26,20 @@ export type SectionProps = {
 export const StatusReport = createContext<(status: SectionStatus) => void>(() => {});
 
 // The first line of a section: a dot and a few words ("Connected", "Not set up", or what is wrong).
-export function StatusLine({ status }: { status: SectionStatus }) {
+// `right`: a button at the right end of the line (the section's main action, when it has no
+// block title to carry it). Given as false while the button hides, the line keeps the button's
+// height, so nothing under it moves.
+export function StatusLine({ status, right }: { status: SectionStatus; right?: ReactNode }) {
   const report = useContext(StatusReport);
   useEffect(() => { report(status); }, [report, status.tone, status.text]); // eslint-disable-line react-hooks/exhaustive-deps
-  return (
+  const line = (
     <p className={s.status} role="status">
       <Dot tone={status.tone} />
       <span>{status.text}</span>
     </p>
   );
+  if (right === undefined) return line;
+  return <div className={s.statusRow}>{line}{right}</div>;
 }
 
 // A 7 px status dot. The tones of lib/settings, plus a lead's or agent's run/turn.
@@ -43,13 +48,16 @@ export function Dot({ tone, title }: { tone: string; title?: string }) {
 }
 
 // A titled group: the title line (with its buttons on the right) and a hairline list of rows.
-export function Block({ title, right, children }: { title: string; right?: ReactNode; children: ReactNode }) {
+// No title and no buttons: the list alone (the section's only list, named by the page title).
+export function Block({ title, right, children }: { title?: string; right?: ReactNode; children: ReactNode }) {
   return (
     <section className={s.block}>
-      <div className={s.blockHead}>
-        <h3 className={s.blockTitle}>{title}</h3>
-        {right}
-      </div>
+      {(title || right) && (
+        <div className={s.blockHead}>
+          {title && <h3 className={s.blockTitle}>{title}</h3>}
+          {right}
+        </div>
+      )}
       <div className={s.list} data-flat="" data-box="">{children}</div>
     </section>
   );

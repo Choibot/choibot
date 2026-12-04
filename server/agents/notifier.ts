@@ -2,6 +2,7 @@ import { isPersistentKind } from "./store.js";
 import type { EventHub, ConsoleEvent, AgentEvent, CronRunEvent } from "../events.js";
 import { STATE_WORDS, runMessageHtml, taskPageUrl } from "../../bin/lib/cron-result.mjs";
 import { bgWorks, bgNext, type BgTask } from "../../src/lib/bgWork.js";
+import { maskDeep, maskSecrets } from "../secrets/mask.js";
 
 export type TelegramSender = (text: string) => Promise<void>;
 export type RecLookup = (agentId: string) => Promise<{ kind?: string; label?: string; status?: string; bg?: BgTask[]; closedAt?: number } | null>;
@@ -118,10 +119,12 @@ export class Notifier {
     if (next !== null) { this.hold(agentId, next - Date.now()); return; }
     this.send({ type: "agent-status", agentId, status: "idle" }, rec);
   }
-  private send(e: AgentEvent, rec: Awaited<ReturnType<RecLookup>>): void {
+  private send(ev: AgentEvent, found: Awaited<ReturnType<RecLookup>>): void {
+    // The mask before the text is made: the HTML escape would change a value with & < or >.
+    const { e, rec } = maskDeep({ e: ev, rec: found });
     const n = notificationFor(e, rec);
     if (!n) return;
-    this.hub.emitEvent({ type: "agent-notify", agentId: e.agentId, level: n.level, text: n.text });
+    this.hub.emitEvent({ type: "agent-notify", agentId: ev.agentId, level: n.level, text: n.text });
     // Issue agents talk to the phone through the issue relay (their own
     // Telegram thread); a second status ping per turn would be noise.
     if (this.sendTelegram && this.opts.agentTelegram !== false && rec?.kind !== "issue") {
@@ -134,7 +137,7 @@ export class Notifier {
       if (e.type === "agent-notify") return; // don't recurse on our own emissions
       if (e.type === "cron-run") {
         if (e.telegram === false) return; // the job's notify policy: no message for this run
-        const html = telegramHtmlFor(e, null, this.opts.consoleUrl);
+        const html = telegramHtmlFor(maskDeep(e), null, this.opts.consoleUrl);
         const send = this.opts.cronTelegram ?? this.sendTelegram;
         if (html && send) void send(html).catch((err) => console.warn(`[telegram] cron ${e.name}: ${err}`));
         return; // no agent behind it — nothing to re-emit as agent-notify
@@ -184,7 +187,8 @@ export function telegramSender(token: string, chatId: string, threadId?: number,
       body: JSON.stringify(body),
     });
   const where = threadId ? { chat_id: chatId, message_thread_id: threadId } : { chat_id: chatId };
-  return async (text: string) => {
+  return async (raw: string) => {
+    const text = maskSecrets(raw); // the mask (server/secrets/mask.ts), for each caller
     let res = await post({ ...where, text, parse_mode: "HTML" });
     // Malformed HTML in a summary must not lose the notification — retry plain.
     if (!res.ok) res = await post({ ...where, text });

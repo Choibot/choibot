@@ -2,6 +2,7 @@
 // master/prompt.ts) so recovery.ts can re-apply it on every relaunch with no import cycle.
 // The prompt is narrow on purpose: three outputs, and the quiet rule of 2026-11-10 for them.
 import { join } from "node:path";
+import { secretsBrief } from "../../bin/lib/secret-brief.mjs";
 import type { ChiefPromptOpts } from "../agents/argv.js";
 import { brainPrompt } from "../chief/brain/prompt.js";
 import { persistentHome } from "../chief/homes.js";
@@ -68,6 +69,8 @@ export function coordinatorSystemPrompt(opts: {
     ``,
     `## Messages`,
     msgPrompt(c),
+    ``,
+    secretsBrief(c),
     ``,
     `## No chat`,
     `- Write no text between your steps.`,

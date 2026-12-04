@@ -1,6 +1,6 @@
-// src/components/parts/PartsView.test.ts — widget parts drawn in the console look (look B): every agent
-// value is a text node, the fixed lines of a wrong file and a wrong part, the caps, the links, the empty
-// states, the cards switch, the narrow spans, the number fit count and the two boundaries.
+// src/components/parts/PartsView.test.ts — widget parts drawn in the console look: every agent value is a
+// text node, the fixed lines of a wrong file and a wrong part, the caps, the links, the empty states, the
+// layers of a page, the strip box, the narrow spans, the number fit count and the two boundaries.
 import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { checkParts, NOT_SHOWN, PART_NOT_SHOWN, type CheckedParts } from "../../../server/widgets/parts";
 import { formatValue } from "../../lib/parts";
 import type { HistoryEntry } from "../../lib/widgets";
-import { Line } from "./Line";
+import { Line, linePath } from "./Line";
 import { PartBoundary, PartsBoundary, PartsView } from "./PartsView";
 import styles from "./parts.module.css";
 
@@ -80,10 +80,10 @@ describe("PartsView: wrong file, wrong part", () => {
     expect(html).toContain("first");
     expect(html).toContain("third");
     expect(html).toMatch(/title="part 2 \(stats\): [^"]+"/);
-    // The wrong part keeps its own card, at its span.
+    // The wrong part keeps its own cell, at its span.
     const all = cells(html);
     expect(all).toHaveLength(3);
-    expect(all[1]).toContain('class="cell card"');
+    expect(all[1]).toContain('class="cell"');
     expect(all[1]).toContain("--span:2");
   });
 });
@@ -194,7 +194,7 @@ describe("PartsView: empty states", () => {
       const html = draw([chart], { history });
       expect(html).toContain("No history yet");
       expect(html).toContain("Balance");
-      expect(html).not.toContain("<svg");
+      expect(html).not.toContain('class="line');
     }
   });
 });
@@ -206,10 +206,12 @@ describe("PartsView: chart and spark", () => {
     { at: NOW - HOUR, data: { balance: 8412.5 } },
   ];
 
+  // The path of the line: the one picture of the plot with no class (the area and the light have one).
+  const lineOf = (html: string): string => /<svg viewBox="0 0 1000 100"[^>]*><path d="([^"]*)"/.exec(html)?.[1] ?? "";
+
   it("draws the chart line, high and low, the first and the last time", () => {
     const html = draw([{ type: "chart", title: "Balance", from: "balance", hours: 6, unit: "USD" }], { history });
-    expect(html).toContain('<path d="M0.0 100.00 L500.0 ');
-    expect(html).toContain("L1000.0 0.00");
+    expect(lineOf(html)).toMatch(/^M0\.0 100\.00C.* 500\.0 50\.38C.* 1000\.0 0\.00$/);
     expect(html).toContain("8,413");
     expect(html).toContain("8,190");
     expect(html).toContain("USD");
@@ -227,14 +229,11 @@ describe("PartsView: chart and spark", () => {
     expect(withLine).toContain('class="stats sparked"');
     const noLine = draw([part], { data: { balance: 8412.5 } });
     expect(noLine).toContain("8,412.50");
-    expect(noLine).not.toContain("<svg");
+    expect(noLine).not.toContain('class="line');
   });
 
-  // Every x of the line's path, from its d.
-  const xs = (html: string): number[] => {
-    const d = /<path d="([^"]*)"/.exec(html)?.[1] ?? "";
-    return [...d.matchAll(/[ML](-?[\d.]+) /g)].map((m) => Number(m[1]));
-  };
+  // The x of every point of the line: the last pair of numbers of each piece of its path.
+  const xs = (html: string): number[] => [...lineOf(html).matchAll(/[MLC](?:-?[\d.]+ -?[\d.]+ )*?(-?[\d.]+) -?[\d.]+(?=[LC]|$)/g)].map((m) => Number(m[1]));
 
   it("a history out of time order with points after now: the line is in time order, inside the plot", () => {
     const mixed: HistoryEntry[] = [
@@ -279,9 +278,59 @@ describe("PartsView: chart and spark", () => {
     // 8301.25 is half way between 8190 and 8412.5.
     expect(html).toMatch(/<i class="end" style="top:50%"><\/i>/);
   });
+
+  it("the forms: an area with its light, a line with no area, bars from zero", () => {
+    const chart = (form?: string) => draw([{ type: "chart", from: "balance", hours: 6, form }], { history });
+    expect(chart("area")).toBe(chart());
+    expect(chart()).toContain('<svg class="fill" viewBox="0 0 1000 114"');
+    expect(chart()).toContain('<svg class="glow"');
+    expect(chart("line")).not.toContain('class="fill"');
+    expect(lineOf(chart("line"))).toBe(lineOf(chart()));
+    // Three hours in steps of 15 minutes: 9 places, a bar only where the history has a value.
+    const bars = chart("bars");
+    expect(bars).not.toContain("1000");
+    expect(bars.match(/<i class="bar[^>]*>/g)).toHaveLength(3);
+    expect(bars).toMatch(/<i class="bar now" style="left:max\(90\.67%, 94\.44% - 20px\);width:min\(7\.56%, 40px\);height:100%;bottom:0%">/);
+    // The scale of the bars starts at zero.
+    expect(bars).toContain("<span>8,413</span><span>0</span>");
+  });
+
+  it("bars under zero hang from the zero line", () => {
+    const html = render(createElement(Line, { points: [[NOW - HOUR, 30], [NOW, -10]], variant: "chart", form: "bars", hours: 24 }));
+    expect(html).toMatch(/<i class="bar" style="[^"]*height:75%;bottom:25%">/);
+    expect(html).toMatch(/<i class="bar under now" style="[^"]*height:25%;top:75%">/);
+    expect(html).toContain("<span>30</span><span>-10</span>");
+  });
+
+  it("bars that are all zero stand at the bottom with their label; a flat line keeps the middle", () => {
+    const flat = (form: "bars" | "line") => render(createElement(Line, { points: [[NOW - HOUR, 0], [NOW, 0]], variant: "chart", form, hours: 24 }));
+    expect(flat("bars")).toContain('<div class="line chart zero">');
+    expect(flat("bars")).toMatch(/<i class="bar now" style="[^"]*height:0%;bottom:0%">/);
+    expect(flat("bars").match(/<span>0<\/span>/g)).toHaveLength(1);
+    expect(flat("line")).toContain('<div class="line chart flat">');
+  });
+
+  it("a picture character in a value keeps its own colours", () => {
+    const digits = (value: string) => /class="(digits[^"]*)"/.exec(draw([{ type: "stats", items: [{ label: "Site", value }] }]))?.[1];
+    for (const v of ["🟢 Up", "🔴", "⚠️ 3", "🇵🇹 12", "1️⃣", "❤"]) expect(digits(v), v).toBe("digits plain");
+    for (const v of ["1,284", "42%", "Up", "–", "#3", "€ 12", "3 → 4"]) expect(digits(v), v).toBe("digits");
+  });
+
+  it("a curve never goes over its two neighbours; with many points the pieces are straight", () => {
+    const d = linePath([[0, 100], [250, 10], [500, 10], [750, 0], [1000, 60]]);
+    const ys = [...d.matchAll(/[MC ]-?[\d.]+ (-?[\d.]+)/g)].map((m) => Number(m[1]));
+    expect(ys).toHaveLength(13);
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(0);
+    expect(Math.max(...ys)).toBeLessThanOrEqual(100);
+    // The flat piece stays flat.
+    expect(d).toContain("C333.3 10.00 416.7 10.00 500.0 10.00");
+    const many = linePath(Array.from({ length: 200 }, (_, i) => [i * 5, i % 7]));
+    expect(many).not.toContain("C");
+    expect(many.match(/L/g)).toHaveLength(199);
+  });
 });
 
-describe("PartsView: cards, spans and the narrow fold", () => {
+describe("PartsView: the layers, the spans and the narrow fold", () => {
   const parts = [
     { type: "state", value: "Running" },
     { type: "stats", items: [{ label: "Processed", value: 1 }] },
@@ -291,25 +340,73 @@ describe("PartsView: cards, spans and the narrow fold", () => {
     { type: "table", span: 4, from: "rows", columns: [{ key: "a" }] },
   ];
 
-  it("cards on: each cell is a card", () => {
-    const html = draw(parts, { columns: 4, cards: true });
-    expect(html).toContain('class="root cards"');
-    expect(cells(html)).toHaveLength(6);
-    for (const cell of cells(html)) expect(cell).toContain('class="cell card"');
+  const spans = (html: string) => cells(html).map((c) => /--span:(\d);--nspan:(\d)/.exec(c)?.slice(1).join("/"));
+  // The layers of a page in order, each with its number of cells and its robot.
+  const layers = (html: string) =>
+    [...html.matchAll(/<div class="(stage|sheet)">([\s\S]*?)(?=<div class="(?:stage|sheet)">|$)/g)]
+      .map(([, name, body]) => `${name} ${cells(body).length}${body.includes('class="robot') ? " robot" : ""}`);
+
+  it("a page: the numbers on the stage, the table on the sheet with the robot on its edge", () => {
+    const html = draw(parts, { columns: 4 });
+    expect(html).toContain('class="root page roomy"');
+    expect(layers(html)).toEqual(["stage 5", "sheet 1 robot"]);
+    expect(count(html, 'class="robot')).toBe(1);
   });
 
-  it("cards off: no cell is a card", () => {
+  it("the strip box: one layer in the order of the file, no robot", () => {
     const html = draw(parts, { columns: 4, cards: false });
-    expect(html).toContain('class="root bare"');
+    expect(html).toContain('class="root bare still"');
     expect(cells(html)).toHaveLength(6);
-    expect(html).not.toMatch(/class="[^"]*\bcard\b/);
+    expect(layers(html)).toEqual([]);
+    expect(html).not.toContain("robot");
+    expect(html).not.toContain("hero");
   });
 
   it("gives each cell its span and the narrow span of the fold", () => {
-    const html = draw(parts, { columns: 4 });
+    const html = draw(parts, { columns: 4, cards: false });
     expect(html).toContain("--cols:4");
     // state full; Processed + Skipped side by side; the odd Failed full; spark and table full.
-    expect(cells(html).map((c) => /--span:(\d);--nspan:(\d)/.exec(c)?.slice(1).join("/"))).toEqual(["1/2", "1/1", "1/1", "1/2", "2/2", "4/2"]);
+    expect(spans(html)).toEqual(["1/2", "1/1", "1/1", "1/2", "2/2", "4/2"]);
+    // The table is alone on the sheet: the fold of the stage does not change.
+    expect(spans(draw(parts, { columns: 4 }))[5]).toBe("4/2");
+  });
+
+  it("the hero: the first number, one column more than in the file, the full row of a phone", () => {
+    const html = draw(parts, { columns: 4 });
+    expect(cells(html).filter((c) => c.includes('class="cell hero"'))).toHaveLength(1);
+    expect(cells(html)[1]).toContain('class="cell hero"');
+    // Its row has 5 columns; the next row has the 4 of the file.
+    expect(html.match(/--cols:\d/g)).toEqual(["--cols:5", "--cols:4", "--cols:4"]);
+    expect(spans(html)).toEqual(["1/2", "2/2", "1/1", "1/1", "2/2", "4/2"]);
+  });
+
+  it("a page with a control: the same parts with no hero and the spans of the file", () => {
+    const html = draw([...parts, { type: "buttons", items: [{ label: "Run", action: "run" }] }], { columns: 4 });
+    expect(html).toContain('class="root page still"');
+    expect(layers(html)).toEqual(["stage 5", "sheet 2 robot"]);
+    expect(html).not.toContain("hero");
+    expect(spans(html)).toEqual(["1/2", "1/1", "1/1", "1/2", "2/2", "4/2", "1/2"]);
+  });
+
+  it("a page with no number in front: an empty stage with the robot; with a control only the sheet", () => {
+    const kv = { type: "kv", items: [{ label: "A", value: 1 }] };
+    expect(layers(draw([kv]))).toEqual(["stage 0", "sheet 1 robot"]);
+    expect(layers(draw([kv, { type: "buttons", items: [{ label: "Run", action: "run" }] }]))).toEqual(["sheet 2"]);
+  });
+
+  it("a page of numbers only: no sheet, the robot on the stage", () => {
+    expect(layers(draw([{ type: "stats", items: [{ label: "A", value: 1 }] }]))).toEqual(["stage 1 robot"]);
+  });
+
+  it("the robot sleeps while no value of the stage is there", () => {
+    const page = [{ type: "stats", items: [{ label: "A", from: "a" }, { label: "B", from: "b" }] }, { type: "chart", from: "c", hours: 6 }];
+    const asleep = (data: unknown) => draw(page, { data }).includes("snore");
+    expect(asleep({})).toBe(true);
+    expect(asleep({ a: null })).toBe(true);
+    expect(asleep({ b: 0 })).toBe(false);
+    expect(asleep({ c: 3 })).toBe(false);
+    // Values in the file need no data.json.
+    expect(draw([{ type: "stats", items: [{ label: "A", value: 1 }] }])).not.toContain("snore");
   });
 
   it("one column when the file has no layout", () => {
@@ -318,9 +415,9 @@ describe("PartsView: cards, spans and the narrow fold", () => {
 });
 
 describe("PartsView: the number fit (lead point 1)", () => {
-  it("gives the number its character count", () => {
+  it("gives the number its character count and the count of its unit with the space", () => {
     const html = draw([{ type: "stats", items: [{ label: "Total", value: 123456789012 }] }]);
-    expect(html).toMatch(/<span class="num" style="--n:15">123,456,789,012<\/span>/);
+    expect(html).toContain('<span class="num" style="--n:15;--u:0"><span class="digits">123,456,789,012</span></span>');
   });
 
   it("worst case: a 40-character label is whole; 12 digits are whole, with the unit as its own piece", () => {
@@ -328,23 +425,22 @@ describe("PartsView: the number fit (lead point 1)", () => {
     expect(label).toHaveLength(40);
     const html = draw([{ type: "stats", items: [{ label, value: 123456789012, unit: "ABCDEFGH" }] }]);
     expect(html).toContain(`<div class="label">${label}</div>`);
-    expect(html).toContain('<div class="numline"><span class="num" style="--n:15">123,456,789,012</span><span class="unit">ABCDEFGH</span></div>');
+    expect(html).toContain('<div class="numline"><span class="num" style="--n:15;--u:9"><span class="digits">123,456,789,012</span></span><span class="unit">ABCDEFGH</span></div>');
     expect(html).not.toContain("…");
   });
 
-  it("worst case: 4 items in one part are one card with 4 stats, no box per item", () => {
+  it("worst case: 4 items in one part are one cell with 4 stats, no box per item", () => {
     const items = ["A", "B", "C", "D"].map((label) => ({ label, value: 123456789012 }));
     const html = draw([{ type: "stats", span: 1, items }], { columns: 4 });
     expect(cells(html)).toHaveLength(1);
     expect(html).toContain('class="stats multi"');
     expect(count(html, 'class="stat"')).toBe(4);
     expect(count(html, "--n:15")).toBe(4);
-    expect(count(html, "card")).toBe(2); // the root's "cards" and the one cell
   });
 
   it("counts the characters of a formatted value, never under 1", () => {
-    expect(draw([{ type: "stats", items: [{ label: "Rate", value: 0.4256, format: "percent", digits: 1 }] }])).toContain('style="--n:5">42.6%<');
-    expect(draw([{ type: "stats", items: [{ label: "Name", value: "" }] }])).toContain('style="--n:1"');
+    expect(draw([{ type: "stats", items: [{ label: "Rate", value: 0.4256, format: "percent", digits: 1 }] }])).toContain('style="--n:5;--u:0"><span class="digits">42.6%<');
+    expect(draw([{ type: "stats", items: [{ label: "Name", value: "" }] }])).toContain('style="--n:1;--u:0"');
   });
 
   it("a single stat is 'single'; an age reads the clock", () => {
@@ -354,8 +450,8 @@ describe("PartsView: the number fit (lead point 1)", () => {
   });
 });
 
-describe("PartsView: the top line of a card (lead points 2 and 3)", () => {
-  const firstChild = (html: string): string => /<div class="cell card"[^>]*>(<[^>]+>)/.exec(html)?.[1] ?? "";
+describe("PartsView: the top line of a part (lead points 2 and 3)", () => {
+  const firstChild = (html: string): string => /<div class="cell[^>]*>(<[^>]+>)/.exec(html)?.[1] ?? "";
 
   it("a state with no title starts with its state line, the dot inside it", () => {
     const html = draw([{ type: "state", value: { text: "Running", tone: "ok", since: NOW - HOUR } }]);
@@ -371,16 +467,16 @@ describe("PartsView: the top line of a card (lead points 2 and 3)", () => {
       { type: "table", title: "Title", from: "a", columns: [{ key: "k" }] },
       { type: "kv", title: "Title", from: "a" },
     ]) {
-      expect(draw([part])).toMatch(/<div class="cell card"[^>]*><div class="label">Title<\/div>/);
+      expect(draw([part])).toMatch(/<div class="cell"[^>]*><div class="label">Title<\/div>/);
     }
   });
 
-  it("a stat starts with its label; nothing sits between the card and that line but the plain stats boxes", () => {
+  it("a stat starts with its label; nothing sits between the cell and that line but the plain stats boxes", () => {
     const html = draw([{ type: "stats", items: [{ label: "Processed", value: 1 }] }]);
-    expect(html).toMatch(/<div class="cell card"[^>]*><div class="stats single"><div class="stat"><div class="label">Processed<\/div>/);
+    expect(html).toMatch(/<div class="cell hero"[^>]*><div class="stats single"><div class="stat"><div class="label">Processed<\/div>/);
   });
 
-  it("an empty span-2 card keeps its cell and its span, with its content first in the card", () => {
+  it("an empty span-2 part keeps its cell and its span, with its content first in the cell", () => {
     const html = draw(
       [
         { type: "stats", span: 2, items: [{ label: "Balance", from: "balance", spark: 6 }] },
@@ -390,7 +486,7 @@ describe("PartsView: the top line of a card (lead points 2 and 3)", () => {
     );
     const all = cells(html);
     expect(all).toHaveLength(2);
-    expect(all[1]).toContain('class="cell card"');
+    expect(all[1]).toContain('class="cell"');
     expect(all[1]).toContain("--span:2");
     expect(html).toContain('<div class="state"><span class="stateText">—</span></div></div>');
   });
@@ -446,7 +542,7 @@ describe("the boundaries", () => {
     expect(b.render()).toBe("inside");
     b.state = { failed: true };
     const html = render(b.render() as React.ReactElement);
-    expect(html).toBe(`<div class="root cards"><p class="note">${NOT_SHOWN}</p></div>`);
+    expect(html).toBe(`<div class="root page"><p class="note">${NOT_SHOWN}</p></div>`);
     const bare = new PartsBoundary({ children: "inside", resetKey: "k", cards: false });
     bare.state = { failed: true };
     expect(render(bare.render() as React.ReactElement)).toBe(`<div class="root bare"><p class="note">${NOT_SHOWN}</p></div>`);
@@ -488,6 +584,33 @@ describe("the boundaries", () => {
     const html = render(createElement(PartsView, { parts: wrong, data: {}, history: [], cards: false, now: NOW }));
     expect(html).toContain('title="parts.json: unknown field &quot;x&quot;"');
     expect(html).not.toContain("cell");
+  });
+});
+
+describe("PartsView: the bar of a table column", () => {
+  const draws = (rows: unknown[], column: object = {}) =>
+    draw([{ type: "table", from: "rows", columns: [{ key: "name" }, { key: "sold", label: "Sold", bar: true, ...column }] }], { data: { rows } });
+  const widths = (html: string) => [...html.matchAll(/<i style="width:([^"]+)"><\/i>/g)].map((m) => m[1]);
+
+  it("each number has its part of the largest one in a groove before it; the column is on the right", () => {
+    const html = draws([{ name: "a", sold: 40 }, { name: "b", sold: 10 }, { name: "c", sold: 0 }]);
+    expect(widths(html)).toEqual(["100%", "25%"]);
+    expect(html).toContain('<th class="right">Sold</th>');
+    expect(count(html, '<td class="right barCol">')).toBe(3);
+    expect(html).toContain('<span class="barValue" style="--k:2"><span class="groove" aria-hidden="true"><i style="width:100%"></i></span><span>40</span></span>');
+    // Zero: the groove with nothing in it.
+    expect(html).toContain('<span class="groove" aria-hidden="true"></span><span>0</span>');
+  });
+
+  it("a text, a missing value and a value under zero have an empty groove", () => {
+    const html = draws([{ name: "a", sold: 8 }, { name: "b", sold: "none" }, { name: "c" }, { name: "d", sold: -4 }]);
+    expect(widths(html)).toEqual(["100%"]);
+    expect(count(html, 'class="groove"')).toBe(4);
+    expect(widths(draws([{ name: "a", sold: -8 }]))).toEqual([]);
+  });
+
+  it("the column stays on the right with align left: the numbers stand under each other", () => {
+    expect(draws([{ name: "a", sold: 1 }], { align: "left" })).toContain('<th class="right">Sold</th>');
   });
 });
 

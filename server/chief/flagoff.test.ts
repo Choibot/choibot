@@ -17,6 +17,7 @@ import { agentPrompt, buildClaudeArgs } from "../agents/argv.js";
 import { fleetMasterSystemPrompt } from "../master/prompt.js";
 import { chiefPromptFor } from "./brain/prompt.js";
 import { chiefCronArgs } from "../../bin/lib/chief-cron.mjs";
+import { secretsBrief } from "../../bin/lib/secret-brief.mjs";
 import Fastify from "fastify";
 import { runRemind } from "../../bin/lib/remind.js";
 import { fetchReminders, remindersEnabled } from "../../src/lib/reminders.js";
@@ -56,6 +57,20 @@ describe("flag-off golden fixtures", () => {
     for (const env of [{ AGENT_HOME_ROOT: "/h" }, { ...chief, AGENT_HOME_ROOT: "/h" }, { ...chief, AGENT_HOME_ROOT: "/h", CHIEF_AGENT_UID: "0" }]) {
       expect(fleetMasterSystemPrompt({ ...FLEET, env })).toBe(golden("fleet-master-prompt.txt"));
     }
+  });
+  // The secrets need the chief core (its routes): with it off, no brief names them, and the
+  // widget text keeps its key sentence of before.
+  it("no secrets block and no secret command; the widget key sentence of before", () => {
+    const off = [
+      agentPrompt(REC, "/widgets"), agentPrompt({ ...REC, kind: "issue" }, "/widgets"), agentPrompt({ ...REC, repo: "" }, "/widgets"),
+      agentPrompt(REC, "/widgets", undefined, undefined, true),
+    ];
+    for (const p of off) {
+      expect(p).not.toContain(secretsBrief(chiefCli(process.cwd())));
+      expect(p).not.toMatch(/secret (run|list)|Settings › Secrets/);
+      expect(p).toContain("read keys from files, not from env.");
+    }
+    expect(fleetMasterSystemPrompt(FLEET)).not.toMatch(/secret (run|list)|Settings › Secrets/);
   });
   it("claude argv", () => {
     expect({

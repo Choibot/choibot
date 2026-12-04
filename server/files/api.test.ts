@@ -1,7 +1,7 @@
 // server/files/api.test.ts
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
-import { mkdtemp, mkdir, open, rename, writeFile, realpath, rm, symlink, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, open, rename, writeFile, realpath, rm, symlink } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -165,37 +165,12 @@ beforeAll(async () => {
   await writeFile(join(gitWs, "tracked.ts"), "export const foo = 1;\nfunction bar() {}\n// edit\n");
   await writeFile(join(gitWs, "fresh.txt"), "needle here\n");
   await writeFile(join(gitWs, "ignored.log"), "should be ignored\n");
-  // Plan-discovery fixtures: two plans; b.md is newer by explicit utimes.
-  await mkdir(join(gitWs, "docs", "superpowers", "plans"), { recursive: true });
-  await writeFile(join(gitWs, "docs", "superpowers", "plans", "a.md"), "# A\n- [ ] one\n");
-  await writeFile(join(gitWs, "docs", "superpowers", "plans", "b.md"), "# B\n- [x] one\n");
-  const old = new Date(Date.now() - 60_000);
-  await utimes(join(gitWs, "docs", "superpowers", "plans", "a.md"), old, old);
-  // A symlinked "plan" escaping the workspace, with the freshest mtime — the
-  // route must skip it, so b.md stays the winner.
-  await writeFile(join(outside, "escape-plan.md"), "# outside\n");
-  await symlink(join(outside, "escape-plan.md"), join(gitWs, "docs", "superpowers", "plans", "zz.md"));
-  // A root whose plans dir exists but holds no .md files, and one with no
-  // plans dir at all.
-  await mkdir(join(gitWs, "subproj", "docs", "superpowers", "plans"), { recursive: true });
-  await mkdir(join(gitWs, "bare"));
-
   gitApp = Fastify();
   registerFilesApi(gitApp, { workspaceDir: gitWs });
   await gitApp.ready();
 
   plainWs = await realpath(await mkdtemp(join(tmpdir(), "files-api-plain-")));
   await writeFile(join(plainWs, "x.txt"), "hi\n");
-  // Plan fixtures where the newest file is neither first nor last in readdir
-  // order (m.MD between a.md and z.md) — pins the mtime comparison itself —
-  // and carries an uppercase extension — pins case-insensitive matching.
-  await mkdir(join(plainWs, "docs", "superpowers", "plans"), { recursive: true });
-  const older = new Date(Date.now() - 120_000);
-  for (const [name, when] of [["a.md", older], ["m.MD", null], ["z.md", older]] as const) {
-    const p = join(plainWs, "docs", "superpowers", "plans", name);
-    await writeFile(p, "# p\n- [ ] s\n");
-    if (when) await utimes(p, when, when);
-  }
   plainApp = Fastify();
   registerFilesApi(plainApp, { workspaceDir: plainWs });
   await plainApp.ready();
@@ -368,37 +343,6 @@ describe("files docs (shared manifest)", () => {
   });
 });
 
-describe("files plan (newest plan pointer)", () => {
-  it("returns the newest plan by mtime, repo-relative, skipping symlinks that escape the workspace", async () => {
-    // zz.md symlinks outside the workspace with the freshest mtime — skipped.
-    const res = await nav(gitApp, "plan", { root: gitWs });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as { path?: string; mtime?: number };
-    expect(body.path).toBe("docs/superpowers/plans/b.md");
-    expect(body.mtime).toBeGreaterThan(0);
-  });
-  it("orders by mtime (not readdir position) and matches .MD case-insensitively", async () => {
-    // Newest is m.MD: middle of readdir order, uppercase extension.
-    const res = await nav(plainApp, "plan", { root: plainWs });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().path).toBe("docs/superpowers/plans/m.MD");
-  });
-  it("returns {} when there is no plans dir", async () => {
-    const res = await nav(gitApp, "plan", { root: join(gitWs, "bare") });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({});
-  });
-  it("returns {} when the plans dir exists but holds no .md files", async () => {
-    const res = await nav(gitApp, "plan", { root: join(gitWs, "subproj") });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({});
-  });
-  it("rejects a root outside the workspace", async () => {
-    const res = await nav(gitApp, "plan", { root: plainWs });
-    expect(res.statusCode).toBe(400);
-  });
-});
-
 // The files guard's runner (ruling 2c-3-b): the run stays in the directory
 // that was opened and checked, whatever is swapped in at its path after.
 describe("runInDir", () => {
@@ -514,8 +458,8 @@ describe("files refusal of console secrets", () => {
     }
   });
 
-  it("search, all, definition, docs, changes and plan refuse a secret root", async () => {
-    for (const route of ["search", "all", "definition", "docs", "changes", "plan"]) {
+  it("search, all, definition, docs and changes refuse a secret root", async () => {
+    for (const route of ["search", "all", "definition", "docs", "changes"]) {
       const extra = route === "search" ? "&q=x" : route === "definition" ? "&symbol=x" : "";
       const r = await sapp.inject({ method: "GET", url: `/api/files/${route}?root=${encodeURIComponent(at("data/chief"))}${extra}` });
       expect(r.statusCode, route).toBe(403);

@@ -5,11 +5,12 @@
 //   at once. It covers only the dedup check and the new file's write;
 // - the item lock (withItem) covers every read-modify-write of one item.
 // The two never nest, and add() calls onChange only after its lock is free.
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, onChain } from "../files.js";
 import { newItemId, type QueueItem } from "./types.js";
+import { maskDeep } from "../../secrets/mask.js";
 
 export type NewItem = Omit<QueueItem, "id" | "createdAt" | "updatedAt" | "status" | "history" | "answerSeq">;
 
@@ -45,6 +46,7 @@ const storedItem = obj({
   preview: obj({ images: z.array(z.string()), url: z.string().optional() }).optional(),
   html: obj({ bytes: z.number(), height: z.number().optional() }).optional(),
   doc: obj({ name: z.string(), bytes: z.number().int().nonnegative() }).optional(),
+  files: z.array(obj({ name: z.string(), bytes: z.number().int().nonnegative() })).optional(),
   share: obj({ docId: z.string(), link: z.string(), at: z.number(), device: z.string(), checked: z.boolean() }).optional(),
   deploy: obj({
     live: z.string(), target: z.string(), count: z.number(), more: z.number(), note: z.string().optional(),
@@ -91,7 +93,19 @@ function prKey(item: Pick<QueueItem, "pr">): string | null {
   return "url" in pr ? `url ${pr.url}` : `local ${pr.local.repo}\n${pr.local.branch}`;
 }
 
+// The youngest folder the sweep removes: 10 min. The longest add with files takes about 6 min (4
+// files, each with 60 s of wait for the copy lock and 30 s of copy: files.ts).
+export const SWEEP_MIN_AGE_MS = 10 * 60_000;
 const blocksDedup = (i: QueueItem): boolean => i.status === "open" || i.status === "snoozed";
+
+// The mask of secrets (server/secrets/mask.ts) on the texts that an agent wrote, with one read of
+// the secrets file. At add: the title, the body, the option texts and the preview address. At a
+// write: a recommendation and the master's answer. The user's own answer stays as typed. Ids,
+// keys, paths and the pr link are not masked. Off: the same parts.
+const agentTextAtAdd = (i: NewItem): Partial<NewItem> =>
+  maskDeep({ title: i.title, body: i.body, ...(i.choice ? { choice: i.choice } : {}), ...(i.preview ? { preview: i.preview } : {}) });
+const agentTextAtWrite = (i: QueueItem): Partial<QueueItem> =>
+  maskDeep({ ...(i.recommend ? { recommend: i.recommend } : {}), ...(i.answer && i.answer.by !== "user" ? { answer: i.answer } : {}) });
 
 export class QueueStore {
   private readonly onChange?: (item: QueueItem) => void;
@@ -145,13 +159,20 @@ export class QueueStore {
         }
       }
       const now = this.now();
-      const item: QueueItem = { ...input, id, createdAt: now, updatedAt: now, status: "open", history: [], answerSeq: 0 };
+      const item: QueueItem = { ...input, ...agentTextAtAdd(input), id, createdAt: now, updatedAt: now, status: "open", history: [], answerSeq: 0 };
       await atomicWrite(this.file(id), JSON.stringify(item, null, 2));
       return { id, item };
     });
     // The add lock is released here, so the hub event may take the item lock.
     if (r.item) this.emit(r.item);
     return { id: r.id, created: r.item !== undefined };
+  }
+
+  // The id of the open or snoozed pr item for the same PR (the dedup of add), or null. addItem asks
+  // it before it copies files, so a pr add that makes no ticket copies none.
+  async openPrId(pr: NonNullable<QueueItem["pr"]>): Promise<string | null> {
+    const key = prKey({ pr });
+    return (await this.list()).find((i) => blocksDedup(i) && prKey(i) === key)?.id ?? null;
   }
 
   // The item lock. Not re-entrant: fn must not call withItem for the same id
@@ -165,7 +186,7 @@ export class QueueStore {
   // sets the same updatedAt on the caller's object once the file is written
   // (a failed write leaves it unchanged), and calls onChange.
   async write(item: QueueItem): Promise<void> {
-    const next: QueueItem = { ...item, updatedAt: this.now() };
+    const next: QueueItem = { ...item, ...agentTextAtWrite(item), updatedAt: this.now() };
     await atomicWrite(this.file(item.id), JSON.stringify(next, null, 2));
     item.updatedAt = next.updatedAt;
     this.emit(next);
@@ -197,10 +218,44 @@ export class QueueStore {
     }
   }
 
-  // Call inside withItem(id) only. Also deletes the item's media folder (its images, page and document).
+  // The stored copy of file `n` of an item (types.ts `files`): <dir>/media/<id>/files/<n>. The name
+  // is the index, never a name that an agent gave; the media route never serves it (no image name
+  // has a folder); only GET /api/queue/:id/files/:n reads it.
+  filePath(id: string, n: number): string {
+    this.file(id); // rejects a malformed id
+    if (!Number.isInteger(n) || n < 0 || n > 99) throw new Error(`bad queue file index: ${String(n).slice(0, 40)}`);
+    return join(this.mediaDir, id, "files", String(n));
+  }
+
+  // Call inside withItem(id) only. Also deletes the item's media folder (its images, page, document and files).
   async remove(id: string): Promise<void> {
     await rm(this.file(id), { force: true });
     await rm(join(this.mediaDir, id), { recursive: true, force: true });
+  }
+
+  // Once at start, before the first add (index.ts): removes each media/<id> folder with no <id>.json,
+  // the parts of an add that crashed before its item was written. An item file in any state (also
+  // one that does not parse) keeps its folder; a folder whose name is not an item id stays. Not
+  // while adds run: an add makes its folder before its item file. A folder changed in the last
+  // SWEEP_MIN_AGE_MS stays too: it can be the add in progress of a second process on the same data
+  // folder. Returns the count removed.
+  async sweepOrphans(): Promise<number> {
+    let names: string[];
+    try { names = await readdir(this.mediaDir); } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return 0;
+      throw err;
+    }
+    const items = new Set(await this.ids()); // read after the folders: an item written between them keeps its folder
+    let n = 0;
+    for (const name of names) {
+      if (!ITEM_ID_RE.test(name) || items.has(name)) continue;
+      const st = await stat(join(this.mediaDir, name)).catch(() => null);
+      if (st === null || this.now() - st.mtimeMs < SWEEP_MIN_AGE_MS) continue;
+      await rm(join(this.mediaDir, name), { recursive: true, force: true });
+      n++;
+    }
+    if (n > 0) this.log(`queue: removed ${n} media folder(s) with no ticket (crashed adds)`);
+    return n;
   }
 
   private file(id: string): string {

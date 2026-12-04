@@ -1,5 +1,5 @@
 // server/gh/actions.test.ts
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -11,6 +11,8 @@ import { GhError } from "./exec.js";
 import { SessionStore, type AgentRecord } from "../agents/store.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER } from "../chief/auth.js";
 import { makeGate } from "../chief/gate.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 const run = promisify(execFile);
 
@@ -230,5 +232,47 @@ describe("/api/gh/pr/merge gate (chief)", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true });
     expect(calls).toEqual([{ args: mergeArgs(7, "squash"), cwd: repo }]);
+  });
+});
+
+// The mask of secrets (server/secrets/mask.ts) on the body of a comment that the console sends to
+// GitHub. A workspace with one GitHub repo; gh is a fake that records its calls.
+describe("/api/gh/comment: the mask of secrets", () => {
+  const V = "fake-rpc-value-0001";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  let app: FastifyInstance | undefined;
+  let root = "";
+  let secrets = "";
+  let calls: Array<{ args: string[]; cwd?: string }> = [];
+  let repo = "";
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "gh-comment-"));
+    secrets = join(root, "secrets");
+    await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+    const workspaceDir = join(root, "ws");
+    repo = join(workspaceDir, "demo");
+    await run("git", ["init", "-q", "-b", "main", repo]);
+    await run("git", ["-C", repo, "remote", "add", "origin", "git@github.com:o/demo.git"]);
+    calls = [];
+    app = Fastify();
+    registerGhActionsApi(app, { gh: async (args, opts) => { calls.push({ args, cwd: opts?.cwd }); return ""; }, workspaceDir });
+  });
+  afterEach(async () => {
+    configureMask(null);
+    await app?.close();
+    app = undefined;
+    await rm(root, { recursive: true, force: true });
+  });
+  const comment = () => app!.inject({ method: "POST", url: "/api/gh/comment", payload: { repo: "demo", kind: "pr", number: 7, body: `The key ${V} works.` } });
+
+  it("the body that gh gets holds the token, not the value", async () => {
+    configureMask(secrets);
+    expect((await comment()).json()).toEqual({ ok: true });
+    expect(calls).toEqual([{ args: commentArgs("pr", 7, `The key ${TOKEN} works.`), cwd: repo }]);
+  });
+
+  it("with the mask off, gh gets the body as given", async () => {
+    expect((await comment()).json()).toEqual({ ok: true });
+    expect(calls).toEqual([{ args: commentArgs("pr", 7, `The key ${V} works.`), cwd: repo }]);
   });
 });

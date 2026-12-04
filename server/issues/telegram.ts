@@ -1,7 +1,9 @@
 // server/issues/telegram.ts — the small slice of the Telegram Bot API the
 // Issues subsystem needs. `fetch` and the base URL are injectable so tests run
 // against the in-memory fake in testkit.ts. The token only ever appears in the
-// request URL — never in an error message or a log line.
+// request URL — never in an error message or a log line. Each text that goes out
+// has the mask of secrets (server/secrets/mask.ts); a photo goes with no caption.
+import { maskDeep, maskSecrets } from "../secrets/mask.js";
 
 export type TgUser = { id: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
 export type TgChat = { id: number; type: "private" | "group" | "supergroup" | "channel"; title?: string; is_forum?: boolean };
@@ -125,17 +127,20 @@ export function createTelegramClient(opts: {
     getUpdates: (offset, timeoutSec, signal) =>
       call<TgUpdate[]>("getUpdates", { offset, timeout: timeoutSec, allowed_updates: ALLOWED_UPDATES }, signal, false),
 
-    sendMessage: (chatId, text, o = {}) =>
-      call<TgMessage>("sendMessage", {
+    sendMessage: (chatId, raw, o = {}) => {
+      const { text, keyboard } = maskDeep({ text: raw, keyboard: o.keyboard }); // before the clip: no part of a value goes out
+      return call<TgMessage>("sendMessage", {
         chat_id: chatId,
         text: clip(text),
         ...(o.replyTo ? { reply_parameters: { message_id: o.replyTo, allow_sending_without_reply: true } } : {}),
-        ...(o.keyboard ? { reply_markup: o.keyboard } : {}),
+        ...(keyboard ? { reply_markup: keyboard } : {}),
         ...(o.threadId ? { message_thread_id: o.threadId } : {}),
         ...previewField(o.noPreview),
-      }),
+      });
+    },
 
-    async editMessageText(chatId, messageId, text, keyboard, o = {}) {
+    async editMessageText(chatId, messageId, raw, rawKeyboard, o = {}) {
+      const { text, keyboard } = maskDeep({ text: raw, keyboard: rawKeyboard });
       try {
         await call("editMessageText", {
           chat_id: chatId, message_id: messageId, text: clip(text),
@@ -152,7 +157,7 @@ export function createTelegramClient(opts: {
     async editMessageReplyMarkup(chatId, messageId, keyboard) {
       try {
         await call("editMessageReplyMarkup", {
-          chat_id: chatId, message_id: messageId, ...(keyboard ? { reply_markup: keyboard } : {}),
+          chat_id: chatId, message_id: messageId, ...(keyboard ? { reply_markup: maskDeep(keyboard) } : {}),
         });
       } catch (e) {
         if (e instanceof TelegramError && /message is not modified/i.test(e.description)) return;
@@ -173,7 +178,7 @@ export function createTelegramClient(opts: {
     },
 
     async answerCallbackQuery(id, text) {
-      await call("answerCallbackQuery", { callback_query_id: id, ...(text ? { text } : {}) });
+      await call("answerCallbackQuery", { callback_query_id: id, ...(text ? { text: maskSecrets(text) } : {}) });
     },
 
     async deleteMessage(chatId, messageId) {

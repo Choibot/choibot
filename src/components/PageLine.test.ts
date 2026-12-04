@@ -21,7 +21,7 @@ const render = toMarkup as (el: React.ReactElement) => string;
 const NOW = 1_000_000_000;
 const widget: WidgetInfo = {
   id: "sales", kind: "parts", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
-  hasRefresh: false, htmlMtime: NOW - 60 * 60_000, dataMtime: NOW - 12_000, status: null,
+  hasRefresh: false, htmlMtime: NOW - 60 * 60_000, dataMtime: NOW - 12_000, kit: null, status: null,
 };
 type Shown = Pick<Page, "agentTitle" | "agentGone" | "widget">;
 const live: Shown = { agentTitle: "Shop numbers", agentGone: false, widget };

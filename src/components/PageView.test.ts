@@ -23,7 +23,7 @@ const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
   id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
-  hasRefresh: true, htmlMtime: 1, dataMtime: Date.now() - 2 * 60_000, status: null, ...over,
+  hasRefresh: true, htmlMtime: 1, dataMtime: Date.now() - 2 * 60_000, kit: null, status: null, ...over,
 });
 const page = (over: Partial<Page> = {}): Page => ({
   id: "p123456789", agentId: "a1", widgetId: "sales", title: "Sales today", agentTitle: "Shop numbers",

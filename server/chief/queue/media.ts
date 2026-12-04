@@ -181,24 +181,101 @@ export async function readAgentFile(o: { roots: string[]; cwd: string; path: str
       return { ok: false, error: err instanceof Refused ? err.message : "could not read the file" };
     }
   }
-  let realCwd: string;
+  const r = await agentRoot(o.cwd, o.roots);
+  if ("error" in r) return { ok: false, error: r.error };
   try {
-    realCwd = await realpath(o.cwd);
-  } catch {
-    return { ok: false, error: "agent folder not found" };
-  }
-  if (!(await insideRoots(realCwd, o.roots))) return { ok: false, error: "agent folder outside the agent roots" };
-  try {
-    return { ok: true, data: await readInside(o.cwd, realCwd.endsWith("/") ? realCwd : `${realCwd}/`, o.path, o.maxBytes, o.maxText) };
+    return { ok: true, data: await readInside(o.cwd, r.root, o.path, o.maxBytes, o.maxText) };
   } catch (err) {
     return { ok: false, error: err instanceof Refused ? err.message : `could not read the file (${code(err)})` };
   }
 }
 
-// The bytes of one file that must sit inside `root` (the agent's real cwd, with a trailing "/").
+/**
+ * One file of an agent copied to `dest` (a ticket's file, files.ts): the boundary of readAgentFile,
+ * but the bytes go in chunks to the copy, so the console never holds the whole file. `room(size)`
+ * runs once the size is known and before any byte is written: a text is a refusal (named with the
+ * path, as every refusal) and no `dest` is made. `dest` must not exist; on any failure it is
+ * removed. An empty file is refused. `onChunk` is a test-only seam, called after each chunk.
+ * `signal` (withFileLock's turn limit): once it aborts, the copy opens no target and writes no
+ * more byte (checked before the open and after each read), and its target is removed.
+ */
+export async function copyAgentFile(o: {
+  roots: string[]; cwd: string; path: string; maxBytes: number; maxText: string; asAgent?: AsAgent; dest: string;
+  room: (size: number) => Promise<string | null>; onChunk?: (copied: number) => Promise<void>; signal?: AbortSignal;
+}): Promise<{ ok: true; bytes: number } | { ok: false; error: string; diskFull?: true }> {
+  const p = o.path;
+  if (typeof p !== "string" || p === "" || p.includes("\0")) return { ok: false, error: "invalid path" };
+  const failed = (err: unknown): { ok: false; error: string; diskFull?: true } => {
+    if (err instanceof Refused) return { ok: false, error: err.message };
+    const c = code(err);
+    // The console's own disk is full: not a fault of the agent's ask.
+    if (c === "ENOSPC" || c === "EDQUOT") return { ok: false, error: "could not copy the file: the disk of the server is full. Send a smaller file, or name its path in the body.", diskFull: true };
+    return { ok: false, error: `could not copy the file (${c})` };
+  };
+  if (o.asAgent) {
+    // The helper gives no stream: one answer of at most maxBytes, written as it is.
+    try {
+      const data = await readAsAgentInside(o.cwd, p, o.maxBytes, o.maxText, o.asAgent);
+      if (data.length === 0) throw refusal(p, "is empty");
+      const why = await o.room(data.length);
+      if (why !== null) throw refusal(p, why);
+      await newFile(o.dest, (out) => writeAll(out, data, data.length).then(() => data.length), o.signal);
+      return { ok: true, bytes: data.length };
+    } catch (err) {
+      return failed(err);
+    }
+  }
+  const r = await agentRoot(o.cwd, o.roots);
+  if ("error" in r) return { ok: false, error: r.error };
+  try {
+    const { fh, size } = await openInside(o.cwd, r.root, p, o.maxBytes, o.maxText);
+    try {
+      if (size === 0) throw refusal(p, "is empty");
+      const why = await o.room(size);
+      if (why !== null) throw refusal(p, why);
+      const n = await copyCapped(fh, size, o.maxBytes, o.dest, o.onChunk, o.signal);
+      if (n === null) throw refusal(p, "changed while reading"); // grew after the fstat
+      if (n === 0) throw refusal(p, "is empty"); // emptied after the fstat
+      return { ok: true, bytes: n };
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    return failed(err);
+  }
+}
+
+// The agent's real cwd, with a trailing "/", when it sits in one of `roots` (insideRoots).
+async function agentRoot(cwd: string, roots: string[]): Promise<{ root: string } | { error: string }> {
+  let realCwd: string;
+  try {
+    realCwd = await realpath(cwd);
+  } catch {
+    return { error: "agent folder not found" };
+  }
+  if (!(await insideRoots(realCwd, roots))) return { error: "agent folder outside the agent roots" };
+  return { root: realCwd.endsWith("/") ? realCwd : `${realCwd}/` };
+}
+
+// The bytes of one file that must sit inside `root` (openInside), in one buffer.
 async function readInside(
   cwd: string, root: string, p: string, maxBytes: number, maxText: string, afterCheck?: (abs: string) => Promise<void>,
 ): Promise<Buffer> {
+  const { fh, size } = await openInside(cwd, root, p, maxBytes, maxText, afterCheck);
+  try {
+    const data = await readCapped(fh, size, maxBytes);
+    if (!data) throw refusal(p, "changed while reading"); // grew after the fstat
+    return data;
+  } finally {
+    await fh.close();
+  }
+}
+
+// One file that must sit inside `root` (the agent's real cwd, with a trailing "/"), opened and
+// checked: its open handle and its fstat size. The caller closes the handle (in a finally).
+async function openInside(
+  cwd: string, root: string, p: string, maxBytes: number, maxText: string, afterCheck?: (abs: string) => Promise<void>,
+): Promise<{ fh: FileHandle; size: number }> {
   const refuse = (why: string): Refused => refusal(p, why);
   const abs = resolve(cwd, p);
 
@@ -237,11 +314,10 @@ async function readInside(
     if (!st.isFile()) throw refuse("not a regular file");
     if (st.nlink > 1) throw refuse("has other hard links");
     if (st.size > maxBytes) throw refuse(`larger than ${maxText}`);
-    const data = await readCapped(fh, st.size, maxBytes);
-    if (!data) throw refuse("changed while reading"); // grew after the fstat
-    return data;
-  } finally {
+    return { fh, size: st.size };
+  } catch (err) {
     await fh.close();
+    throw err;
   }
 }
 
@@ -257,4 +333,63 @@ async function readCapped(fh: FileHandle, size: number, maxBytes: number): Promi
     n += bytesRead;
   }
   return n > cap ? null : buf.subarray(0, n);
+}
+
+const CHUNK_BYTES = 64 * 1024;
+
+// The file's bytes (`size` from its fstat, at most `maxBytes`, checked by the caller) into a new
+// file `dest`, in chunks through one buffer of 64 KB: never a buffer of the file's size. Returns
+// the bytes copied; null when more bytes come than `size` (the file grew after the fstat). On
+// null, on 0 bytes and on any error, `dest` is removed (newFile).
+async function copyCapped(
+  fh: FileHandle, size: number, maxBytes: number, dest: string, onChunk?: (copied: number) => Promise<void>, signal?: AbortSignal,
+): Promise<number | null> {
+  const cap = Math.min(size, maxBytes);
+  return newFile(dest, async (out) => {
+    const buf = Buffer.alloc(CHUNK_BYTES);
+    let n = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, n);
+      signal?.throwIfAborted(); // the turn ended while this read ran: no write
+      if (bytesRead === 0) return n;
+      n += bytesRead;
+      if (n > cap) return null;
+      await writeAll(out, buf, bytesRead);
+      await onChunk?.(n);
+    }
+  });
+}
+
+// A new file `dest`: 0600, flag "wx" (an existing file is never opened, so never removed). `fill`
+// writes it and returns its bytes, or null for a refusal. On null, on 0 bytes and on any error the
+// file is removed: no part of a copy stays. An aborted `signal`: no file is made (an open that
+// ran at the abort is closed and removed). The copy writes only through `out` and makes no folder,
+// so once the caller removed the folder, no part of it comes back.
+async function newFile(dest: string, fill: (out: FileHandle) => Promise<number | null>, signal?: AbortSignal): Promise<number | null> {
+  signal?.throwIfAborted();
+  const out = await open(dest, "wx", 0o600);
+  let kept = false;
+  try {
+    signal?.throwIfAborted();
+    const n = await fill(out);
+    await out.close();
+    kept = n !== null && n > 0;
+    return n;
+  } finally {
+    if (!kept) {
+      await out.close().catch(() => { /* closed already */ });
+      await rm(dest, { force: true }).catch((e) => {
+        console.warn(`[chief] copy cleanup failed for ${basename(dest)}: ${code(e)}`);
+      });
+    }
+  }
+}
+
+// The first `len` bytes of `buf` at the file's current position, also after a short write.
+async function writeAll(out: FileHandle, buf: Buffer, len: number): Promise<void> {
+  for (let off = 0; off < len;) {
+    const { bytesWritten } = await out.write(buf, off, len - off);
+    if (bytesWritten === 0) throw new Error("no byte written");
+    off += bytesWritten;
+  }
 }

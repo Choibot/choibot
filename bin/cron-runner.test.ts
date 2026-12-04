@@ -7,23 +7,30 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFile } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmod, mkdtemp, mkdir, writeFile, rm, readFile, readdir } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, writeFile, rm, readFile, readdir, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NO_MERGE_RULE } from "../server/chief/brain/prompt.js";
+import { chiefCli } from "../server/chief/paths.js";
 
 import { BRAIN_FIXTURE, RULES_FIXTURE } from "./lib/chief-cron.fixtures.js";
 import { STRONG_ENV_KEEP } from "./lib/chief-cron.mjs";
 import { RESULT_INSTRUCTION } from "./lib/cron-result.mjs";
+import { secretsBrief } from "./lib/secret-brief.mjs";
 import { legacyMarkers, resolveNames } from "../server/names.mjs";
-
-// What claude gets as the prompt of the job "do it": the instructions, then the result paragraph.
-const PROMPT = `do it\n\n${RESULT_INSTRUCTION}`;
 
 const RUNNER = fileURLToPath(new URL("./cron-runner.mjs", import.meta.url));
 const TEST_TIMEOUT = 20_000;
+
+// What claude gets as the prompt of the job "do it": the instructions, then the result paragraph.
+const PROMPT = `do it\n\n${RESULT_INSTRUCTION}`;
+// With the chief core on: the secrets block (with the CLI line of this repo) in front of it.
+const CHIEF_PROMPT = `${secretsBrief(chiefCli(join(dirname(RUNNER), "..")))}\n\ndo it\n\n${RESULT_INSTRUCTION}`;
+// The console's own token (chief/console-token) and the run pass that the fake console gives.
+const CONSOLE_TOKEN = "test-console-token-".padEnd(43, "0");
+const TEST_PASS = "test-run-pass-0001-".padEnd(43, "a");
 
 type CronRunResult = {
   startedAt: number; finishedAt: number; exitCode: number | null;
@@ -43,6 +50,11 @@ let posts: NotifyPost[] = [];
 // The answer of the console's notify route: 500 = the console is down (the runner then uses its
 // own Telegram fallback, which a test points at this same server as a fake Bot API).
 let notifyStatus = 200;
+// The console's run pass route (POST /api/secrets/pass): its calls are kept apart from `posts`.
+// The answer to a request for a pass: a status and a body, or "hang" (no answer at all).
+type PassCall = { console: string | undefined; body: { job?: string; minutes?: number; end?: string } | null };
+let passCalls: PassCall[] = [];
+let passAnswer: { status: number; body: string } | "hang" = { status: 200, body: "" };
 
 async function startNotifyServer(): Promise<number> {
   server = createServer((req, res) => {
@@ -51,6 +63,16 @@ async function startNotifyServer(): Promise<number> {
     req.on("end", () => {
       let body: NotifyPost["body"] = null;
       try { body = JSON.parse(raw); } catch { body = null; }
+      if (req.url === "/api/secrets/pass") {
+        const call = { console: req.headers["x-choibot"] as string | undefined, body: body as PassCall["body"] };
+        passCalls.push(call);
+        const ownToken = call.console === CONSOLE_TOKEN;
+        if (ownToken && call.body?.end !== undefined) { res.writeHead(200); res.end(JSON.stringify({ ok: true })); return; }
+        if (passAnswer === "hang") return;
+        res.writeHead(ownToken ? passAnswer.status : 403, { "content-type": "application/json" });
+        res.end(ownToken ? passAnswer.body : JSON.stringify({ error: "forbidden" }));
+        return;
+      }
       posts.push({
         url: req.url ?? "",
         token: req.headers["x-cron-token"] as string | undefined,
@@ -133,11 +155,17 @@ beforeEach(async () => {
   binDir = join(dir, "bin");
   await mkdir(binDir, { recursive: true });
   await writeFile(join(dir, "notify-token"), "s3cret\n");
+  // The console's own token, where the runner reads it (the chief data dir of runnerEnv).
+  await mkdir(join(dir, "chief"), { recursive: true });
+  await writeFile(join(dir, "chief", "console-token"), `${CONSOLE_TOKEN}\n`, { mode: 0o600 });
   posts = [];
   notifyStatus = 200;
+  passCalls = [];
+  passAnswer = { status: 200, body: JSON.stringify({ pass: TEST_PASS }) };
 });
 
 afterEach(async () => {
+  server?.closeAllConnections();
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = undefined;
   await rm(dir, { recursive: true, force: true });
@@ -671,7 +699,7 @@ describe("cron-runner", () => {
       await writeCaptureStub();
       await runRunner("j1", port, HARDENED);
       expect(await argv()).toEqual([
-        "-p", PROMPT, "--dangerously-skip-permissions", "--model", "sonnet",
+        "-p", CHIEF_PROMPT, "--dangerously-skip-permissions", "--model", "sonnet",
         `--append-system-prompt=${NO_MERGE_RULE}`, ...HARDEN_ARGS,
       ]);
     }, TEST_TIMEOUT);
@@ -702,6 +730,8 @@ describe("cron-runner", () => {
         expect(existsSync(join(dir, "argv.bin"))).toBe(false);
         expect(await readLast()).toMatchObject({ ok: false, exitCode: null, outputTail: why });
         expect(posts[0].body).toMatchObject({ name: "j1", ok: false, summary: `refused: ${why}` });
+        // A run that does not start asks no run pass.
+        expect(passCalls).toEqual([]);
       }, TEST_TIMEOUT);
 
       it("a group-writable settings.json in HOME/.claude: refused", async () => {
@@ -734,7 +764,7 @@ describe("cron-runner", () => {
         const d = await cfg(0o770, 0o666);
         const r = await runRunner("j1", port, { ...HARDENED, CHIEF_AGENT_UID: "", CLAUDE_CONFIG_DIR: d });
         expect(r.stderr).toBe("");
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
+        expect(await argv()).toEqual(["-p", CHIEF_PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
       }, TEST_TIMEOUT);
     });
 
@@ -786,7 +816,7 @@ describe("cron-runner", () => {
         { ...HARDENED, CHIEF_AGENT_UID: "" }, { ...HARDENED, CHIEF_AGENT_UID: "0" }, { ...HARDENED, CHIEF_CONSOLE_URL: "" },
       ]) {
         await runRunner("j1", port, env);
-        expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
+        expect(await argv()).toEqual(["-p", CHIEF_PROMPT, "--dangerously-skip-permissions", "--model", "opus", `--append-system-prompt=${NO_MERGE_RULE}`]);
       }
     }, TEST_TIMEOUT);
 
@@ -811,7 +841,9 @@ describe("cron-runner", () => {
       // A uid alone (flag off) is not a hardened deployment either.
       await runRunner("j1", port, { CHIEF_AGENT_UID: "1001" });
       expect(await argv()).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "opus"]);
-      expect((await envLines()).some((l) => l.startsWith("CHOIBOT_AGENT_ID"))).toBe(false);
+      expect((await envLines()).some((l) => l.startsWith("CHOIBOT_AGENT_ID") || l.startsWith("CHOIBOT_AGENT_PASS"))).toBe(false);
+      // No run pass is asked.
+      expect(passCalls).toEqual([]);
     }, TEST_TIMEOUT);
   });
 
@@ -848,12 +880,15 @@ exec "${binDir}/claude" "$@"
       expect(a.slice(0, 8)).toEqual(["-n", "-u", "#4242", "/usr/local/bin/choibot-agent-exec", "claude-task", dir, "1", "--"]);
       expect(a.some((x) => x.startsWith("--preserve-env"))).toBe(false);
       const claude = a.slice(8);
-      expect(claude.slice(0, 7)).toEqual(["-p", PROMPT, "--dangerously-skip-permissions", "--model", "sonnet", "--effort", "high"]);
+      expect(claude.slice(0, 7)).toEqual(["-p", CHIEF_PROMPT, "--dangerously-skip-permissions", "--model", "sonnet", "--effort", "high"]);
       expect(claude[7]).toBe(`--append-system-prompt=${NO_MERGE_RULE}`);
       expect(claude.slice(-3)).toEqual(["--setting-sources", "user", "--strict-mcp-config"]);
       const env = await sudoEnv();
       for (const k of Object.keys(env)) expect([k, STRONG_ENV_KEEP.includes(k) || k === "PWD" || k === "SHLVL" || k === "_"]).toEqual([k, true]);
-      expect(env).toMatchObject({ CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude", CHOIBOT_AGENT_ID: "cron:j1", CRON_DATA_DIR: dir, LANG: "C.UTF-8", PORT: String(port) });
+      // The hop keeps the agent id, the run pass and PORT: the task's commands can use a secret.
+      expect(env).toMatchObject({ CLAUDE_CONFIG_DIR: "/home/choibot-agent/.claude", CHOIBOT_AGENT_ID: "cron:j1", CHOIBOT_AGENT_PASS: TEST_PASS, CRON_DATA_DIR: dir, LANG: "C.UTF-8", PORT: String(port) });
+      expect(a.join("\n")).not.toContain(TEST_PASS);
+      expect(passCalls.map((c) => c.body)).toEqual([{ job: "j1", minutes: 1 }, { end: TEST_PASS }]);
       expect(await readLast()).toMatchObject({ ok: true, exitCode: 0 });
       expect((await readLast())!.outputTail).toContain("done as the agent");
     }, TEST_TIMEOUT);
@@ -966,4 +1001,261 @@ exec "${binDir}/claude" "$@"
       }, TEST_TIMEOUT);
     });
   });
+});
+
+// Secrets in Settings: with the chief core on, a task gets a run pass from the console (its commands
+// can then use a secret), and its prompt starts with the secrets block. Before the runner keeps or
+// sends a text of the task, each value of the secrets file (and the pass) becomes [secret NAME].
+describe("cron-runner: secrets", () => {
+  const RPC = "https://fake-rpc.test/value-0001";
+  const DUNE = "fake-dune-key-0001";
+  async function writeSecrets(): Promise<void> {
+    const rec = (value: string) => ({ value, note: "", createdAt: 1, changedAt: 1, changedBy: "test", usedAt: null, usedBy: null });
+    await mkdir(join(dir, "chief", "secrets"), { recursive: true });
+    await writeFile(join(dir, "chief", "secrets", "secrets.json"), JSON.stringify({ v: 1, secrets: { HELIUS_RPC_URL: rec(RPC), DUNE_API_KEY: rec(DUNE) } }), { mode: 0o600 });
+  }
+  async function writeDumpStub(): Promise<void> {
+    await writeFile(join(binDir, "claude"), `#!/bin/sh\nprintf '%s\\0' "$@" > "${dir}/argv.bin"\nenv > "${dir}/child-env.txt"\necho done\n`, { mode: 0o755 });
+  }
+  const argv = async () => (await readFile(join(dir, "argv.bin"), "utf8")).split("\0").slice(0, -1);
+  const childEnv = async () => (await readFile(join(dir, "child-env.txt"), "utf8")).split("\n").filter(Boolean);
+  // Each text that the runner keeps or sends, and its own output.
+  async function keptAndSent(r: { stdout: string; stderr: string }): Promise<string> {
+    const ring = await readRing();
+    const files = await Promise.all([join(dir, "runs", "j1", "last.json"), ...ring.map((f) => join(dir, "runs", "j1", "ring", f))].map((p) => readFile(p, "utf8")));
+    return [...files, JSON.stringify(posts), r.stdout, r.stderr].join("\n");
+  }
+
+  it("chief on: the pass is asked with the console token for the task's limit, set next to the agent id, and ended after the run", async () => {
+    const port = await startNotifyServer();
+    await writeJob({ timeoutMinutes: 7 });
+    await writeDumpStub();
+    const r = await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect(r.stderr).toBe("");
+    expect(passCalls).toEqual([
+      { console: CONSOLE_TOKEN, body: { job: "j1", minutes: 7 } },
+      { console: CONSOLE_TOKEN, body: { end: TEST_PASS } },
+    ]);
+    const env = await childEnv();
+    expect(env).toContain(`CHOIBOT_AGENT_PASS=${TEST_PASS}`);
+    expect(env).toContain("CHOIBOT_AGENT_ID=cron:j1");
+    expect(env.filter((l) => /^[A-Z_]*AGENT_PASS=/.test(l))).toEqual([`CHOIBOT_AGENT_PASS=${TEST_PASS}`]);
+    expect((await argv()).join("\n")).not.toContain(TEST_PASS);
+    expect(await readLast()).toMatchObject({ ok: true });
+    const all = await keptAndSent(r);
+    expect(all).not.toContain(TEST_PASS);
+    expect(all).not.toContain(CONSOLE_TOKEN);
+  }, TEST_TIMEOUT);
+
+  it("the prompt starts with the secrets block (chief on); chief off: the same prompt and env, no call", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeDumpStub();
+    await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect((await argv())[1]).toBe(CHIEF_PROMPT);
+    expect(CHIEF_PROMPT.startsWith("Secrets: the user keeps secrets")).toBe(true);
+    passCalls = [];
+    for (const off of [{ CHIEF_ENABLED: "0" }, {}] as Record<string, string>[]) {
+      const r = await runRunner("j1", port, { ...off, CHOIBOT_AGENT_PASS: "test-inherited-pass-0001" });
+      expect(r.stderr).toBe("");
+      expect((await argv())[1]).toBe(PROMPT);
+      const env = await childEnv();
+      // Off: the env is the runner's own, as before (no agent id; an inherited key is not touched).
+      expect(env.some((l) => l.startsWith("CHOIBOT_AGENT_ID="))).toBe(false);
+      expect(env).toContain("CHOIBOT_AGENT_PASS=test-inherited-pass-0001");
+    }
+    expect(passCalls).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  it("no pass (no console token, 403, 404, 503, a bad answer, no console, no answer in 3 s): the run starts with one line, no pass and no secrets block", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeDumpStub();
+    const closed = createServer();
+    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+    const closedPort = (closed.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+    const cases: [string, () => Promise<number>][] = [
+      ["403", async () => { passAnswer = { status: 403, body: JSON.stringify({ error: `test text ${CONSOLE_TOKEN}` }) }; return port; }],
+      ["404", async () => { passAnswer = { status: 404, body: "{}" }; return port; }],
+      ["503", async () => { passAnswer = { status: 503, body: "{}" }; return port; }],
+      ["bad answer", async () => { passAnswer = { status: 200, body: JSON.stringify({ pass: "test pass with a space" }) }; return port; }],
+      ["bad answer", async () => { passAnswer = { status: 200, body: "test, not json" }; return port; }],
+      ["no console", async () => closedPort],
+      ["time limit", async () => { passAnswer = "hang"; return port; }],
+      ["no console token", async () => { await unlink(join(dir, "chief", "console-token")); return port; }],
+    ];
+    for (const [reason, set] of cases) {
+      passCalls = [];
+      posts = [];
+      const p = await set();
+      const r = await runRunner("j1", p, { CHIEF_ENABLED: "1" });
+      expect([reason, r.stderr]).toEqual([reason, `[cron-runner] j1: secrets: no run pass (${reason})\n`]);
+      // No pass: the task cannot use a secret, so its prompt does not tell it how.
+      expect([reason, (await argv())[1]]).toEqual([reason, PROMPT]);
+      const env = await childEnv();
+      expect([reason, env.some((l) => /^[A-Z_]*AGENT_PASS=/.test(l))]).toEqual([reason, false]);
+      expect(env).toContain("CHOIBOT_AGENT_ID=cron:j1");
+      expect([reason, (await readLast())!.ok]).toEqual([reason, true]);
+      // No pass, so no end.
+      expect(passCalls.filter((c) => c.body?.end !== undefined)).toEqual([]);
+      expect(r.stderr).not.toContain(CONSOLE_TOKEN);
+    }
+  }, 40_000);
+
+  it("chief on: the pass ends after a run that fails, that cannot start, that is killed, and when the notify fails (the Telegram fallback)", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    const telegram = { TELEGRAM_BOT_TOKEN: "123:fake", TELEGRAM_CHAT_ID: "-100", CHIEF_TEST: "1", CHIEF_TEST_TELEGRAM_API: `http://127.0.0.1:${port}` };
+    const cases: [string, () => Promise<Record<string, string>>, Partial<CronRunResult>, string[]][] = [
+      ["exit 3", async () => { await writeStub(3, "test failure"); return {}; }, { ok: false, exitCode: 3, why: "exit" }, ["/api/cron/notify"]],
+      ["no claude", async () => ({ CLAUDE_CODE_EXECUTABLE: join(binDir, "missing-claude") }), { ok: false, exitCode: null, why: "start" }, ["/api/cron/notify"]],
+      ["killed", async () => { await writeFile(join(binDir, "claude"), "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 }); return {}; }, { ok: false, exitCode: null, why: "killed" }, ["/api/cron/notify"]],
+      ["notify 500", async () => { notifyStatus = 500; await writeStub(0, "test done"); return telegram; }, { ok: true, exitCode: 0 }, ["/api/cron/notify", "/bot123:fake/sendMessage"]],
+    ];
+    for (const [what, set, last, urls] of cases) {
+      passCalls = [];
+      posts = [];
+      notifyStatus = 200;
+      const r = await runRunner("j1", port, { CHIEF_ENABLED: "1", ...(await set()) });
+      expect([what, r.code]).toEqual([what, 0]);
+      expect([what, await readLast()]).toMatchObject([what, last]);
+      expect([what, posts.map((p) => p.url)]).toEqual([what, urls]);
+      expect([what, passCalls.map((c) => c.body)]).toEqual([what, [{ job: "j1", minutes: 1 }, { end: TEST_PASS }]]);
+      expect([what, (await keptAndSent(r)).includes(TEST_PASS)]).toEqual([what, false]);
+    }
+  }, 40_000);
+
+  it("a start that throws at once (a NUL byte in the prompt word): the run is kept, the console is told, the pass ends", async () => {
+    const port = await startNotifyServer();
+    // The spec check refuses a control character, a spec written by hand does not.
+    await writeJob({ prompt: "test \u0000 prompt" });
+    await writeStub(0);
+    const r = await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect(r.code).toBe(0);
+    expect(await readLast()).toMatchObject({ ok: false, exitCode: null, why: "start" });
+    expect((await readLast())!.outputTail).toContain("null bytes");
+    expect(await readRing()).toHaveLength(1);
+    await expect(readFile(join(dir, "runs", "j1", "running.json"))).rejects.toThrow();
+    expect(posts.map((p) => p.url)).toEqual(["/api/cron/notify"]);
+    expect(posts[0].body).toMatchObject({ name: "j1", ok: false, why: "start" });
+    expect(passCalls.map((c) => c.body)).toEqual([{ job: "j1", minutes: 1 }, { end: TEST_PASS }]);
+    expect(await keptAndSent(r)).not.toContain(TEST_PASS);
+  }, TEST_TIMEOUT);
+
+  it("a prompt word over 131071 bytes (with the secrets block): no start, one fixed reason; the run is kept, the console is told, the pass ends", async () => {
+    const port = await startNotifyServer();
+    await writeDumpStub();
+    // The room of the task's text in one argv word of 131071 bytes, with the block and the result paragraph.
+    const room = 131071 - Buffer.byteLength(CHIEF_PROMPT) + "do it".length;
+    await writeJob({ prompt: `test ${"x".repeat(room - 5)}` });
+    await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect(Buffer.byteLength((await argv())[1])).toBe(131071);
+    expect(await readLast()).toMatchObject({ ok: true });
+    await unlink(join(dir, "argv.bin"));
+    passCalls = [];
+    posts = [];
+    await writeJob({ prompt: `test ${"x".repeat(room - 4)}` });
+    const r = await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect(r.code).toBe(0);
+    await expect(readFile(join(dir, "argv.bin"))).rejects.toThrow();
+    const TOO_LONG = "The task's text is too long to start. Make it shorter.";
+    expect(await readLast()).toMatchObject({ ok: false, exitCode: null, why: "start", outputTail: TOO_LONG });
+    expect(posts.map((p) => p.url)).toEqual(["/api/cron/notify"]);
+    expect(posts[0].body).toMatchObject({ name: "j1", ok: false, why: "start", summary: `spawn failed: E2BIG: ${TOO_LONG}` });
+    expect(passCalls.map((c) => c.body)).toEqual([{ job: "j1", minutes: 1 }, { end: TEST_PASS }]);
+    expect(await keptAndSent(r)).not.toContain("xxxxxxxx");
+  }, TEST_TIMEOUT);
+
+  it("a run record that cannot be written: one fixed line, and still the notify and the end of the pass", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeStub(0, "test done");
+    // The ring folder is a file: the record write throws.
+    await mkdir(join(dir, "runs", "j1"), { recursive: true });
+    await writeFile(join(dir, "runs", "j1", "ring"), "test: not a folder\n");
+    const r = await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toBe("[cron-runner] j1: the run record was not written\n");
+    // last.json comes first: a bad ring folder does not skip it.
+    expect(await readLast()).toMatchObject({ ok: true });
+    expect(posts.map((p) => p.url)).toEqual(["/api/cron/notify"]);
+    expect(posts[0].body).toMatchObject({ name: "j1", ok: true });
+    expect(passCalls.map((c) => c.body)).toEqual([{ job: "j1", minutes: 1 }, { end: TEST_PASS }]);
+  }, TEST_TIMEOUT);
+
+  it("the mask: last.json, the ring file and the notify body have [secret NAME], never a value or the pass", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeSecrets();
+    await writeFile(join(binDir, "claude"), `#!/bin/sh
+echo "rpc ${RPC}"
+echo "pass $CHOIBOT_AGENT_PASS"
+echo "dune ${DUNE}" >&2
+echo ""
+echo "RESULT: needs-you | The key ${DUNE} failed. | ${RPC}"
+`, { mode: 0o755 });
+    const r = await runRunner("j1", port, { CHIEF_ENABLED: "1" });
+    const last = await readLast();
+    expect(last!.ok).toBe(true);
+    expect(last!.outputTail).toContain("rpc [secret HELIUS_RPC_URL]");
+    expect(last!.outputTail).toContain("pass [secret CHOIBOT_AGENT_PASS]");
+    expect(last!.outputTail).toContain("dune [secret DUNE_API_KEY]");
+    expect(last!.result).toEqual({ state: "needs-you", sentence: "The key [secret DUNE_API_KEY] failed.", refs: ["[secret HELIUS_RPC_URL]"] });
+    expect(posts[0].body?.summary).toBe("rpc [secret HELIUS_RPC_URL]\npass [secret CHOIBOT_AGENT_PASS]");
+    expect(posts[0].body?.result).toEqual({ state: "needs-you", sentence: "The key [secret DUNE_API_KEY] failed." });
+    const all = await keptAndSent(r);
+    for (const v of [RPC, DUNE, TEST_PASS, "fake-rpc", "fake-dune"]) expect([v, all.includes(v)]).toEqual([v, false]);
+  }, TEST_TIMEOUT);
+
+  it("the mask: the Telegram fallback text has [secret NAME], never the value", async () => {
+    const port = await startNotifyServer();
+    notifyStatus = 500;
+    await writeJob();
+    await writeSecrets();
+    const runFallback = async (lines: string[]) => {
+      posts = [];
+      await writeFile(join(binDir, "claude"), `#!/bin/sh\n${lines.map((l) => `echo "${l}"`).join("\n")}\n`, { mode: 0o755 });
+      const r = await runRunner("j1", port, {
+        TELEGRAM_BOT_TOKEN: "123:fake", TELEGRAM_CHAT_ID: "-100", CHIEF_TEST: "1",
+        CHIEF_TEST_TELEGRAM_API: `http://127.0.0.1:${port}`, CHIEF_CONSOLE_URL: "https://c.example",
+      });
+      const sent = posts.filter((p) => p.url === "/bot123:fake/sendMessage");
+      expect(sent).toHaveLength(1);
+      expect(await keptAndSent(r)).not.toContain(RPC);
+      return (sent[0].body as unknown as { text: string }).text;
+    };
+    // The headline with the result's sentence, and the answer folded.
+    expect(await runFallback([`Done with ${RPC}.`, "", `RESULT: needs-you | The address ${RPC} failed.`])).toBe(
+      "<b>Recurring · j1</b>: Needs you. The address [secret HELIUS_RPC_URL] failed.\n"
+      + '<a href="https://c.example/#recurring=j1">Open the task</a>\n<blockquote expandable>Done with [secret HELIUS_RPC_URL].</blockquote>');
+    // No result line: the answer's text.
+    expect(await runFallback([`Done with ${RPC}.`])).toBe("✅ <b>j1</b>\nDone with [secret HELIUS_RPC_URL].");
+  }, TEST_TIMEOUT);
+
+  it("the mask with the chief core off too: a failed run keeps and sends no value", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeSecrets();
+    await writeFile(join(binDir, "claude"), `#!/bin/sh\necho "call ${RPC}"\necho "error: key ${DUNE} refused" >&2\nexit 3\n`, { mode: 0o755 });
+    const r = await runRunner("j1", port);
+    const last = await readLast();
+    expect(last).toMatchObject({ ok: false, exitCode: 3, why: "exit" });
+    expect(last!.outputTail).toBe("call [secret HELIUS_RPC_URL]\n\nerror: key [secret DUNE_API_KEY] refused");
+    expect(posts[0].body?.summary).toMatch(/: call \[secret HELIUS_RPC_URL\]\n\nerror: key \[secret DUNE_API_KEY\] refused$/);
+    const all = await keptAndSent(r);
+    for (const v of [RPC, DUNE]) expect([v, all.includes(v)]).toEqual([v, false]);
+    expect(passCalls).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  it("the mask comes before the cut of the tail: no part of a value stays at the start of outputTail", async () => {
+    const port = await startNotifyServer();
+    await writeJob();
+    await writeSecrets();
+    await writeFile(join(binDir, "claude"), `#!/bin/sh\necho "${RPC}${"x".repeat(3995)}"\n`, { mode: 0o755 });
+    await runRunner("j1", port);
+    const tail = (await readLast())!.outputTail;
+    expect(tail).toHaveLength(4000);
+    expect(tail).not.toMatch(/0001|value|fake/);
+  }, TEST_TIMEOUT);
 });

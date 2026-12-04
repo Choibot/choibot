@@ -4,18 +4,19 @@ import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { FULL_ERR, type OtherPage, type PageView as Page } from "../lib/pages";
 import type { WidgetInfo } from "../lib/widgets";
 import { AllPages } from "./AllPages";
 
+vi.mock("../app/fonts", () => ({ geistSans: { style: { fontFamily: "a" }, variable: "" }, geistMono: { style: { fontFamily: "b" }, variable: "" } }));
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 (globalThis as { React?: unknown }).React = React;
 
 const NOW = 1_000_000_000;
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
   id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
-  hasRefresh: true, htmlMtime: NOW - 60 * 60_000, dataMtime: NOW - 2 * 60_000, status: null, ...over,
+  hasRefresh: true, htmlMtime: NOW - 60 * 60_000, dataMtime: NOW - 2 * 60_000, kit: null, status: null, ...over,
 });
 const page = (n: number, over: Partial<Page> = {}): Page => ({
   id: `p00000000${n}`.slice(-10), agentId: "a1", widgetId: `w${n}`, title: `Page ${n}`, agentTitle: "Shop numbers",

@@ -25,7 +25,7 @@ describe("widget parts / html", () => {
   it("parts prints the parts rules", async () => {
     const r = await run("parts");
     expect(r.code).toBe(0);
-    for (const w of ["columns", "span", "spark", "Cards in a grid of `columns`; on a phone or in a small box, one column."]) expect(r.out).toContain(w);
+    for (const w of ["columns", "span", "spark", "A grid of `columns`; on a phone or in a small box, one column.", "form: area (the default), line (no fill), or bars", "bar: true draws each number", "The look of a page: ", "Last step: widget look <id>."]) expect(r.out).toContain(w);
     for (const w of ["buttons {items:[{label, action, args?}]}", "form    {action, submit, fields:", "acts?:", "Actions: \"action\" names a file in actions/.", "No secret fields."]) {
       expect(r.out).toContain(w);
     }
@@ -50,7 +50,7 @@ describe("widget parts / html", () => {
     for (const sub of [undefined, "nope"]) {
       const r = await run(sub);
       expect(r.code).toBe(2);
-      expect(r.err.split("\n")).toHaveLength(3);
+      expect(r.err.split("\n")).toHaveLength(4);
     }
   });
 });
@@ -203,5 +203,37 @@ describe("widget check: actions", () => {
     await writeFile(join(root, "parts.json"), JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "A", action: "a" }] }] }));
     await writeFile(join(root, "widget.html"), "<p>x</p>");
     expect(await run("check", [root])).toMatchObject({ code: 0, out: ["ok", "widget.html is ignored: parts.json is there.", note("a")].join("\n") });
+  });
+});
+
+describe("widget look", () => {
+  const looks = () => { const seen: string[] = []; return { seen, look: async (o: { folder: string }) => { seen.push(o.folder); return 0; } }; };
+  it("takes a folder or the id of this agent's widget, as the check does", async () => {
+    const l = looks();
+    expect((await run("look", [root], {}, l)).code).toBe(0);
+    await run("look", ["sales"], { [envKey("AGENT_ID")]: "a1", WIDGETS_DATA_DIR: root }, l);
+    expect(l.seen).toEqual([root, join(root, "a1", "sales")]);
+    expect(await run("look", ["sales"], {}, l)).toMatchObject({ code: 2, err: "Give the widget folder: widget look /path/to/folder" });
+    expect((await run("look", [], {}, l)).err).toBe("Give a widget id or a folder: widget look <id>");
+  });
+  it("a parts.json with a problem: the line of the check, no picture", async () => {
+    const l = looks();
+    await writeFile(join(root, "parts.json"), BAD);
+    const r = await run("look", [root], {}, l);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/^part 1 \(stats\): /);
+    expect(l.seen).toEqual([]);
+    await writeFile(join(root, "parts.json"), GOOD);
+    expect(await run("look", [root], {}, l)).toEqual({ code: 0, out: "", err: "" });
+    expect(l.seen).toEqual([root]);
+  });
+  it("says what the check says of the files, then makes the pictures", async () => {
+    const l = looks();
+    await writeFile(join(root, "parts.json"), JSON.stringify({ parts: [{ type: "buttons", items: [{ label: "Go", action: "go" }] }] }));
+    await writeFile(join(root, "widget.html"), "<p>x</p>");
+    expect(await run("look", [root], {}, l)).toEqual({
+      code: 0, err: "", out: "widget.html is ignored: parts.json is there.\nactions/go is not an executable file: a press cannot run it.",
+    });
+    expect(l.seen).toEqual([root]);
   });
 });

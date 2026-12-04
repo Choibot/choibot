@@ -192,8 +192,15 @@ describe("what the console refuses from the Coordinator", () => {
 });
 
 describe("coordinatorMay", () => {
-  it("is every read and exactly five writes: three on the queue, the link of a ticket to a run, and a message (on purpose)", () => {
-    expect([...COORDINATOR_WRITES].sort()).toEqual(["POST /api/cron/jobs/:name/note", "POST /api/messages", "POST /api/queue", "POST /api/queue/:id/recommend", "POST /api/queue/:id/withdraw"]);
+  it("is every read and exactly six writes: three on the queue, the link of a ticket to a run, a message and the use of a secret by name (on purpose)", () => {
+    expect([...COORDINATOR_WRITES].sort()).toEqual(["POST /api/cron/jobs/:name/note", "POST /api/messages", "POST /api/queue", "POST /api/queue/:id/recommend", "POST /api/queue/:id/withdraw", "POST /api/secrets/use"]);
+    expect(coordinatorMay("POST", "/api/secrets/use")).toBe(true);
+    // Its refusal names each of these actions.
+    expect(COORDINATOR_REFUSAL).toBe("not a Coordinator action: it reads, adds a ticket, recommends on a ticket, links a ticket to a run, writes a message and uses a secret by its name");
+    for (const k of ["POST /api/secrets", "PUT /api/secrets/:name", "DELETE /api/secrets/:name", "POST /api/secrets/pass"]) {
+      const [m, r] = k.split(" ");
+      expect(coordinatorMay(m, r), k).toBe(false);
+    }
     expect(coordinatorMay("POST", "/api/cron/jobs/:name/note")).toBe(true);
     expect(coordinatorMay("POST", "/api/messages")).toBe(true);
     expect(coordinatorMay("POST", "/api/cron/jobs/:name/:action")).toBe(false);

@@ -20,6 +20,8 @@ import {
   parseAdd, parseScan, runFailure, runTool, SHARE_TOOL_RE, toolEnv, toolProblem, toolText, type RunTool, type ToolRun,
 } from "./shareTool.js";
 import { QueueStore, type NewItem } from "./store.js";
+import { configureMask } from "../../secrets/mask.js";
+import { SecretStore } from "../../secrets/store.js";
 
 const run = (o: Partial<ToolRun>): ToolRun => ({ code: 0, stdout: "", stderr: "", timedOut: false, ...o });
 
@@ -437,5 +439,57 @@ describe("the share routes", () => {
     expect(res.body).toContain("<title>Which plan?</title>");
     expect(calls).toEqual([]);
     expect((await call("POST", `/api/queue/${id}/share`, user, {})).json()).toMatchObject({ reason: "no-tool" });
+  });
+
+  // The mask of secrets (server/secrets/mask.ts) at share time. The tickets are stored while no
+  // secret is stored (the store keeps the raw values), then the secrets are added. V2 has HTML
+  // characters: the mask must see the text before it is escaped.
+  const V = "fake-rpc-value-0001";
+  const V2 = "fake&dune<key>0002";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  const TOKEN2 = "[secret DUNE_API_KEY]";
+  afterEach(() => configureMask(null));
+  async function storedBeforeSecrets(): Promise<{ page: string; doc: string }> {
+    const secrets = join(dir, "secrets");
+    configureMask(secrets);
+    const page = await add({ title: `Use ${V}?`, body: `The key ${V} works.\nAlso ${V2}.`, html: { bytes: 30 } });
+    mkdirSync(join(dir, "queue", "media", page), { recursive: true });
+    writeFileSync(store.pagePath(page), `<p>page ${V}</p>`);
+    const doc = await add({ kind: "doc", title: "Plan", body: "Read it", blocking: false, doc: { name: "plan.md", bytes: 50 } });
+    mkdirSync(join(dir, "queue", "media", doc), { recursive: true });
+    writeFileSync(store.docPath(doc), `# Steps\n\nCall ${V} with ${V2}.\n`);
+    expect((await store.get(page))?.title).toBe(`Use ${V}?`);
+    const s = new SecretStore(secrets);
+    await s.add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+    await s.add({ name: "DUNE_API_KEY", value: V2, by: "device:Test phone" });
+    return { page, doc };
+  }
+  const publishBoth = async (o: { page: string; doc: string }) => {
+    for (const id of [o.page, o.doc]) expect((await call("POST", `/api/queue/${id}/share`, user, {})).statusCode).toBe(200);
+    expect(calls.map((c) => c[0])).toEqual(["scan", "add", "scan", "add"]);
+    expect([files[1], files[3]]).toEqual([files[0], files[2]]);
+  };
+
+  it("share outside: a ticket stored before its secret was added goes out with the token (title, body, page, document), in the file of the check and of the add", async () => {
+    const o = await storedBeforeSecrets();
+    await publishBoth(o);
+    for (const f of files) for (const raw of [V, V2, "fake&amp;dune&lt;key&gt;0002"]) expect(f).not.toContain(raw);
+    expect(files[1]).toContain(`<title>Use ${TOKEN}?</title>`);
+    expect(files[1]).toContain(`The key ${TOKEN} works.`);
+    expect(files[1]).toContain(`Also ${TOKEN2}.`);
+    expect(files[1]).toContain(`<p>page ${TOKEN}</p>`);
+    expect(files[3]).toContain(`Call ${TOKEN} with ${TOKEN2}.`);
+    // The download is the same file.
+    expect((await call("GET", `/api/queue/${o.page}/share/file`)).body).toBe(files[1]);
+  });
+
+  it("share outside with the mask off: the file holds the ticket's text as stored", async () => {
+    const o = await storedBeforeSecrets();
+    configureMask(null);
+    await publishBoth(o);
+    expect(files[1]).toContain(`<title>Use ${V}?</title>`);
+    expect(files[1]).toContain(`The key ${V} works.`);
+    expect(files[1]).toContain(`<p>page ${V}</p>`);
+    expect(files[3]).toContain(`Call ${V} with`);
   });
 });

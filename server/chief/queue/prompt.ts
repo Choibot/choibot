@@ -1,6 +1,7 @@
 // Standing queue instruction for every non-master agent when the chief is on
 // (spec §5.2). Placed after NO_MERGE_RULE, before the brain.
 import { names } from "../../names.mjs";
+import { FILE_HELPER_MAX_TEXT, FILE_MAX_TEXT, FILES_MAX } from "./files.js";
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN, RICH_MAX_TEXT } from "./rich.js";
 import { BODY_MAX } from "./schema.js";
 
@@ -29,6 +30,13 @@ export function queueRichPrompt(o: { role?: boolean } = {}): string {
   );
 }
 
+// The files of a ticket (files.ts): how an agent hands the user a file to save. For every agent
+// that gets a queue prompt.
+export const FILES_ITEM_RULE =
+  `A file that the user must get from you (a video, a PDF, an archive) goes in a ticket: add "files":[{"file":"<path in your folder>"}] to an item of any kind, ` +
+  `at most ${FILES_MAX} files of at most ${FILE_MAX_TEXT} each (${FILE_HELPER_MAX_TEXT} on a console with strong protection). The user gets a Download button for each file; the queue keeps a copy at the add, so a later change of your file changes nothing. ` +
+  `The body still says what each file is.`;
+
 export function queueAgentPrompt(cli: string): string {
   return (
     `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind pr | choice | preview | question, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}; a PR: {"kind":"pr","title":"…","body":"…","pr":{"url":"https://github.com/<owner>/<repo>/pull/<n>"}}. ` +
@@ -40,6 +48,7 @@ export function queueAgentPrompt(cli: string): string {
     `For UI work, put 1–4 PNG screenshots saved as \`${names().repoFolder}/previews/<topic>-<n>.png\` in the \`pr\` item itself: {"kind":"pr","title":"…","body":"…","pr":{"url":"https://…"},"preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"]}}. ` +
     `Add a \`preview\` item only for a look the user must see while there is no PR yet. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"],"url":"https://…"}}. ` +
     `${queueRichPrompt()} ` +
+    `${FILES_ITEM_RULE} ` +
     `Never use the AskUserQuestion tool.`
   );
 }
@@ -60,6 +69,7 @@ export function queueRolePrompt(cli: string): string {
     `One ask is one item: never add a second item for the same document or the same question. ` +
     `Add a \`preview\` item only for a look the user must see. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"]}}. ` +
     `${queueRichPrompt({ role: true })} ` +
+    `${FILES_ITEM_RULE} ` +
     `Never use the AskUserQuestion tool.`
   );
 }

@@ -19,11 +19,11 @@
   color: var(--ink-0);
 }
 .phone { --page-gap: 8px; --page-gap-bottom: 8px; }
-/* The room around the cards of a parts widget (read by WidgetStrip.module.css .paged .partsWrap): the
-   grid starts on the header's left edge (18 px); under 560 px of screen, 12 px on each side. */
-.page { --page-parts-gap: 12px 18px var(--page-gap-bottom); }
+/* The room inside the layers of a parts widget (read by parts/parts.module.css; the layers go to the
+   edges of the page): the grid starts on the header's left edge (18 px); under 560 px of screen, 12 px. */
+.page { --page-parts-top: 12px; --page-parts-side: 18px; --page-parts-bottom: var(--page-gap-bottom); }
 @media (max-width: 559px) {
-  .page { --page-parts-gap: 12px; }
+  .page { --page-parts-side: 12px; --page-parts-bottom: 12px; }
 }
 .body { flex: 1; min-height: 0; display: flex; }
 

@@ -4,11 +4,17 @@
 // receives CRON_DATA_DIR pre-resolved via its unit's Environment= line.
 import { isAbsolute, join, dirname } from "node:path";
 import { mkdir, rename, writeFile, readFile, rmdir, stat } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { resolveAppDataDir } from "../../server/defaults.js";
 import { names } from "../../server/names.mjs";
 import { ITEM_ID_RE } from "../../server/chief/queue/store.js";
 import { CLAUDE_URL_RE, claudeTextProblem } from "../../server/agents/runtimes/claude-commands.js";
 import { withResultInstruction } from "./cron-result.mjs";
+import { cronSecretsBlock } from "./chief-cron.mjs";
+
+// The console's folder, as the runner (bin/cron-runner.mjs REPO_DIR) finds it: the secrets block
+// names the CLI there.
+const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export type CronJobSpec = {
   name: string; schedule: string; prompt: string;
@@ -96,8 +102,10 @@ export function validateSpec(
   // also in print mode (the helper's claude-task refuses it too: not_address).
   if (CLAUDE_URL_RE.test(prompt)) return { ok: false, error: "prompt must not start with an address (scheme://)" };
   // The runner gives claude the prompt with the result paragraph (cron-result.mjs) as one argv word:
-  // the helper's claude-task refuses a control character or more than 131071 bytes (text_ok).
-  const textProblem = claudeTextProblem(withResultInstruction(prompt));
+  // the helper's claude-task refuses a control character or more than 131071 bytes (text_ok). With
+  // a run pass (chief core on) the secrets block goes in front too: it counts on each install, so a
+  // prompt is refused here and not at each run.
+  const textProblem = claudeTextProblem(withResultInstruction(`${cronSecretsBlock(REPO_DIR)}${prompt}`));
   if (textProblem) return { ok: false, error: `prompt: ${textProblem.line}` };
   let workdir: string | undefined;
   if (r.workdir != null && r.workdir !== "") {

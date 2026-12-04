@@ -40,6 +40,10 @@ export type QueueItem = {
   /** A doc item's document: its file name and its size. The text is a file beside the item's media
    * (QueueStore.docPath), the copy read at add time (doc.ts): no list, event or card carries it. */
   doc?: { name: string; bytes: number };
+  /** The files an agent hands to the user to save (files.ts): each one's name (already safe for a
+   *  header and a line) and size, in the agent's order. The bytes are copies beside the item's
+   *  media (QueueStore.filePath, by index); only the user's Download reads them. */
+  files?: { name: string; bytes: number }[];
   /** Shared outside by the user (share.ts): the share tool's page id and its plain link (never the
    *  password or the one-tap link), when, the paired device that pressed, and whether the link
    *  opened (the tool's own check, or the console's look at it). */

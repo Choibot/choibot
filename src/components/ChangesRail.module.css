@@ -15,7 +15,7 @@
   overflow: hidden;
 }
 
-/* ---- Tabs: Changes / Plan / Docs ---- */
+/* ---- Tabs: Changes / Docs ---- */
 .tabs {
   flex: none;
   display: flex;
@@ -42,6 +42,7 @@
 }
 @media (hover: hover) { .tab:hover { color: var(--ink-1); } }
 .tab:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 2px; }
+span.tab { cursor: default; }
 .tabOn { color: var(--ink-0); border-bottom-color: var(--ink-0); }
 @media (hover: hover) { .tabOn:hover { color: var(--ink-0); border-bottom-color: var(--ink-0); } }
 .pill {
@@ -279,76 +280,8 @@ details[open] > .ciLogSummary svg { transform: rotate(90deg); }
   color: var(--ink-2);
 }
 
-/* ---- Plan body ---- */
-.plan {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px 6px 14px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-2) transparent;
-}
-.planMeta {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px 8px;
-  font: var(--weight-medium) var(--text-xs)/1.45 var(--font-sans);
-  color: var(--ink-2);
-}
-.planFile { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.planCount { flex: none; font-variant-numeric: tabular-nums; }
-.planBarWrap { height: 4px; margin: 0 10px 8px; border-radius: 2px; background: var(--bg-2); overflow: hidden; }
-.planBar { height: 100%; border-radius: 2px; background: var(--ink-1); transition: width 0.4s ease; }
-.taskList { list-style: none; margin: 0; padding: 0; }
-.task {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-width: 0;
-  min-height: 30px;
-  padding: 0 10px;
-  background: none;
-  border: none;
-  border-radius: var(--radius-sm);
-  font: var(--weight-regular) var(--text-sm)/1.4 var(--font-sans);
-  color: var(--ink-1);
-  text-align: left;
-  cursor: pointer;
-  overflow: hidden;
-  white-space: nowrap;
-  transition: background-color 120ms ease;
-}
-/* Live-task rows are divs, not buttons: read-only mirrors of the agent's own
-   task list, so no pointer and no hover. */
-@media (hover: hover) { .task:not(.taskStatic):hover { background: var(--bg-2); color: var(--ink-0); } }
-.task:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
-.taskStatic { cursor: default; }
-.taskActive { color: var(--ink-0); }
-.taskGlyph { flex: none; width: 12px; display: grid; place-items: center; }
-.tDone { color: var(--ink-2); }
-.tActive { color: var(--ink-0); }
-.tPending { color: var(--ink-2); }
-.taskTitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.taskCount { flex: none; font: var(--text-xs) var(--font-mono); color: var(--ink-2); }
-.stepList { list-style: none; margin: 0 0 6px; padding: 0 10px 0 29px; }
-.step {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  padding: 3px 0;
-  font-size: var(--text-xs);
-  color: var(--ink-1);
-}
-.stepDone { color: var(--ink-2); }
-.stepDone .stepText { text-decoration: line-through; text-decoration-color: var(--line-2); }
-.stepBox { flex: none; align-self: flex-start; width: 12px; height: 12px; margin-top: 3px; display: grid; place-items: center; border: 1px solid var(--line-2); border-radius: 3px; }
-.stepBox[data-on] { border-color: transparent; background: var(--bg-3); color: var(--ink-1); }
-.stepText { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
-
 @media (prefers-reduced-motion: reduce) {
-  .tab, .btn, .item, .discard, .prLink, button.ciToggle, .task, .planBar { transition: none; }
+  .tab, .btn, .item, .discard, .prLink, button.ciToggle { transition: none; }
 }
 
 /* Phone (the Changes sheet): rows and their discard button are finger-size (44 px). */

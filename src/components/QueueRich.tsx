@@ -7,8 +7,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
-import { geistMono, geistSans } from "../app/fonts";
-import { chiefFetch } from "../lib/chief";
+import { consoleFontFace } from "../lib/consoleFont";
 import { fetchRichPage, RICH_SANDBOX, RICH_TOKENS, richDoc, richHeight, type RichPageData } from "../lib/richTicket";
 import { useTheme } from "../lib/theme";
 import s from "./QueueRich.module.css";
@@ -16,41 +15,9 @@ import s from "./QueueRich.module.css";
 // The copy of a ticket's page never changes: one fetch for each ticket in a session.
 const pages = new Map<string, RichPageData>();
 
-// The console's two fonts as @font-face rules with data: addresses, so the page has the console's
-// letters with no request from the frame. Read once from the console's own style sheets; ""
-// (the system's fonts) when they cannot be read.
-let fontCss: Promise<string> | null = null;
-const firstFamily = (list: string): string => (list.split(",")[0] ?? "").trim().replace(/^["']|["']$/g, "");
-function fontUrl(family: string): string | null {
-  for (const sheet of Array.from(document.styleSheets)) {
-    let rules: CSSRuleList;
-    try { rules = sheet.cssRules; } catch { continue; }
-    for (const r of Array.from(rules)) {
-      if (!(r instanceof CSSFontFaceRule) || firstFamily(r.style.getPropertyValue("font-family")) !== family) continue;
-      const m = /url\(["']?([^"')]+)["']?\)/.exec(r.style.getPropertyValue("src"));
-      if (m?.[1]?.startsWith("/") && !m[1].startsWith("//")) return m[1];
-    }
-  }
-  return null;
-}
-const dataUrl = (b: Blob): Promise<string> => new Promise((resolve, reject) => {
-  const fr = new FileReader();
-  fr.onload = () => resolve(String(fr.result));
-  fr.onerror = () => reject(fr.error);
-  fr.readAsDataURL(b);
-});
-async function loadFontCss(): Promise<string> {
-  const faces = await Promise.all(([["Console Sans", geistSans], ["Console Mono", geistMono]] as const).map(async ([name, font]) => {
-    const url = fontUrl(firstFamily(font.style.fontFamily));
-    const res = url ? await chiefFetch(url) : null;
-    if (!res?.ok) return "";
-    const data = await dataUrl(await res.blob());
-    if (!/^data:[\w/+.-]*;base64,[A-Za-z0-9+/=]+$/.test(data)) return "";
-    return `@font-face{font-family:"${name}";src:url(${data}) format("woff2");font-weight:100 900;font-display:block}`;
-  }));
-  return faces.join("");
-}
-const consoleFontCss = (): Promise<string> => (fontCss ??= loadFontCss().catch(() => ""));
+// The console's two fonts for the page; "" (the system's fonts) when they cannot be read.
+const consoleFontCss = (): Promise<string> =>
+  Promise.all([consoleFontFace("Console Sans"), consoleFontFace("Console Mono")]).then((f) => f.join(""));
 
 function readTokens(): Record<string, string> {
   const cs = getComputedStyle(document.documentElement);

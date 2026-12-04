@@ -251,8 +251,8 @@ export const CONSOLE_HEADER = "x-choibot";
 // `coordinator`: the console's background agent (server/coordinator). Its own level, so every
 // check that names master, lead or agent refuses it; only the routes that name it take it.
 // `console`: the console's own account, with a short list of routes (server/chief/access.ts), and
-// with no strong protection only POST /api/queue/notice; never the user: every check that names
-// "user" refuses it.
+// with no strong protection only POST /api/queue/notice and POST /api/secrets/pass; never the user:
+// every check that names "user" refuses it.
 export type CallerLevel = "user" | "master" | "lead" | "coordinator" | "agent" | "console" | "none";
 export type Caller = { level: CallerLevel; agentHeaders: boolean; agentId?: string; kind?: string; device?: string };
 export type CallerDeps = {

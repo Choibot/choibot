@@ -90,4 +90,6 @@ export const GearIcon = ({ size = 16 }: { size?: number }) => (
 export const FlagIcon = () => <Icon><path d="M3.5 14V2.5M3.5 3h8.5l-2 3 2 3H3.5" /></Icon>;
 export const PersonIcon = () => <Icon><circle cx="8" cy="5.5" r="2.5" /><path d="M3 13.5c.8-2.6 2.8-4 5-4s4.2 1.4 5 4" /></Icon>;
 export const FolderIcon = () => <Icon><path d="M2 3.5h4l1.5 1.5H14v8H2z" /></Icon>;
+// A key: the bow at the bottom left, the shaft up to the right with two teeth (Settings, Secrets).
+export const KeyIcon = () => <Icon><circle cx="5.25" cy="10.75" r="2.75" /><path d="M7.2 8.8 13.5 2.5M12 4l1.5 1.5M10 6l1.25 1.25" /></Icon>;
 export const SendIcon = () => <Icon><path d="M14 2 7 9M14 2l-4.5 12L7 9 2 6.5z" /></Icon>;

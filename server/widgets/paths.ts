@@ -41,4 +41,5 @@ export const LIMITS = {
   actionOut: 1024 * 1024,
   stderrTail: 4096,
   askText: 2000,
+  faults: 4096, // faults.json
 } as const;

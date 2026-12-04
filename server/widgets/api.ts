@@ -17,6 +17,7 @@ import { isPersistentKind, type AgentRecord, type SessionStore } from "../agents
 import type { PinStore } from "../pages/store.js";
 import { askMessage, refreshMessage, type AgentTyper } from "./agent.js";
 import { WidgetError } from "./errors.js";
+import { cleanFaults } from "./faults.js";
 import { uiFromObject } from "./meta.js";
 import { checkPartsAction, WIDGET_CHANGED } from "./partsAction.js";
 import { isAgentId, isWidgetId } from "./paths.js";
@@ -34,6 +35,7 @@ export type WidgetsApiDeps = {
 };
 
 const NOT_FOUND = { error: "not found" };
+const FAULT_BODY = 16 * 1024;
 export const AGENT_GONE = "The agent of this page is deleted.";
 export const UNPIN_FIRST = "Unpin this page first.";
 type Params = { id: string; wid?: string };
@@ -187,6 +189,17 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     const body = asObj(req.body);
     if (!("state" in body)) return reply.code(400).send({ error: "state required" });
     if (!(await widgets.setState(p.id, p.wid, body.state))) return reply.code(404).send(NOT_FOUND);
+    return { ok: true };
+  }));
+
+  // What the open page of a widget with the kit found wrong with itself (faults.ts). The same checks as
+  // the state route; the body is small and only known kinds, names and numbers of it are kept.
+  app.put("/api/agents/:id/widgets/:wid/faults", { ...json, bodyLimit: FAULT_BODY }, guard(async (req, reply) => {
+    const p = await placeOf(req);
+    if (!p) return reply.code(404).send(NOT_FOUND);
+    const report = cleanFaults(req.body, Date.now());
+    if (!report) return reply.code(400).send({ error: "not a fault report" });
+    if (!(await widgets.setFaults(p.id, p.wid, report))) return reply.code(404).send(NOT_FOUND);
     return { ok: true };
   }));
 

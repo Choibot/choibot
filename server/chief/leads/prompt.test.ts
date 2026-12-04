@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { secretsBrief } from "../../../bin/lib/secret-brief.mjs";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../brain/prompt.js";
+import { msgPrompt } from "../messages/prompt.js";
 import { roleById } from "./roles.js";
 import { remindAgentPrompt } from "../remind/prompt.js";
 import { TOKEN_RULES } from "../../agents/argv.js";
@@ -94,6 +96,13 @@ describe("leadSystemPrompt", () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(p).toContain("## Master only");
     expect(leadSystemPrompt({ ...base, brain: "" })).not.toContain("User preferences");
+  });
+  it("has the secrets block one time, as its own paragraph between ## Messages and ## Events", () => {
+    const role = roleById("research")!;
+    for (const q of [p, leadSystemPrompt({ ...base, method: true }), leadSystemPrompt({ ...base, repos: [], brain: "" }), leadSystemPrompt({ ...base, repos: [], role, workDir: "/work/research" }), leadSystemPrompt({ ...base, repos: [], role })]) {
+      expect(q.split(secretsBrief("C"))).toHaveLength(2);
+      expect(q).toContain(`## Messages\n${msgPrompt("C")}\n\n${secretsBrief("C")}\n\n## Events\n`);
+    }
   });
   it("with the build method: its section right after ## Queue, before ## Reminders", () => {
     const m = leadSystemPrompt({ ...base, method: true });

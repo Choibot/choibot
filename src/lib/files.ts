@@ -59,12 +59,3 @@ export async function findDefinition(
   if (!r.ok) throw new Error("definition failed");
   return r.json();
 }
-
-// ---- plan pointer (newest superpowers plan doc, for the rail's Plan view) ----
-export type PlanPointer = { path?: string; mtime?: number };
-
-export async function planPointer(root: string): Promise<PlanPointer> {
-  const r = await chiefFetch(`/api/files/plan?root=${encodeURIComponent(root)}`);
-  if (!r.ok) throw new Error("plan failed");
-  return r.json();
-}

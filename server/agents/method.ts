@@ -31,6 +31,7 @@ export function buildMethodWorker(o: { chief: boolean; noRemote?: boolean }): st
       : "4. One pull request per repo for the whole task: none per part, none on another PR's branch.",
     `Keep spec and plan in \`${f}/specs/\` and \`${f}/plans/\`; do not commit them. With the skills superpowers:brainstorming, superpowers:writing-plans and superpowers:subagent-driven-development installed, use them for steps 1-3.`,
     `Review each plan task one time (spec and quality in one sub-agent), and the whole branch one last time ${o.noRemote === true ? "before you hand over the branch" : "before the pull request"}. A direct repair gets only the last review. A small task with no safety code (root parts, secrets and tokens, access walls, money) gets all its reviews on "sonnet". Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.`,
+    "Run the full tests one time on the last head, and give the head sha and the counts in your report.",
     'Read several files in one turn. After a sub-agent, read its report and its diff one time; do not read the code again. Give a search of more than 5 reads to a helper sub-agent on "haiku" or "sonnet".',
   ].join("\n");
 }
@@ -43,7 +44,9 @@ export const BUILD_METHOD_LEAD =
   "Approve the spec yourself; only a spec with a product decision goes to the user, as a blocking `doc` item that the worker adds. " +
   "One feature gets one `pr` item.\n" +
   "Read the code of each pull request yourself. Start an independent reviewer only for safety code (root parts, secrets and tokens, access walls, money): one read, and a second read only after a blocking finding. " +
-  "Run the full tests one time for each pull request, on its last head. Put no extra review rounds in a brief.";
+  "Ask in each brief for ONE full test run on the last head, with the head sha and the counts in the report. " +
+  "When the worker ran the full tests on the head that you read, do not run them again, also for safety code. Run only what it did not run, or run again when the head changed after its run. " +
+  "Put no extra review rounds in a brief.";
 
 // The set-up's first task (setup/firstagent.ts) is small by design: it goes direct.
 export const FIRST_TASK_DIRECT = "This task is small: do it direct, with no spec and no plan.";

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PartSlot } from "../../server/widgets/parts";
-import { ageText, cleanText, FUTURE_SLACK_MS, formatValue, KEEP_CHARS, keptColumns, narrowSpans, safeLink, seriesPoints, toMs, valueView } from "./parts";
+import type { Part, PartSlot } from "../../server/widgets/parts";
+import { ageText, BAR_MAX, barValues, cleanText, FUTURE_SLACK_MS, formatValue, KEEP_CHARS, keptColumns, narrowSpans, pageLayers, safeLink, seriesPoints, spanOf, toMs, valueView } from "./parts";
 
 describe("cleanText", () => {
   it("removes controls and bidi marks, turns whitespace controls into a space", () => {
@@ -237,5 +237,98 @@ describe("keptColumns", () => {
   it("a right column is never in the count: it has its own rule", () => {
     expect(keptColumns([col([4], true), col([40], true)])).toEqual([false, false]);
     expect(keptColumns([col([40]), col([4], true)])).toEqual([false, false]);
+  });
+});
+
+describe("pageLayers", () => {
+  const slot = (part: Part): PartSlot => ({ ok: true, part });
+  const item = { label: "a", from: "a" };
+  const one = (span = 1) => slot({ type: "stats", span, items: [item] });
+  const three = (span = 1) => slot({ type: "stats", span, items: [item, item, item] });
+  const chart = (span = 1) => slot({ type: "chart", span, from: "a", hours: 6 });
+  const state = (span = 1) => slot({ type: "state", span, from: "a" });
+  const kv = (span = 1) => slot({ type: "kv", span, from: "a" });
+  const text = (span = 1) => slot({ type: "text", span, value: "a" });
+  const buttons = slot({ type: "buttons", items: [{ label: "Run", action: "run" }] });
+  const acts = slot({ type: "state", from: "a", acts: [{ label: "Run", action: "run" }] });
+  const form = slot({ type: "form", action: "run", submit: "Run", fields: [{ name: "n", label: "N", kind: "text" }] });
+  const bad: PartSlot = { ok: false, problem: "x", span: 1 };
+
+  it("the stage takes the whole rows of numbers, charts, states and texts from the start", () => {
+    expect(pageLayers([one(), one(), chart(2), kv(2)], 2).stage).toBe(3);
+    expect(pageLayers([state(2), text(2), one(2), kv(2), one(2)], 2).stage).toBe(3);
+    // The second row has a list in it: the row goes on the sheet with all its parts.
+    expect(pageLayers([one(2), chart(), kv()], 2).stage).toBe(1);
+    // A part that does not fit starts the next row.
+    expect(pageLayers([one(2), one(2), one(1), kv(3)], 4).stage).toBe(2);
+    expect(pageLayers([one(), bad], 1).stage).toBe(1);
+  });
+
+  it("with no number or chart in front there is no stage", () => {
+    expect(pageLayers([], 2)).toEqual({ still: false, stage: 0, hero: null });
+    expect(pageLayers([state(), text(), kv()], 1)).toEqual({ still: false, stage: 0, hero: null });
+    expect(pageLayers([kv(), one()], 1).stage).toBe(0);
+    expect(pageLayers([bad, one()], 1).stage).toBe(0);
+  });
+
+  it("the hero is the first stats part, with its row, when it has one number or a row of its own", () => {
+    expect(pageLayers([one(), one(), kv(2)], 2).hero).toEqual({ at: 0, from: 0, to: 2 });
+    expect(pageLayers([state(2), one(), chart()], 2).hero).toEqual({ at: 1, from: 1, to: 3 });
+    expect(pageLayers([chart(2), three(2)], 2).hero).toEqual({ at: 1, from: 1, to: 2 });
+    // Several numbers with a neighbour: no room for a large one.
+    expect(pageLayers([three(), chart()], 2).hero).toBeNull();
+    // The first number is on the sheet: the stage has a chart only.
+    expect(pageLayers([chart(2), one(), kv()], 2)).toEqual({ still: false, stage: 1, hero: null });
+  });
+
+  it("a page with a button, a form or an act is still: the same layers and no hero", () => {
+    for (const control of [buttons, acts, form]) {
+      expect(pageLayers([one(), kv(), control], 1)).toEqual({ still: true, stage: 1, hero: null });
+    }
+    // A control ends the stage, but a state with acts is a state.
+    expect(pageLayers([one(), buttons, one()], 1).stage).toBe(1);
+    expect(pageLayers([acts, one(), kv()], 1).stage).toBe(2);
+  });
+
+  it("a span is never over the columns; a wrong part keeps the span of the file", () => {
+    expect(spanOf(one(4), 2)).toBe(2);
+    expect(spanOf(slot({ type: "kv", from: "a" }), 3)).toBe(1);
+    expect(spanOf({ ok: false, problem: "x", span: 3 }, 4)).toBe(3);
+  });
+});
+
+describe("barValues", () => {
+  const M = 60_000;
+  const T = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+  it("one bar per step, its value the last one of the step, null for a step with no value", () => {
+    // 6 hours: steps of 15 minutes.
+    const points: [number, number][] = [[T, 1], [T + 5 * M, 2], [T + 14 * M, 3], [T + 31 * M, 4]];
+    expect(barValues(points, 6)).toEqual([3, null, 4]);
+    expect(barValues([], 6)).toEqual([]);
+    expect(barValues([[T, 7]], 168)).toEqual([7]);
+  });
+
+  it("the steps that the guide names: an hour for a day, 6 hours for a week", () => {
+    const span = (hours: number) => barValues([[T - hours * 60 * M, 1], [T, 2]], hours).length - 1;
+    expect([span(24), span(168)]).toEqual([24, 28]);
+  });
+
+  it("never more than BAR_MAX bars, and the newest ones stay", () => {
+    for (const hours of [1, 2, 6, 12, 24, 48, 72, 100, 168]) {
+      const every = (hours * 60 * M) / 400;
+      const points = Array.from({ length: 401 }, (_, i): [number, number] => [T - (400 - i) * every, i]);
+      const bars = barValues(points, hours);
+      expect(bars.length, `${hours} h`).toBeLessThanOrEqual(BAR_MAX);
+      expect(bars.length, `${hours} h`).toBeGreaterThanOrEqual(8);
+      expect(bars.at(-1)).toBe(400);
+    }
+  });
+
+  it("the steps start at round times: a later clock does not move a full step", () => {
+    const points = Array.from({ length: 25 }, (_, i): [number, number] => [T + i * 60 * M, i]);
+    const first = barValues(points.slice(0, 20), 24);
+    const later = barValues(points.slice(0, 21), 24);
+    expect(later.slice(0, first.length)).toEqual(first);
   });
 });

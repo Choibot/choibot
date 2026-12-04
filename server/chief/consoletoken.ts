@@ -11,8 +11,9 @@
 // The level it gives ("console") is short on purpose: it is not the user. Every process of the
 // console's account can read the file, so it must not merge, deploy, change a setting or read a
 // login. With strong protection it gets the short list of access.ts. With one account for the
-// console and its agents it proves nothing about an agent, so there it opens ONE route, a notice
-// (queue/api.ts), and the gate of every other route does not know it (boot.ts).
+// console and its agents it proves nothing about an agent, so there it opens TWO routes, a notice
+// (queue/api.ts) and a run pass for one run of a recurring task (secrets/api.ts), and the gate of
+// every other route does not know it (boot.ts).
 //
 // A new token at each start of the console (the old one stops at once). The file is written after
 // the console has its port: a second start that finds the port in use must not replace the token of

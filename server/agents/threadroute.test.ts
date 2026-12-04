@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
-import { mkdtemp, mkdir, writeFile, appendFile, rm, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, appendFile, readFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAgentApi } from "./api.js";
@@ -8,6 +8,8 @@ import { registerAuth } from "../auth.js";
 import { makeSessionValue } from "../session.js";
 import { SessionStore, type AgentRecord } from "./store.js";
 import type { ChiefGate } from "../chief/gate.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 let base: string;
 let root: string;
@@ -215,5 +217,81 @@ describe("GET /api/agents/:id/thread", () => {
       expect(res.json()).toMatchObject({ ok: true, sessionId: "sess-1" });
       await anon.close();
     });
+  });
+});
+
+describe("GET /api/agents/:id/thread: the mask of secrets", () => {
+  const RPC = { name: "HELIUS_RPC_URL", value: "fake-rpc-value-0001" };
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  const SUB = "a7c0ffee0000test1";
+  const V = RPC.value;
+  const agentTool = (uuid: string, id: string): string =>
+    L({ type: "assistant", uuid, message: { role: "assistant", content: [{ type: "tool_use", id, name: "Agent", input: { description: "Check the key", prompt: `use ${V}` } }] } });
+  const launched = (uuid: string, id: string): string =>
+    L({ type: "user", uuid, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: `started ${V}` }] }, toolUseResult: { isAsync: true, status: "async_launched", agentId: SUB } });
+  const S = (o: object): string => JSON.stringify({ parentUuid: null, isSidechain: true, timestamp: stamp, ...o });
+
+  let secrets: string;
+
+  beforeAll(async () => {
+    secrets = join(await mkdtemp(join(tmpdir(), "threadroute-secrets-")), "secrets");
+    await new SecretStore(secrets).add({ ...RPC, by: "device:Test phone" });
+    await writeFile(sessionPath("sess-mask"), [
+      userLine("m1", "use the key"),
+      sayLine("m2", `The key is ${V}.`),
+      L({ type: "assistant", uuid: "m3", message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_m", name: "Bash", input: { command: `curl ${V}`, description: `Call ${V}` } }] } }),
+      L({ type: "user", uuid: "m4", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_m", content: `out ${V}` }] } }),
+      agentTool("m5", "toolu_s"),
+      launched("m6", "toolu_s"),
+    ].join("\n") + "\n");
+    const subs = join(root, "-w-tree", "sess-mask", "subagents");
+    await mkdir(subs, { recursive: true });
+    await writeFile(join(subs, `agent-${SUB}.jsonl`), [
+      S({ type: "user", uuid: "s1", message: { role: "user", content: `brief ${V}` } }),
+      S({ type: "assistant", uuid: "s2", message: { role: "assistant", content: [{ type: "text", text: `The sub-agent sees ${V}.` }] } }),
+    ].join("\n") + "\n");
+    await writeFile(join(subs, `agent-${SUB}.meta.json`), JSON.stringify({ agentType: "general-purpose", description: `Check ${V}` }));
+    await store.save(rec({ id: "mask1", sessionId: "sess-mask" }));
+  });
+  beforeEach(() => configureMask(secrets));
+  afterEach(() => configureMask(null));
+
+  it("masks the stored lines: agent text, a tool input, a tool result and the sub-agent state", async () => {
+    const res = await get("/api/agents/mask1/thread");
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain(V);
+    const body = res.json();
+    expect(body.items).toMatchObject([
+      { kind: "user", id: "m1", text: "use the key" },
+      { kind: "assistant", id: "m2", text: `The key is ${TOKEN}.` },
+      { kind: "step", id: "toolu_m", tool: "Bash", label: `Call ${TOKEN}` },
+      { kind: "step", id: "toolu_s", tool: "Agent", agent: SUB },
+    ]);
+    expect(body.subs[SUB]).toMatchObject({ id: SUB, description: `Check ${TOKEN}` });
+    // The file on disk stays as it is.
+    expect(await readFile(sessionPath("sess-mask"), "utf8")).toContain(`The key is ${V}.`);
+  });
+
+  it("masks an `after` read and a `?sub=` read", async () => {
+    const first = (await get("/api/agents/mask1/thread")).json();
+    await appendFile(sessionPath("sess-mask"), sayLine("m7", `Again ${V}`) + "\n");
+    const next = await get(`/api/agents/mask1/thread?after=${first.end}&session=sess-mask`);
+    expect(next.body).not.toContain(V);
+    expect(next.json().items).toMatchObject([{ kind: "assistant", id: "m7", text: `Again ${TOKEN}` }]);
+    const sub = await get(`/api/agents/mask1/thread?sub=${SUB}`);
+    expect(sub.statusCode).toBe(200);
+    expect(sub.body).not.toContain(V);
+    expect(sub.json().items).toMatchObject([
+      { kind: "user", text: `brief ${TOKEN}` },
+      { kind: "assistant", text: `The sub-agent sees ${TOKEN}.` },
+    ]);
+  });
+
+  it("with the mask off, the answer is as before", async () => {
+    configureMask(null);
+    const body = (await get("/api/agents/mask1/thread")).json();
+    expect(body.items[1]).toEqual({ kind: "assistant", id: "m2", ts: Date.parse(stamp), text: `The key is ${V}.` });
+    expect(body.items[2]).toMatchObject({ kind: "step", id: "toolu_m", label: `Call ${V}` });
+    expect(body.subs[SUB].description).toBe(`Check ${V}`);
   });
 });

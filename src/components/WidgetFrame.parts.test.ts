@@ -51,7 +51,7 @@ afterEach(() => {
 });
 const info = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
   id: "ledger", kind: "parts", title: "Ledger sync", width: 360, height: 420, chrome: true, autoRefresh: null, order: 0,
-  hasRefresh: false, htmlMtime: 1, dataMtime: DATA_AT, status: null, ...over,
+  hasRefresh: false, htmlMtime: 1, dataMtime: DATA_AT, kit: null, status: null, ...over,
 });
 const partsSeen = {
   kind: "parts",
@@ -118,15 +118,15 @@ describe("a parts widget in the frame", () => {
     expect(classOf(html, "div", "partsWrap")).toBe("frameWrap partsWrap");
   });
 
-  it("the strip box and the strip's large view: no cards; a page: cards", () => {
+  it("the strip box and the strip's large view: one layer; a page: its layers", () => {
     const box = frame(partsSeen);
-    expect(classOf(box, "div", "root")).toBe("root bare");
+    expect(classOf(box, "div", "root")).toBe("root bare still");
     expect(box).not.toContain("paged");
     const large = frame(partsSeen, { size: "large" });
-    expect(classOf(large, "div", "root")).toBe("root bare");
+    expect(classOf(large, "div", "root")).toBe("root bare still");
     expect(large).not.toContain("paged");
     const page = frame(partsSeen, { size: "large", paged: true });
-    expect(classOf(page, "div", "root")).toBe("root cards");
+    expect(classOf(page, "div", "root")).toBe("root page roomy");
     expect(classOf(page, "div", "box")).toContain("paged");
     expect(page).toContain(">page head<");
     expect(page).not.toContain("<iframe");
@@ -399,23 +399,35 @@ describe("the CSS of the parts body", () => {
     expect(render(b.render() as ReactElement)).toBe(`<div class="root bare"><p class="note">${NOT_SHOWN}</p></div>`);
     const paged = new PartsBoundary({ children: null, resetKey: "a", cards: true });
     paged.state = { failed: true };
-    expect(render(paged.render() as ReactElement)).toBe(`<div class="root cards"><p class="note">${NOT_SHOWN}</p></div>`);
+    expect(render(paged.render() as ReactElement)).toBe(`<div class="root page"><p class="note">${NOT_SHOWN}</p></div>`);
     expect(strip).not.toMatch(/\.partsWrap\s*>/);
   });
-  it("on a page: no border, no frame fill, no margin; the room of the page", () => {
+  it("on a page: no border, no fill, no margin and no room of its own; the view is as tall as the page or more", () => {
     const paged = rule(strip, ".paged .partsWrap");
     expect(decl(paged, "border")).toBe("none");
     expect(decl(paged, "background")).toBe("transparent");
     expect(decl(paged, "margin")).toBe("0");
+    expect(decl(paged, "padding")).toBeUndefined();
     expect(decl(paged, "overflow")).toBe("auto");
-    expect(decl(paged, "padding")).toBe("var(--page-parts-gap, 0)");
+    expect(decl(paged, "display")).toBe("grid");
+    expect(decl(paged, "grid-template-columns")).toBe("minmax(0, 1fr)");
     // After the frame rule of a page, so it wins over its border and margin.
     expect(strip.indexOf(".paged .partsWrap {")).toBeGreaterThan(strip.indexOf(".paged .frameWrap {"));
+    // The notice over it goes to the edges too, with its text in line with the header.
+    const notice = rule(strip, ".paged .notice:has(+ .partsWrap)");
+    expect(decl(notice, "margin")).toBe("0");
+    expect(decl(notice, "padding")).toBe("6px 18px");
   });
-  it("the page's room: the 18 px left edge of the header, 12 px at the sides under 560 px", () => {
-    expect(decl(rule(pageCss, ".page"), "--page-parts-gap")).toBe("12px 18px var(--page-gap-bottom)");
+  it("the room inside the layers: the 18 px left edge of the header, 12 px at the sides under 560 px", () => {
+    const page = rule(pageCss, ".page");
+    expect(decl(page, "--page-parts-top")).toBe("12px");
+    expect(decl(page, "--page-parts-side")).toBe("18px");
+    expect(decl(page, "--page-parts-bottom")).toBe("var(--page-gap-bottom)");
     expect(decl(rule(pageCss, ".head"), "padding")).toBe("0 12px 0 18px");
-    const narrow = /@media \(max-width: 559px\)\s*\{([\s\S]*?\})\s*\}/.exec(pageCss)?.[1] ?? "";
-    expect(decl(rule(narrow, ".page"), "--page-parts-gap")).toBe("12px");
+    const narrow = rule(/@media \(max-width: 559px\)\s*\{([\s\S]*?\})\s*\}/.exec(pageCss)?.[1] ?? "", ".page");
+    expect(decl(narrow, "--page-parts-side")).toBe("12px");
+    expect(decl(narrow, "--page-parts-bottom")).toBe("12px");
+    // The old name is gone from each file.
+    expect(pageCss + strip).not.toContain("--page-parts-gap");
   });
 });

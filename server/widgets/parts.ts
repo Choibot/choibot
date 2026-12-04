@@ -53,7 +53,9 @@ export type Format = "number" | "percent" | "age" | "time";
 export type ValueObject = { text?: string; at?: number | string; tone?: Tone; href?: string; since?: number | string };
 export type Value = string | number | ValueObject;
 export type StatsItem = { label: string; from?: string; value?: Value; unit?: string; digits?: number; format?: Format; spark?: number };
-export type TableColumn = { key: string; label?: string; align?: "left" | "right"; format?: Format };
+export type TableColumn = { key: string; label?: string; align?: "left" | "right"; format?: Format; bar?: boolean };
+export const CHART_FORMS = ["area", "bars", "line"] as const;
+export type ChartForm = (typeof CHART_FORMS)[number];
 export type KvItem = { label: string; from?: string; value?: Value; format?: Format };
 export type ArgValue = string | number | boolean;
 export type Args = Record<string, ArgValue>;
@@ -73,7 +75,7 @@ export type FormPart = { type: "form"; span?: number; title?: string; action: st
 export type Part =
   | StatePart
   | { type: "stats"; span?: number; items: StatsItem[] }
-  | { type: "chart"; span?: number; from: string; hours: number; title?: string; unit?: string }
+  | { type: "chart"; span?: number; from: string; hours: number; title?: string; unit?: string; form?: ChartForm }
   | { type: "table"; span?: number; from: string; columns: TableColumn[]; title?: string }
   | { type: "kv"; span?: number; title?: string; items?: KvItem[]; from?: string }
   | { type: "text"; span?: number; from?: string; value?: Value; style?: "title" | "body" }
@@ -235,6 +237,7 @@ const tableColumn = z
     label: text(PARTS_CAPS.label).optional(),
     align: oneOf(["left", "right"]).optional(),
     format: format.optional(),
+    bar: z.boolean().optional(),
   })
   .strict();
 
@@ -357,6 +360,7 @@ const chartPart = z
     hours: int(1, PARTS_CAPS.hours),
     title,
     unit: text(PARTS_CAPS.unit).optional(),
+    form: oneOf([...CHART_FORMS]).optional(),
   })
   .strict();
 

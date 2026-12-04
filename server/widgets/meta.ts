@@ -2,11 +2,14 @@
 // console-written ui.json. Both fail soft like .choibot/docs.json: bad JSON is an
 // empty object, a value of the wrong type is dropped, a number out of range is
 // clamped. ui.json wins over meta.json, so a widget can resize itself.
+// "kit": 1 in meta.json (not in ui.json) asks for the widget kit (kit.ts).
+import { kitVersion, type KitVersion } from "./kit.js";
+
 export type WidgetWidth = number | "wide";
 
 export type WidgetMeta = {
   title?: string; width?: WidgetWidth; height?: number; chrome?: boolean;
-  autoRefresh?: number; order?: number; historyMax?: number;
+  autoRefresh?: number; order?: number; historyMax?: number; kit?: KitVersion;
 };
 
 // autoRefresh null = turned off at run time (choibot.setAutoRefresh(null)).
@@ -14,7 +17,7 @@ export type WidgetUi = { width?: WidgetWidth; height?: number; autoRefresh?: num
 
 export type WidgetLayout = {
   title: string; width: WidgetWidth; height: number; chrome: boolean;
-  autoRefresh: number | null; order: number; historyMax: number;
+  autoRefresh: number | null; order: number; historyMax: number; kit: KitVersion | null;
 };
 
 export const DEFAULT_LAYOUT = { width: 260, height: 180, chrome: true, order: 0, historyMax: 500 } as const;
@@ -48,6 +51,7 @@ export function metaFromObject(v: unknown): WidgetMeta {
   const a = autoRefresh(o.autoRefresh); if (a !== undefined) m.autoRefresh = a;
   if (typeof o.order === "number" && Number.isFinite(o.order)) m.order = o.order;
   const hm = clampInt(o.historyMax, 10, 5000); if (hm !== undefined) m.historyMax = hm;
+  const k = kitVersion(o.kit); if (k !== undefined) m.kit = k;
   return m;
 }
 
@@ -78,6 +82,7 @@ export function resolveLayout(id: string, meta: WidgetMeta, ui: WidgetUi): Widge
     autoRefresh: ui.autoRefresh !== undefined ? ui.autoRefresh : (meta.autoRefresh ?? null),
     order: meta.order ?? DEFAULT_LAYOUT.order,
     historyMax: meta.historyMax ?? DEFAULT_LAYOUT.historyMax,
+    kit: meta.kit ?? null,
   };
 }
 

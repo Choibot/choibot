@@ -201,7 +201,3 @@ export async function reorderAgents(ids: string[]): Promise<boolean> {
   });
   return r.ok;
 }
-export type AgentTask = { id: string; subject: string; activeForm?: string; status: "pending" | "in_progress" | "completed" };
-export async function agentTasks(id: string): Promise<{ tasks: AgentTask[] }> {
-  const r = await chiefFetch(`/api/agents/${id}/tasks`); if (!r.ok) throw new Error("tasks failed"); return r.json();
-}

@@ -157,7 +157,7 @@ readonly ME=choibot-agent-exec
 readonly ENV_KEEP=(CHOIBOT_AGENT_ID CHOIBOT_AGENT_PASS PORT CLAUDE_CONFIG_DIR CODEX_HOME TERM LANG CHOIBOT_WIDGET_DIR CHOIBOT_CRON_SPOOL CRON_DATA_DIR TZ)
 # What a widget script gets (server/widgets/runner.ts scriptEnv), PATH, HOME
 # and USER set here.
-readonly RUN_ENV_KEEP=(LANG TZ CHOIBOT_WIDGET_DIR CHOIBOT_AGENT_ID)
+readonly RUN_ENV_KEEP=(LANG TZ CHOIBOT_WIDGET_DIR CHOIBOT_AGENT_ID CHOIBOT_AGENT_PASS PORT)
 # Shared by spawn (-A) and attach (-a), as DTACH_OPTS in server/agents/terminal.ts.
 readonly DTACH_OPTS=(-E -z -r winch)
 # Grace between SIGTERM and SIGKILL (KILL_GRACE_MS in terminal.ts), in 0.1 s steps.

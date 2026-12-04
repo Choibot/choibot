@@ -32,6 +32,9 @@ import { MethodSettings } from "./MethodSettings";
 // Agents with no terminal (its own lines).
 import { TerminalIcon } from "../SideIcons";
 import { NoTerminalSettings } from "./NoTerminalSettings";
+// Secrets (its own lines).
+import { KeyIcon } from "../SideIcons";
+import { SecretsSettings } from "./SecretsSettings";
 
 export type SettingsSection = {
   id: string;          // the page's key for it: lowercase, stable (a link opens it by id)
@@ -45,6 +48,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "leads", label: "Leads", group: "Agents", icon: <FlagIcon />, Body: LeadsSettings },
   { id: "accounts", label: "Claude accounts", group: "Agents", icon: <PersonIcon />, Body: AccountsSettings },
   { id: "repos", label: "Repos", group: "Agents", icon: <FolderIcon />, Body: ReposSettings },
+  { id: "secrets", label: "Secrets", group: "Agents", icon: <KeyIcon />, Body: SecretsSettings },
   { id: "model", label: "Model", group: "Agents", icon: <DiamondIcon />, Body: ModelSettings },
   { id: "method", label: "Build method", group: "Agents", icon: <FileIcon />, Body: MethodSettings },
   { id: "no-terminal", label: "Agents with no terminal", group: "Agents", icon: <TerminalIcon />, Body: NoTerminalSettings },

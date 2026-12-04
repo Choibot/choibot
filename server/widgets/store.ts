@@ -7,32 +7,48 @@
 import { join } from "node:path";
 import type { AgentExec } from "../agents/terminal.js";
 import { hardenedDeployment } from "../chief/hardened.js";
+import { maskSecrets } from "../secrets/mask.js";
 import { WidgetError } from "./errors.js";
+import { FAULT_GAP_MS, type FaultReport } from "./faults.js";
 import { entryOf, exists, listNames, mtimeOf, readCapped, readJsonSoft, removeTree, writeAtomic } from "./files.js";
 import {
   appendHistory, ingestAgentData, readData, readHistory, readStatus, writeData, writeStatus,
   type HistoryEntry, type WidgetStatus,
 } from "./history.js";
+import { kitSource, type KitSource } from "./kit.js";
 import { KeyedLock } from "./lock.js";
 import { parseMeta, parseUi, resolveLayout, sortWidgets, uiFromObject, type WidgetLayout, type WidgetUi, type WidgetWidth } from "./meta.js";
 import { PARTS_CAPS, PARTS_TOO_BIG, checkPartsText, type CheckedParts } from "./parts.js";
 import { LIMITS, agentWidgetsDir, isAgentId, isWidgetId, widgetDir } from "./paths.js";
-import { resolveRunnable, runScript, scriptEnv } from "./runner.js";
+import {
+  DRAIN_MS, KILL_GRACE_MS, SCRIPT_TIMEOUT_MS, resolveRunnable, runScript, scriptEnv, type RunResult,
+} from "./runner.js";
 
 // kind: "parts" when the folder has parts.json (the console draws the parts), else "html" (widget.html).
 // htmlMtime: the mtime of the look file (parts.json for kind parts, else widget.html).
+// kit: the version of the widget kit that meta.json asks for (kit.ts); always null for kind parts.
 export type WidgetInfo = {
   id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
-  htmlMtime: number; dataMtime: number | null; status: WidgetStatus | null;
+  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null;
 };
 // A full GET has kind, and html (kind html) or the checked parts (kind parts); a `since` GET has neither.
-export type WidgetPayload = { kind?: "html" | "parts"; html?: string; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
+// kit: only with html, and only when meta.json asks for the kit.
+export type WidgetPayload = { kind?: "html" | "parts"; html?: string; kit?: KitSource; parts?: CheckedParts; data: unknown; history: HistoryEntry[]; state: unknown };
 // agentExec: set only in a hardened deployment after the helper probe passed
 // (the TerminalManager's); scripts then run as the agent uid (runner.ts).
 // keep: the widget ids of an agent that the person pinned as pages (server/pages): removeAgent
 // leaves their folders.
-export type StoreOpts = { timeoutMs?: number; drainMs?: number; agentExec?: AgentExec; keep?: (agentId: string) => Promise<ReadonlySet<string>> };
+// runPass: the run passes of the secrets (server/secrets/pass.ts), set in index.ts only when the
+// chief core is on: a script's run gets a pass for its owner "widget:<agentId>/<widgetId>" and
+// ends it after the run, so that the script can use a secret by its name.
+export type StoreOpts = {
+  timeoutMs?: number;
+  drainMs?: number;
+  agentExec?: AgentExec;
+  keep?: (agentId: string) => Promise<ReadonlySet<string>>;
+  runPass?: { make(owner: string, ttlMs: number): string; end(pass: string): boolean };
+};
 export type ScriptRefresh = { data: unknown; status: WidgetStatus };
 // Spec "Script contract": at most 2 actions run at once per widget.
 export const MAX_ACTIONS = 2;
@@ -114,13 +130,15 @@ export class WidgetStore {
     ]);
     return {
       id: wid, kind: src.kind, title: layout.title, width: layout.width, height: layout.height, chrome: layout.chrome,
-      autoRefresh: layout.autoRefresh, order: layout.order, hasRefresh, htmlMtime: src.mtime, dataMtime, status: status.last,
+      autoRefresh: layout.autoRefresh, order: layout.order, hasRefresh, htmlMtime: src.mtime, dataMtime,
+      kit: src.kind === "html" ? layout.kit : null, status: status.last,
     };
   }
 
   // Full: kind, and html (kind html) or the checked parts (kind parts: never html, even when
-  // widget.html is there too). `since` given: only history entries with at > since, and no kind,
-  // html or parts (the client asks this way on each dataMtime change).
+  // widget.html is there too). A page with a kit has the kit's css and js too, from the console's own
+  // files. `since` given: only history entries with at > since, and no kind, html, kit or parts (the
+  // client asks this way on each dataMtime change).
   async get(agentId: string, wid: string, since?: number): Promise<WidgetPayload | null> {
     if (!isAgentId(agentId) || !isWidgetId(wid)) return null;
     const dir = this.dir(agentId, wid);
@@ -132,7 +150,9 @@ export class WidgetStore {
     const payload: WidgetPayload = { data, history, state: state ?? {} };
     if (since !== undefined) return payload;
     if (src.kind === "parts") return { kind: "parts", parts: await this.readParts(dir), ...payload };
-    return { kind: "html", html: (await readCapped(join(dir, HTML), LIMITS.html)) ?? "", ...payload };
+    const { kit } = await this.layout(dir, wid);
+    const html = (await readCapped(join(dir, HTML), LIMITS.html)) ?? "";
+    return { kind: "html", html, ...(kit ? { kit: await kitSource(kit) } : {}), ...payload };
   }
 
   // parts.json of one widget, checked (read again on each call); null for a bad id or no widget.
@@ -147,6 +167,17 @@ export class WidgetStore {
     const text = JSON.stringify(state ?? {});
     if (Buffer.byteLength(text) > LIMITS.state) throw new WidgetError(413, "state is over 64 KB");
     return this.write(agentId, wid, (dir) => writeAtomic(join(dir, "state.json"), text));
+  }
+
+  // faults.json: one fixed file, replaced by each report, at most one report in FAULT_GAP_MS.
+  async setFaults(agentId: string, wid: string, report: FaultReport): Promise<boolean> {
+    const text = JSON.stringify(report);
+    if (Buffer.byteLength(text) > LIMITS.faults) throw new WidgetError(413, "the report is over 4 KB");
+    return this.write(agentId, wid, async (dir) => {
+      const path = join(dir, "faults.json"), age = report.at - ((await mtimeOf(path)) ?? 0);
+      if (Math.abs(age) < FAULT_GAP_MS) throw new WidgetError(429, "one report in 10 seconds");
+      await writeAtomic(path, text);
+    });
   }
 
   async setUi(agentId: string, wid: string, patch: WidgetUi): Promise<boolean> {
@@ -213,10 +244,7 @@ export class WidgetStore {
     const file = await resolveRunnable(dir, "refresh");
     if (!file) throw new WidgetError(400, "not runnable");
     this.requireHelper();
-    const res = await runScript({
-      file, cwd, args: args ?? {}, env: scriptEnv(dir, agentId), maxOut: LIMITS.refreshOut,
-      timeoutMs: this.opts.timeoutMs, drainMs: this.opts.drainMs, agentExec: this.opts.agentExec,
-    });
+    const res = await this.runWithPass(agentId, wid, { file, cwd, args: args ?? {}, dir, maxOut: LIMITS.refreshOut });
     const layout = await this.layout(dir, wid);
     return this.locks.run(this.key(agentId, wid), async () => {
       // Deleted while the script ran: write nothing, so no folder comes back.
@@ -251,16 +279,44 @@ export class WidgetStore {
     if (n >= MAX_ACTIONS) throw new WidgetError(429, "too many actions running");
     this.running.set(key, n + 1);
     try {
-      const res = await runScript({
-        file, cwd, args: args ?? {}, env: scriptEnv(dir, agentId), maxOut: LIMITS.actionOut,
-        timeoutMs: this.opts.timeoutMs, drainMs: this.opts.drainMs, agentExec: this.opts.agentExec,
-      });
+      const res = await this.runWithPass(agentId, wid, { file, cwd, args: args ?? {}, dir, maxOut: LIMITS.actionOut });
       if (!res.ok) throw new WidgetError(500, res.error);
       return res.value;
     } finally {
       const left = (this.running.get(key) ?? 1) - 1;
       if (left > 0) this.running.set(key, left);
       else this.running.delete(key);
+    }
+  }
+
+  // One script run. With runPass: a run pass for "widget:<agentId>/<wid>" that lasts the run's
+  // longest time (time limit + drain + kill grace) goes in the script's env, and it ends after the
+  // run on each path (a result, a spawn error, a throw). No free pass: the script runs with no
+  // pass, as with no runPass. Never the pass in a log line or in the error text.
+  private async runWithPass(
+    agentId: string, wid: string, o: { file: string; cwd: string; args: unknown; dir: string; maxOut: number },
+  ): Promise<RunResult> {
+    const { timeoutMs, drainMs, agentExec, runPass } = this.opts;
+    let pass: string | undefined;
+    if (runPass) {
+      const owner = `widget:${agentId}/${wid}`;
+      try {
+        pass = runPass.make(owner, (timeoutMs ?? SCRIPT_TIMEOUT_MS) + (drainMs ?? DRAIN_MS) + KILL_GRACE_MS);
+      } catch (e) {
+        console.warn(`[widgets] no run pass for ${owner}; the script runs without one: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    try {
+      const res = await runScript({
+        file: o.file, cwd: o.cwd, args: o.args, env: scriptEnv(o.dir, agentId, process.env, pass), maxOut: o.maxOut,
+        timeoutMs, drainMs, agentExec,
+      });
+      // The stderr tail of a script that prints its env or a value goes to the browser (the status
+      // and an action's error): `[run pass]` in place of the pass, and the mask of the secrets.
+      if (res.ok) return res;
+      return { ok: false, error: maskSecrets(pass === undefined ? res.error : res.error.split(pass).join("[run pass]")) };
+    } finally {
+      if (pass !== undefined) runPass?.end(pass);
     }
   }
 

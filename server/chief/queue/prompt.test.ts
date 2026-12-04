@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RICH_BASE_CSS, RICH_TOKENS } from "../../../src/lib/richTicket";
-import { queueAgentPrompt, queueRichPrompt } from "./prompt.js";
+import { FILES_ITEM_RULE, queueAgentPrompt, queueRichPrompt, queueRolePrompt } from "./prompt.js";
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN, RICH_MAX_TEXT } from "./rich.js";
 import { BODY_MAX } from "./schema.js";
 
@@ -82,5 +82,15 @@ describe("queueAgentPrompt", () => {
   it("promises no approve of a pr item: the user merges", () => {
     expect(p).not.toMatch(/approv/i);
     expect(p).toContain("the user merges (the merge rule above holds)");
+  });
+});
+
+// A file for the user (files.ts): every agent with a queue prompt learns the field and its limits.
+describe("FILES_ITEM_RULE", () => {
+  it("is in the prompt of a worker and of a lead with a role, with the field and the limits", () => {
+    expect(queueAgentPrompt("CLI")).toContain(FILES_ITEM_RULE);
+    expect(queueRolePrompt("CLI")).toContain(FILES_ITEM_RULE);
+    expect(FILES_ITEM_RULE).toContain('add "files":[{"file":"<path in your folder>"}] to an item of any kind, at most 4 files of at most 50 MB each (8 MB on a console with strong protection).');
+    expect(FILES_ITEM_RULE).toContain("The user gets a Download button for each file");
   });
 });

@@ -1,7 +1,7 @@
 // server/widgets/api.test.ts — HTTP routes for agent widgets, driven with fastify inject.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { AgentTyper } from "./agent.js";
 import { SessionStore, type AgentRecord } from "../agents/store.js";
 import { PinStore } from "../pages/store.js";
 import { envKey } from "../names.mjs";
+import { LEVEL_RULES, NONE_ROUTES } from "../chief/access.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER } from "../chief/auth.js";
 import { registerCodeRouteGate } from "../chief/coderoutes.js";
 import { makeGate } from "../chief/gate.js";
@@ -410,6 +411,72 @@ describe("PUT state and ui", () => {
   });
 });
 
+describe("PUT faults", () => {
+  const report = { size: "box", theme: "dark", width: 260, height: 180, faults: [{ kind: "cut", part: "stats", n: 1, over: 12 }] };
+  const kept = async (dir: string) => JSON.parse(await readFile(join(dir, "faults.json"), "utf8"));
+  const older = (dir: string) => utimes(join(dir, "faults.json"), new Date(Date.now() - 11_000), new Date(Date.now() - 11_000));
+
+  it("writes one fixed file of the widget in the address, whatever ids and names the body holds", async () => {
+    const dir = await widget("a1", "w1"), other = await widget("a1", "w2");
+    const t = Date.now();
+    const r = await put(`${W}/w1/faults`, { ...report, at: 1, agentId: "a2", widgetId: "w2", file: "../w2/widget.html", data: { orders: 41 } });
+    expect(r.json()).toEqual({ ok: true });
+    const file = await kept(dir);
+    expect(file).toEqual({ ...report, at: expect.any(Number) });
+    expect(file.at).toBeGreaterThanOrEqual(t);
+    expect((await readdir(dir)).sort()).toEqual(["faults.json", "widget.html"]);
+    expect(await readdir(other)).toEqual(["widget.html"]);
+  });
+  it("one report in 10 seconds (429), then the new one takes the place of the old one", async () => {
+    const dir = await widget("a1", "w1");
+    const next = { ...report, faults: [] };
+    expect((await put(`${W}/w1/faults`, report)).statusCode).toBe(200);
+    expect((await put(`${W}/w1/faults`, next)).statusCode).toBe(429);
+    expect((await Promise.all([1, 2, 3].map(() => put(`${W}/w1/faults`, next)))).map((r) => r.statusCode)).toEqual([429, 429, 429]);
+    expect((await kept(dir)).faults).toHaveLength(1);
+    await older(dir);
+    expect((await put(`${W}/w1/faults`, next)).statusCode).toBe(200);
+    expect((await kept(dir)).faults).toEqual([]);
+  });
+  it("two reports at the same moment: one file, one 429", async () => {
+    await widget("a1", "w1");
+    const codes = (await Promise.all([1, 2].map(() => put(`${W}/w1/faults`, report)))).map((r) => r.statusCode);
+    expect(codes.sort()).toEqual([200, 429]);
+  });
+  it("the file is 4 KB or less, also for the largest report; a body over 16 KB is refused", async () => {
+    const dir = await widget("a1", "w1");
+    const many = [...Array(60)].flatMap(() => [{ kind: "script", pageText: '"'.repeat(60) }, { kind: "cut", part: "river", n: 999, over: 99_999 }]);
+    expect((await put(`${W}/w1/faults`, { ...report, faults: many })).statusCode).toBe(200);
+    expect((await stat(join(dir, "faults.json"))).size).toBeLessThanOrEqual(4096);
+    expect((await put(`${W}/w1/faults`, { ...report, faults: [{ kind: "script", pageText: "x".repeat(17_000) }] })).statusCode).toBe(413);
+  });
+  it("replaces a link in place of the file, and does not write through it", async () => {
+    const dir = await widget("a1", "w1"), far = join(base, "far.txt");
+    await writeFile(far, "mine");
+    await utimes(far, new Date(0), new Date(0));
+    await symlink(far, join(dir, "faults.json"));
+    expect((await put(`${W}/w1/faults`, report)).statusCode).toBe(200);
+    expect(await readFile(far, "utf8")).toBe("mine");
+    expect((await lstat(join(dir, "faults.json"))).isFile()).toBe(true);
+  });
+  it("has the checks of the state route: JSON only, a known agent, a known widget; no report is a 400", async () => {
+    const dir = await widget("a1", "w1");
+    const plain = await app.inject({ method: "PUT", url: `${W}/w1/faults`, headers: { "content-type": "text/plain" }, payload: JSON.stringify(report) });
+    expect(plain.statusCode).toBe(415);
+    expect((await put(`${W}/nope/faults`, report)).statusCode).toBe(404);
+    expect((await put(`${W}/..%2Fw1/faults`, report)).statusCode).toBe(404);
+    expect((await put("/api/agents/gone/widgets/w1/faults", report)).statusCode).toBe(404);
+    expect((await put(`${W}/w1/faults`, { faults: [] })).statusCode).toBe(400);
+    expect(await readdir(dir)).toEqual(["widget.html"]);
+  });
+  it("gives no agent a right: in strong protection no level but the user's holds the route", () => {
+    const route = "PUT /api/agents/:id/widgets/:wid/faults";
+    for (const rules of Object.values(LEVEL_RULES)) expect(rules.has(route)).toBe(false);
+    expect(NONE_ROUTES.has(route)).toBe(false);
+    for (const rules of Object.values(LEVEL_RULES)) expect(rules.has(route.replace("faults", "state"))).toBe(false);
+  });
+});
+
 describe("DELETE", () => {
   it("removes the widget folder, then 404s", async () => {
     const dir = await widget("a1", "w1");
@@ -466,8 +533,9 @@ describe("kept widgets (pinned as pages)", () => {
       await send("GET", u), await send("POST", `${u}/refresh`, {}), await send("POST", `${u}/refresh`, { confirmed: true }),
       await send("POST", `${u}/action`, { name: "go" }), await send("POST", `${u}/ask`, { text: "hi", confirmed: true }),
       await send("PUT", `${u}/state`, { state: {} }), await send("PUT", `${u}/ui`, { width: "wide" }), await send("DELETE", u),
+      await send("PUT", `${u}/faults`, { size: "box", theme: "dark", width: 260, height: 180, faults: [] }),
     ];
-    expect(res.map((r) => r.statusCode)).toEqual([404, 404, 404, 404, 404, 404, 404, 404]);
+    expect(res.map((r) => r.statusCode)).toEqual([404, 404, 404, 404, 404, 404, 404, 404, 404]);
     expect((await send("GET", "/api/agents/a2/widgets")).statusCode).toBe(404);
     expect(existsSync(ran)).toBe(false);
     expect(writes).toEqual([]);

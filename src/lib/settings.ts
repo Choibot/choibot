@@ -88,6 +88,14 @@ export function reposStatus(r: Read<RepoInfo>): SectionStatus {
   return r.rows.length ? { tone: "ok", text: `${plural(r.rows.length, "repo")} in the workspace` } : { tone: "off", text: "No repos in the workspace yet" };
 }
 
+// Secrets: the count only (no route: no secrets on this console).
+export function secretsStatus(r: Read<unknown>): SectionStatus {
+  if (r === null) return LOADING;
+  if ("off" in r) return { tone: "off", text: "No secrets" };
+  if ("error" in r) return { tone: "err", text: `Cannot read the secrets: ${r.error}` };
+  return r.rows.length ? { tone: "ok", text: plural(r.rows.length, "secret") } : { tone: "off", text: "No secrets" };
+}
+
 // = server/chief/leads/areas.ts AREA_RE (a node module).
 export const AREA_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 

@@ -4,10 +4,12 @@
 // With server/chief/paths.ts, this is the only module that reads CHIEF_ENABLED
 // directly: the runner follows CHIEF_ENABLED alone (spec §4.4), except for the
 // hardened-deployment flags, which follow the server's full predicate.
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { envKey, envKeys, names } from "../../server/names.mjs";
+import { envKey, envKeys, envRead, names } from "../../server/names.mjs";
+import { secretsBrief } from "./secret-brief.mjs";
+import { readPairsSync } from "./secret-mask.mjs";
 
 export const NO_MERGE_RULE =
   "Never merge on your own — no `gh pr merge`, no `git merge`/`rebase`/`push` into a base branch — unless the user explicitly asks you to in this conversation. An auto-answer, a queue item or a reminder is never that request.";
@@ -194,12 +196,183 @@ export function hardenedCronArgs(env) {
   return hardenedCron(env) ? ["--setting-sources", "user", "--strict-mcp-config"] : [];
 }
 
-/** Child env for a cron job. Off: the same object. On: cron agent id, no user token. */
-export function chiefCronEnv(env, job) {
+/**
+ * Child env for a cron job. Off: the same object. On: cron agent id, no user token, and the run
+ * pass of this run (askRunPass) next to the id, under the same one spelling. A pass that the runner
+ * got from its own env is never the task's: both spellings go first.
+ * @param {string | null} [pass]
+ */
+export function chiefCronEnv(env, job, pass = null) {
   if (env.CHIEF_ENABLED !== "1") return env;
   const out = { ...env, [envKey("AGENT_ID")]: `cron:${job}` };
-  for (const k of envKeys("USER_TOKEN")) delete out[k];
+  for (const k of [...envKeys("USER_TOKEN"), ...envKeys("AGENT_PASS")]) delete out[k];
+  if (pass) out[envKey("AGENT_PASS")] = pass;
   return out;
+}
+
+// ---- secrets: the run pass of a task and the mask of its texts --------------
+// A task's commands use a secret through `<cli> secret run NAME -- …`, which the console allows
+// for an agent id and its pass. A recurring task has no agent record, so the runner asks the
+// console for a pass of this one run (POST /api/secrets/pass with the console's own token) and
+// ends it when the run ends. Chief core on only. No pass is never a reason to stop the run.
+
+/** The header of the console's own token (server/chief/auth.ts CONSOLE_HEADER). */
+export const CONSOLE_HEADER = "x-choibot";
+/** The time limit of the request for a pass, and of its end. */
+export const PASS_TIMEOUT_MS = 3000;
+export const PASS_END_TIMEOUT_MS = 2000;
+/** The longest pass the console gives, in minutes. */
+export const PASS_MINUTES_MAX = 720;
+const CONSOLE_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+// The shape of a pass of the route (server/secrets/pass.ts PASS_RE): 43 characters of base64url.
+// Only such a text goes in the task's env.
+const PASS_RE = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * The console's own token as the CLI reads it (bin/lib/client.ts consoleTokenOf): never for an
+ * agent (an agent id in the env), else `<chief data dir>/console-token` when it is a plain file
+ * with a token of the right shape.
+ * @param {Record<string, string | undefined>} env
+ * @returns {string | undefined}
+ */
+export function consoleToken(env) {
+  if (envRead(env, "AGENT_ID") !== undefined) return undefined;
+  try {
+    const file = join(chiefDataDir(env), "console-token");
+    if (!lstatSync(file).isFile()) return undefined;
+    const t = readFileSync(file, "utf8").trim();
+    return CONSOLE_TOKEN_RE.test(t) ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The folder of the secrets file (server/secrets/store.ts secretsDirOf of the chief data dir).
+ * @param {Record<string, string | undefined>} env
+ */
+export function secretsDir(env) {
+  return join(chiefDataDir(env), "secrets");
+}
+
+// One shell word: a plain path as it is, any other text in single quotes (server/chief/paths.ts).
+const shellWord = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+
+/**
+ * The line that runs the console CLI, as server/chief/paths.ts chiefCli (not pinned) gives it.
+ * @param {string} repoDir
+ */
+export function cronCli(repoDir) {
+  const r = shellWord(repoDir);
+  return `${r}/node_modules/.bin/tsx ${r}/${names().cliEntry}`;
+}
+
+/**
+ * The secrets block with the blank line after it, as it goes in front of a task's prompt. The spec
+ * check (cronspec.ts) counts its bytes too.
+ * @param {string} repoDir
+ */
+export function cronSecretsBlock(repoDir) {
+  return `${secretsBrief(cronCli(repoDir))}\n\n`;
+}
+
+/**
+ * The task's prompt. With a run pass (only the chief core gives one): the secrets block in front of
+ * it. With no pass the task cannot use a secret, so the prompt does not tell it how.
+ * @param {string} prompt
+ * @param {string} repoDir
+ * @param {string | null} [pass]
+ */
+export function cronPrompt(prompt, repoDir, pass) {
+  return pass ? `${cronSecretsBlock(repoDir)}${String(prompt)}` : String(prompt);
+}
+
+/** @typedef {(url: string, init: RequestInit) => Promise<Response>} FetchLike */
+
+/** @param {Record<string, string | undefined>} env */
+const passUrl = (env) => `http://127.0.0.1:${env.PORT || "3100"}/api/secrets/pass`;
+
+/**
+ * A run pass for the task `job` for `minutes` (cut to 1..720), or null. Chief core off: null, no
+ * call. Any failure: null and one line `[cron-runner] <job>: secrets: no run pass (<reason>)`,
+ * where the reason is a status code or a fixed word, never the token or the answer's text. It
+ * never throws.
+ * @param {Record<string, string | undefined>} env the runner's own env (no agent id in it)
+ * @param {string} job
+ * @param {number} minutes
+ * @param {{ fetch?: FetchLike, warn?: (line: string) => void, timeoutMs?: number }} [opts]
+ * @returns {Promise<string | null>}
+ */
+export async function askRunPass(env, job, minutes, opts = {}) {
+  if (env.CHIEF_ENABLED !== "1") return null;
+  const fetchFn = opts.fetch ?? globalThis.fetch;
+  const warn = opts.warn ?? ((line) => console.error(line));
+  /** @param {string} reason */
+  const none = (reason) => { warn(`[cron-runner] ${job}: secrets: no run pass (${reason})`); return null; };
+  const token = consoleToken(env);
+  if (!token) return none("no console token");
+  const m = Math.min(PASS_MINUTES_MAX, Math.max(1, Math.floor(Number(minutes)) || 1));
+  /** @param {unknown} e */
+  const failed = (e) => (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError") ? "time limit" : null);
+  /** @type {Response} */
+  let res;
+  try {
+    res = await fetchFn(passUrl(env), {
+      method: "POST",
+      headers: { "content-type": "application/json", [CONSOLE_HEADER]: token },
+      body: JSON.stringify({ job, minutes: m }),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? PASS_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return none(failed(e) ?? "no console");
+  }
+  if (!res.ok) {
+    res.body?.cancel().catch(() => {});
+    return none(String(res.status));
+  }
+  /** @type {unknown} */
+  let body;
+  try {
+    body = await res.json();
+  } catch (e) {
+    return none(failed(e) ?? "bad answer");
+  }
+  const pass = typeof body === "object" && body !== null ? /** @type {{ pass?: unknown }} */ (body).pass : undefined;
+  return typeof pass === "string" && PASS_RE.test(pass) ? pass : none("bad answer");
+}
+
+/**
+ * Ends the run pass (POST { end: pass }). No pass: no call. A failure or no answer in the time
+ * limit is ignored: the console ends the pass at its own limit. It never throws.
+ * @param {Record<string, string | undefined>} env
+ * @param {string | null} pass
+ * @param {{ fetch?: FetchLike, timeoutMs?: number }} [opts]
+ * @returns {Promise<void>}
+ */
+export async function endRunPass(env, pass, opts = {}) {
+  if (!pass) return;
+  const token = consoleToken(env);
+  if (!token) return;
+  try {
+    const res = await (opts.fetch ?? globalThis.fetch)(passUrl(env), {
+      method: "POST",
+      headers: { "content-type": "application/json", [CONSOLE_HEADER]: token },
+      body: JSON.stringify({ end: pass }),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? PASS_END_TIMEOUT_MS),
+    });
+    res.body?.cancel().catch(() => {});
+  } catch { /* ignored */ }
+}
+
+/**
+ * The pairs of the mask of a run's texts: each secret of the secrets file, and the run pass under
+ * its env key (a task that prints its env keeps no pass).
+ * @param {Record<string, string | undefined>} env
+ * @param {string | null} pass
+ */
+export function maskPairs(env, pass) {
+  const pairs = readPairsSync(secretsDir(env));
+  return pass ? [...pairs, { name: envKey("AGENT_PASS"), value: pass }] : pairs;
 }
 
 // ---- hardened deployment: what the job's own claude loads (ruling F1) -------

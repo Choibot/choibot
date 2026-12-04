@@ -8,7 +8,7 @@ import { envKey, names } from "../names.mjs";
 
 export type Env = Record<string, string | undefined>;
 
-export const CHIEF_PROMPT_REV = 21;
+export const CHIEF_PROMPT_REV = 24;
 
 export function resolveChiefDataDir(env: Env = process.env): string {
   if (env.CHIEF_DATA_DIR) return env.CHIEF_DATA_DIR;

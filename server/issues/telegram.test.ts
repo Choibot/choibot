@@ -1,6 +1,11 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { TG_TEXT_MAX, TelegramError, clip, createTelegramClient } from "./telegram.js";
 import { fakeBotApi, clientFor, tgMessage } from "./testkit.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 describe("telegram client", () => {
   it("long-polls with the offset, the timeout, and only message + callback_query updates", async () => {
@@ -265,5 +270,56 @@ describe("deleteMessage and url buttons", () => {
       await expect(tg.getUpdates(0, 1)).rejects.toMatchObject({ status: 429 });
       expect(sleep).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("telegram client: the mask of secrets", () => {
+  const RPC = { name: "HELIUS_RPC_URL", value: "fake-rpc-value-0001" };
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  const V = RPC.value;
+  let secrets: string;
+  beforeAll(async () => {
+    secrets = join(mkdtempSync(join(process.env.CHIEF_DATA_DIR ?? tmpdir(), "tgclient-secrets-")), "secrets");
+    await new SecretStore(secrets).add({ ...RPC, by: "device:Test phone" });
+  });
+  afterEach(() => configureMask(null));
+  const kb = { inline_keyboard: [[{ text: `Use ${V}`, callback_data: "qa:t1:A" }, { text: "Open", url: "https://c.example/#q" }]] };
+
+  it("masks the text and the button texts of a sent and of an edited message, a new keyboard and a callback answer", async () => {
+    configureMask(secrets);
+    const bot = fakeBotApi();
+    const tg = clientFor(bot);
+    await tg.sendMessage(42, `key ${V}`, { keyboard: kb });
+    await tg.editMessageText(42, 9, `new ${V}`, kb);
+    await tg.answerCallbackQuery("cq1", `done ${V}`);
+    await tg.editMessageReplyMarkup(42, 9, kb);
+    expect(JSON.stringify(bot.calls)).not.toContain(V);
+    expect(bot.sent("editMessageReplyMarkup")[0]).toMatchObject({ reply_markup: { inline_keyboard: [[{ text: `Use ${TOKEN}` }, {}]] } });
+    expect(bot.sent()[0]).toMatchObject({ text: `key ${TOKEN}`, reply_markup: { inline_keyboard: [[{ text: `Use ${TOKEN}`, callback_data: "qa:t1:A" }, kb.inline_keyboard[0][1]]] } });
+    expect(bot.sent("editMessageText")[0]).toMatchObject({ text: `new ${TOKEN}`, reply_markup: { inline_keyboard: [[{ text: `Use ${TOKEN}` }, {}]] } });
+    expect(bot.sent("answerCallbackQuery")[0]).toEqual({ callback_query_id: "cq1", text: `done ${TOKEN}` });
+  });
+
+  it("masks before the clip: no part of a value at the end of a long text is sent", async () => {
+    configureMask(secrets);
+    const bot = fakeBotApi();
+    await clientFor(bot).sendMessage(42, "x".repeat(TG_TEXT_MAX - 10) + V);
+    const text = bot.sent()[0].text as string;
+    expect(text.length).toBe(TG_TEXT_MAX);
+    expect(text).not.toContain(V.slice(0, 8));
+    expect(text).toContain("[secret");
+  });
+
+  it("with the mask off, the bodies are as before", async () => {
+    const bot = fakeBotApi();
+    const tg = clientFor(bot);
+    await tg.sendMessage(42, `key ${V}`, { keyboard: kb });
+    await tg.editMessageText(42, 9, `new ${V}`, kb);
+    await tg.answerCallbackQuery("cq1", `done ${V}`);
+    await tg.editMessageReplyMarkup(42, 9, kb);
+    expect(bot.sent()).toEqual([{ chat_id: 42, text: `key ${V}`, reply_markup: kb }]);
+    expect(bot.sent("editMessageReplyMarkup")).toEqual([{ chat_id: 42, message_id: 9, reply_markup: kb }]);
+    expect(bot.sent("editMessageText")).toEqual([{ chat_id: 42, message_id: 9, text: `new ${V}`, reply_markup: kb }]);
+    expect(bot.sent("answerCallbackQuery")).toEqual([{ callback_query_id: "cq1", text: `done ${V}` }]);
   });
 });

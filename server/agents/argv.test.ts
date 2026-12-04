@@ -1,12 +1,18 @@
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { secretsBrief, widgetKeyLine } from "../../bin/lib/secret-brief.mjs";
 import { NO_MERGE_RULE, NO_OUTWARD_RULE, brainPrompt } from "../chief/brain/prompt.js";
+import { leadSystemPrompt } from "../chief/leads/prompt.js";
 import { roleById } from "../chief/leads/roles.js";
 import { DOC_ITEM_RULE, queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { msgPrompt } from "../chief/messages/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { chiefCli } from "../chief/paths.js";
+import { coordinatorSystemPrompt } from "../coordinator/prompt.js";
+import { FLEET_MASTER_ID } from "../master/paths.js";
+import { fleetMasterSystemPrompt } from "../master/prompt.js";
 import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, repoAgentPrompt, agentPrompt, clonePushPrompt, cloneLocalPrompt, localRepoPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
 
@@ -94,23 +100,56 @@ describe("repoAgentPrompt", () => {
 });
 
 describe("widgetsPrompt", () => {
-  const BLOCK = "Widgets: prefer parts. Write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `CLI widget parts` one time for the list, and `CLI widget check <id>` before you tell the user. Write widget.html only for a drawing that parts cannot make.";
+  const PARTS = "Use parts for a state, a form or a button: write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `CLI widget parts` one time for the list, and `CLI widget check <id>` after each change.";
+  const PAGE = 'Use a page with the kit (widget.html, and "kit": 1 in meta.json) when the user will look at it. Before you write a widget.html, run `CLI widget html` for the kit, its rules and the frame API.';
+  const LAST = "Last step for each widget: run `CLI widget look <id>`, open each picture, repair what you see, and only then say that it is done.";
   it("names the folder, the files, the script contract and the MCP rule", () => {
     const p = widgetsPrompt("/data/widgets/a1", { cli: "CLI" });
     for (const part of [
       "Console widgets:", "/data/widgets/a1/", "meta.json", "refresh",
       "data.json", "stdin", "30 s", "CHOIBOT_WIDGET_DIR", "MCP", "[widget <id>] Refresh", "watch or track",
       "starting with a letter or digit", "red dot", "min 30",
+      "Do not write history.jsonl, state.json, ui.json, status.json or faults.json",
     ]) expect(p).toContain(part);
   });
-  it("names parts first and points to the html rules", () => {
+  it("says when to use parts and when a page with the kit, and points to the two lists", () => {
     const p = widgetsPrompt("/data/widgets/a1", { cli: "CLI" });
-    expect(p).toContain(BLOCK);
+    expect(p).toContain(`${PARTS}\n${PAGE}\n${LAST}`);
+    expect(p).not.toMatch(/prefer parts/i);
     expect(p).toContain("Make a widget when the user asks for a page to pin in the sidebar, or asks to watch or track a number or a state over time.");
     expect(p).not.toContain("Make a widget when the user asks to watch");
-    expect(BLOCK.split(/\s+/)).toHaveLength(47);
-    expect(p).toContain("Before you write a widget.html, run `CLI widget html` for its rules and the frame API.");
+    expect(`${PARTS} ${PAGE} ${LAST}`.split(/\s+/).length).toBeLessThan(115);
     for (const gone of ["choibot.setState", "choibot:data", "sandboxed iframe", '"chrome"', "actions/<name>"]) expect(p).not.toContain(gone);
+  });
+});
+
+// The key sentence of the refresh script: with the chief core (opts.secrets) a key comes through
+// `secret run`; without it there is no broker, so the sentence of before stays.
+describe("widgetsPrompt: the key sentence", () => {
+  const OLD = "CHOIBOT_AGENT_ID): read keys from files, not from env.";
+  it("without secrets: the sentence of before, byte for byte", () => {
+    const p = widgetsPrompt("/w/a1", { cli: "C" });
+    expect(p).toContain(OLD);
+    expect(p).not.toContain("secret run");
+    expect(widgetsPrompt("/w/a1", { cli: "C", secrets: false })).toBe(p);
+    expect(widgetsPrompt("/w/a1", { cli: "C", pin: true, secrets: false })).toBe(widgetsPrompt("/w/a1", { cli: "C", pin: true }));
+  });
+  it("with secrets: the widget key line of secret-brief.mjs in its place, and nothing else changes", () => {
+    const off = widgetsPrompt("/w/a1", { cli: "C", pin: true });
+    const on = widgetsPrompt("/w/a1", { cli: "C", pin: true, secrets: true });
+    expect(on).toBe(off.replace("read keys from files, not from env", widgetKeyLine("C")));
+    expect(on).toContain("CHOIBOT_AGENT_ID): for a key, start the work with `C secret run NAME -- …`.");
+    expect(on).not.toContain("read keys from files");
+  });
+  it("an agent with the chief has the new sentence; one with no chief has the old one", () => {
+    for (const rec of [{ id: "a1", repo: "/r" }, { id: "w1", repo: "" }, { id: "i1", repo: "/r", kind: "issue" }]) {
+      const on = agentPrompt(rec, "/w", { brain: "", cli: "C" });
+      expect(on.split(widgetKeyLine("C"))).toHaveLength(2);
+      expect(on).not.toContain("read keys from files");
+      expect(agentPrompt(rec, "/w")).toContain(OLD);
+      expect(agentPrompt(rec, "/w")).not.toContain("secret run");
+    }
+    expect(agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, roleById("research")!)).toContain(widgetKeyLine("C"));
   });
 });
 
@@ -140,8 +179,8 @@ describe("the pin ticket sentence", () => {
 describe("agentPrompt", () => {
   const root = "/data/widgets";
   const tail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: chiefCli(process.cwd()) });
-  // With the chief the widgets text ends with the pin ticket sentence.
-  const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: "C", pin: true });
+  // With the chief the widgets text has the secret key sentence and ends with the pin ticket sentence.
+  const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: "C", pin: true, secrets: true });
   it("repo agent: docs prompt, then the widgets prompt for its own folder", () => {
     expect(agentPrompt({ id: "a1", repo: "/r" }, root)).toBe(`${SHARED_DOCS_PROMPT}\n\n${tail("a1")}`);
   });
@@ -152,10 +191,10 @@ describe("agentPrompt", () => {
   it("workspace agent: widgets only", () => {
     expect(agentPrompt({ id: "w1", repo: "" }, root)).toBe(tail("w1"));
   });
-  it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, the queue paragraph, the reminders, then the messages, for worker, issue and workspace", () => {
+  it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, the queue paragraph, the reminders, the messages, then the secrets block, for worker, issue and workspace", () => {
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "i1", repo: "/r", kind: "issue" }, { id: "w1", repo: "" }]) {
       const withChief = agentPrompt(rec, root, { brain: "", cli: "C" });
-      expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}`);
+      expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${secretsBrief("C")}`);
       expect(withChief).not.toContain(ISSUE_AGENT_PROMPT);
       expect(withChief).not.toContain(SHARED_DOCS_PROMPT);
       expect(withChief.indexOf("queue withdraw")).toBeGreaterThan(withChief.indexOf(NO_MERGE_RULE));
@@ -173,7 +212,7 @@ describe("agentPrompt", () => {
   it("with a brain: brainPrompt follows NO_MERGE_RULE", () => {
     const rec = { id: "a1", repo: "/r" };
     const out = agentPrompt(rec, root, { brain: "## Always\n- x [r_1]", cli: "C" });
-    expect(out).toBe(`${chiefTail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
+    expect(out).toBe(`${chiefTail("a1")}\n\n${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${secretsBrief("C")}\n\n${brainPrompt("## Always\n- x [r_1]")}`);
   });
 });
 
@@ -273,10 +312,11 @@ describe("agentPrompt of a role lead's worker", () => {
   const chief = { brain: "## Workers\n- Cite each source [r_1]", cli: "pnpm choibot" };
   const p = agentPrompt({ id: "a1", repo: "" }, "/w", chief, research);
 
-  it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, messages, the brain", () => {
+  it("widgets, token rules, the rule against outward acts, the role's rules, the role queue text, reminders, messages, the secrets block, the brain", () => {
     expect(p).toBe([
-      widgetsPrompt("/w/a1", { cli: "pnpm choibot", pin: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
-      queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), `## Messages\n${msgPrompt("pnpm choibot")}`, brainPrompt(chief.brain),
+      widgetsPrompt("/w/a1", { cli: "pnpm choibot", pin: true, secrets: true }), TOKEN_RULES, NO_OUTWARD_RULE, research.workerRules,
+      queueRolePrompt("pnpm choibot"), remindAgentPrompt("pnpm choibot"), `## Messages\n${msgPrompt("pnpm choibot")}`,
+      secretsBrief("pnpm choibot"), brainPrompt(chief.brain),
     ].join("\n\n"));
   });
   it("holds the doc item form and the role's rules; no merge rule, no code queue text, no dev word", () => {
@@ -288,7 +328,7 @@ describe("agentPrompt of a role lead's worker", () => {
   });
   it("with an empty brain: no brain text", () => {
     const q = agentPrompt({ id: "a1", repo: "" }, "/w", { brain: "", cli: "C" }, research);
-    expect(q.endsWith(`${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}`)).toBe(true);
+    expect(q.endsWith(`${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${secretsBrief("C")}`)).toBe(true);
     expect(q).not.toMatch(DEV_WORDS);
   });
 });
@@ -307,7 +347,7 @@ describe("agentPrompt, a repo with no remote", () => {
   it("worktree with the chief, no remote: localRepoPrompt after the base text", () => {
     const plain = agentPrompt(tree, "/widgets", chief);
     const p = agentPrompt(tree, "/widgets", chief, undefined, undefined, { noRemote: true });
-    const base = widgetsPrompt("/widgets/agent-1", { cli: "C", pin: true });
+    const base = widgetsPrompt("/widgets/agent-1", { cli: "C", pin: true, secrets: true });
     expect(p.startsWith(`${base}\n\n${localRepoPrompt("C", "dev")}\n\n`)).toBe(true);
     expect(p).toBe(plain.replace(base, `${base}\n\n${localRepoPrompt("C", "dev")}`));
   });
@@ -337,5 +377,112 @@ describe("agentPrompt, a repo with no remote", () => {
       "Your repo folder is your own copy of the repo. The repo has no remote: there is no `git push` and no pull request. Commit your work on your branch, then run `C agents pr --ticket | C queue add`: the console takes your branch and adds its `pr` ticket. For a title and a body: `echo '{\"title\":\"…\",\"body\":\"…\"}' | C agents pr --ticket | C queue add`. For new commits later, run `C agents pr` again (the ticket stays). For the newest dev: `git fetch console dev`, then `git merge FETCH_HEAD`.");
     expect(localRepoPrompt("C", "dev")).toBe(
       "The repo has no remote: there is no `git push` and no pull request. Commit your work on your branch, then run `C agents pr --ticket | C queue add`: it adds the `pr` ticket of your branch. For a title and a body: `echo '{\"title\":\"…\",\"body\":\"…\"}' | C agents pr --ticket | C queue add`. For the newest dev: `git merge dev`.");
+  });
+});
+
+// The secrets block (spec §5, bin/lib/secret-brief.mjs): one time in each brief with the chief
+// core, right after the Messages part; in no brief without the core (the routes of `secret run`
+// are in the core). The block is fixed text: it names no secret.
+describe("the secrets block of the brief", () => {
+  const C = "C";
+  const chief = { cli: C, brain: "" };
+  const BLOCK = secretsBrief(C);
+  const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://x", CHIEF_AGENT_UID: "1500", AGENT_HOME_ROOT: "/h" };
+  const TWO = { ...HARD, CHIEF_PERSISTENT_UID: "1600" };
+  const MASTER = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
+  const LEAD = { area: "app-shop", charter: "Own the app.", repos: ["app-shop"], cli: C, brain: "", chiefDir: "/chief" };
+  const research = roleById("research")!;
+  const WORKER = { id: "w1", repo: "/ws/app" };
+  const NAMES = ["HELIUS_RPC_URL", "COINGECKO_API_KEY", "DUNE_API_KEY"];
+  type Env = Record<string, string | undefined>;
+
+  // Every brief that the chief core builds; `extra` goes into each env.
+  const chiefOn = (extra: Env = {}): Record<string, string> => ({
+    "worker": agentPrompt(WORKER, "/w", chief),
+    "worker, started by the master": agentPrompt({ ...WORKER, spawnedBy: FLEET_MASTER_ID }, "/w", chief),
+    "worker, started by a lead, build method, brain": agentPrompt({ ...WORKER, spawnedBy: "lead-app-shop" }, "/w", { cli: C, brain: "## Workers\n- w [r_1]" }, undefined, true),
+    "worker, issue": agentPrompt({ ...WORKER, kind: "issue" }, "/w", chief),
+    "worker, own copy": agentPrompt({ ...WORKER, clone: true, baseBranch: "dev" }, "/w", chief),
+    "worker, own copy, no remote": agentPrompt({ ...WORKER, clone: true, baseBranch: "dev" }, "/w", chief, undefined, undefined, { noRemote: true }),
+    "worker, worktree, no remote": agentPrompt(WORKER, "/w", chief, undefined, undefined, { noRemote: true }),
+    "worker, workspace": agentPrompt({ id: "w1", repo: "" }, "/w", chief),
+    "worker of a role lead": agentPrompt({ id: "w1", repo: "", spawnedBy: "lead-research" }, "/w", chief, research),
+    "lead, code": leadSystemPrompt({ ...LEAD, env: { ...extra } }),
+    "lead, code, no repos": leadSystemPrompt({ ...LEAD, charter: "", repos: [], env: { ...extra } }),
+    "lead, code, build method": leadSystemPrompt({ ...LEAD, method: true, env: { ...extra } }),
+    "lead, code, strong protection": leadSystemPrompt({ ...LEAD, env: { ...HARD, ...extra } }),
+    "lead, role": leadSystemPrompt({ ...LEAD, repos: [], role: research, workDir: "/work/research", env: { ...extra } }),
+    "lead, role, no work folder": leadSystemPrompt({ ...LEAD, repos: [], role: research, env: { ...extra } }),
+    "master": fleetMasterSystemPrompt({ ...MASTER, chief, env: { ...extra } }),
+    "master, strong protection": fleetMasterSystemPrompt({ ...MASTER, chief, env: { ...HARD, ...extra } }),
+    "master, two accounts": fleetMasterSystemPrompt({ ...MASTER, chief, env: { ...TWO, ...extra } }),
+    "Coordinator": coordinatorSystemPrompt({ dataDir: "/data/coordinator", chief, env: { ...extra } }),
+    "Coordinator, two accounts": coordinatorSystemPrompt({ dataDir: "/data/coordinator", chief, env: { ...TWO, ...extra } }),
+  });
+  const chiefOff: Record<string, string> = {
+    "worker": agentPrompt(WORKER, "/w"),
+    "worker, build method": agentPrompt(WORKER, "/w", undefined, undefined, true),
+    "worker, issue": agentPrompt({ ...WORKER, kind: "issue" }, "/w"),
+    "worker, workspace": agentPrompt({ id: "w1", repo: "" }, "/w"),
+    "worker, a role with no chief": agentPrompt({ id: "w1", repo: "" }, "/w", undefined, research),
+    "worker, no remote": agentPrompt(WORKER, "/w", undefined, undefined, true, { noRemote: true }),
+    "master": fleetMasterSystemPrompt(MASTER),
+    "master, two accounts": fleetMasterSystemPrompt({ ...MASTER, env: TWO }),
+  };
+
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each(Object.entries(chiefOn()))("chief on, %s: the block one time, right after the Messages part", (_name, p) => {
+    expect(p.split(BLOCK)).toHaveLength(2);
+    expect(p.split("secret run NAME [NAME…]")).toHaveLength(2);
+    expect(p.split("Settings › Secrets.")).toHaveLength(3);
+    // Between the Messages part and the block: the messages text, at most one line of its own
+    // (a worker's report line, the master's terminal line), and one blank line. No heading.
+    const head = `## Messages\n${msgPrompt(C)}`;
+    const between = p.slice(p.indexOf("## Messages"), p.indexOf(BLOCK));
+    expect(between.startsWith(head)).toBe(true);
+    expect(between.slice(head.length)).toMatch(/^(\n[^\n#][^\n]*)?\n\n$/);
+    // The block is a paragraph of its own: the end, or a blank line after it.
+    const after = p.slice(p.indexOf(BLOCK) + BLOCK.length);
+    expect(after === "" || after.startsWith("\n\n")).toBe(true);
+  });
+
+  it.each(Object.entries(chiefOff))("chief off, %s: no block and no secret command", (_name, p) => {
+    expect(p).not.toContain(BLOCK);
+    expect(p).not.toContain("secret run");
+    expect(p).not.toContain("secret list");
+    expect(p).not.toContain("Settings › Secrets");
+  });
+
+  it("the block and the widget key line hold none of the refused words, as whole words in any case", () => {
+    const REFUSED = /\b(sandbox|container|isolated|encrypted|vault|safe)\b/i;
+    for (const cli of ["C", "choibot", "/r/node_modules/.bin/tsx /r/bin/choibot.ts"]) {
+      expect(secretsBrief(cli)).not.toMatch(REFUSED);
+      expect(widgetKeyLine(cli)).not.toMatch(REFUSED);
+    }
+    // The test itself bites: a refused word in any case is found.
+    expect(`${BLOCK} A SAFE place.`).toMatch(REFUSED);
+    expect(`${BLOCK} the Vault`).toMatch(REFUSED);
+  });
+
+  it("the block names no secret: its only words of the name form are NAME and two plain acronyms", () => {
+    const nameForm = new Set(secretsBrief("choibot").match(/\b[A-Z][A-Z0-9_]{1,62}\b/g));
+    expect([...nameForm].sort()).toEqual(["API", "NAME", "RPC"]);
+    for (const n of NAMES) expect(secretsBrief("choibot")).not.toContain(n);
+  });
+
+  it("with secrets in the store, no brief holds a name or a value of the store", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "brief-secrets-"));
+    mkdirSync(join(dir, "chief"));
+    const { SecretStore, secretsDirOf } = await import("../secrets/store.js");
+    const store = new SecretStore(secretsDirOf(join(dir, "chief")));
+    for (const [i, name] of NAMES.entries()) await store.add({ name, value: `fake-test-value-000${i}`, note: "test note", by: "device:test" });
+    expect((await store.list()).map((s) => s.name)).toEqual([...NAMES].sort());
+    vi.stubEnv("CHIEF_DATA_DIR", join(dir, "chief"));
+    for (const [name, p] of Object.entries(chiefOn({ CHIEF_DATA_DIR: join(dir, "chief") }))) {
+      expect(p, name).toContain(BLOCK);
+      for (const n of NAMES) expect(p, name).not.toContain(n);
+      expect(p, name).not.toContain("fake-test-value");
+    }
   });
 });

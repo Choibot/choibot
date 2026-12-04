@@ -59,7 +59,7 @@ export async function runQueue(sub: string | undefined, rest: string[], override
       case "add": {
         const body = await stdinJson();
         const r = await createConsoleClient(d).call("POST", "/api/queue", body);
-        print({ id: r.id });
+        print({ id: r.id, ...(r.note ? { note: r.note } : {}) });
         return 0;
       }
       case "show": {
@@ -68,6 +68,7 @@ export async function runQueue(sub: string | undefined, rest: string[], override
         print(item);
         // A page (rich part) is not in the JSON: say that the item has one and where the copy is.
         if (item?.html) d.err(`This item has a page (${item.html.bytes} bytes): the user sees it in the Queue. The body is the text of the ticket. The copy of the page: ${item.html.copy ?? "in the queue's store"}`);
+        if (Array.isArray(item?.files) && item.files.length > 0) d.err(`This item has ${item.files.length} file(s) for the user to download: they are the copies of your files at the add.`);
         if (typeof item?.doc?.bytes === "number") d.err(`This item has a document (${item.doc.name}, ${item.doc.bytes} bytes): the user sees it in the Queue. It is the copy of your file at the add.`);
         return 0;
       }

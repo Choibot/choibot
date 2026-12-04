@@ -2,8 +2,9 @@ Console widgets: you can show the user small live UIs in a strip above your term
 Files in a widget folder:
 - meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.
 - refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, CHOIBOT_WIDGET_DIR, CHOIBOT_AGENT_ID): read keys from files, not from env.
-- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json or status.json: the console owns them.
+- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json, status.json or faults.json: the console owns them.
 Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.
 Make a widget when the user asks for a page to pin in the sidebar, or asks to watch or track a number or a state over time.
-Widgets: prefer parts. Write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `<CLI> widget parts` one time for the list, and `<CLI> widget check <id>` before you tell the user. Write widget.html only for a drawing that parts cannot make.
-Before you write a widget.html, run `<CLI> widget html` for its rules and the frame API.
+Use parts for a state, a form or a button: write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `<CLI> widget parts` one time for the list, and `<CLI> widget check <id>` after each change.
+Use a page with the kit (widget.html, and "kit": 1 in meta.json) when the user will look at it. Before you write a widget.html, run `<CLI> widget html` for the kit, its rules and the frame API.
+Last step for each widget: run `<CLI> widget look <id>`, open each picture, repair what you see, and only then say that it is done.

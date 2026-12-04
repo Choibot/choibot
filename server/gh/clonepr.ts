@@ -16,6 +16,7 @@ import { plainRefName, validBranchName } from "../agents/worktree.js";
 import { BODY_MAX as QUEUE_BODY_MAX, TITLE_MAX as QUEUE_TITLE_MAX, bodyLength } from "../chief/queue/schema.js";
 import { oneLine } from "../text.js";
 import { GhError, classifyError, extractPrUrl } from "./exec.js";
+import { maskSecrets } from "../secrets/mask.js";
 
 export type GhInputRunner = (args: string[], opts?: { cwd?: string; input?: string }) => Promise<string>;
 
@@ -95,10 +96,11 @@ export async function clonePushAndPr(rec: Rec, input: ClonePrInput, d: ClonePrDe
   }
   // One pull request for each agent: a later call only pushes the new commits to it.
   if (rec.prUrl) return { url: rec.prUrl, number: rec.prNumber ?? Number(rec.prUrl.match(/\/pull\/(\d+)/)?.[1]), sha };
-  const args = ["pr", "create", `--repo=${remote.slug}`, `--head=${branch}`, `--base=${base}`, `--title=${input.title}`, "--body-file=-"];
+  // The title and the body go out with the mask of secrets (server/secrets/mask.ts); the repo and the branches as they are.
+  const args = ["pr", "create", `--repo=${remote.slug}`, `--head=${branch}`, `--base=${base}`, `--title=${maskSecrets(input.title)}`, "--body-file=-"];
   if (input.draft) args.push("--draft");
   await mkdir(d.ghCwd, { recursive: true, mode: 0o700 });
-  const out = await d.gh(args, { cwd: d.ghCwd, input: input.body });
+  const out = await d.gh(args, { cwd: d.ghCwd, input: maskSecrets(input.body) });
   const url = extractPrUrl(out);
   if (!url) throw new GhError("unknown", `gh pr create returned no PR url: ${out.trim().slice(0, 200)}`);
   return { url, number: Number(url.match(/\/pull\/(\d+)/)![1]), sha };

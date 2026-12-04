@@ -30,7 +30,7 @@ const item = (o: Partial<QueueItem> = {}): QueueItem => ({
 } as QueueItem);
 const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
   id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
-  hasRefresh: true, htmlMtime: 1, dataMtime: Date.now() - 2 * 60_000, status: null, ...over,
+  hasRefresh: true, htmlMtime: 1, dataMtime: Date.now() - 2 * 60_000, kit: null, status: null, ...over,
 });
 // The document of the frame, as the browser reads it from the srcdoc attribute.
 const srcdocOf = (html: string): string => {

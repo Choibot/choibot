@@ -20,6 +20,8 @@ import { prMergeState } from "./prgate.js";
 import { RICH_BODY_MAX } from "./rich.js";
 import { QueueStore, type NewItem } from "./store.js";
 import type { QueueItem } from "./types.js";
+import { configureMask } from "../../secrets/mask.js";
+import { SecretStore, secretsDirOf } from "../../secrets/store.js";
 
 const rec = (id: string, o: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "/ws/app-shop", worktree: `/ws/wt-${id}`, branch: `agent/${id}`, baseBranch: "main",
@@ -1059,5 +1061,159 @@ describe("the pin ticket over HTTP", () => {
     expect(res.statusCode).toBe(200);
     expect(pin).toHaveBeenCalledWith("a1", "sales", "laptop");
     expect((res.json() as QueueItem).answer).toMatchObject({ value: "pin", by: "user", via: "tab" });
+  });
+});
+
+describe("the mask of secrets: POST /api/queue", () => {
+  const V = "fake-rpc-value-0001";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  const SM = agentHdr("sm");
+  let wt: string;
+  let secrets: string;
+  beforeEach(async () => {
+    wt = mkdtempSync(join(tmpdir(), "chief-queue-wt-"));
+    writeFileSync(join(wt, "plan.html"), `<h2>Plan</h2><p>The key is ${V}.</p>`);
+    writeFileSync(join(wt, "plan.md"), `# Plan\n\nThe key is ${V}.\n`);
+    RECORDS.sm = rec("sm", { cwd: wt });
+    secrets = secretsDirOf(mkdtempSync(join(process.env.CHIEF_DATA_DIR ?? tmpdir(), "queue-api-secrets-")));
+    await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+  });
+  afterEach(() => { configureMask(null); delete RECORDS.sm; });
+  const ask = { kind: "choice", title: `Use ${V}?`, body: `The key ${V} works.`, options: [{ key: "A", label: `Keep ${V}` }, { key: "B", label: "Drop it" }], html: { file: "plan.html" } };
+
+  it("masks the title, the body, an option and the page: the stored item, the list and the page route have the token", async () => {
+    configureMask(secrets);
+    const res = await post("/api/queue", SM, ask);
+    expect(res.statusCode).toBe(200);
+    const id = (res.json() as { id: string }).id;
+    const it = await item(id);
+    expect(it).toMatchObject({ title: `Use ${TOKEN}?`, body: `The key ${TOKEN} works.`, choice: { options: [{ key: "A", label: `Keep ${TOKEN}` }, { key: "B" }] } });
+    expect(JSON.stringify(it)).not.toContain(V);
+    const list = await get("/api/queue?status=all", userHdr);
+    expect(list.payload).toContain(TOKEN);
+    expect(list.payload).not.toContain(V);
+    expect(readFileSync(store.pagePath(id), "utf8")).toBe(`<h2>Plan</h2><p>The key is ${TOKEN}.</p>`);
+    expect(it.html!.bytes).toBe(Buffer.byteLength(`<h2>Plan</h2><p>The key is ${TOKEN}.</p>`));
+    const page = await get(`/api/queue/${id}/page`, userHdr);
+    expect(page.statusCode).toBe(200);
+    expect(page.payload).not.toContain(V);
+    expect(page.json().html).toContain(TOKEN);
+  });
+
+  it("masks the stored document of a doc ticket", async () => {
+    configureMask(secrets);
+    const res = await post("/api/queue", SM, { kind: "doc", title: "Plan", body: "Read the plan.", doc: { file: "plan.md" } });
+    expect(res.statusCode).toBe(200);
+    const id = (res.json() as { id: string }).id;
+    expect((await get(`/api/queue/${id}/doc`, userHdr)).payload).toBe(`# Plan\n\nThe key is ${TOKEN}.\n`);
+  });
+
+  it("masks the name of a ticket file before its safe characters: the stored name and the Download name have the token", async () => {
+    const W = "tok+en=0002abc";
+    await new SecretStore(secrets).add({ name: "API_KEY", value: W, by: "device:Test phone" });
+    writeFileSync(join(wt, `report ${W}.txt`), "the report");
+    configureMask(secrets);
+    const res = await post("/api/queue", SM, { ...Q, files: [{ file: `report ${W}.txt` }] });
+    expect(res.statusCode).toBe(200);
+    const id = (res.json() as { id: string }).id;
+    const it = await item(id);
+    expect(it.files).toEqual([{ name: "report__secret_API_KEY_.txt", bytes: 10 }]);
+    // The safe characters alone would keep the value in a near form ("tok_en_0002abc").
+    expect(JSON.stringify(it)).not.toContain("tok_en_0002abc");
+    expect(JSON.stringify(it)).not.toContain(W);
+    const dl = await get(`/api/queue/${id}/files/0`, userHdr);
+    expect(dl.headers["content-disposition"]).toBe('attachment; filename="report__secret_API_KEY_.txt"');
+    expect(dl.payload).toBe("the report");
+  });
+  it("with the mask off, the ticket, its page and its document are stored as given", async () => {
+    const id = ((await post("/api/queue", SM, ask)).json() as { id: string }).id;
+    expect(await item(id)).toMatchObject({ title: `Use ${V}?`, body: `The key ${V} works.`, choice: { options: [{ key: "A", label: `Keep ${V}` }, { key: "B", label: "Drop it" }] } });
+    expect(readFileSync(store.pagePath(id), "utf8")).toBe(`<h2>Plan</h2><p>The key is ${V}.</p>`);
+    const doc = ((await post("/api/queue", SM, { kind: "doc", title: "Plan", body: "Read the plan.", doc: { file: "plan.md" } })).json() as { id: string }).id;
+    expect((await get(`/api/queue/${doc}/doc`, userHdr)).payload).toBe(`# Plan\n\nThe key is ${V}.\n`);
+  });
+});
+
+describe("files of a ticket: POST /api/queue with files and GET /api/queue/:id/files/:n", () => {
+  let wt: string;
+  const FL = agentHdr("fl");
+  const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypmp42"), Buffer.from([0xff, 0x00, 0xfe, 0x3c])]);
+  beforeEach(() => {
+    wt = mkdtempSync(join(tmpdir(), "chief-queue-wt-"));
+    writeFileSync(join(wt, "My post.mp4"), MP4);
+    writeFileSync(join(wt, "page.html"), "<script>alert(1)</script>");
+    RECORDS.fl = rec("fl", { cwd: wt });
+  });
+  afterEach(() => { delete RECORDS.fl; rmSync(wt, { recursive: true, force: true }); });
+  const addFiles = async (...files: string[]): Promise<string> => {
+    const res = await post("/api/queue", FL, { ...Q, files: files.map((file) => ({ file })) });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { id: string }).id;
+  };
+
+  it("the item and the list carry each file's name and size, never a path of the agent", async () => {
+    const id = await addFiles("My post.mp4", "page.html");
+    const files = [{ name: "My_post.mp4", bytes: MP4.length }, { name: "page.html", bytes: 25 }];
+    expect((await get(`/api/queue/${id}`, userHdr)).json().files).toEqual(files);
+    const list = await get("/api/queue?status=all", userHdr);
+    expect(list.json().items.find((i: { id: string }) => i.id === id).files).toEqual(files);
+    expect(list.payload).not.toContain(wt);
+  });
+  it("the user downloads the stored bytes: a plain download, never a page", async () => {
+    const id = await addFiles("My post.mp4", "page.html");
+    writeFileSync(join(wt, "My post.mp4"), "changed later");
+    const res = await get(`/api/queue/${id}/files/0`, userHdr);
+    expect(res.statusCode).toBe(200);
+    expect(res.rawPayload.equals(MP4)).toBe(true);
+    expect(res.headers["content-type"]).toBe("application/octet-stream");
+    expect(res.headers["content-length"]).toBe(String(MP4.length));
+    expect(res.headers["content-disposition"]).toBe('attachment; filename="My_post.mp4"');
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    // An HTML file is the same kind of download: its type is never text/html.
+    const html = await get(`/api/queue/${id}/files/1`, userHdr);
+    expect(html.payload).toBe("<script>alert(1)</script>");
+    expect(html.headers["content-type"]).toBe("application/octet-stream");
+    expect(html.headers["content-disposition"]).toBe('attachment; filename="page.html"');
+  });
+  it("the name in the header is made safe again (an item's file edited by hand)", async () => {
+    const id = await addFiles("My post.mp4");
+    await patch(id, (it) => ({ ...it, files: [{ name: 'a"b\r\nx;y.mp4', bytes: MP4.length }] }));
+    expect((await get(`/api/queue/${id}/files/0`, userHdr)).headers["content-disposition"]).toBe('attachment; filename="a_b__x_y.mp4"');
+  });
+  it("the user only: an agent (even the ticket's own, even with a user token), the master and no credential get pair-required", async () => {
+    const id = await addFiles("My post.mp4");
+    for (const h of [FL, A1, MASTER, {}, { ...FL, ...userHdr }]) {
+      const res = await get(`/api/queue/${id}/files/0`, h);
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toEqual(pairRequired);
+    }
+  });
+  it("404: no such index, a name in place of an index, an item with no file, an unknown item, a copy that is gone", async () => {
+    const id = await addFiles("My post.mp4");
+    for (const n of ["1", "9", "10", "-1", "0x0", "00", "a", "..%2F..%2Fa1.json", "0%2F..%2F0"]) {
+      expect((await get(`/api/queue/${id}/files/${n}`, userHdr)).statusCode, n).toBe(404);
+    }
+    const plain = (await post("/api/queue", A1, Q)).json() as { id: string };
+    expect((await get(`/api/queue/${plain.id}/files/0`, userHdr)).statusCode).toBe(404);
+    expect((await get("/api/queue/qzzzzzzzz/files/0", userHdr)).statusCode).toBe(404);
+    rmSync(store.filePath(id, 0));
+    expect((await get(`/api/queue/${id}/files/0`, userHdr)).statusCode).toBe(404);
+    // The media route never serves a file of a ticket.
+    expect((await get(`/api/queue/${id}/media/files`, userHdr)).statusCode).toBe(404);
+    expect((await get(`/api/queue/${id}/media/0`, userHdr)).statusCode).toBe(404);
+    await rebuild({ misconfigured: "why" });
+    expect((await get(`/api/queue/${id}/files/0`, userHdr)).statusCode).toBe(503);
+  });
+  it("a refused file: 400 with the reason, nothing stored, no digest line", async () => {
+    writeFileSync(join(dir, "secret.bin"), "secret");
+    const res = await post("/api/queue", FL, { ...Q, files: [{ file: "My post.mp4" }, { file: join(dir, "secret.bin") }] });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe(`files.1: ${JSON.stringify(join(dir, "secret.bin"))}: outside the agent folder`);
+    expect(await store.list()).toEqual([]);
+    expect(existsSync(store.mediaDir) ? readdirSync(store.mediaDir) : []).toEqual([]);
+    expect(addQueue).not.toHaveBeenCalled();
+    expect((await post("/api/queue", FL, { ...Q, files: [1, 2, 3, 4, 5].map(() => ({ file: "My post.mp4" })) })).statusCode).toBe(400);
   });
 });

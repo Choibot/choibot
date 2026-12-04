@@ -4,7 +4,7 @@ import type { Format, PartSlot, Tone } from "../../server/widgets/parts";
 import { PARTS_CAPS, readFrom } from "../../server/widgets/parts";
 import type { HistoryEntry } from "./widgets";
 
-const DASH = "—";
+export const DASH = "—";
 
 // \n \r \t become a space; other C0/C1 controls, bidi marks, embeddings, isolates and the BOM go away.
 const SPACE_CONTROLS = /[\n\r\t]/g;
@@ -174,4 +174,63 @@ export function keptColumns(cols: { right: boolean; lens: number[] }[]): boolean
   const short = cols.map((c) => !c.right && c.lens.every((n) => n <= KEEP_CHARS));
   const wraps = cols.some((c, i) => !c.right && !short[i]);
   return short.map((s) => s && wraps);
+}
+
+// ---- the layers of a page of parts ----
+
+const hasControls = (slot: PartSlot): boolean =>
+  slot.ok && (slot.part.type === "buttons" || slot.part.type === "form" || (slot.part.type === "state" && slot.part.acts !== undefined));
+const hasNumbers = (slot: PartSlot): boolean => slot.ok && (slot.part.type === "stats" || slot.part.type === "chart");
+const onStage = (slot: PartSlot): boolean => hasNumbers(slot) || (slot.ok && (slot.part.type === "state" || slot.part.type === "text"));
+
+// The columns that a part takes in a grid of `columns`.
+export const spanOf = (slot: PartSlot, columns: number): number => Math.min(slot.ok ? slot.part.span ?? 1 : slot.span, columns);
+
+// still: the page has a control (a button, a form, an act), so each part keeps its place and its size.
+// stage: how many parts from the start are on the stage; the others are on the sheet. The stage takes
+// whole rows of numbers, charts, states and texts, and it needs a number or a chart.
+// hero: the part with the largest number and its row [from, to). It is the first stats part on the
+// stage, when that part has one item or a row of its own. A still page has none.
+export type Layers = { still: boolean; stage: number; hero: { at: number; from: number; to: number } | null };
+export function pageLayers(slots: PartSlot[], columns: number): Layers {
+  // The rows as the grid fills them: a part that does not fit goes to the next row.
+  const rows: [number, number][] = [];
+  let used = columns;
+  slots.forEach((slot, i) => {
+    const span = spanOf(slot, columns);
+    if (used + span > columns) {
+      rows.push([i, i]);
+      used = 0;
+    }
+    used += span;
+    rows[rows.length - 1][1] = i + 1;
+  });
+  const still = slots.some(hasControls);
+  let front = 0;
+  while (front < rows.length && slots.slice(...rows[front]).every(onStage)) front++;
+  const stage = front ? rows[front - 1][1] : 0;
+  if (!slots.slice(0, stage).some(hasNumbers)) return { still, stage: 0, hero: null };
+  const at = slots.findIndex((slot) => slot.ok && slot.part.type === "stats");
+  const row = rows.slice(0, front).find(([from, to]) => at >= from && at < to);
+  const slot = slots[at];
+  const large = row && slot.ok && slot.part.type === "stats" && (slot.part.items.length === 1 || row[1] - row[0] === 1);
+  return { still, stage, hero: large && !still ? { at, from: row[0], to: row[1] } : null };
+}
+
+// The bars of a chart: the window of `hours` in equal steps of a round length, BAR_MAX at most. A bar is
+// the last value of its step, null when the step has none. The steps start at round times, so a bar
+// does not move with the clock.
+export const BAR_MAX = 30;
+const BAR_MINUTES = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240];
+export function barValues(points: [number, number][], hours: number): (number | null)[] {
+  if (!points.length) return [];
+  const step = 60_000 * (BAR_MINUTES.find((m) => (hours * 60) / m < BAR_MAX) ?? 360); // a week: 28 bars of 6 hours
+  const last = Math.floor(points[points.length - 1][0] / step);
+  const first = Math.max(Math.floor(points[0][0] / step), last - BAR_MAX + 1);
+  const bars: (number | null)[] = Array.from({ length: last - first + 1 }, () => null);
+  for (const [t, v] of points) {
+    const i = Math.floor(t / step) - first;
+    if (i >= 0) bars[i] = v;
+  }
+  return bars;
 }

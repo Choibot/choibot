@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sortOpen } from "./priority.js";
 import type { QueueItem } from "./types.js";
 import { QueueStore, type NewItem } from "./store.js";
+import { configureMask } from "../../secrets/mask.js";
+import { SecretStore, secretsDirOf } from "../../secrets/store.js";
 
 const PR_URL = "https://github.com/example-org/app-shop/pull/3";
 const pr = (o: Partial<NewItem> = {}): NewItem => ({
@@ -229,6 +231,44 @@ describe("QueueStore item lock and writes", () => {
   });
 });
 
+// At start: the media folders of crashed adds (no item file) go; every item keeps its own.
+describe("QueueStore.sweepOrphans", () => {
+  it("keeps the folder of each item in any state (also a bad file) and a folder of less than 10 min; removes an older one with no item file; leaves other names", async () => {
+    const lines: string[] = [];
+    const s = mkStore({ log: (l) => lines.push(l) });
+    expect(await s.sweepOrphans()).toBe(0); // no media folder yet
+    const open = (await s.add(choice({ files: [{ name: "a.mp4", bytes: 1 }] }))).id;
+    const answered = (await s.add(choice())).id;
+    await setStatus(s, answered, "answered", { closedAt: clock });
+    const closed = (await s.add(choice({ files: [{ name: "b.pdf", bytes: 1 }] }))).id;
+    await setStatus(s, closed, "withdrawn", { closedAt: clock - 29 * 86_400_000 });
+    const shared = (await s.add({ ...choice(), kind: "doc", doc: { name: "d.md", bytes: 1 } })).id;
+    await setStatus(s, shared, "answered", { closedAt: clock, share: { docId: "d1", link: "https://x/d1", at: clock, device: "phone", checked: true } });
+    const bad = "qbad00000";
+    writeFileSync(join(qdir, `${bad}.json`), "{ torn");
+    const orphans = ["qorphan01", "qorphan02"];
+    const young = "qorphan03"; // no item file yet: an add in progress (also of a second process)
+    const kept = [open, answered, closed, shared, bad, young];
+    for (const id of [...kept, ...orphans]) {
+      mkdirSync(join(qdir, "media", id, "files"), { recursive: true });
+      writeFileSync(join(qdir, "media", id, "files", "0"), "x");
+    }
+    // Folder ages on the store's clock (in seconds): 11 min old goes; 9 min old stays.
+    for (const id of [...kept, ...orphans]) utimesSync(join(qdir, "media", id), (clock - 11 * 60_000) / 1000, (clock - 11 * 60_000) / 1000);
+    utimesSync(join(qdir, "media", young), (clock - 9 * 60_000) / 1000, (clock - 9 * 60_000) / 1000);
+    mkdirSync(join(qdir, "media", "not-an-id"));
+    writeFileSync(join(qdir, "media", "Q12345678"), "x");
+    expect(await s.sweepOrphans()).toBe(2);
+    for (const id of kept) expect(existsSync(join(qdir, "media", id, "files", "0")), id).toBe(true);
+    for (const id of orphans) expect(existsSync(join(qdir, "media", id)), id).toBe(false);
+    expect(existsSync(join(qdir, "media", "not-an-id"))).toBe(true);
+    expect(existsSync(join(qdir, "media", "Q12345678"))).toBe(true);
+    expect(lines).toEqual(["queue: removed 2 media folder(s) with no ticket (crashed adds)"]);
+    expect(await s.sweepOrphans()).toBe(0);
+    expect(lines).toHaveLength(1); // no line when nothing goes
+  });
+});
+
 describe("QueueStore.list (Review Focus 2)", () => {
   it("is empty when the dir does not exist yet", async () => {
     expect(await mkStore().list()).toEqual([]);
@@ -370,5 +410,60 @@ describe("QueueStore shape guard (Review Focus 2)", () => {
     const prev = await s.add({ ...choice({ choice: undefined }), kind: "preview", preview: { images: ["a.png"], url: "https://x.dev" } });
     const q = await s.add({ ...choice({ choice: undefined }), kind: "question" });
     expect((await s.list()).map((i) => i.id).sort()).toEqual([full.id, checked.id, loc.id, prev.id, q.id].sort());
+  });
+});
+
+describe("QueueStore: the mask of secrets", () => {
+  const V = "fake-rpc-value-0001";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  let secrets: string;
+  beforeEach(async () => {
+    secrets = secretsDirOf(mkdtempSync(join(process.env.CHIEF_DATA_DIR ?? tmpdir(), "queue-store-secrets-")));
+    await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+  });
+  afterEach(() => configureMask(null));
+  const withValue = (): NewItem => choice({
+    title: `Use ${V}?`, body: `The key ${V} works.`,
+    choice: { options: [{ key: "A", label: `Keep ${V}`, detail: `It is ${V}` }, { key: "B", label: "Drop it" }] },
+    preview: { images: [], url: `https://rpc.example/?key=${V}` },
+  });
+
+  it("add masks the title, the body, the option texts and the preview address; the file and the event have the token", async () => {
+    configureMask(secrets);
+    const events: QueueItem[] = [];
+    const s = mkStore({ onChange: (i) => events.push(i) });
+    const { id } = await s.add(withValue());
+    const file = readFileSync(join(qdir, `${id}.json`), "utf8");
+    expect(file).not.toContain(V);
+    expect(await s.get(id)).toMatchObject({
+      title: `Use ${TOKEN}?`, body: `The key ${TOKEN} works.`,
+      choice: { options: [{ key: "A", label: `Keep ${TOKEN}`, detail: `It is ${TOKEN}` }, { key: "B", label: "Drop it" }] },
+      preview: { url: `https://rpc.example/?key=${TOKEN}` },
+    });
+    expect(JSON.stringify(events)).not.toContain(V);
+  });
+
+  it("write masks a recommendation and the master's answer, never the user's own answer", async () => {
+    configureMask(secrets);
+    const s = mkStore();
+    const { id } = await s.add(choice());
+    await setStatus(s, id, "open", { recommend: { value: "A", why: `It uses ${V}`, ruleIds: [], by: "fleet-master", at: 1 } });
+    expect((await s.get(id))!.recommend!.why).toBe(`It uses ${TOKEN}`);
+    await setStatus(s, id, "auto", { answer: { value: "A", text: `Auto ${V}`, by: "master", via: "cli", at: 2 } });
+    expect((await s.get(id))!.answer!.text).toBe(`Auto ${TOKEN}`);
+    await setStatus(s, id, "answered", { answer: { value: "other", text: `My own ${V}`, by: "user", via: "tab", at: 3 } });
+    expect((await s.get(id))!.answer!.text).toBe(`My own ${V}`);
+  });
+
+  it("with the mask off, add and write store the item as given", async () => {
+    const s = mkStore();
+    const input = withValue();
+    const { id } = await s.add(input);
+    const it = (await s.get(id))!;
+    expect(it).toEqual({ ...input, id, createdAt: clock, updatedAt: clock, status: "open", history: [], answerSeq: 0 });
+    const recommend = { value: "A", why: `It uses ${V}`, ruleIds: [], by: "fleet-master", at: 1 };
+    const answer = { value: "A", text: `Auto ${V}`, by: "master" as const, via: "cli" as const, at: 2 };
+    await setStatus(s, id, "auto", { recommend, answer });
+    expect(await s.get(id)).toEqual({ ...it, status: "auto", recommend, answer });
   });
 });

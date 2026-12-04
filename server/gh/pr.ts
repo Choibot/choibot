@@ -17,6 +17,7 @@ import { plainRefName, validBranchName } from "../agents/worktree.js";
 import { gateRoute, pairRequired, type ChiefGate } from "../chief/gate.js";
 import { ClonePrError, branchTicket, cloneBranchBack, clonePrInput, clonePushAndPr, fetchBaseFromGitHub, suggestFromLog } from "./clonepr.js";
 import { gh as defaultGh, GhError, extractPrUrl } from "./exec.js";
+import { maskSecrets } from "../secrets/mask.js";
 
 export { suggestFromLog };
 
@@ -48,7 +49,8 @@ export async function createPr(
   a: { repoPath: string; base: string; head: string; title: string; body: string; draft?: boolean },
   ghRun: GhRunner,
 ): Promise<{ url: string; number: number }> {
-  const args = ["pr", "create", "--base", a.base, "--head", a.head, "--title", a.title, "--body", a.body];
+  // The title and the body go out with the mask of secrets (server/secrets/mask.ts); the branches as they are.
+  const args = ["pr", "create", "--base", a.base, "--head", a.head, "--title", maskSecrets(a.title), "--body", maskSecrets(a.body)];
   if (a.draft) args.push("--draft");
   const out = await ghRun(args, { cwd: a.repoPath });
   const url = extractPrUrl(out);

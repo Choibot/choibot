@@ -9,7 +9,7 @@
 //   console      the token of the console's own account (consoletoken.ts): a short list;
 //   none         no credential that verifies: the one allow-list of the front proxy's gate
 //                (server/frontproxy.ts allowedWithoutDevice: the app's shell, /_next/static, the
-//                icons, PAIRING_ROUTES) and, on this listener only, the two routes with a token of
+//                icons, PAIRING_ROUTES) and, on this listener only, the routes with a token of
 //                their own (OWN_TOKEN_ROUTES); for a TRUE loopback peer only (LOOPBACK_ROUTES),
 //                the version that runs.
 // FAIL CLOSED: a route that no list names is refused for every level but user, so a new route
@@ -39,13 +39,16 @@ import type { QueueItem } from "./queue/types.js";
 // "<METHOD> <route pattern>" as Fastify registers it (HEAD is read as GET).
 export type RouteKey = string;
 
-// The three routes that check a token of their own (the route does it): an agent's hook (?token),
-// the hook's read of a lead's work list (?token, the lead's own) and the Recurring runner
-// (x-cron-token). For loopback only: the front proxy never takes them.
+// The routes that check a token of their own (the route does it): an agent's hook (?token), the
+// hook's read of a lead's work list (?token, the lead's own), the Recurring runner (x-cron-token),
+// and the two use routes of the secrets: the route checks the agent's token or a run pass itself,
+// on true loopback (secrets/api.ts). For loopback only: the front proxy never takes them.
 export const OWN_TOKEN_ROUTES: ReadonlySet<RouteKey> = new Set([
   "POST /api/agents/:id/hook",
   "POST /api/agents/:id/work-context",
   "POST /api/cron/notify",
+  "GET /api/secrets/names",
+  "POST /api/secrets/use",
 ]);
 // What a caller with no credential reaches on loopback: the front proxy's one allow-list and the
 // routes above. NOT POST /api/chief/pair/start (log mode): it mints a pairing link and answers
@@ -206,14 +209,17 @@ export const MASTER_RULES: readonly Rule[] = [
 
 // The console's own account: exactly what `doctor`, `status`, `access`, `setup` and the install
 // agent (`repair`) call (bin/lib/doctor.ts askConsole; status runs systemctl only; access and the
-// set-up's check ask "/", which is the shell), plus TWO writes: POST /api/chief/pair/start, which
+// set-up's check ask "/", which is the shell), plus THREE writes: POST /api/chief/pair/start, which
 // `brain pair` needs (a person at the server's shell makes a pairing link and claims it with
-// `brain claim`, to get the user's rights), and POST /api/queue/notice, which `queue notice` needs
-// (a script of this account makes a plain ticket; the route has limits and sends it to no agent).
+// `brain claim`, to get the user's rights), POST /api/queue/notice, which `queue notice` needs
+// (a script of this account makes a plain ticket; the route has limits and sends it to no agent),
+// and POST /api/secrets/pass: the runner of recurring tasks asks a pass for one run (the pass opens
+// only the use routes of the secrets; the route checks the token and true loopback itself).
 export const CONSOLE_RULES: readonly Rule[] = [
   { route: "GET /api/setup/steps" },
   { route: "POST /api/chief/pair/start" },
   { route: "POST /api/queue/notice" },
+  { route: "POST /api/secrets/pass" },
 ];
 
 const byLevel = (rules: readonly Rule[]): ReadonlyMap<RouteKey, Rule> => new Map(rules.map((r) => [r.route, r]));
@@ -287,7 +293,7 @@ export async function mayAccess(level: CallerLevel, caller: Caller, r: AccessReq
   // The page catch-all serves nothing more than its allow-list to a caller that is not the user.
   if (r.route === undefined || r.route === pageRoute || level === "none") return false;
   const key = `${method} ${r.route}`;
-  // The Coordinator keeps its own gate as it is (coordinator/gate.ts): all reads, its 5 writes.
+  // The Coordinator keeps its own gate as it is (coordinator/gate.ts): all reads, its 6 writes.
   if (level === "coordinator") return coordinatorMay(r.method, r.route);
   const rule = LEVEL_RULES[level].get(key);
   if (!rule) return false;

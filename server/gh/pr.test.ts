@@ -1,5 +1,5 @@
 // server/gh/pr.test.ts
-import { afterEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -10,6 +10,8 @@ import { resetBaseFetches } from "./clonepr.js";
 import { BODY_MAX as QUEUE_BODY_MAX, TITLE_MAX as QUEUE_TITLE_MAX, parseAddInput } from "../chief/queue/schema.js";
 import { SessionStore, type AgentRecord } from "../agents/store.js";
 import { setCloneExec } from "../agents/agentclone.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 describe("suggestFromLog", () => {
   it("uses first commit line as title, rest as body", () => {
@@ -37,6 +39,34 @@ describe("createPr", () => {
     const fakeGh = async (a: string[]) => { calls.push(a); return "https://github.com/o/r/pull/1\n"; };
     await createPr({ repoPath: "/r", base: "main", head: "b", title: "T", body: "B", draft: true }, fakeGh);
     expect(calls[0]).toContain("--draft");
+  });
+});
+
+// The mask of secrets (server/secrets/mask.ts) on the title and the body that go to gh. The branch
+// is a git name: never masked (gh would look for another branch).
+describe("createPr: the mask of secrets", () => {
+  const V = "fake-rpc-value-0001";
+  const TOKEN = "[secret HELIUS_RPC_URL]";
+  let secrets = "";
+  beforeEach(async () => {
+    secrets = join(mkdtempSync(join(tmpdir(), "pr-secrets-")), "secrets");
+    await new SecretStore(secrets).add({ name: "HELIUS_RPC_URL", value: V, by: "device:Test phone" });
+  });
+  afterEach(() => configureMask(null));
+  const createWith = async () => {
+    const calls: string[][] = [];
+    const fakeGh = async (a: string[]) => { calls.push(a); return "https://github.com/o/r/pull/1\n"; };
+    await createPr({ repoPath: "/r", base: "main", head: `agent/${V}`, title: `Use ${V}`, body: `The key ${V}\nline 2` }, fakeGh);
+    return calls;
+  };
+
+  it("the title and the body that gh gets hold the token, not the value; the branch is unchanged", async () => {
+    configureMask(secrets);
+    expect(await createWith()).toEqual([["pr", "create", "--base", "main", "--head", `agent/${V}`, "--title", `Use ${TOKEN}`, "--body", `The key ${TOKEN}\nline 2`]]);
+  });
+
+  it("with the mask off, gh gets the title and the body as given", async () => {
+    expect(await createWith()).toEqual([["pr", "create", "--base", "main", "--head", `agent/${V}`, "--title", `Use ${V}`, "--body", `The key ${V}\nline 2`]]);
   });
 });
 

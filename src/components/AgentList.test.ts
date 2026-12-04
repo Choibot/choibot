@@ -92,7 +92,7 @@ describe("the sidebar rows and the rooms of the tour", () => {
 describe("the Pages group", () => {
   const widget = (over: Partial<WidgetInfo> = {}): WidgetInfo => ({
     id: "sales", kind: "html", title: "Sales", width: 360, height: 200, chrome: true, autoRefresh: null, order: 0,
-    hasRefresh: true, htmlMtime: 1, dataMtime: 2, status: null, ...over,
+    hasRefresh: true, htmlMtime: 1, dataMtime: 2, kit: null, status: null, ...over,
   });
   const page = (over: Partial<PageView> = {}): PageView => ({
     id: "p123456789", agentId: "a1", widgetId: "sales", title: "Sales today", agentTitle: "Shop numbers",

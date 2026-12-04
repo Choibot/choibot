@@ -28,6 +28,7 @@ import { moveLeadHost, restartKey, resumeAgent, switchAccount, switchModel, wait
 import { accessTokenFor, accountPaths, clearSignedOut, createAccount, deleteAccount, isAccountId, isDefaultAccount, isSignedOut, listAccounts, accountExists, loginInPlaceOf, markSignedOut, preferredAccount, setDefaultLogin, DEFAULT_ACCOUNT, type AccountInfo, type AccountPaths } from "./accounts.js";
 import { logoutCommand, runLogout, type LogoutRun, type LogoutWhy } from "./claudelogout.js";
 import { busyNow } from "../chief/relaunch.js";
+import { maskDeep, maskSecrets } from "../secrets/mask.js";
 import type { RunNow } from "../cron/running.js";
 import { loginUse, type LoginUse } from "./loginuse.js";
 import type { UsageResult } from "../usage.js";
@@ -1371,7 +1372,7 @@ export function registerAgentApi(
     return { diff: await diffPatch(rec) };
   });
 
-  // The agent's live plan/task list — the rail's Plan view renders it live.
+  // The agent's live plan/task list — no view of the console reads it now.
   // Where it comes from is the runtime's business (Claude: harness task files
   // under <its Claude folder>/tasks/<sessionId>/). Missing session/dir/file is a normal
   // state, never an error. In a hardened deployment a persistent agent's list takes the user
@@ -1454,7 +1455,9 @@ export function registerAgentApi(
       // The session file is silent while only a subagent works: the quiet
       // signal takes the newest write of the running subagents too.
       const lastEntryAt = sub ? page.lastEntryAt : newestWrite(page.lastEntryAt, subs);
-      return { ...head, ...page, lastEntryAt, ...(reset ? { reset: true } : {}), ...(named ? { subs } : {}) };
+      // The answer has the mask (server/secrets/mask.ts); the file stays as the agent wrote it.
+      const m = maskDeep({ items: page.items, subs });
+      return { ...head, ...page, items: m.items, lastEntryAt, ...(reset ? { reset: true } : {}), ...(named ? { subs: m.subs } : {}) };
     } finally {
       await dir?.close();
     }
@@ -1488,7 +1491,7 @@ export function registerAgentApi(
     }, page) : [];
     return {
       ok: true, now, session: createHash("sha256").update(file.sessionId).digest("hex").slice(0, 12), total: entries.length, running: rows.filter((r) => r.state === "running").length,
-      from, rows, later: hasLaterSubagents(file.path, page.map((e) => e.id)),
+      from, rows: maskDeep(rows), later: hasLaterSubagents(file.path, page.map((e) => e.id)),
     };
   });
 
@@ -1858,7 +1861,8 @@ export function registerAgentApi(
     // minutes is of a move whose session never came up: it is dropped with no line.
     if (goOn && Date.now() - goOn.at < 15 * 60_000) void tellToGoOn(id, goOn.to, goOn.signedOut === true).catch(() => {});
     if (body.hook_event_name === "Stop") {
-      const lastMessage = typeof body.last_assistant_message === "string" ? body.last_assistant_message : "";
+      // The mask of secrets (server/secrets/mask.ts) here: each reader of the event gets the token.
+      const lastMessage = typeof body.last_assistant_message === "string" ? maskSecrets(body.last_assistant_message) : "";
       hub.emitEvent({ type: "agent-turn-end", agentId: id, lastMessage });
     }
     if (typeof body.hook_event_name === "string" && body.hook_event_name) {

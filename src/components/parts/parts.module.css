@@ -1,6 +1,9 @@
-/* src/components/parts/parts.module.css — widget parts in the console look (look B).
-   On a page each part is a card in a grid of the file's columns. In the strip box (.bare) a part has no
-   card: space divides the parts. Under 560 px of its own width the grid folds to two halves.
+/* src/components/parts/parts.module.css — widget parts in the console look. A page has two layers
+   (lib/parts pageLayers): the stage with its light and the large number, and one sheet that stands over
+   it. No part has a box of its own: room divides the parts. The strip box (.bare) has one plain layer.
+   .still: a page with controls, and the strip box. Each part keeps the place and the size that it has
+   with no large number. .roomy: the other pages.
+   Under 560 px of its own width the grid folds to two halves.
    Tokens only (globals.css). Colour only at dot size (the tones). No text under 13 px. */
 
 .root {
@@ -10,9 +13,38 @@
   line-height: 20px;
   font-variant-numeric: tabular-nums;
 }
-/* --part-bg: what is behind a part (the first column of a scrolled table needs it). */
-.cards { --part-bg: var(--bg-1); }
+/* --part-bg: what is behind a part (the first column of a scrolled table needs it, and the ring of a point). */
 .bare { --part-bg: var(--bg-0); padding: 12px; }
+/* The page: up to the edges of its area, and as tall as it. The room inside comes from PageView.module.css. */
+.page { --part-bg: var(--stage); display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; background: var(--stage); }
+.page > .note { padding: var(--page-parts-top, 0) var(--page-parts-side, 0); }
+.stage:only-child { grid-row: span 2; }
+.sheet:only-child { grid-row: span 2; }
+
+/* --round: the corner of the sheet. The stage goes on under it, so its light shows in the corner. */
+.still { --round: 20px; }
+.roomy { --round: 26px; }
+.stage {
+  position: relative;
+  margin-bottom: calc(var(--round) * -1);
+  padding: var(--page-parts-top, 0) var(--page-parts-side, 0) var(--round);
+  background: var(--stage-light);
+}
+.stage:only-child { margin-bottom: 0; padding-bottom: var(--page-parts-bottom, 0); }
+.sheet {
+  --part-bg: var(--sheet-flat);
+  position: relative;
+  padding: 12px var(--page-parts-side, 0) var(--page-parts-bottom, 0);
+  border-radius: var(--round) var(--round) 0 0;
+  background: var(--sheet);
+  box-shadow: var(--sheet-edge);
+}
+/* A page with controls and no number in front: the sheet is the page. */
+.sheet:only-child { padding-top: var(--page-parts-top, 0); border-radius: 0; box-shadow: none; }
+/* Room over the sheet's edge for the robot, so it stands on no text. */
+.roomy .stage { padding-bottom: calc(var(--round) + 36px); }
+.roomy .stage:only-child { padding-bottom: calc(var(--page-parts-bottom, 0px) + 36px); }
+.roomy .sheet { padding-top: 24px; }
 
 /* Parts go in order: left to right, then down. Nothing is moved. */
 .grid {
@@ -22,6 +54,9 @@
   gap: 12px;
   max-width: 1200px;
 }
+.grid + .grid { margin-top: 12px; }
+/* Over the shadow that the sheet throws, so each text keeps its full light. */
+.stage .grid { position: relative; z-index: 1; }
 .bare .grid { row-gap: 16px; column-gap: 20px; }
 
 /* As tall as its row; the content stays at the top. */
@@ -33,15 +68,36 @@
   justify-content: flex-start;
   gap: 8px;
 }
-.card {
-  background: var(--bg-1);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 16px;
-}
+.page .cell { padding: 17px; }
 
-/* ---- the first line of a card: its label, or the state line ---- */
+/* ---- the robot on the sheet's edge (Robot.tsx): whole pixels, --px is one cell of its 12 ---- */
+.robot { position: absolute; right: 10px; bottom: calc(100% - var(--px)); width: calc(var(--px) * 12); height: calc(var(--px) * 12); color: var(--ink-0); pointer-events: none; }
+.still .robot { --px: 2px; }
+.roomy .robot { --px: 4px; right: 34px; }
+.stage > .robot { bottom: 0; }
+.robot svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: currentColor; shape-rendering: crispEdges; }
+.robot .snore { inset: -14px -4px auto auto; width: 12px; height: 12px; }
+.robot .snore + .snore { inset: -1px 9px auto auto; width: 8px; height: 8px; }
+.still .robot .snore { inset: -9px -4px auto auto; width: 8px; height: 8px; }
+.still .robot .snore + .snore { inset: -2px 6px auto auto; width: 4px; height: 4px; }
+.hop { animation: partsHop 620ms steps(1); }
+@keyframes partsHop {
+  0%, 100% { transform: none; }
+  12% { transform: translateY(calc(var(--px) * -2)); }
+  25% { transform: translateY(calc(var(--px) * -3)); }
+  38% { transform: translateY(calc(var(--px) * -4)); }
+  52% { transform: translateY(calc(var(--px) * -3)); }
+  64% { transform: translateY(calc(var(--px) * -2)); }
+  74% { transform: none; }
+  84% { transform: translateY(calc(var(--px) * -1)); }
+}
+@media (prefers-reduced-motion: reduce) { .hop { animation: none; } }
+
+/* ---- the first line of a part: its label, or the state line ---- */
 .label { color: var(--ink-1); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+/* On the sheet a part's title is a head line, not the label of a number. */
+.sheet .cell > .label { color: var(--ink-0); font-weight: 500; }
+.roomy .sheet .cell > .label { font-size: 15px; font-weight: 600; }
 .state { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--ink-0); font-size: 14px; line-height: 20px; }
 .stateText { min-width: 0; overflow-wrap: anywhere; }
 
@@ -66,13 +122,17 @@
 .inlineAddr { margin-left: 8px; }
 .arrow { width: 12px; height: 12px; margin-left: 4px; vertical-align: -1px; fill: none; stroke: currentColor; stroke-width: 1.6; }
 
-/* ---- stats: one card, equal columns, no box per item ---- */
-/* min(112px, 100%): in a card under 112 px a column is as wide as the card, so no number runs out of it. */
+/* ---- stats: equal columns, no box per item ---- */
+/* min(112px, 100%): in a part under 112 px a column is as wide as the part, so no number runs out of it. */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr)); gap: 12px; min-width: 0; }
-/* The size of the number: one item, one item with a spark, 2 to 4 items. */
-.single { --size: 28px; }
-.sparked { --size: 32px; }
-.multi { --size: 24px; }
+/* --size: the line of the number, for one item, one item with a spark, 2 to 4 items. --big: its digits
+   on a still page; they are larger than their line, so a part keeps its height. */
+.single { --size: 28px; --big: 40px; }
+.sparked { --size: 32px; --big: 44px; }
+.multi { --size: 24px; --big: 34px; }
+.roomy .stats { --size: 36px; row-gap: 20px; }
+.roomy .hero .stats { --size: 36px; }
+.roomy .hero .stat:first-child { --size: 104px; }
 /* Each stat measures itself: the number shrinks to the stat's width (--n = its characters), then wraps. */
 .stat { container-type: inline-size; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .numline { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 4px; min-width: 0; }
@@ -80,35 +140,68 @@
   min-width: 0;
   color: var(--ink-0);
   font-size: clamp(13px, calc(100cqi / (var(--n) * 0.62)), var(--size));
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.035em;
   overflow-wrap: anywhere;
 }
+/* Large digits start a little after their edge: the number stands in line with its label. */
+.hero .stat:first-child .num { margin-left: -0.035em; letter-spacing: -0.055em; }
+/* The light on the digits. line-height 0: the line of .num alone gives the height. The padding holds the
+   end of the last digit, which the letter spacing puts outside its box. */
+.digits { margin-right: -0.06em; padding-right: 0.06em; line-height: 0; background: var(--digits); background-clip: text; -webkit-background-clip: text; color: transparent; }
+/* As large as the width lets them, with the unit in the same line (--u = its characters), never smaller
+   than the line. */
+.still .digits { font-size: max(1em, min(var(--big), calc((100cqi - var(--u) * 9.6px) / (var(--n) * 0.62)))); }
+/* A picture character has its own colours: the light would paint over them. */
+.digits.plain { background: none; color: inherit; }
+@media (forced-colors: active) { .digits { background: none; color: inherit; } }
 .unit { min-width: 0; color: var(--ink-1); font-size: 15px; overflow-wrap: anywhere; }
 
 /* ---- the line of a spark and of a chart ---- */
-/* The scale takes its own width, half of the part at most: in a narrow card it wraps and the line stays. */
+/* The scale takes its own width, half of the part at most: in a narrow part it wraps and the line stays. */
 .line { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(50%); column-gap: 10px; min-width: 0; }
 .plot { position: relative; min-width: 0; }
 .spark .plot { height: 48px; }
 .chart .plot { height: 140px; }
-.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
-.plot path { fill: none; stroke: var(--ink-0); stroke-width: 1.5px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-/* The dot on the last value: 3 px around its point. */
-.end { position: absolute; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--ink-0); transform: translateY(-50%); }
+.roomy .chart .plot { height: 180px; }
+.roomy .stage .chart .plot { height: 260px; }
+/* The hairlines of the high and of the low value; the scale stands at their end. */
+.chart:not(.flat) .plot::before, .chart:not(.flat) .plot::after { content: ""; position: absolute; left: 0; right: 0; height: 1px; background: var(--line); }
+.chart .plot::before { top: 0; }
+.chart .plot::after { bottom: 0; }
+/* 14 px of room on each side: the light of the line goes out of the plot, and a mask ends at the svg. */
+.plot svg { position: absolute; top: -14px; left: -14px; box-sizing: border-box; width: calc(100% + 28px); height: calc(100% + 28px); padding: 14px; overflow: visible; }
+.plot path { fill: none; stroke: var(--ink-0); stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+/* From old to new: the newest part has the full light. */
+.plot svg { mask-image: linear-gradient(90deg, color-mix(in srgb, black 34%, transparent) 20%, black 88%); }
+/* The area goes 14% under the plot (Line.tsx FOOT) and is gone there. */
+.plot .fill { height: calc(114% + 28px); opacity: var(--fill-light); mask-image: linear-gradient(90deg, color-mix(in srgb, black 34%, transparent) 20%, black 88%), linear-gradient(180deg, black, transparent 94%); mask-composite: intersect; }
+.plot .fill path { fill: var(--ink-0); stroke: none; }
+.plot .glow { opacity: var(--line-light); filter: blur(7px); }
+.plot .glow path { stroke-width: 7px; }
+/* The point on the last value: 5 px around it, with a ring that cuts it from the line. */
+.end { position: absolute; right: -5px; width: 10px; height: 10px; border-radius: 50%; background: var(--ink-0); box-shadow: 0 0 0 2.5px var(--part-bg); transform: translateY(-50%); }
+.spark .end { right: -4px; width: 8px; height: 8px; }
+/* Bars: from zero, up or down. The last one has the full light. */
+.bar { position: absolute; min-height: 2px; border-radius: 4px 4px 1px 1px; background: color-mix(in srgb, var(--ink-0) 30%, transparent); }
+.bar.under { border-radius: 1px 1px 4px 4px; }
+.bar.now { background: var(--ink-0); box-shadow: 0 0 18px color-mix(in srgb, var(--ink-0) calc(var(--line-light) * 60%), transparent); }
 /* High over low, at the right end. */
-.scale { display: flex; flex-direction: column; justify-content: space-between; row-gap: 4px; min-width: 0; color: var(--ink-2); font-size: 13px; line-height: 18px; text-align: right; overflow-wrap: anywhere; }
+.scale { display: flex; flex-direction: column; justify-content: space-between; row-gap: 4px; min-width: 0; color: var(--ink-1); font-size: 13px; line-height: 18px; text-align: right; overflow-wrap: anywhere; }
 .line.spark { padding: 4px 0; } /* holds the overflow of the scale */
 .spark .scale { margin: -4px 0; }
 .line.chart { padding: 9px 0; }
 .chart .scale { margin: -9px 0; }
 .flat .scale { justify-content: center; }
-.times { grid-column: 1; display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; min-width: 0; margin-top: 6px; color: var(--ink-2); font-size: 13px; line-height: 20px; }
+/* Bars that are all zero stand on the low hairline, and so does their one label. */
+.zero .scale { justify-content: flex-end; }
+.chart.zero .plot::before { content: none; }
+.times { grid-column: 1; display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; min-width: 0; margin-top: 6px; color: var(--ink-1); font-size: 13px; line-height: 20px; }
 
 /* ---- table ---- */
-/* A too-wide table scrolls in its part, never out of the card. */
+/* A too-wide table scrolls in its part, never out of it. */
 .tableWrap { min-width: 0; overflow-x: auto; }
 .table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
 .table th { height: 32px; padding: 0 0 0 16px; border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: 13px; font-weight: 400; text-align: left; }
@@ -119,6 +212,11 @@
 /* A short text column (lib/parts keptColumns) keeps its line; the longer text column takes the wrap. */
 .table .keep { white-space: nowrap; }
 .table .age { color: var(--ink-1); }
+/* A number with its bar in a groove. The column takes a third of the table, and the bar what the number leaves. */
+.table .barCol { width: 34%; }
+.barValue { display: grid; grid-template-columns: minmax(48px, 1fr) calc(var(--k) * 1ch + 4px); align-items: center; column-gap: 12px; }
+.groove { height: 10px; box-sizing: border-box; padding: 2px; border-radius: 5px; background: var(--well); box-shadow: var(--well-edge); }
+.groove i { display: block; height: 6px; min-width: 6px; border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--ink-0) 34%, transparent), var(--ink-0)); }
 
 /* ---- kv ---- */
 .kv { display: flex; flex-direction: column; gap: 8px; margin: 0; }
@@ -246,14 +344,29 @@
   /* Two halves: a part takes both, a single stat one (lib/parts narrowSpans). */
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cell { grid-column: span var(--nspan); }
-  .single { --size: 24px; }
-  .sparked { --size: 28px; }
+  .single { --size: 24px; --big: 34px; }
+  .sparked { --size: 28px; --big: 40px; }
+  .roomy .stats { --size: 30px; }
+  .roomy .hero .stat:first-child { --size: 76px; }
   .unit { font-size: 14px; }
   .spark .plot { height: 40px; }
   .chart .plot { height: 110px; }
+  .roomy .chart .plot { height: 160px; }
+  .roomy .stage .chart .plot { height: 200px; }
+  .roomy { --round: 22px; }
+  .roomy .cell { padding-top: 11px; padding-bottom: 11px; }
+  .roomy .robot { right: 24px; }
+  .still { --round: 16px; }
+  .still .robot { right: 6px; }
+  /* One plain colour: a column that stays has the same one. */
+  .sheet { background: var(--sheet-flat); }
   /* A table with more than 3 columns scrolls sideways in its part; the first column stays. */
   .wide { overflow-x: auto; }
   .wide .table { width: max-content; min-width: 100%; }
   .wide th, .wide td { white-space: nowrap; }
   .wide th:first-child, .wide td:first-child { position: sticky; left: 0; background: var(--part-bg); }
+  /* No room for a bar next to its number: it goes under it. */
+  .barValue { grid-template-columns: minmax(40px, 1fr); row-gap: 1px; }
+  .groove { order: 1; height: 6px; padding: 1px; }
+  .groove i { height: 4px; min-width: 4px; }
 }

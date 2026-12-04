@@ -742,13 +742,15 @@ describe("choibot-agent-exec: run", () => {
     expect(r).toMatchObject({ code: 0, stdout: "hello-stdin\n" });
   });
 
-  it("runs in the cwd with only PATH, HOME, USER, LANG, TZ, CHOIBOT_WIDGET_DIR, CHOIBOT_AGENT_ID", async () => {
+  it("runs in the cwd with only PATH, HOME, USER, LANG, TZ, CHOIBOT_WIDGET_DIR, CHOIBOT_AGENT_ID, the pass of the run and PORT", async () => {
     writeConf(["AGENT_PATH=/opt/agent/bin:/usr/bin:/bin"]);
     const cwd = join(wt, "agent-1");
     mkdirSync(cwd);
     const f = script("env.sh", "#!/bin/sh\npwd -P\ncat /proc/$$/environ\n");
-    const keep = { LANG: "C.UTF-8", TZ: "UTC", CHOIBOT_WIDGET_DIR: "/x/widgets/w1", CHOIBOT_AGENT_ID: "agent-1" };
-    const r = await run(["run", f, cwd], { env: { ...SECRETS, ...keep, CHOIBOT_AGENT_PASS: "agent-pass", PORT: "3999" } });
+    // CHOIBOT_AGENT_PASS holds the pass of this one run (server/widgets/runner.ts scriptEnv), and
+    // PORT is where `secret run` asks. The keys that only an agent's start keeps do not go in.
+    const keep = { LANG: "C.UTF-8", TZ: "UTC", CHOIBOT_WIDGET_DIR: "/x/widgets/w1", CHOIBOT_AGENT_ID: "agent-1", CHOIBOT_AGENT_PASS: "made-up-pass-of-a-test", PORT: "3999" };
+    const r = await run(["run", f, cwd], { env: { ...SECRETS, ...keep, CLAUDE_CONFIG_DIR: "/x/claude", CODEX_HOME: "/x/codex", TERM: "xterm", CHOIBOT_CRON_SPOOL: "/x/spool", CRON_DATA_DIR: "/x/cron" } });
     expect(r.code).toBe(0);
     const nl = r.stdout.indexOf("\n");
     expect(r.stdout.slice(0, nl)).toBe(cwd);

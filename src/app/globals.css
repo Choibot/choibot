@@ -25,6 +25,19 @@
   /* A sidebar row under the pointer (the sidebar sits on the canvas). */
   --side-hover: var(--bg-2);
 
+  /* The two layers of a page of widget parts (parts.module.css): the stage with its light, and the
+     sheet that stands over it. The well is the groove of a bar. The same values as the widget kit. */
+  --stage: #0a0a0a;
+  --stage-light: radial-gradient(60% 420px at 78% 56%, #ffffff1a, #ffffff08 48%, transparent 76%);
+  --sheet: linear-gradient(180deg, #1a1a1b, #121213 260px, #0f0f10);
+  --sheet-flat: #161617;
+  --sheet-edge: inset 0 1px 0 #ffffff24, inset 0 0 0 1px #ffffff0f, 0 -1px 0 #000, 0 -28px 60px -12px #000000d9, 0 -8px 20px -8px #000000b3;
+  --digits: linear-gradient(180deg, var(--ink-0) 30%, color-mix(in srgb, var(--ink-0) 66%, #000) 88%);
+  --line-light: 0.55;
+  --fill-light: 0.46;
+  --well: #00000066;
+  --well-edge: inset 0 1px 3px #000c, 0 1px 0 #ffffff12;
+
   /* Status (dots, counts, diff numbers). */
   --turn: #3d8bff;
   --run: #a3a3a3;
@@ -89,6 +102,17 @@
   --shadow-pop: 0 12px 32px -12px rgb(0 0 0 / 0.14);
   --scrim: rgb(0 0 0 / 0.2);
   --side-hover: var(--bg-3);
+
+  --stage: #f3f3f3;
+  --stage-light: radial-gradient(60% 420px at 78% 56%, #fff, #ffffffb3 48%, transparent 76%);
+  --sheet: #ffffff;
+  --sheet-flat: #ffffff;
+  --sheet-edge: inset 0 1px 0 #fff, inset 0 0 0 1px #0000000a, 0 -1px 0 #0000000d, 0 -30px 60px -16px #00000021, 0 -6px 16px -6px #00000014;
+  --digits: linear-gradient(180deg, color-mix(in srgb, var(--ink-0) 92%, #fff) 30%, color-mix(in srgb, var(--ink-0) 62%, #fff) 88%);
+  --line-light: 0.2;
+  --fill-light: 0.3;
+  --well: #0000000d;
+  --well-edge: inset 0 1px 2px #00000017, 0 1px 0 #fff;
 
   --turn: #0a6be0;
   --run: #5c5c5c;

@@ -194,6 +194,7 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
       <Thumbs item={i} onZoom={onZoom} />
       {i.html && <div className={s.ro}>This ticket has a page: see it in the Queue.</div>}
       {i.doc && <div className={s.ro}>This ticket has a document: see it in the Queue.</div>}
+      {i.files && i.files.length > 0 && <div className={s.ro}>This ticket has files: download them in the Queue.</div>}
       {pr && (
         <div className={s.facts}>
           <span>Checks: <ChecksFact view={ci} pr={pr} onToggle={onToggle}>{pr.checks ?? "unknown"}</ChecksFact></span>

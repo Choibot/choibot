@@ -49,6 +49,10 @@
 .dot[data-tone="load"] { background: var(--line-2); }
 .dot[data-tone="run"] { background: var(--run); box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 28%, transparent); }
 .dot[data-tone="turn"] { background: var(--turn); }
+/* The status line with a button at its right (StatusLine `right`: Secrets). It keeps the
+   button's height while the button hides. */
+.statusRow { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 28px; margin: 0 0 12px; }
+.statusRow > .status { min-width: 0; margin: 0; }
 
 /* A titled group of rows. */
 .block { margin: 0 0 22px; }
@@ -145,6 +149,17 @@
 .panelActs > .quiet:first-child { margin-left: -11px; }
 /* Leads: a removed lead. Its lines wrap and are never cut. */
 .removedRow .rowMeta { white-space: normal; overflow-wrap: anywhere; }
+/* Secrets: the name (mono) over its note; at the right the last use, then Replace and Delete
+   (always shown). The Name field is mono, in the size of the names in the list (the phone keeps
+   its 16 px field). The note under the list sits close to it. */
+.secrets > .block { margin-bottom: 0; }
+.secretRow { align-items: center; }
+.secretName { color: var(--ink-0); overflow-wrap: anywhere; }
+.secretTail { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.used { color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; }
+.secretActs { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.secretActs .btn { max-width: 100%; height: auto; min-height: 28px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.input.monoInput { font-family: var(--font-mono); font-size: var(--text-xs); }
 /* A closed fold inside a form (the ids by hand of the Telegram form). */
 .foldHead { color: var(--ink-1); font-size: var(--text-xs); cursor: pointer; user-select: none; }
 .foldHead:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 4px; }
@@ -236,6 +251,20 @@
 .phoneBody .loginRow [data-part="acts"] { order: 3; flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; }
 .phoneBody .loginRow [data-part="acts"]:empty { display: none; }
 .phoneBody .loginRow [data-part="acts"] .btn { max-width: 100%; height: auto; min-height: 36px; padding: 6px 12px; line-height: 1.3; white-space: normal; text-align: left; }
+/* A secret on the phone: the name, the note, then a third line with the last use at the left and
+   the two buttons at the right. */
+.phoneBody .statusRow { min-height: 36px; }
+.phoneBody .secretRow { row-gap: 4px; padding-top: 10px; padding-bottom: 8px; }
+.phoneBody .secretRow .stack { flex: 1 0 100%; }
+.phoneBody .secretName { font-size: var(--text-sm); }
+.phoneBody .secretTail { flex: 1 0 100%; }
+.phoneBody .used { flex: 1; min-width: 0; white-space: normal; font-size: var(--text-phone-sm); }
+/* The quiet buttons' words line up near the edge, so the last use has the width for one line. */
+.phoneBody .secretActs { min-width: 0; flex-wrap: wrap; justify-content: flex-end; margin-right: -8px; }
+.phoneBody .secretActs .btn { height: auto; min-height: 36px; }
+/* A secret with no note: the last use comes close under the name, so the row reads as one block. */
+.phoneBody .secretBare { row-gap: 0; }
+.phoneBody .secretBare .secretTail { margin-top: -8px; }
 
 /* The phone home list's Settings row (the end of the list). */
 .homeRow {

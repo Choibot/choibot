@@ -1,7 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterEach } from "vitest";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { notificationFor, telegramHtmlFor, splitSummary, Notifier, telegramSender } from "./notifier.js";
 import { vi } from "vitest";
 import { EventHub, type ConsoleEvent } from "../events.js";
+import { configureMask } from "../secrets/mask.js";
+import { SecretStore } from "../secrets/store.js";
 
 const flush = () => new Promise((r) => setImmediate(r));
 
@@ -377,5 +382,68 @@ describe("Notifier: background work", () => {
     await settle(0);
     expect(two.sent).toHaveLength(1);
     after();
+  });
+});
+
+describe("the mask of secrets", () => {
+  const RPC = { name: "HELIUS_RPC_URL", value: "fake-rpc-value-0001" };
+  // A value with the characters that the HTML of a message escapes.
+  const ALC = { name: "ALCHEMY_API_KEY", value: "fake<&>test-0004" };
+  let secrets: string;
+  beforeAll(async () => {
+    secrets = join(mkdtempSync(join(process.env.CHIEF_DATA_DIR ?? tmpdir(), "notifier-secrets-")), "secrets");
+    const store = new SecretStore(secrets);
+    await store.add({ ...RPC, by: "device:Test phone" });
+    await store.add({ ...ALC, by: "device:Test phone" });
+  });
+  afterEach(() => configureMask(null));
+
+  const posts = async (run: () => Promise<void>): Promise<Record<string, unknown>[]> => {
+    const bodies: Record<string, unknown>[] = [];
+    const f = vi.spyOn(globalThis, "fetch").mockImplementation(async (_u, init) => {
+      bodies.push(JSON.parse(String((init as RequestInit).body)));
+      // The first post (HTML) fails: the plain post follows, masked too.
+      return new Response("{}", { status: bodies.length === 1 ? 400 : 200 });
+    });
+    try { await run(); } finally { f.mockRestore(); }
+    return bodies;
+  };
+
+  it("telegramSender posts the masked text, in the HTML post and in the plain post", async () => {
+    configureMask(secrets);
+    const bodies = await posts(() => telegramSender("tok", "-100")(`key ${RPC.value}`));
+    expect(bodies.map((b) => b.text)).toEqual(["key [secret HELIUS_RPC_URL]", "key [secret HELIUS_RPC_URL]"]);
+  });
+
+  it("telegramSender with the mask off posts the text as it is", async () => {
+    const bodies = await posts(() => telegramSender("tok", "-100")(`key ${RPC.value}`));
+    expect(bodies.map((b) => b.text)).toEqual([`key ${RPC.value}`, `key ${RPC.value}`]);
+  });
+
+  it("the Notifier masks a run's answer before the HTML escape, and an agent's line and notice", async () => {
+    configureMask(secrets);
+    const hub = new EventHub();
+    const sent: string[] = [];
+    const notes: ConsoleEvent[] = [];
+    new Notifier(hub, async (t) => { sent.push(t); }, async () => ({ label: `use ${RPC.value}` })).start();
+    hub.subscribe((e) => { if (e.type === "agent-notify") notes.push(e); });
+    hub.emitEvent({ type: "cron-run", name: "brief", ok: true, summary: `key ${ALC.value}` });
+    hub.emitEvent({ type: "agent-error", agentId: "a1", message: `bad ${ALC.value}` });
+    await flush();
+    expect(sent).toEqual([
+      "✅ <b>brief</b>\nkey [secret ALCHEMY_API_KEY]",
+      "❌ use [secret HELIUS_RPC_URL] errored: bad [secret ALCHEMY_API_KEY]",
+    ]);
+    expect(notes).toEqual([{ type: "agent-notify", agentId: "a1", level: "error", text: "use [secret HELIUS_RPC_URL] errored: bad [secret ALCHEMY_API_KEY]" }]);
+  });
+
+  it("the Notifier with the mask off sends the lines as before", async () => {
+    const hub = new EventHub();
+    const sent: string[] = [];
+    new Notifier(hub, async (t) => { sent.push(t); }, async () => ({ label: `use ${RPC.value}` })).start();
+    hub.emitEvent({ type: "cron-run", name: "brief", ok: true, summary: `key ${ALC.value}` });
+    hub.emitEvent({ type: "agent-error", agentId: "a1", message: "bad" });
+    await flush();
+    expect(sent).toEqual(["✅ <b>brief</b>\nkey fake&lt;&amp;&gt;test-0004", `❌ use ${RPC.value} errored: bad`]);
   });
 });

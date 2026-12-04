@@ -9,6 +9,7 @@ import { listRepos } from "./repos.js";
 import { bustCockpitCache } from "./cockpit.js";
 import { gateMerge, type ChiefGate } from "../chief/gate.js";
 import { resolveWorkspaceDir } from "../defaults.js";
+import { maskSecrets } from "../secrets/mask.js";
 
 export type GhRunner = (args: string[], opts?: { cwd?: string }) => Promise<string>;
 
@@ -207,6 +208,7 @@ export function registerGhActionsApi(app: FastifyInstance, deps: { gh?: GhRunner
     if (b.kind !== "pr" && b.kind !== "issue") { reply.code(400); return { error: "kind must be pr|issue" }; }
     const body = (b.body ?? "").trim();
     if (!body) { reply.code(400); return { error: "body must not be empty" }; }
-    return run(reply, path, commentArgs(b.kind, n, body));
+    // The body goes out with the mask of secrets (server/secrets/mask.ts).
+    return run(reply, path, commentArgs(b.kind, n, maskSecrets(body)));
   });
 }

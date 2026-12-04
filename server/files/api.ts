@@ -394,40 +394,6 @@ export function registerFilesApi(
     return { git: true, changes };
   });
 
-  // 2. Newest superpowers plan doc, for the rail's Plan view: two stats, no
-  // content (the client fetches that via /api/files/content and parses it).
-  // Missing dir or no .md files is a normal state — {} — never an error.
-  app.get("/api/files/plan", async (req: FastifyRequest, reply: FastifyReply) => {
-    const rootQ = (req.query as { root?: string } | undefined)?.root ?? "";
-    const root = await realOr(reply, rootQ);
-    if (!root) return reply;
-    const dir = join(root, "docs", "superpowers", "plans");
-    let names: string[];
-    try {
-      names = (await readdir(dir)).filter((n) => n.toLowerCase().endsWith(".md"));
-    } catch {
-      return {};
-    }
-    let best: { path: string; mtime: number } | null = null;
-    for (const name of names) {
-      // realpath-check each candidate so a symlinked plan can't point outside.
-      const real = await safe(join(dir, name));
-      if (!real || !real.startsWith(root + sep)) continue;
-      let st;
-      try {
-        st = await stat(real);
-      } catch {
-        continue;
-      }
-      if (!st.isFile()) continue;
-      const mtime = Math.round(st.mtimeMs);
-      if (!best || mtime > best.mtime) {
-        best = { path: relative(root, join(dir, name)), mtime };
-      }
-    }
-    return best ?? {};
-  });
-
   // 3. Flat file list for Quick Open.
   app.get("/api/files/all", async (req: FastifyRequest, reply: FastifyReply) => {
     const rootQ = (req.query as { root?: string } | undefined)?.root ?? "";

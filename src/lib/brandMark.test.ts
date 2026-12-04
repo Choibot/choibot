@@ -29,4 +29,11 @@ describe("brand mark", () => {
   it("is the sprite of the browser tab icon (src/app/icon.svg)", () => {
     expect(readFileSync(join(app, "icon.svg"), "utf8")).toBe(brandMarkSvg());
   });
+
+  it("has no tile behind the bot: the file draws only the ink", () => {
+    const svg = readFileSync(join(app, "icon.svg"), "utf8");
+    expect(svg).not.toContain("<rect");
+    expect(svg).toContain("#171717");
+    expect(svg).toContain("#ededed");
+  });
 });
