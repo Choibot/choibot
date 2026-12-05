@@ -40,6 +40,14 @@ export type QueueActionsDeps = {
   // A pin ticket (server/pages/pin.ts pinAnswer): keeps the agent's widget as a page, before the
   // person's Pin is committed. Absent: a Pin is refused (503).
   pin?: (agentId: string, widgetId: string, device: string) => Promise<{ ok: true } | { ok: false; code: number; error: string }>;
+  // A site ticket (server/sites/store.ts): Keep keeps the offered copy, Replace puts its files in
+  // the kept site it names, before the person's answer is committed. Absent: both are refused (503).
+  // done: what became of the copy ("kept", "replaced" into targetId, else null).
+  site?: {
+    keep: (siteId: string, device: string) => Promise<{ ok: true } | { ok: false; code: number; error: string }>;
+    replace: (siteId: string, targetId: string, device: string) => Promise<{ ok: true } | { ok: false; code: number; error: string }>;
+    done?: (siteId: string, targetId?: string) => Promise<"kept" | "replaced" | null>;
+  };
   now?: () => number; log?: (s: string) => void;
 };
 
@@ -66,6 +74,13 @@ export const NO_ANSWER = "a deploy ticket takes no answer: use Deploy";
 export const PIN_IN_CONSOLE = "Answer this ticket in the console.";
 export const PIN_OFF = "Pages are not available on this console.";
 export const PIN_NO_UNDO = "Unpin the page in the sidebar instead.";
+export const SITE_OFF = "Sites are not available on this console.";
+// Keep and Replace act on the copy at once, and No deletes it: no site answer is taken back.
+export const SITE_NO_UNDO = "A site answer cannot be undone. Remove a kept site in Settings > Sites.";
+// A Keep or Replace that acted on the copy but whose ticket write failed: the ticket stays open,
+// and only the same press closes it.
+export const SITE_ALREADY_KEPT = "This site is already kept. Press Keep to close the ticket.";
+export const siteAlreadyReplaced = (title: string): string => `This site already replaced ${title}. Press Replace to close the ticket.`;
 const pinCode = (c: number): 404 | 409 | 503 | 400 => (c === 404 || c === 409 || c === 503 ? c : 400);
 // The pr an item points at, as one string: the gate's read and its close must name the same one.
 const prKeyOf = (item: QueueItem): string => JSON.stringify(item.pr && ("url" in item.pr ? [item.pr.url] : [item.pr.local.repo, item.pr.local.branch]));
@@ -128,8 +143,8 @@ export function withAnswer(item: QueueItem, a: Answer, slot: Omit<Delivery, "msg
 export async function userAnswersOnly(item: QueueItem, agents: Pick<SessionStore, "load">): Promise<boolean> {
   // The console's own deploy ticket (spec §5.7): never a recommendation, never an auto answer.
   if (!isAgentItem(item)) return true;
-  // A pin ticket: only the person pins.
-  if (item.pin) return true;
+  // A pin ticket: only the person pins. A site ticket: only the person keeps a site.
+  if (item.pin || item.kind === "site") return true;
   if (isPersistentAgentId(item.agentId)) return true;
   const by = item.createdBy;
   if ((by.kind === "lead" || by.kind === "fleet-master" || by.kind === "coordinator") && by.agentId === item.agentId) return true;
@@ -177,8 +192,9 @@ export class QueueActions {
       const auto = item.status === "auto" && item.answer?.by === "master" ? item.answer : undefined;
       if (auto && item.delivery?.state !== "held") return refuse(409, "undo first", item);
       if (!auto && !isOpen(item)) return alreadyAnswered(item);
-      // A pin ticket: only the console shows the live widget, so only an answer there counts.
-      if (item.pin && via !== "tab") return refuse(400, PIN_IN_CONSOLE);
+      // A pin ticket: only the console shows the live widget, so only an answer there counts. A
+      // site ticket: the same, and only the person's press keeps a site.
+      if ((item.pin || item.kind === "site") && via !== "tab") return refuse(400, PIN_IN_CONSOLE);
       const v = validateUserAnswer(item, body);
       if (!v.ok) return refuse(400, v.error);
       // Fail closed: the gate above takes every approve of a pr item. One that still gets here
@@ -190,6 +206,23 @@ export class QueueActions {
         if (!this.d.pin) return refuse(503, PIN_OFF);
         const p = await this.d.pin(item.agentId, item.pin.widget, device ?? via);
         if (!p.ok) return refuse(pinCode(p.code), p.error);
+      }
+      // A site ticket: the copy is kept (or put in the kept site it replaces) first, and only then
+      // is the answer committed. A refusal leaves the ticket open. No deletes the copy when the
+      // ticket closes (server/sites/ticket.ts).
+      if (item.kind === "site" && item.site && (v.value === "keep" || v.value === "replace")) {
+        if (!this.d.site) return refuse(503, SITE_OFF);
+        const p = v.value === "keep"
+          ? await this.d.site.keep(item.site.id, device ?? via)
+          : await this.d.site.replace(item.site.id, item.site.replaces ?? "", device ?? via);
+        if (!p.ok) return refuse(pinCode(p.code), p.error);
+      }
+      // Any other answer on a site ticket whose copy is already kept or already in the kept site it
+      // replaces: refused, the ticket stays open.
+      if (item.kind === "site" && item.site && v.value !== "keep" && v.value !== "replace" && this.d.site?.done) {
+        const was = await this.d.site.done(item.site.id, item.site.replaces);
+        if (was === "kept") return refuse(409, SITE_ALREADY_KEPT);
+        if (was === "replaced") return refuse(409, siteAlreadyReplaced(item.site.replacesTitle ?? item.site.replaces ?? "a site"));
       }
       // The images (answerImages.ts): copied to the agent and kept by the ticket before the write.
       let images: AnswerImage[] = [];
@@ -359,6 +392,7 @@ export class QueueActions {
       if (caller.level === "master" && a.by !== "master") return refuse(403, "the master undoes only its own auto answer");
       // A Pin kept the page: an undo would reopen the ticket while the page stays (sections.ts).
       if (isPinKept(item)) return refuse(409, PIN_NO_UNDO, item);
+      if (item.kind === "site") return refuse(409, SITE_NO_UNDO, item);
       if (opts.expectSeq !== undefined && opts.expectSeq !== item.answerSeq) return refuse(409, "stale undo", item);
       // The scanner closes an answer only once its window passed (§5.1).
       if (this.now() - a.at > this.d.undoMs || item.closedAt !== undefined) return refuse(409, "undo window passed", item);

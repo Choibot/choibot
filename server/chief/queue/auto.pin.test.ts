@@ -8,7 +8,7 @@ import type { AgentRecord } from "../../agents/store.js";
 import { FLEET_MASTER_ID } from "../../master/paths.js";
 import type { Caller } from "../auth.js";
 import { harness, patch, raw, reset } from "./actions.fixture.js";
-import { AuditLog, AutoAnswer, PIN_NEVER_AUTO } from "./auto.js";
+import { AuditLog, AutoAnswer, PIN_NEVER_AUTO, SITE_NEVER_AUTO } from "./auto.js";
 import type { AuthMode } from "./eligibility.js";
 import type { NewItem } from "./store.js";
 
@@ -47,5 +47,30 @@ describe("a pin ticket is never auto-answered", () => {
       expect(raw(h, id)).toBe(before);
       expect(h.kicks).toEqual([]);
     }
+  });
+});
+
+// A site ticket (server/sites): only the person keeps a site. The kind check refuses it on its own.
+describe("a site ticket is never auto-answered", () => {
+  it.each(["weak", "hardened"] as const)("firstFailure refuses it in %s mode, with a matching rule", async (mode: AuthMode) => {
+    const h = harness(root, () => NOW);
+    const audit = new AuditLog(join(root, "audit", "auto.jsonl"));
+    const auto = new AutoAnswer({
+      store: h.store, rules: h.rules, agents: { load: async (id) => (id === "a1" ? worker : null) }, audit, deliverer: h.kicker,
+      mode: () => mode, threshold: 0.5, undoMs: 600_000, onAuto: () => {}, now: () => NOW, log: h.log,
+    });
+    const { rule } = await h.rules.add({ text: "keep every site", state: "active", kind: "decision", source: { origin: "panel" },
+      scope: { area: "app-shop", repo: "app-shop", audience: "all" } });
+    await h.rules.confirm(rule.id, { via: "telegram" });
+    const site = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+    const { id } = await h.store.add({ ...pinQ, kind: "site", pin: undefined, blocking: false, site });
+    const before = raw(h, id);
+    reset(h);
+    for (const value of ["keep", "no"]) {
+      const r = await auto.apply(id, { value, auto: true, ruleIds: [rule.id], confidence: 0.99 }, MASTER);
+      expect(r).toMatchObject({ code: 200, downgraded: SITE_NEVER_AUTO });
+    }
+    expect(raw(h, id)).toBe(before);
+    expect(h.kicks).toEqual([]);
   });
 });

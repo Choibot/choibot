@@ -3,7 +3,7 @@
 //
 // In: one JSON line per user message or control request, framed for the relay (holder.sh). The
 // JSON is printable ASCII only (every other char as \uXXXX), so the relay can refuse any other byte.
-// Out: the parser reads 5 kinds and skips every other line (assistant text, tool events, hooks,
+// Out: the parser reads 7 kinds and skips every other line (tool events, hooks,
 // status, rate limits, conversation_reset, …). It never throws: a new Claude Code version can add
 // or change lines.
 //   init       system/init: before every turn, also of a local command (captured)
@@ -11,6 +11,11 @@
 //              Its uuid is the uuid of our line, also for a local command ("<command-name>…") and
 //              for an unknown command (its text as typed); the stdout of a local command
 //              ("<local-command-stdout>…") has a new uuid (captured)
+//   thinking   system/thinking_tokens: the model thinks in a turn; its user_message_uuid is the
+//              uuid of the turn's first message (our line's uuid; a message that joins the turn
+//              does not change it). It can come before the replay (captured)
+//   assistant  an assistant line: the first of a turn has the user_message_uuid of thinking; a
+//              later one has none (captured)
 //   lifecycle  command_lifecycle: the state of one input (queued, started, completed, cancelled),
 //              with the uuid of our line as command_uuid (captured)
 //   result     the end of a turn: the worker is idle
@@ -77,6 +82,8 @@ export type StreamEvent =
   | { kind: "init"; sessionId: string | null; model: string | null; version: string | null }
   // local: the stdout of a local command (/compact), not a message of the user.
   | { kind: "ack"; uuid: string | null; text: string; local: boolean }
+  | { kind: "thinking"; userUuid: string | null }
+  | { kind: "assistant"; userUuid: string | null }
   | { kind: "lifecycle"; commandUuid: string | null; state: string | null }
   | { kind: "result"; subtype: string | null; isError: boolean; sessionId: string | null; text: string | null; turns: number | null }
   // error: the text of a refusal. model: the model that a set_model gave (its full name).
@@ -105,8 +112,11 @@ export function parseEvent(line: unknown): StreamEvent | null {
   if (!isObj(v)) return null;
   switch (v.type) {
     case "system":
+      if (v.subtype === "thinking_tokens") return { kind: "thinking", userUuid: str(v.user_message_uuid) };
       if (v.subtype !== "init") return null;
       return { kind: "init", sessionId: str(v.session_id), model: str(v.model), version: str(v.claude_code_version) };
+    case "assistant":
+      return { kind: "assistant", userUuid: str(v.user_message_uuid) };
     case "user": {
       if (v.isReplay !== true || v.isSynthetic === true) return null;
       const text = textOf(v.message);

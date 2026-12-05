@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { WORK_PREFIX } from "./release.mjs";
 
 const BUILD = join(process.cwd(), "scripts", "release", "build.sh");
 const SRC_A = "a".repeat(40), SRC_B = "b".repeat(40), SRC_C = "c".repeat(40);
@@ -39,6 +40,40 @@ describe("build.sh and /etc/os-release", () => {
   it("never sources /etc/os-release into its own shell", () => {
     const lines = readFileSync(BUILD, "utf8").split("\n").filter((l) => /(^|[;&|]\s*)(\.|source)\s+\/etc\/os-release/.test(l) && !/\$\(\s*\.\s+\/etc\/os-release/.test(l));
     expect(lines, "build.sh sources /etc/os-release in its own shell: read it in a subshell, $( . /etc/os-release && … )").toEqual([]);
+  });
+});
+
+// The shims of pnpm set no NODE_PATH, and the clean step and the check run in this order (release.mjs
+// has the rules; its tests have the cases). try.sh runs the same check on the extracted tar.
+describe("build.sh: no work folder in the tar, no NODE_PATH in a shim", () => {
+  const text = readFileSync(BUILD, "utf8");
+  const at = (t: string, s: string) => {
+    const k = t.indexOf(s);
+    expect(k, `not found: ${s}`).toBeGreaterThan(-1);
+    return k;
+  };
+  it("makes its work folder with the template that the check of try.sh knows (WORK_PREFIX and 8 X)", () => {
+    expect(text).toContain(`WORK=$(mktemp -d "\${TMPDIR:-/tmp}/${WORK_PREFIX}XXXXXXXX")`);
+  });
+  it("writes extend-node-path=false into the build's own .npmrc, before pnpm install", () => {
+    const npmrc = text.split("\n").find((l) => l.includes('> "$WORK/home/.npmrc"'));
+    expect(npmrc).toContain("\\nextend-node-path=false\\n");
+    expect(at(text, '> "$WORK/home/.npmrc"')).toBeLessThan(at(text, "pnpm install --frozen-lockfile >"));
+  });
+  it("cleans the stage after pnpm prune; checks it after the entry rules and before the tar", () => {
+    const prune = at(text, "pnpm prune --prod >");
+    const clean = at(text, '"$HERE/release.mjs" clean "$STAGE"');
+    const check = at(text, '"$HERE/release.mjs" check "$STAGE"');
+    const none = at(text, '"$HERE/release.mjs" no-build-path "$STAGE" "$WORK"');
+    const tar = at(text, 'step "the tar');
+    expect(prune < clean && clean < check && check < none && none < tar).toBe(true);
+  });
+  it("try.sh checks the extracted tar before it starts the console", () => {
+    const t = readFileSync(join(dirname(BUILD), "try.sh"), "utf8");
+    const extract = at(t, 'tar -xzf "$REL/$FILE" -C "$ROOT/rel"');
+    const none = at(t, '"$HERE/release.mjs" no-build-path "$ROOT/rel" || die');
+    const start = at(t, "exec setsid");
+    expect(extract < none && none < start).toBe(true);
   });
 });
 

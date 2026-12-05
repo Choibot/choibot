@@ -6,6 +6,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { sortOpen } from "../../server/chief/queue/priority";
 import { answer, type QueueResult } from "./queue";
+import type { PersonValue } from "./queueActions";
 import { bindPrAutoCheck, prAutoCheck, type CheckSource } from "./prAutoCheck";
 import type { UseQueue } from "./useQueue";
 import { reloadPages } from "./usePages";
@@ -26,11 +27,12 @@ export type QueueRun = {
   // covers a stream that is down), so the Queue view pauses its keys as for every change the
   // user did not make.
   checkPr(item: QueueItem, o?: { quiet?: boolean }): Promise<boolean>;
-  // The person's Pin or No on a pin ticket (lib/queueDetail isPin). Not optimistic: the server can
-  // refuse a Pin (a full list, the agent or the widget gone) and the ticket then stays open. One
-  // answer per ticket at a time. A refusal shows at the ticket's buttons (usePinAnswer), not as the
-  // queue's error line. After a Pin the pages list reloads. Resolves true when the server took it.
-  pin(item: QueueItem, value: "pin" | "no"): Promise<boolean>;
+  // The person's Pin or No on a pin ticket (lib/queueDetail isPin), and Keep, Replace or No on a
+  // site ticket (isSite). Not optimistic: the server can refuse a Pin (a full list, the agent or the
+  // widget gone) or a Keep (the copy gone, the site to replace gone) and the ticket then stays open.
+  // One answer per ticket at a time. A refusal shows at the ticket's buttons (usePinAnswer), not as
+  // the queue's error line. After a Pin the pages list reloads. Resolves true when the server took it.
+  pin(item: QueueItem, value: PersonValue): Promise<boolean>;
 };
 
 // The pr tickets with a check in flight that the user started: their button says so.

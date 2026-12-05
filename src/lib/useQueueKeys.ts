@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
 import { isNotice } from "../../server/chief/queue/notice";
-import { canAccept, isPin, isReview } from "./queueDetail";
+import { canAccept, isPin, isReview, isSite } from "./queueDetail";
 
 export type QueueAction =
   | { t: "move"; by: 1 | -1 } | { t: "approve" } | { t: "changes" } | { t: "pick"; key: "A" | "B" | "C" | "D" | "E" | "F" }
@@ -9,6 +9,8 @@ export type QueueAction =
   | { t: "merge" }
   // A pin ticket: `p` pins the widget as a page, `n` says no (queueDetail isPin).
   | { t: "pin" } | { t: "no" }
+  // A site ticket: Keep or Replace by a press of its button only (no key); `n` says no (isSite).
+  | { t: "keep" } | { t: "replace" }
   | { t: "goQueue" } | { t: "help" } | { t: "voice"; down: boolean };
 
 type TypingEl = { tagName?: string; isContentEditable?: boolean; closest?(s: string): unknown };
@@ -58,7 +60,7 @@ export function keyToAction(key: string, o: {
     case "c": return f && isReview(f) ? { t: "changes" } : null;
     case "r": return f && (f.kind === "choice" || f.kind === "question") && !isPin(f) ? { t: "reply" } : null;
     case "p": return f && isPin(f) ? { t: "pin" } : null;
-    case "n": return f && isPin(f) ? { t: "no" } : null;
+    case "n": return f && (isPin(f) || isSite(f)) ? { t: "no" } : null;
     case "o": return f && (hasHttpUrl(f) || isBranchPr(f)) ? { t: "open" } : null;
     // `m` opens the Merge confirm step of a pr ticket (a PR or a branch); it never merges by itself.
     case "m": return f && f.kind === "pr" && !!f.pr && ("url" in f.pr || "local" in f.pr) ? { t: "merge" } : null;

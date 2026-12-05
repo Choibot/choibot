@@ -1,4 +1,5 @@
 import { chiefFetch, refusalSentence } from "./chief";
+import { computerWord } from "./edition";
 // src/lib/accounts.ts — the Claude logins this box has (see server/agents/accounts.ts).
 // `default` is the box's own ~/.claude login; the others are extra logins the
 // console created. A new one reads loggedIn:false until the user logs in to it from the page
@@ -144,8 +145,8 @@ export function claudeLoginProblem(reason: ClaudeLoginReason, one = false): stri
     case "helpers-not-saved": return "Your helpers' sign-in was not saved. Try again.";
     case "wrong-code": return "Claude did not accept the code. A code works one time. Press New link.";
     case "expired": return "The sign-in link ran out. Press New link.";
-    case "no-claude": return "The Claude program is not on your server. Run the install line of the console again: it installs Claude.";
-    case "no-answer": return "Claude gave no sign-in link. Check the internet connection of your server. Then press New link.";
+    case "no-claude": return `The Claude program is not on ${computerWord()}. Run the install line of the console again: it installs Claude.`;
+    case "no-answer": return `Claude gave no sign-in link. Check the internet connection of ${computerWord()}. Then press New link.`;
     case "not-saved": return one ? "The sign-in was not saved. Try again." : "Claude did not save the sign-in. Press New link and sign in again.";
     default: return "The login did not work. It needs a paid Claude plan (Pro, Max, Team or Enterprise). Press New link.";
   }
@@ -337,17 +338,17 @@ export function signOutNote(a: Pick<AccountInfo, "persistent" | "userLogin">, f:
     parts.push(f.n > 0
       ? "Your assistant (the fleet master), the leads and the helper for tickets stop. They start again by themselves after your next second sign-in."
       : "Your assistant (the fleet master), the leads and the helper for tickets start after your next second sign-in.");
-    parts.push("Your server forgets this sign-in.");
+    parts.push(`${computerWord({ start: true })} forgets this sign-in.`);
   } else if (f.mode === "move") {
-    parts.push(`First ${f.n === 1 ? "its agent moves" : `its ${n(f.n)} move`} to ${to ?? "the login you pick"}. ${its}. Then your server forgets this login.`);
+    parts.push(`First ${f.n === 1 ? "its agent moves" : `its ${n(f.n)} move`} to ${to ?? "the login you pick"}. ${its}. Then ${computerWord()} forgets this login.`);
     parts.push("An agent that works now does not move, and then nothing signs out: sign out when it is quiet.");
   } else if (f.mode === "stop") {
-    parts.push(`No other login works, so ${f.n === 1 ? "its agent stops" : `its ${n(f.n)} stop`}. ${its}. Then your server forgets this login.`);
+    parts.push(`No other login works, so ${f.n === 1 ? "its agent stops" : `its ${n(f.n)} stop`}. ${its}. Then ${computerWord()} forgets this login.`);
     parts.push("When you log in again, your assistant (the fleet master), the leads and the helper for tickets start again by themselves; you start a worker again from its pane. While an agent works, nothing signs out: sign out when it is quiet.");
   } else {
-    parts.push("Your server forgets this login. To use it again, log in again on this page.");
+    parts.push(`${computerWord({ start: true })} forgets this login. To use it again, log in again on this page.`);
   }
-  if (a.userLogin) parts.push("This is the Claude login of your server's user: Claude also signs out there, for example in a terminal on your server, and the console's own help (the guide, Fill in) stops until you log in again.");
+  if (a.userLogin) parts.push(`This is the Claude login of ${computerWord()}'s user: Claude also signs out there, for example in a terminal on ${computerWord()}, and the console's own help (the guide, Fill in) stops until you log in again.`);
   return parts.join(" ");
 }
 
@@ -404,15 +405,15 @@ export function signedOutText(r: SignOutResult, name: string, to?: string, secon
           : `${n(r.working)} ${one(r.working, "works", "work")} now. Sign out when ${one(r.working, "it is", "they are")} quiet: a sign-out now would cut ${one(r.working, "its turn", "their turns")}.`;
         case "moves": return "Sign out again when each agent has moved.";
         case "recurring": return `The Recurring ${one(r.recurring.length, "task", "tasks")} ${tasks(r.recurring)} ${one(r.recurring.length, "runs", "run")} on this login now. Sign out when ${one(r.recurring.length, "it ends", "they end")}.`;
-        case "still-there": return "Claude signed out, but the login was back on your server after two tries. Stop the agents and the Recurring tasks on it, then try again.";
-        case "old-helper": return `Your server needs its update before this login can sign out.${changed ? "" : " Nothing changed."}`;
-        case "no-claude": return `The Claude program is not on your server.${changed ? "" : " Nothing changed."}`;
+        case "still-there": return `Claude signed out, but the login was back on ${computerWord()} after two tries. Stop the agents and the Recurring tasks on it, then try again.`;
+        case "old-helper": return `${computerWord({ start: true })} needs its update before this login can sign out.${changed ? "" : " Nothing changed."}`;
+        case "no-claude": return `The Claude program is not on ${computerWord()}.${changed ? "" : " Nothing changed."}`;
         default: return `Claude did not sign out.${changed ? "" : " Nothing changed."} Try again.`;
       }
     })();
     return [moves, `${name} is not signed out.`, why, ...stops].filter(Boolean).join(" ");
   }
-  const parts = [moves, `${name} is signed out: your server forgot this login.`, ...stops];
+  const parts = [moves, `${name} is signed out: ${computerWord()} forgot this login.`, ...stops];
   if (r.recurring.length) parts.push(`The Recurring ${one(r.recurring.length, "task", "tasks")} ${tasks(r.recurring)} started on this login during the sign-out. If the login shows here again, sign out again.`);
   return parts.filter(Boolean).join(" ");
 }

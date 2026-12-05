@@ -8,14 +8,14 @@
 // No secret is in these texts: a step gives "done" or why it is open, never a value, and the
 // one-time code of the GitHub login is on its card, not in the thread.
 import { DISPLAY_NAME } from "../brand.js";
-import { STEPS, TOUR_STEPS, type StepId, type StepStatus } from "../setup/steps.js";
+import { STEPS, stepsFor, type StepId, type StepStatus } from "../setup/steps.js";
 import type { GuideItem } from "./types.js";
 
 // tour: the console has a tour (setup/tour.ts): the user makes a lead, and the lead starts its
 // helper. Every other console: the prompt as it was.
 export function guideSystemPrompt(o: { tour?: boolean } = {}): string {
   const tour = o.tour === true;
-  const ids = (tour ? TOUR_STEPS : STEPS).map((s) => s.id).join(", ");
+  const ids = stepsFor(tour).map((s) => s.id).join(", ");
   const goal = tour
     ? "The goal: your lead starts a helper, the helper opens a small pull request, and the user merges it."
     : "The goal: the first agent opens a small pull request, and the user merges it.";

@@ -10,7 +10,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
-  CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, MERGE_WAITS, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED, TOUR_STEPS,
+  CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PR, HELPER_WAITS, LEAD_NEEDS_CLAUDE, LEAD_NONE, MERGE_WAITS, persistentNotReady, SIGNIN_UNCHECKED, TOUR_STEPS,
   stepOf, type StepId,
 } from "../../../server/setup/steps";
 import type { SetupRow } from "../../lib/setup";
@@ -63,7 +63,7 @@ describe("the lead card of the tour (two sign-ins)", () => {
   });
 
   it("a server not ready for the sign-in gets the fix; no lead yet gets the one press", () => {
-    expect(draw(row("lead", PERSISTENT_NOT_READY, true))).toContain("Strong protection is set up");
+    expect(draw(row("lead", persistentNotReady(), true))).toContain("Strong protection is set up");
     const html = draw(row("lead", LEAD_NONE, true));
     expect(html).toContain("Make my lead");
     expect(html).not.toContain("Open Leads");

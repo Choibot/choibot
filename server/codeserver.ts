@@ -3,6 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { FastifyInstance } from "fastify";
 import httpProxy from "@fastify/http-proxy";
 import { hardenedDeployment } from "./chief/hardened.js";
+import { isLocal } from "./edition.js";
 
 const BIND = process.env.CODE_SERVER_BIND ?? "127.0.0.1:8081";
 const WORKSPACE = process.env.WORKSPACE_DIR ?? process.cwd();
@@ -10,13 +11,17 @@ const WORKSPACE = process.env.WORKSPACE_DIR ?? process.cwd();
 // Overview decision 45: a hardened deployment has no editor — no code-server
 // and no /editor proxy. code-server's own terminal is a console-uid shell, and
 // window.open('/editor/…') cannot carry x-choibot-user.
+//
+// A local edition (server/edition.ts) has no editor either: the engine forwards the guest's
+// loopback ports to the computer, and code-server (no password, its own port) would be open to
+// any page in the computer's browser, outside the console's Host check and pairing.
 export function editorOff(env: Record<string, string | undefined> = process.env): boolean {
-  return hardenedDeployment(env);
+  return hardenedDeployment(env) || isLocal(env);
 }
 
 export function startCodeServer(env: Record<string, string | undefined> = process.env): ChildProcess | null {
   if (editorOff(env)) {
-    console.log("[code-server] hardened deployment — /editor off");
+    console.log(`[code-server] ${isLocal(env) ? "local edition" : "hardened deployment"} — /editor off`);
     return null;
   }
   // Not every host has code-server installed; spawning it anyway only produces

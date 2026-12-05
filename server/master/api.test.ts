@@ -42,6 +42,35 @@ describe("master api", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual(s);
   });
+
+  it("GET /api/master/status gives the host of the master's last start and its stop with no terminal", async () => {
+    const base: AgentRecord = {
+      id: "fleet-master", label: "fleet-master", kind: "fleet-master", repo: "", worktree: "/m", branch: "", baseBranch: "",
+      sessionId: "S1", hookToken: "t", status: "idle", createdAt: 1,
+    };
+    let rec: AgentRecord | null = null;
+    const app = Fastify();
+    registerMasterApi(app, {
+      ensure: async () => "fleet-master", record: async () => rec,
+      status: () => ({ queuedEvents: 0, queuedMessages: 0, telegram: false, surface: "tab" }),
+    });
+    const get = async () => { const j = (await app.inject({ method: "GET", url: "/api/master/status" })).json(); return [j.host, j.stopped]; };
+    expect(await get()).toEqual(["terminal", null]);
+    rec = { ...base, host: "headless" };
+    expect(await get()).toEqual(["headless", null]);
+    rec = { ...base, host: "headless", status: "error" };
+    expect(await get()).toEqual(["headless", { twice: false }]);
+    rec = { ...base, host: "headless", status: "error", quickEnds: 2 };
+    expect(await get()).toEqual(["headless", { twice: true }]);
+    rec = { ...base, status: "error", quickEnds: 1 };
+    expect(await get()).toEqual(["terminal", { twice: false }]);
+    // With no record dep: neither field (the old shape).
+    const plain = Fastify();
+    registerMasterApi(plain, { ensure: async () => "fleet-master", status: () => ({ queuedEvents: 0, queuedMessages: 0, telegram: false, surface: "tab" }) });
+    const j = (await plain.inject({ method: "GET", url: "/api/master/status" })).json();
+    expect(j).not.toHaveProperty("host");
+    expect(j).not.toHaveProperty("stopped");
+  });
 });
 
 // The fleet master WAITS for the second sign-in (chief/chiefwait.ts): the Master tab gets that

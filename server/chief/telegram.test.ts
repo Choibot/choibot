@@ -1619,6 +1619,26 @@ describe("item callbacks and awaited replies", () => {
     ]);
   });
 
+  // A site ticket (server/sites): only the person's press in the console keeps a site.
+  it("a site ticket: a tap of Reply… or Approve, or a quoted reply, is refused and changes nothing", async () => {
+    const t = await itemSetup();
+    const site = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+    const { id, card } = await t.add({ ...QUESTION, kind: "site", blocking: false, title: "Landing page", site });
+    const before = await t.file(id);
+    for (const u of [tap(`q:r:${id}`, card), tap(`q:a:${id}`, card), reply("keep", card), reply("yes", card)]) {
+      expect(t.chief.route(u)).toBe("handled");
+      await t.chief.idle();
+    }
+    expect(await t.file(id)).toBe(before);
+    expect((await t.get(id)).telegram?.awaiting).toBeUndefined();
+    expect(t.kicks).toEqual([]);
+    expect(await t.decisions.read()).toEqual([]);
+    expect(t.replies()).toEqual([
+      CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE), CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE),
+      CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE), CHIEF_TG_TEXT.refused(PIN_IN_CONSOLE),
+    ]);
+  });
+
   it("a quoted reply to an item card without awaiting answers Tap a button on the card first. and changes nothing", async () => {
     const t = await itemSetup();
     const { id, card } = await t.add(PR);

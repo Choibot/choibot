@@ -254,6 +254,7 @@ render_env() {
     put CHIEF_DATA_DIR "$ROOT/chief"
     put WIDGETS_DATA_DIR "$ROOT/widgets"
     put PAGES_DATA_DIR "$ROOT/pages"
+    put SITES_DATA_DIR "$ROOT/sites"
     put SERVICES_DATA_DIR "$ROOT/services"
     put BOT_DATA_DIR "$ROOT/bot"
     # Unit mode: agents in their own scopes, as on the live console, so a restart of the unit
@@ -684,7 +685,7 @@ cmd_run() {
   for v in "${!CHOIBOT_@}" "${!CHOIBOT_@}"; do unset "$v"; done
   unset PORT HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR \
     XDG_DATA_HOME DBUS_SESSION_BUS_ADDRESS CRON_DATA_DIR AGENT_DATA_DIR MASTER_DATA_DIR \
-    ISSUES_DATA_DIR CHIEF_DATA_DIR WIDGETS_DATA_DIR PAGES_DATA_DIR SERVICES_DATA_DIR BOT_DATA_DIR \
+    ISSUES_DATA_DIR CHIEF_DATA_DIR WIDGETS_DATA_DIR PAGES_DATA_DIR SITES_DATA_DIR SERVICES_DATA_DIR BOT_DATA_DIR \
     AGENT_WORKTREE_ROOT WORKSPACE_DIR
   set -a
   # shellcheck source=/dev/null

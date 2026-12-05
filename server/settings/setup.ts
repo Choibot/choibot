@@ -12,6 +12,7 @@ import { ownUnit, type Armed } from "../chief/deploy/config.js";
 import type { EnvChanges, WritableKey } from "./envfile.js";
 import type { Env } from "./telegram.js";
 import { userCli } from "../usercli.mjs";
+import { computerWord } from "../edition.js";
 
 const execFileP = promisify(execFile);
 
@@ -80,7 +81,7 @@ export function planSetup(input: SetupInput, env: Env, current: Partial<Record<W
   if (before === null && then !== null) {
     return then.includes("telegram but")
       ? { field: "masterGroup", error: "This console pairs devices through the fleet master chat: keep its group and topic." }
-      : { field: null, error: `Saving this would stop the chief of staff. Check the set-up on your server with \`${userCli()} doctor\`.` };
+      : { field: null, error: `Saving this would stop the chief of staff. Check the set-up on ${computerWord()} with \`${userCli()} doctor\`.` };
   }
   return { changes, newToken: token && changes.TELEGRAM_BOT_TOKEN ? token : null };
 }

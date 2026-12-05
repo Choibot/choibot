@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { MasterInbox, InboxError, turnAfterHook, waitForHook, BUSY_TIMEOUT_MS, DIGEST_GAP_MS, QUIET_MS, SEEN_MSG_IDS_MAX } from "./inbox.js";
 import { InputTracker } from "./draft.js";
-import { EventHub } from "../events.js";
+import { EventHub, TURN_ENDED } from "../events.js";
 import { EventQueue } from "./events.js";
 
 function setup(o: {
@@ -36,6 +36,7 @@ function setup(o: {
     hub.emitEvent({ type: "agent-hook", agentId: "fleet-master", event, ...(source ? { source } : {}) });
   return {
     hub, inbox, sent, queued, tracker, hook,
+    now,
     advance: (ms: number) => { t += ms; },
     setDigest: (d: string | null) => { digest = d; },
     cleared: () => cleared,
@@ -105,6 +106,79 @@ describe("MasterInbox sub-agent hooks", () => {
       s.advance(60_000);
       s.hook(i % 2 ? "SubagentStop" : "SubagentStart");
     }
+    expect(s.inbox.turn()).toBe("idle");
+  });
+});
+
+// The console's own "turn ended" mark of an agent with no terminal (headless/wiring.ts settle):
+// a Notification with the source TURN_ENDED and the time of the result (endedAt).
+describe("MasterInbox: the turn-ended mark of the console", () => {
+  const L = "lead-a";
+  const lead = () => {
+    const s = setup({ agentId: L });
+    const hook = (event: string, extra: { source?: string; endedAt?: number } = {}) =>
+      s.hub.emitEvent({ type: "agent-hook", agentId: L, event, ...extra });
+    return { ...s, hook };
+  };
+
+  it("a lead in a real turn (UserPromptSubmit, a Claude Notification with no source, a mark whose result is before the UserPromptSubmit) stays busy and sends nothing", async () => {
+    const s = lead();
+    s.inbox.start("idle", { tickMs: 0 });
+    const resultBefore = s.now(); // the result of the turn before
+    s.advance(1_000);
+    s.hook("UserPromptSubmit");
+    s.inbox.pushTelegram("waiting");
+    s.advance(500);
+    s.hook("Notification");
+    s.hook("Notification", { source: TURN_ENDED, endedAt: resultBefore });
+    await s.inbox.tick();
+    expect(s.inbox.turn()).toBe("busy");
+    expect(s.sent).toEqual([]);
+    expect(s.inbox.queuedMessages()).toBe(1);
+  });
+
+  it("a mark after an interrupted turn gives idle and the waiting message goes exactly once; a later Stop and a second mark give no second send", async () => {
+    const s = lead();
+    s.inbox.start("idle", { tickMs: 0 });
+    s.hook("UserPromptSubmit");
+    s.inbox.pushTelegram("waiting");
+    s.advance(2_000);
+    const endedAt = s.now(); // the result of the interrupted turn: no Stop comes
+    s.advance(500);
+    await s.inbox.tick();
+    expect(s.sent).toEqual([]);
+    s.hook("Notification", { source: TURN_ENDED, endedAt });
+    expect(s.inbox.turn()).toBe("idle");
+    await s.inbox.tick();
+    expect(s.sent).toEqual(["waiting"]);
+    expect(s.inbox.turn()).toBe("busy"); // the inbox's send began a new turn
+    // A second mark of the same result: older than that send, so it does not end the new turn.
+    s.advance(100);
+    s.hook("Notification", { source: TURN_ENDED, endedAt });
+    expect(s.inbox.turn()).toBe("busy");
+    s.hook("Stop");
+    s.hook("Notification", { source: TURN_ENDED, endedAt });
+    await s.inbox.tick();
+    await s.inbox.tick();
+    expect(s.sent).toEqual(["waiting"]);
+  });
+
+  it("a mark with no time of its result ends the turn; a mark of another agent does not", () => {
+    const s = lead();
+    s.inbox.start("idle", { tickMs: 0 });
+    s.hook("UserPromptSubmit");
+    s.hub.emitEvent({ type: "agent-hook", agentId: "other", event: "Notification", source: TURN_ENDED });
+    expect(s.inbox.turn()).toBe("busy");
+    s.hook("Notification", { source: TURN_ENDED });
+    expect(s.inbox.turn()).toBe("idle");
+  });
+
+  it("a mark whose result is at or after the last UserPromptSubmit ends the turn (the master's inbox too)", () => {
+    const s = setup();
+    s.inbox.start("idle", { tickMs: 0 });
+    s.hook("UserPromptSubmit");
+    const at = s.now();
+    s.hub.emitEvent({ type: "agent-hook", agentId: "fleet-master", event: "Notification", source: TURN_ENDED, endedAt: at });
     expect(s.inbox.turn()).toBe("idle");
   });
 });

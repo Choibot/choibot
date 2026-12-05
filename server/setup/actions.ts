@@ -36,6 +36,7 @@ import type { FirstAgent } from "./firstagent.js";
 import type { AppLoginReason, AppLoginState } from "../gh/applogin.js";
 import type { LoginReason, LoginState } from "./ghlogin.js";
 import type { RepoPick } from "./repopick.js";
+import { computerWord } from "../edition.js";
 
 // The login of the step: gh's own (setup/ghlogin.ts), or, with the GitHub app switch on, the
 // ChoiBot app's device flow (gh/applogin.ts). Both have the same states.
@@ -111,7 +112,7 @@ export function registerSetupActions(app: FastifyInstance, d: {
     if (!(await user(req, reply))) return reply;
     const r = await setCommitName(d.commitName);
     if (!r.ok) {
-      return reply.code(409).send({ error: r.reason === "no-login" ? "GitHub gave no account. Connect GitHub first." : "Your server did not save the name." });
+      return reply.code(409).send({ error: r.reason === "no-login" ? "GitHub gave no account. Connect GitHub first." : `${computerWord({ start: true })} did not save the name.` });
     }
     if (r.wrote.length) { log(`[setup] commit ${r.wrote.join(" and ")} set from the GitHub login`); d.changed(); }
     // Strong protection: the agents commit under their own account, with the same name.
@@ -119,7 +120,7 @@ export function registerSetupActions(app: FastifyInstance, d: {
       log("[setup] the commit name did not reach the agents' account");
       // 500, never 502: Cloudflare (the hosted console's edge) puts its own page in place of the body of an origin 502 or 504, and the page then
       // says only "The console did not answer". The same for each sentence below.
-      return reply.code(500).send({ error: "Your server did not give the name to your agents. Try again." });
+      return reply.code(500).send({ error: `${computerWord({ start: true })} did not give the name to your agents. Try again.` });
     }
     return { ok: true, wrote: r.wrote };
   });
@@ -165,11 +166,11 @@ export function registerSetupActions(app: FastifyInstance, d: {
     const name = typeof raw === "string" ? (raw.trim() === "" ? "my-project" : safeRepoName(raw)) : null;
     if (!name) return reply.code(400).send({ error: "Use only letters, digits, dots, dashes and underscores in the name." });
     // The folder of the role areas' work folders: the repo lists skip it, so a repo there is never found.
-    if (name === WORK_FOLDER) return reply.code(409).send({ error: "A folder with this name is for your server's own use. Use another name." });
+    if (name === WORK_FOLDER) return reply.code(409).send({ error: `A folder with this name is for ${computerWord()}'s own use. Use another name.` });
     // One at a time: a second press must not run git in the folder that the first one makes.
-    if (making) return reply.code(409).send({ error: "Your server makes a repo now. Wait a moment." });
+    if (making) return reply.code(409).send({ error: `${computerWord({ start: true })} makes a repo now. Wait a moment.` });
     const dest = join(d.workspaceDir, name);
-    if (existsSync(dest)) return reply.code(409).send({ error: "A folder with this name is on your server." });
+    if (existsSync(dest)) return reply.code(409).send({ error: `A folder with this name is on ${computerWord()}.` });
     making = true;
     try { return await makeLocal(name, dest, reply); } finally { making = false; }
   });
@@ -179,23 +180,23 @@ export function registerSetupActions(app: FastifyInstance, d: {
       if (r.wrote.length) log(`[setup] commit ${r.wrote.join(" and ")} set to the neutral pair`);
     } catch (e) {
       log(`[setup] the neutral pair was not set: ${e instanceof Error ? e.message : String(e)}`);
-      return reply.code(500).send({ error: "Your server did not set the name for commits. Try again." });
+      return reply.code(500).send({ error: `${computerWord({ start: true })} did not set the name for commits. Try again.` });
     }
     if (d.agentIdentity && !(await shareCommitName(d.agentIdentity, d.commitName).catch(() => false))) {
       log("[setup] the commit name did not reach the agents' account");
-      return reply.code(500).send({ error: "Your server did not give the name to your agents. Try again." });
+      return reply.code(500).send({ error: `${computerWord({ start: true })} did not give the name to your agents. Try again.` });
     }
     const failed = (e: unknown) => {
       // The text of git (or of the file system) stays in the log.
       log(`[setup] the repo ${name} was not made: ${(e instanceof Error ? e.message : String(e)).slice(0, 400)}`);
-      return reply.code(500).send({ error: "Your server did not make the repo. Try again." });
+      return reply.code(500).send({ error: `${computerWord({ start: true })} did not make the repo. Try again.` });
     };
     // The folder is made here, in one step: a folder that came in meanwhile is refused, and only
     // this folder is removed on a failure.
     try {
       await mkdir(dest);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "EEXIST") return reply.code(409).send({ error: "A folder with this name is on your server." });
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return reply.code(409).send({ error: `A folder with this name is on ${computerWord()}.` });
       return failed(e);
     }
     try {
@@ -237,7 +238,7 @@ export function registerSetupActions(app: FastifyInstance, d: {
     const r = await d.first.start({ again, ...(typeof body?.repo === "string" ? { repo: body.repo } : {}) });
     if (r.ok) return r.view;
     if (r.why === "unknown-repo") return reply.code(400).send({ error: "Pick a repo of the list." });
-    if (r.why === "no-repo") return reply.code(409).send({ error: "No repo with push access is on your server. Do the step “Pick a repo” first." });
+    if (r.why === "no-repo") return reply.code(409).send({ error: `No repo with push access is on ${computerWord()}. Do the step “Pick a repo” first.` });
     if (r.why === "working") return reply.code(409).send({ error: "The first agent works now. Wait until it stops." });
     if (r.why === "busy") return reply.code(409).send({ error: "The agent starts now. Wait a moment." });
     return reply.code(500).send({ error: "The agent did not start. Press the button again." });

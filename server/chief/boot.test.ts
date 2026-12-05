@@ -266,6 +266,23 @@ describe("runChiefBoot", () => {
     return { order, d, scan, digest, relaunch };
   }
 
+  it("afterMonitor (the start of the shares) runs right after the monitor's start, before any other step; misconfigured too; also when the monitor's start throws", async () => {
+    const core = makeChiefCore({ ...LOG, CHIEF_DATA_DIR: await dataDir() }, { agents });
+    const { order, d } = steps(true);
+    const afterMonitor = vi.fn(() => { order.push("after monitor"); });
+    await runChiefBoot(core, { ...d, afterMonitor });
+    expect(order).toEqual(["monitor", "after monitor", "scan r1,r2,c1", "deliverer", "digest", "relaunch a1,fleet-master"]);
+    expect(afterMonitor).toHaveBeenCalledTimes(1);
+    const off = makeChiefCore({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_DATA_DIR: await dataDir() }, { agents, log: vi.fn() });
+    const s2 = steps(true);
+    await runChiefBoot(off, { ...s2.d, afterMonitor: () => { s2.order.push("after monitor"); } });
+    expect(s2.order).toEqual(["monitor", "after monitor"]);
+    const s3 = steps(true);
+    s3.d.startMonitor.mockImplementation(() => { s3.order.push("monitor"); throw new Error("no monitor"); });
+    await expect(runChiefBoot(core, { ...s3.d, afterMonitor: () => { s3.order.push("after monitor"); } })).rejects.toThrow("no monitor");
+    expect(s3.order).toEqual(["monitor", "after monitor"]);
+  });
+
   it("misconfigured core: starts the monitor and runs no other boot step", async () => {
     const core = makeChiefCore({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_DATA_DIR: await dataDir() }, { agents, log: vi.fn() });
     const { order, d } = steps(true);

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  applyPage, fmtClock, fmtElapsed, fmtSpan, liveStep, queueView, readPaneMode, shownMode, stepsSummary, toBlocks,
+  applyPage, emptyLine, fmtClock, fmtElapsed, fmtSpan, liveStep, queueView, readPaneMode, shownMode, stepsSummary, toBlocks,
   quietLabel, quietMs, quietSince, QUIET_AFTER_MS,
   PANE_MODE_KEY, type Block, type Held, type Shown, type ThreadItem, type ThreadPageRes,
 } from "./thread";
@@ -161,6 +161,16 @@ describe("pane mode", () => {
       expect(shownMode(pref, false, false)).toBe("thread");
       expect(shownMode(pref, null, false)).toBe("loading");
     }
+  });
+  it("the empty line: an agent with no terminal that waits for its first message says no messages, not loading", () => {
+    expect(emptyLine({ read: false, waitsFirst: false, shown: 0, busy: false })).toBe("loading");
+    expect(emptyLine({ read: false, waitsFirst: false, shown: 1, busy: false })).toBe("loading");
+    expect(emptyLine({ read: false, waitsFirst: true, shown: 0, busy: false })).toBe("none");
+    // Its first message is on its way (the outbox row shows): no empty line.
+    expect(emptyLine({ read: false, waitsFirst: true, shown: 1, busy: false })).toBeNull();
+    expect(emptyLine({ read: true, waitsFirst: false, shown: 0, busy: false })).toBe("none");
+    expect(emptyLine({ read: true, waitsFirst: false, shown: 0, busy: true })).toBeNull();
+    expect(emptyLine({ read: true, waitsFirst: false, shown: 3, busy: false })).toBeNull();
   });
   it("a worker whose kind is not known yet (its record is not in): never the terminal", () => {
     expect(shownMode("terminal", true, null)).toBe("loading");

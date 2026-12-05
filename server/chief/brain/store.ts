@@ -9,7 +9,7 @@
 import { randomInt } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { appendJsonl, appendJsonlRaw, atomicWrite, onChain, parseJsonl, readJsonl, readText } from "../files.js";
-import type { QueueKind } from "../kinds.js";
+import type { ScopeKind } from "../kinds.js";
 
 export type Via = "queue-tab" | "queue-telegram" | "issue-telegram" | "composer" | "master-tab" | "master-telegram";
 export type Reason = "differs-from-recommend" | "pr-changes" | "undo" | "undo-own" | "free-text" | "master-chat";
@@ -322,7 +322,7 @@ export function startDailyCompaction(d: {
 
 // ---- Rules (spec §6.1) ----
 
-export type RuleScope = { area: string; repo?: string; kind?: QueueKind; audience?: "all" | "workers" | "master" };
+export type RuleScope = { area: string; repo?: string; kind?: ScopeKind; audience?: "all" | "workers" | "master" };
 export type RuleOrigin = "user-line" | "master" | "panel" | "memory" | "distill";
 export type RuleSource = { origin: RuleOrigin; itemId?: string; agentId?: string; prUrl?: string; via?: string; memoryFile?: string; decisionAt?: number };
 export type RuleKind = "correction" | "decision" | "preference";
@@ -357,7 +357,7 @@ const isStr = (v: unknown): v is string => typeof v === "string";
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const optStr = (v: unknown) => v === undefined || isStr(v);
 const inSet = (set: object, v: unknown) => isStr(v) && Object.hasOwn(set, v);
-const QUEUE_KINDS = { pr: 1, choice: 1, preview: 1, question: 1, doc: 1 } satisfies Record<QueueKind, 1>;
+const QUEUE_KINDS = { pr: 1, choice: 1, preview: 1, question: 1, doc: 1 } satisfies Record<ScopeKind, 1>;
 const AUDIENCES = { all: 1, workers: 1, master: 1 } satisfies Record<NonNullable<RuleScope["audience"]>, 1>;
 const ORIGINS = { "user-line": 1, master: 1, panel: 1, memory: 1, distill: 1 } satisfies Record<RuleOrigin, 1>;
 const RULE_KINDS = { correction: 1, decision: 1, preference: 1 } satisfies Record<RuleKind, 1>;

@@ -277,6 +277,17 @@ describe("waitForRestart (the Telegram form, Agents with no terminal)", () => {
     expect(n).toBe(45);
   });
 
+  it("noLimit (a save that waits for idle agents): no end at 90 s; it ends when the start time is new or the page went away", async () => {
+    let n = 0;
+    const read = async () => { n++; return { bootAt: n === 300 ? 200 : 100 }; };
+    expect(await waitForRestart(100, () => true, { ...clock(), read, noLimit: true })).toBe(true);
+    expect(n).toBe(300); // 10 min
+    let live = true;
+    const read2 = async () => { n++; if (n === 400) live = false; return { bootAt: 100 }; };
+    expect(await waitForRestart(100, () => live, { ...clock(), read: read2, noLimit: true })).toBe(false);
+    expect(n).toBe(400);
+  });
+
   it("refuses a null base: false at once, no read", async () => {
     let n = 0;
     const read = async () => { n++; return { bootAt: 200 }; };

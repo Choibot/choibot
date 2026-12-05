@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import cookie from "@fastify/cookie";
 import { isTrustedProxyRequest } from "./frontproxy.js";
 import { isSessionValueValid } from "./session.js";
+import { isSitePreviewRequest } from "./sites/preview.js";
 
 const PUBLIC_PREFIXES = ["/_next", "/favicon.ico"];
 // A request whose socket peer is localhost. The console binds loopback and sets
@@ -20,6 +21,9 @@ export function registerAuth(app: FastifyInstance): void {
     // The hook endpoint is called by the local `claude` child with no cookie;
     // it is gated by a per-agent secret token instead (validated in the route).
     if (/^\/api\/agents\/[^/]+\/hook(\?|$)/.test(req.url)) return;
+    // A file of a site preview (GET/HEAD /site-preview/<key>/…, server/sites/preview.ts): the
+    // frame of "Look at it" has no origin of its own and sends no cookie. The key is the check.
+    if (isSitePreviewRequest(req.method, req.url)) return;
     // Loopback auto-trust: a localhost peer (SSH-forwarded browser, or the gate
     // proxying its already-authenticated traffic) is allowed without a cookie.
     // Remote peers are never loopback, so the public still needs the gate cookie.

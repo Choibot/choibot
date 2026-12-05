@@ -15,15 +15,16 @@ export function liveLead(lead: Lead, rows: LeadRow[] | null): Lead {
   const row = rows?.find((r) => r.leadId === lead.id);
   if (!row) {
     if (!rows) return lead;
-    const { host: _h, noTerminal: _n, ...kept } = lead;
+    const { host: _h, noTerminal: _n, stopped: _s, ...kept } = lead;
     return { ...kept, hostKnown: true };
   }
-  const { waits: _w, waitsLogin: _l, host: _h, noTerminal: _n, ...rest } = lead;
+  const { waits: _w, waitsLogin: _l, host: _h, noTerminal: _n, stopped: _s, ...rest } = lead;
   return {
     ...rest, status: row.status ?? lead.status, hostKnown: true,
     ...(row.waits ? { waits: true, ...(row.waitsLogin ? { waitsLogin: true } : {}) } : {}),
     ...(row.host ? { host: row.host } : {}),
     ...(row.noTerminal ? { noTerminal: row.noTerminal } : {}),
+    ...(row.stopped ? { stopped: row.stopped } : {}),
     ...(row.model ? { model: row.model } : lead.model ? { model: lead.model } : {}),
     ...(row.account ? { account: row.account } : lead.account ? { account: lead.account } : {}),
   };

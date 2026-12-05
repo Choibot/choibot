@@ -15,7 +15,11 @@ const SCRUB = [
   // The build method switch (server/agents/method.ts): the tests pin its default (no key).
   "AGENT_SPEC_FIRST",
 ];
+// Kept: the folder of playwright-core for the browser test (server/sites/preview.chromium.test.ts).
+// It names no data of the console.
+const KEEP = ["CHOIBOT_TEST_PLAYWRIGHT"];
 for (const k of Object.keys(process.env)) {
+  if (KEEP.includes(k)) continue;
   if (k.startsWith("CHIEF_") || k.startsWith("TELEGRAM_") || k.startsWith("CHOIBOT_") || SCRUB.includes(k)) delete process.env[k];
 }
 

@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { fetchAgent } from "../lib/agents";
+import type { PersonValue } from "../lib/queueActions";
 import { detailActions, type DetailAction } from "../lib/queueDetail";
 import { useDocVisible } from "../lib/useDocVisible";
 import { usePinAnswer } from "../lib/useQueueRun";
@@ -22,10 +23,10 @@ const POLL_MS = 3_000;
 
 export const pinHead = (agentTitle: string): string => `Agent "${agentTitle}" asks: pin this page?`;
 // Before the agent's name is known (or when it cannot be read): the short form of its id.
-const shortId = (id: string): string => (id.startsWith("agent-") ? id.slice(6) : id).slice(0, 8);
+export const shortId = (id: string): string => (id.startsWith("agent-") ? id.slice(6) : id).slice(0, 8);
 
-// The agent's name (its label), read one time. Null until it is known.
-function useAgentTitle(agentId: string, skip: boolean): string | null {
+// The agent's name (its label), read one time. Null until it is known. (A site ticket's head uses it too.)
+export function useAgentTitle(agentId: string, skip: boolean): string | null {
   const [label, setLabel] = useState<string | null>(null);
   useEffect(() => {
     if (skip) return;
@@ -136,17 +137,19 @@ export function PinFrame({ agentId, look, visible, phone = false, onChanged }: {
 // The class names of the view that holds the buttons (its own button look).
 export type PinCls = { b: string; pri: string; key: string; err: string; acts: string };
 
-// Pin · No (lib/queueDetail detailActions), and the text of a refusal at them.
+const PERSON: readonly string[] = ["pin", "keep", "replace", "no"] satisfies PersonValue[];
+// Pin · No (lib/queueDetail detailActions), and the text of a refusal at them. A site ticket's
+// Keep · No or Replace · No (SiteAsk.tsx) are the same buttons.
 export function PinButtonsView({ actions, busy, error, keys, cls, onAnswer }: {
-  actions: DetailAction[]; busy: boolean; error: string | null; keys: boolean; cls: PinCls; onAnswer: (v: "pin" | "no") => void;
+  actions: DetailAction[]; busy: boolean; error: string | null; keys: boolean; cls: PinCls; onAnswer: (v: PersonValue) => void;
 }) {
-  const acts = actions.filter((a): a is DetailAction & { id: "pin" | "no" } => a.id === "pin" || a.id === "no");
+  const acts = actions.filter((a): a is DetailAction & { id: PersonValue } => PERSON.includes(a.id));
   if (acts.length === 0) return null;
   return (
     <div className={s.answer}>
       <div className={`${cls.acts} ${s.btns}`} role="group" aria-label="Answer">
         {acts.map((a) => (
-          <button key={a.id} type="button" className={a.id === "pin" ? `${cls.b} ${cls.pri}` : cls.b} disabled={busy} onClick={() => onAnswer(a.id)}>
+          <button key={a.id} type="button" className={a.id !== "no" ? `${cls.b} ${cls.pri}` : cls.b} disabled={busy} onClick={() => onAnswer(a.id)}>
             {a.label}{keys && a.key ? <kbd className={cls.key}>{a.key}</kbd> : null}
           </button>
         ))}
@@ -156,7 +159,7 @@ export function PinButtonsView({ actions, busy, error, keys, cls, onAnswer }: {
   );
 }
 
-function PinButtons({ item, readOnly, phone, cls, onAnswer }: { item: QueueItem; readOnly: boolean; phone: boolean; cls: PinCls; onAnswer: (v: "pin" | "no") => void }) {
+export function PinButtons({ item, readOnly, phone, cls, onAnswer }: { item: QueueItem; readOnly: boolean; phone: boolean; cls: PinCls; onAnswer: (v: PersonValue) => void }) {
   const { busy, error } = usePinAnswer(item.id);
   return <PinButtonsView actions={detailActions(item, readOnly)} busy={busy} error={error} keys={!phone} cls={cls} onAnswer={onAnswer} />;
 }
@@ -165,7 +168,7 @@ function PinButtons({ item, readOnly, phone, cls, onAnswer }: { item: QueueItem;
 // buttons show only with `answer` (a paired device).
 export function PinPreview({ item, phone, agentTitle, answer, children }: {
   item: QueueItem; phone: boolean; agentTitle?: string; children?: ReactNode;
-  answer?: { readOnly: boolean; cls: PinCls; onAnswer: (v: "pin" | "no") => void };
+  answer?: { readOnly: boolean; cls: PinCls; onAnswer: (v: PersonValue) => void };
 }) {
   const fetched = useAgentTitle(item.agentId, agentTitle !== undefined);
   const visible = useDocVisible();

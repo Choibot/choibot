@@ -13,6 +13,7 @@ dist/
 .bot-data/
 .widgets-data/
 .pages-data/
+.sites-data/
 .agent-worktrees/
 *.tsbuildinfo
 .choibot-hooks.json

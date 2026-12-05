@@ -14,6 +14,7 @@ import { StateLine } from "../StateLine";
 import { cx as k } from "../settings/kit";
 import { More, Pending } from "./Fold";
 import c from "./Setup.module.css";
+import { computerWord } from "../../lib/edition";
 
 const POLL_MS = 1000;
 const TYPE_MS = 250;
@@ -154,7 +155,7 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
       </div>
     );
   }
-  if (clone.state === "done") return <p className={c.today}>{clone.repo} is on your server. The check runs now.</p>;
+  if (clone.state === "done") return <p className={c.today}>{clone.repo} is on {computerWord()}. The check runs now.</p>;
 
   if (waitsForRepos && list?.last.app) {
     return <ChooseCard appUrl={appUrl} moved={moved} emptyReads={emptyReads} reading={reading} listErr={listErr} onRead={() => void read(q.trim(), 0, { fresh: true })} />;
@@ -207,7 +208,7 @@ export function RepoStep({ onDone }: { onDone: () => Promise<void> }) {
       </div>
       <div className={c.acts}>
         <button type="button" className={`${k.btn} ${k.primary}`} disabled={!pick || using} onClick={() => void use()}>{pick ? `Use ${pick.slug}` : "Use this repo"}</button>
-        {pick?.here && <span className={c.quiet}>It is on your server already.</span>}
+        {pick?.here && <span className={c.quiet}>It is on {computerWord()} already.</span>}
       </div>
       {list?.last.capped && <p className={c.quiet}>The list holds the 500 repos you pushed to last.</p>}
       {app ? (

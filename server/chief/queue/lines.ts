@@ -67,6 +67,15 @@ function pinBody(a: Answer): string {
   throw new Error("a pin ticket takes only pin or no");
 }
 
+// A site ticket (server/sites): the agent gets one word. Only the person's answer has a line.
+function siteBody(a: Answer): string {
+  if (a.by !== "user") throw new Error("a site ticket takes only the user's answer");
+  if (a.value === "keep") return "site: kept";
+  if (a.value === "replace") return "site: replaced";
+  if (a.value === "no") return "site: no";
+  throw new Error("a site ticket takes only keep, replace or no");
+}
+
 export function formatAnswerLine(item: QueueItem, a: Answer): string {
   // Fail closed: only a `by: "user"` answer keeps its lines; any other author is flattened.
   const said = a.text === undefined ? undefined : a.by === "user" ? userText(a.text) : flat(a.text);
@@ -86,6 +95,7 @@ export function formatAnswerLine(item: QueueItem, a: Answer): string {
     }
     case "question": body = item.pin ? pinBody(a) : `question: ${text ?? ""}`; break;
     case "pr": case "preview": case "doc": body = reviewBody(kind, a, text); break;
+    case "site": body = siteBody(a); break;
     // The console's own ticket has no agent and no answer: no line ever goes out for it.
     case "deploy": throw new Error("a deploy ticket has no answer line");
     case "limit": throw new Error("a usage-limit ticket has no answer line");

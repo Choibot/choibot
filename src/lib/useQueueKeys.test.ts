@@ -345,3 +345,13 @@ describe("a pin ticket: p and n", () => {
     expect(act("p", { focused: undefined })).toBeNull();
   });
 });
+
+describe("a site ticket: n, and no key for Keep or Replace", () => {
+  const facts = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+  const site = item({ kind: "site", choice: undefined, site: facts });
+  it("n says no; p, r, a, o and Enter do nothing; k still moves", () => {
+    expect(act("n", { focused: site })).toEqual({ t: "no" });
+    for (const k of ["p", "r", "a", "c", "o", "m", "Enter", "1"]) expect(act(k, { focused: { ...site, recommend: rec } as QueueItem }), k).toBeNull();
+    expect(act("k", { focused: site })).toEqual({ t: "move", by: -1 });
+  });
+});

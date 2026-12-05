@@ -48,6 +48,9 @@ export type HookPayload = {
   agent_type?: string;
   // Notification payload: what it is for (absent on the headless host's synthetic one).
   notification_type?: string;
+  // The headless host's synthetic Notification (source TURN_ENDED, events.ts): the time of the
+  // result of the turn that it speaks of. Not checked here.
+  ended_at?: unknown;
 };
 
 export type HookStatus = {

@@ -16,6 +16,7 @@ import { gateUser, type ChiefGate } from "../chief/gate.js";
 import { parseScan, PATH_RULE, SHARE_TIMEOUT_MS, SHARE_TOOL_RE, toolProblem, toolRunner, type RunTool } from "../chief/queue/shareTool.js";
 import { envFileWritable, envWriteBusy, EnvWriteError, writeEnvFile } from "./envfile.js";
 import { NEEDS_CHIEF } from "./api.js";
+import { computerWord } from "../edition.js";
 
 // The tool the share routes use now. Settings changes it in place.
 export type ShareToolSetting = { path: string | null };
@@ -82,7 +83,7 @@ export function registerShareSettings(app: FastifyInstance, d: ShareSettingsDeps
       await writeEnvFile(d.envFile, { SHARE_TOOL: next });
     } catch (e) {
       log(`[settings] share tool not saved: ${e instanceof EnvWriteError ? e.message : "the write failed"}`);
-      return reply.code(500).send({ error: "Not saved: the settings file of your server could not be written." });
+      return reply.code(500).send({ error: `Not saved: the settings file of ${computerWord()} could not be written.` });
     }
     d.setting.path = next;
     log(`[settings] share tool ${next ? "set" : "removed"} by device ${caller.device ?? "?"}`);

@@ -241,4 +241,12 @@ describe("closedAt and canUndo", () => {
     expect(canUndo(pinned, min(5), 10 * 60_000, false)).toBe(false);
     expect(canUndo(no, min(5), 10 * 60_000, false)).toBe(true);
   });
+  it("a site ticket has no undo: not after Keep, Replace or No", () => {
+    const site = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+    for (const value of ["keep", "replace", "no"]) {
+      const t = answered("q1", T0, min(4), { kind: "site", site, answer: { value, by: "user", via: "tab", at: min(4) } });
+      expect(canUndo(t, min(5), 10 * 60_000, false), value).toBe(false);
+    }
+    expect(kindWord(ticket("q1", T0, { kind: "site", site }))).toBe("Site");
+  });
 });

@@ -14,7 +14,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { fetchLeadsState, fetchRemovedLeads, fetchRemoval, removeLead, restoreLead, type LeadRow, type RemovalInfo, type RemovedLeadRow } from "../../lib/leads";
 import { afterRemoveFailed, confirmLines, removedRowLines, workersLeftLine } from "../../lib/leadRemoval";
-import { ABOUT_READING, ABOUT_SAVED, JOB_WORDS, aboutEditView, leadRowView, readLeadAbout, saveLeadAbout } from "../../lib/leadJob";
+import { ABOUT_READING, ABOUT_SAVED, JOB_WORDS, aboutEditView, leadRowView, missingRepoShown, readLeadAbout, saveLeadAbout } from "../../lib/leadJob";
 import { COORDINATOR_ID, coordinatorLine, coordinatorTone, fetchCoordinator, type CoordinatorView } from "../../lib/coordinator";
 import { statusDot } from "../../lib/agentGroups";
 import { AVATAR_VARIANTS, avatarVariant } from "../../lib/leadAvatar";
@@ -134,7 +134,7 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
   // The one sign-in of the lead and the helpers: a lead that waits, waits for it.
   const one = useOneSignIn()?.active === true;
   // One form at a time: the new lead, the repos of one area, or the about text of one role area.
-  const [form, setForm] = useState<{ kind: "new" } | { kind: "edit"; area: string } | { kind: "about"; area: string } | null>(null);
+  const [form, setForm] = useState<{ kind: "new"; job?: boolean } | { kind: "edit"; area: string } | { kind: "about"; area: string } | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   // The lead whose in-place approval is open (temporary: only while the server reports its wait).
@@ -308,7 +308,7 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
               </Fragment>
             ); })}
             {form?.kind === "new" && (
-              <NewLeadForm allRepos={allRepos} leads={rows} removed={removed} onCancel={close}
+              <NewLeadForm allRepos={allRepos} leads={rows} removed={removed} onCancel={close} onKind={(k) => setForm({ kind: "new", job: k === "job" })}
                 onStarted={(area) => { setForm(null); void load().then(() => setDone(`Lead ${area} is starting. Its row in the sidebar opens it.`)); }} />
             )}
           </Block>
@@ -329,7 +329,9 @@ export function LeadsSettings({ go, openAgent }: SectionProps) {
           )}
           {done && <Note>{done}</Note>}
           {rows.length > 0 && <Note>Each lead has its own avatar, made from its area name. Press an avatar to change it.</Note>}
-          <Note>Missing a repo? <button type="button" className={`${s.btn} ${s.link}`} onClick={() => go("repos")}>Add it in Repos</button>.</Note>
+          {missingRepoShown(read && "rows" in read ? rows : null, !form ? null : form.kind === "about" ? "about" : form.kind === "new" && form.job ? "job" : "code") && (
+            <Note>Missing a repo? <button type="button" className={`${s.btn} ${s.link}`} onClick={() => go("repos")}>Add it in Repos</button>.</Note>
+          )}
           <CoordinatorRow openAgent={openAgent} one={one} />
         </>
       )}

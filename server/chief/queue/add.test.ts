@@ -7,6 +7,7 @@ import type { AgentRecord } from "../../agents/store.js";
 import type { Caller } from "../auth.js";
 import { QueueStore } from "./store.js";
 import { ALREADY_PAGE } from "../../pages/store.js";
+import { SiteStore } from "../../sites/store.js";
 import { addItem, createdByOf, LOCAL_PR_OWN_BRANCH, QueueAddError, type AddDeps } from "./add.js";
 import { FILE_HELPER_MAX_BYTES, FILE_MAX_BYTES, withFileLock } from "./files.js";
 import { setCloneExec, type Run } from "../../agents/agentclone.js";
@@ -750,5 +751,115 @@ describe("addItem files with strong protection (read through the helper)", () =>
     expect(e.message).toBe('files.0: "b.bin": no room: the files of all tickets may use 1 GB; 8.0 MB are in use and this file has 1.0 MB. ' +
       "Send a smaller file, or name its path in the body. Room comes back when old tickets with files go (30 days after their close).");
     expect(readdirSync(join(root, "queue", "media"))).toEqual([first.id]);
+  });
+});
+
+// A site ticket (server/sites): the agent offers a folder of files; the console copies it into a
+// new offered copy inside the request.
+describe("addItem: a site ticket", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const wt = () => join(root, "wt");
+  const put = (rel: string, data: string | Buffer) => {
+    mkdirSync(join(wt(), "out", rel, ".."), { recursive: true });
+    writeFileSync(join(wt(), "out", rel), data);
+  };
+  const sites = () => new SiteStore(join(root, "sites"));
+  const copies = () => existsSync(join(root, "sites")) ? readdirSync(join(root, "sites")).filter((n) => n !== "log.jsonl") : [];
+  const ask = (files: string[], replaces?: string) => ({
+    kind: "site" as const, title: "Landing page", body: "The new landing page, ready to look at.",
+    site: { dir: "out", files, ...(replaces ? { replaces } : {}) },
+  });
+  beforeEach(() => { mkdirSync(join(wt(), "out"), { recursive: true }); });
+
+  it("copies the files into an offered copy; the ticket carries the summary and the answer names the site", async () => {
+    put("index.html", "<p>Mail ann@example.com</p>");
+    put("img/a.png", PNG);
+    const store = sites();
+    const { d, store: queue } = mk({ rec: rec({ cwd: wt(), label: "Shop front" }), sites: store });
+    const r = await addItem(d, "a1", ask(["index.html", "img/a.png"]), cb);
+    expect(r).toMatchObject({ created: true, site: expect.stringMatching(/^s[0-9a-z]{8}$/) });
+    const site = (await store.get(r.site!))!;
+    expect(site).toMatchObject({ state: "offered", title: "Landing page", agentId: "a1", agentName: "Shop front" });
+    expect(readFileSync(join(store.filesDir(site), "img", "a.png"))).toEqual(PNG);
+    expect(await queue.get(r.id)).toMatchObject({
+      kind: "site", status: "open", blocking: false,
+      site: { id: site.id, files: 2, names: ["index.html"], pictures: 1, warnings: [{ file: "index.html", kind: "email" }], checks: 1, topLinks: 0 },
+    });
+  });
+
+  it("a refused copy: 400, no ticket, no part copy", async () => {
+    put("index.html", "x");
+    symlinkSync(join(wt(), "out", "index.html"), join(wt(), "out", "b.html"));
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    const e = await addItem(d, "a1", ask(["index.html", "b.html"]), cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e).toMatchObject({ status: 400, message: 'site: "b.html": is a symlink' });
+    const named = await addItem(d, "a1", ask(["about.html"]), cb).catch((x) => x);
+    expect(named).toMatchObject({ status: 400, message: "site: The site has no index.html at the top of its folder." });
+    expect(await store.list()).toEqual([]);
+    expect(copies()).toEqual([]);
+  });
+
+  it("over the time limit: refused with the spec's words, no part copy", async () => {
+    put("index.html", "x");
+    put("a.css", "p{}");
+    let t = 0;
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites(), siteNow: () => (t += 40_000) });
+    const e = await addItem(d, "a1", ask(["index.html", "a.css"]), cb).catch((x) => x);
+    expect(e).toMatchObject({ status: 400, message: "site: The site is too large to copy." });
+    expect(await store.list()).toEqual([]);
+    expect(copies()).toEqual([]);
+  });
+
+  it("a new version names a kept site: its title rides on the ticket; any other id is refused before a copy", async () => {
+    put("index.html", "v2");
+    const store = sites();
+    const old = await store.begin();
+    await old.add("index.html", Buffer.from("v1"));
+    const first = await old.finish({ title: "Shop", agentId: "a1", agentName: "Shop front", warnings: [] });
+    const { d, store: queue } = mk({ rec: rec({ cwd: wt() }), sites: store });
+    const offered = await addItem(d, "a1", ask(["index.html"], first.id), cb).catch((x) => x);
+    expect(offered).toMatchObject({ status: 400, message: `site.replaces: ${first.id} is not a kept site` });
+    await store.keep(first.id, "laptop");
+    const r = await addItem(d, "a1", ask(["index.html"], first.id), cb);
+    expect((await queue.get(r.id))!.site).toMatchObject({ replaces: first.id, replacesTitle: "Shop" });
+    expect((await store.get(r.site!))!.replaces).toBe(first.id);
+    const none = await addItem(d, "a1", ask(["index.html"], "s99999999"), cb).catch((x) => x);
+    expect(none).toMatchObject({ status: 400, message: "site.replaces: s99999999 is not a kept site" });
+    expect(copies().sort()).toEqual([first.id, r.site!].sort());
+  });
+
+  it("no sites store: 503 and no read", async () => {
+    put("index.html", "x");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    expect(await addItem(d, "a1", ask(["index.html"]), cb).catch((x) => x)).toMatchObject({ status: 503, message: "site tickets are not available on this console" });
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("the queue store fails: the offered copy is deleted", async () => {
+    put("index.html", "x");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    vi.spyOn(store, "add").mockRejectedValueOnce(new Error("disk full"));
+    await expect(addItem(d, "a1", ask(["index.html"]), cb)).rejects.toThrow("disk full");
+    expect(copies()).toEqual([]);
+  });
+
+  it("with strong protection each file is read as the agent", async () => {
+    put("index.html", "<h1>x</h1>");
+    put("css/a.css", "p{}");
+    const asked: string[] = [];
+    setCloneExec({ sudo: "/usr/bin/sudo", helper: "/x/choibot-agent-exec", uid: 4242 }, (_bin, args, _o, done) => {
+      asked.push(`${args[4]} ${args[5]} ${args[6]}`);
+      done(null, readFileSync(args[5]!), Buffer.alloc(0));
+    });
+    try {
+      const store = sites();
+      const { d } = mk({ rec: rec({ cwd: wt() }), sites: store });
+      const r = await addItem(d, "a1", ask(["index.html", "css/a.css"]), cb);
+      expect(asked).toEqual([`read-file ${join(wt(), "out", "index.html")} 5242880`, `read-file ${join(wt(), "out", "css", "a.css")} 5242880`]);
+      expect(readFileSync(join(store.filesDir((await store.get(r.site!))!), "css", "a.css"), "utf8")).toBe("p{}");
+    } finally {
+      setCloneExec(null);
+    }
   });
 });

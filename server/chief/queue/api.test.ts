@@ -457,6 +457,13 @@ describe("POST /api/queue", () => {
     expect(addQueue).not.toHaveBeenCalled();
   });
 
+  it("a site ticket's answer names its copy: {id, site}", async () => {
+    await rebuild({ add: async () => ({ id: "q00000001", created: true, site: "s00000001" }) });
+    const res = await post("/api/queue", A1, { kind: "site", title: "Landing page", body: "b", site: { dir: "out", files: ["index.html"] } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ id: "q00000001", site: "s00000001" });
+  });
+
   it("any other add failure → 500 with a fixed message, logged", async () => {
     await rebuild({ add: async () => { throw new Error("disk full /secret/path"); } });
     const res = await post("/api/queue", A1, Q);

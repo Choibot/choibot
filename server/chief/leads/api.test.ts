@@ -269,6 +269,24 @@ describe("GET /api/leads", () => {
     } finally { RECORDS["lead-app-shop"] = saved; }
   });
 
+  it("each row says whether the lead's program with no terminal stopped (twice: two quick ends in a row)", async () => {
+    await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
+    await areas.set("infra", { repos: ["infra"] });
+    const rows = async () => (await app.inject({ method: "GET", url: "/api/leads", headers: hdr("w1") })).json();
+    const stopped = async (area: string) => (await rows()).find((x: any) => x.area === area).stopped;
+    expect(await stopped("app-shop")).toBeNull();
+    expect(await stopped("infra")).toBeNull();
+    const saved = RECORDS["lead-app-shop"];
+    try {
+      RECORDS["lead-app-shop"] = { ...saved, host: "headless", status: "error" };
+      expect(await stopped("app-shop")).toEqual({ twice: false });
+      RECORDS["lead-app-shop"] = { ...saved, host: "headless", status: "error", quickEnds: 3 };
+      expect(await stopped("app-shop")).toEqual({ twice: true });
+      RECORDS["lead-app-shop"] = { ...saved, host: "headless", status: "idle", quickEnds: 3 };
+      expect(await stopped("app-shop")).toBeNull();
+    } finally { RECORDS["lead-app-shop"] = saved; }
+  });
+
   it("a lead that waits for the second sign-in says so in its row (the page reads it, never guesses it)", async () => {
     await areas.set("app-shop", { repos: ["app-shop"], leadId: "lead-app-shop" });
     waiting = new Set(["lead-app-shop"]);

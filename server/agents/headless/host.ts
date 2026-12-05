@@ -247,10 +247,10 @@ export class HeadlessHost implements AgentHost {
   // message above HEADLESS_MAX_BYTES as JSON; nothing logged or written. Never rejects.
   // msgId (the page's line): a msgId that the send log has (open, or taken and kept) adds nothing
   // and gives "sent": the page's outbox gives it again after a console restart.
-  async send(id: string, text: string, msgId?: string): Promise<HostSendResult> {
+  // uuid: the uuid of the line (the stream check of wiring.ts gives it, to know the lines of it).
+  async send(id: string, text: string, msgId?: string, uuid: string = randomUUID()): Promise<HostSendResult> {
     if (!SAFE_ID.test(id) || !this.has(id)) return "not-live";
     const t = wellFormed(text);
-    const uuid = randomUUID();
     const json = userLine(uuid, t);
     if (json.length > HEADLESS_MAX_BYTES) return { refused: "too-large", bytes: json.length, limit: HEADLESS_MAX_BYTES }; // ASCII: chars = bytes
     try {

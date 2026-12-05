@@ -26,6 +26,15 @@ export const ABOUT_READING = "Reading the text…";
 // The first choice of "New lead": the code form of today, or the job form (the plan's words).
 export const LEAD_KINDS = { code: "For code", job: "For a job" } as const;
 
+// The line "Missing a repo? Add it in Repos." of the leads page: only for a person who gives a lead
+// repos. `leads` null: not read (yet). `form`: the open form (a new lead for code or for a job, a
+// job lead's "About your work").
+export function missingRepoShown(leads: readonly { role?: unknown }[] | null, form: keyof typeof LEAD_KINDS | "about" | null): boolean {
+  if (form) return form === "code";
+  if (!leads) return false;
+  return leads.length === 0 || leads.some((l) => !l.role);
+}
+
 // Every word of the job form, in one place (a test checks them).
 export const JOB_WORDS = {
   role: "Role",

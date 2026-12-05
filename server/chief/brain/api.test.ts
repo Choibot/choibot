@@ -19,7 +19,7 @@ import { readJsonl } from "../files.js";
 import { makeGate } from "../gate.js";
 import { chiefPaths, type ChiefPaths } from "../paths.js";
 import { ChiefTelegram } from "../telegram.js";
-import { registerBrainApi, type BrainApiDeps } from "./api.js";
+import { registerBrainApi, SITE_SCOPE_ERR, type BrainApiDeps } from "./api.js";
 import { proposalFile, type DistillReport, type Proposal } from "./distill.js";
 import { isoWeek } from "./metrics.js";
 import { ClassifiedLog, DecisionLog, RULE_ID, RuleStore, type Rule, type RuleEvent } from "./store.js";
@@ -241,6 +241,15 @@ describe("POST /api/brain/rules from USER", () => {
     expect(add.scope).toEqual({ area: "app-shop", kind: "doc" });
   });
 
+  it("a rule cannot be scoped to site tickets: 400 with its own error, nothing written", async () => {
+    for (const h of [userHdr, master]) {
+      const res = await post(R, h, { ...ADD, scope: { area: "*", kind: "site" } });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: SITE_SCOPE_ERR });
+    }
+    expect(existsSync(paths.rules)).toBe(false);
+  });
+
   it("a duplicate answers 409 {error: duplicate, id} — also of a candidate, so the caller can confirm that id", async () => {
     const cand = await addId(userHdr, { ...ADD, state: "candidate" });
     const res = await post(R, userHdr, { ...ADD, text: "  always RUN the tests!  " });
@@ -456,6 +465,15 @@ describe("POST /api/brain/rules/:id", () => {
     expect(ret.json()).toMatchObject({ id, state: "retired" });
     const last = (await ruleEvents()).at(-1);
     expect(last).toMatchObject({ ev: "retire", id, by: "user", why: "old [redacted]" });
+  });
+
+  it("an edit cannot move a rule's scope to site tickets", async () => {
+    const id = await addId(userHdr, ADD);
+    const before = (await ruleEvents()).length;
+    const res = await post(`${R}/${id}`, userHdr, { scope: { area: "*", kind: "site" } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: SITE_SCOPE_ERR });
+    expect(await ruleEvents()).toHaveLength(before);
   });
 
   it("404s an unknown or malformed id, 409s a retired rule, 400s via telegram and bad fields", async () => {

@@ -19,6 +19,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { XtermTerminal } from "./XtermTerminal";
 import { AgentComposer, type ComposerHandle } from "./Composer";
 import { ThreadView } from "./ThreadView";
+import { filesButton } from "../lib/rail";
 import { useOutbox } from "../lib/useOutbox";
 import { PromptCard } from "./PromptCard";
 import { WidgetStrip, widgetsKnown } from "./WidgetStrip";
@@ -31,6 +32,7 @@ import { SubAgentsIcon, SubAgentsPanel } from "./SubAgents";
 import { useSubPanel } from "../lib/useSubAgents";
 import { hasOpenWork, quickControl, quickMode, quickOpen, quickPanel, readQuickChoice, seenWork, writeQuickOpen, type SeenWork } from "../lib/workQuick";
 import { LoginLimitLine } from "./LoginLimitLine";
+import { SleptLine } from "./SleptLine";
 import { LoginList, LoginPick, loginButtonText, useAgentLogin } from "./LoginPick";
 import { usePaneModel } from "./ModelPick";
 import { CheckIcon, FileIcon, MoreIcon } from "./SideIcons";
@@ -128,11 +130,13 @@ function useChangedCount(agentId: string, on: boolean): number | null {
 // `leadHost`: a lead's pane (with `headless` from its row's host): the ⋯ items of lib/leadHost.ts;
 // `noTerminal` is its row's item for the move to no terminal. A lead with no terminal also gets the
 // line under the user's last message (sending…, then sent).
-export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, composerHint, work, leadHost }: {
+export function AgentPane({ agentId, label, branch, status: statusHint, stateWord, canStop = false, queue, activity, filesOpen = false, onToggleFiles, onBack, headExtra, metaExtra, avatar, idleText, model, account, onRenamed, headless = false, hostOff = false, workFolder = false, composerHint, work, leadHost }: {
   // `stateWord`: a limit is in the way of the agent ("stopped at a limit", "waits for a login").
   agentId: string; label?: string; branch?: string | null; status?: string; stateWord?: string | null; canStop?: boolean; queue?: UseQueue; activity?: { shown: boolean; toggle: () => void }; idleText?: string;
   filesOpen?: boolean; onToggleFiles?: () => void; onBack?: () => void; headExtra?: ReactNode; metaExtra?: string; avatar?: ReactNode;
   model?: string | null; account?: string | null; onRenamed?: (title: string) => void; headless?: boolean | null; hostOff?: boolean;
+  // A role lead's worker (lib/agents AgentSession): its files are those of its work folder.
+  workFolder?: boolean;
   // The message box's own line (Composer `hint`).
   composerHint?: string;
   work?: WorkActions;
@@ -326,7 +330,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
   const onHostAct = useCallback((key: PaneAction["key"]) => {
     if (key === "log") { setLogOpen(true); return; }
     setActing("move");
-    void moveLead(agentId, key === "to-terminal" ? "terminal" : "headless").then((r) => {
+    void moveLead(agentId, "headless").then((r) => {
       const m = moveLine(r);
       show("move", m.ok, m.line);
       readLeadsNow();
@@ -404,10 +408,10 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
     return () => clearTimeout(t);
   }, [stripKnown, threadIn]);
   const showFiles = worker && (onToggleFiles !== undefined || (files ?? 0) > 0);
-  const filesText = files === null ? "Files" : files === 1 ? "1 file" : `${files} files`;
+  const filesBtn = filesButton(files, workFolder);
   // Not known yet: the button keeps the width of a count, so the buttons beside it do not move
   // when the count lands.
-  const filesShown = files === null ? <span style={{ visibility: "hidden" }}>0 files</span> : filesText;
+  const filesShown = files === null ? <span style={{ visibility: "hidden" }}>0 files</span> : filesBtn.text;
 
   // In the thread view a file dropped anywhere on the pane goes to the
   // composer, which uploads it and shows it above the text. (The terminal takes its own
@@ -452,6 +456,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
           quiet={quiet}
           agentId={agentId} queue={queue} hideActivity={activity ? !activity.shown : false} outbox={outbox}
           ack={leadHost && headless === true ? outbox.ack : null} ask={ask}
+          waitsFirst={stripKnown && headless === true && thread.available === false && thread.status === "idle"}
         />
       )}
       {card && showCard && (
@@ -526,7 +531,7 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               </span>
             )}
             {worker && onToggleFiles && (
-              <PhonePillButton onClick={onToggleFiles} pressed={filesOpen} label={filesText === "Files" ? "Changed files" : `${filesText} changed`}>
+              <PhonePillButton onClick={onToggleFiles} pressed={filesOpen} label={filesBtn.label}>
                 <FileIcon />{files ?? ""}
               </PhonePillButton>
             )}
@@ -604,11 +609,11 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
               ><FilesIcon /></button>
             )}
             {showFiles && (onToggleFiles ? (
-              <button type="button" className={s.files} aria-pressed={filesOpen} onClick={onToggleFiles} title={filesOpen ? "Hide the changed files" : "Show the changed files"}>
+              <button type="button" className={s.files} aria-pressed={filesOpen} onClick={onToggleFiles} title={`${filesOpen ? "Hide" : "Show"} ${filesBtn.what}`}>
                 <FilesIcon />{filesShown}
               </button>
             ) : (
-              <span className={s.files} title="Changed files in the worktree: see the Changes rail"><FilesIcon />{filesShown}</span>
+              <span className={s.files} title={filesBtn.still}><FilesIcon />{filesShown}</span>
             ))}
           </div>
           {headExtra && <div className={s.under}>{headExtra}</div>}
@@ -616,6 +621,8 @@ export function AgentPane({ agentId, label, branch, status: statusHint, stateWor
       )}
       {/* The Claude login of this agent is at its limit: one line and the button that moves it. */}
       <LoginLimitLine agentId={agentId} />
+      {/* A local edition: the computer slept while the agent was at work. */}
+      <SleptLine agentId={agentId} />
       {worker && <WidgetStrip agentId={agentId} agentName={title} onKnown={onStripKnown} />}
       <div className={`${s.body} composerCol`}>
         <div className={s.split} ref={splitRef}>

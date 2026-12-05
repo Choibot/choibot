@@ -13,6 +13,8 @@ export type AgentSession = {
   // one sign-in of the lead and the helpers is on.
   waitsLogin?: { until: number | null; signin?: true; one?: true };
   startedOn?: { from: string; until: number | null };
+  // A local edition: the computer slept while the agent was at work (server/wake.ts).
+  slept?: number;
   // Chief (spec §13): the agent id that spawned this one (a lead's workers carry the lead id).
   spawnedBy?: string;
   // The model of its last start (server/agents/store.ts runModel), and its own pick.
@@ -21,6 +23,9 @@ export type AgentSession = {
   host?: "headless";
   // A headless worker that this console does not run (its flag is off here): no Interrupt.
   hostOff?: true;
+  // A role lead's worker: it works in its area's folder, which has no git. Its files list
+  // (agentChangedFiles) is each file of that folder.
+  workFolder?: true;
   // The background work of the agent between turns (src/lib/bgWork.ts); absent = not known.
   bg?: BgTask[];
 };

@@ -199,8 +199,15 @@ export async function runChiefBoot(core: ChiefCore, d: {
   requeueDigest: () => Promise<void>;
   bootRelaunch: (ids: string[]) => Promise<unknown>;
   startMonitor: () => void;
+  // Right after the monitor's start (its first check), on every core, also when that start throws:
+  // the shares of the kept sites come back (sites/sharing.ts start()). Never throws.
+  afterMonitor?: () => void;
 }): Promise<{ relaunched: boolean }> {
-  d.startMonitor();
+  try {
+    d.startMonitor();
+  } finally {
+    d.afterMonitor?.();
+  }
   if (!core.active) return { relaunched: false };
   await d.bootScan([...new Set([...d.resumed, ...d.cold, ...(d.leads ?? [])])]);
   d.startDeliverer();

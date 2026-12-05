@@ -72,6 +72,6 @@ describe("the lead view", () => {
   it("the lead pane's host is not known until the live row: page.tsx passes leadHeadless, MasterView null for no row", () => {
     expect(readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8")).toContain("headless={leadHeadless(leadSel)}");
     expect(readFileSync(new URL("../components/MasterView.tsx", import.meta.url), "utf8"))
-      .toContain('headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : false}');
+      .toContain('headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : masterHeadless(status)}');
   });
 });

@@ -58,7 +58,7 @@ import { maskDeep } from "../../secrets/mask.js";
 
 export type QueueApiDeps = {
   gate: ChiefGate; undoMs: number; store: QueueStore; actions: QueueActions;
-  add: (agentId: string, input: AddInputValue, createdBy: CreatedBy) => Promise<{ id: string; created: boolean; note?: string }>;
+  add: (agentId: string, input: AddInputValue, createdBy: CreatedBy) => Promise<{ id: string; created: boolean; note?: string; site?: string }>;
   events: Pick<EventQueue, "addQueue">; agents: Pick<SessionStore, "load">;
   weekMetrics: () => Promise<Counts>; hardened(): boolean;
   prWatch: Pick<PrWatch, "refreshSoon">; previewEnabled: boolean;
@@ -298,11 +298,12 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     const v = parseAddInput(body, { previewEnabled: d.previewEnabled });
     if (!v.ok) return reply.code(400).send({ error: v.error });
     const rec = await d.agents.load(agentId);
-    const { id, created, note } = await d.add(agentId, v.value, createdByOf(caller, rec));
+    const { id, created, note, site } = await d.add(agentId, v.value, createdByOf(caller, rec));
     if (workItem) await d.work!.link(agentId, workItem, id);
     if (created) await digest(id);
-    // An open ticket for the same PR took the add's place: the note says what was not taken.
-    return { id, ...(note ? { note } : {}) };
+    // An open ticket for the same PR took the add's place: the note says what was not taken. A
+    // site ticket names the id of its copy.
+    return { id, ...(site ? { site } : {}), ...(note ? { note } : {}) };
   }));
 
   // A notice (notice.ts): a plain ticket of a script that runs as the console's own account, on this

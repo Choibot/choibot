@@ -148,10 +148,21 @@ check_system() {
       "What works: a Linux server with systemd, for example Ubuntu 24.04 with 4 GB of memory." \
       "Open SSH to that server and paste the install line there."
   fi
-  if grep -qi microsoft /proc/version 2>/dev/null; then
-    stop "This is Linux inside Windows (WSL). $NAME needs a real Linux server." \
-      "What works: a Linux server with systemd, for example Ubuntu 24.04 with 4 GB of memory." \
-      "Open SSH to that server and paste the install line there."
+  # Linux inside Windows (WSL): only the local app's own system, which its set-up script made
+  # (deploy/local/guest-setup.sh). All three must hold: that script set CHOIBOT_LOCAL=wsl, the
+  # kernel is WSL2, and systemd is process 1 with this user's service manager answering.
+  # The install test gives a made-up /proc (CHOIBOT_TEST_PROC, only a folder of a test root).
+  case ${CHOIBOT_TEST_PROC:-} in /tmp/"$CLI"-it-*/proc) cs_proc=$CHOIBOT_TEST_PROC ;; *) cs_proc=/proc ;; esac
+  if grep -qi microsoft "$cs_proc/version" 2>/dev/null; then
+    if [ "${CHOIBOT_LOCAL:-}" = wsl ] && grep -qi wsl2 "$cs_proc/version" \
+      && [ "$(cat "$cs_proc/1/comm" 2>/dev/null)" = systemd ] && { find_bus; user_bus; }; then
+      :
+    else
+      stop "This is Linux inside Windows (WSL). $NAME needs a real Linux server." \
+        "What works: a Linux server with systemd, for example Ubuntu 24.04 with 4 GB of memory." \
+        "Open SSH to that server and paste the install line there." \
+        "For Windows, use the Windows install line."
+    fi
   fi
   case $(uname -m) in
     x86_64 | amd64) ARCH=x64; NODE_SHA256=$NODE_SHA256_x64; GH_ARCH=amd64; GH_SHA256=$GH_SHA256_amd64 ;;

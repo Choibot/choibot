@@ -5,6 +5,7 @@ import { validBranchName } from "../../agents/worktree.js";
 import { PR_URL_RE } from "../../master/events.js";
 import { oneLine } from "../../text.js";
 import { isWidgetId } from "../../widgets/paths.js";
+import { isSiteId } from "../../sites/id.js";
 import type { QueueKind } from "../kinds.js";
 import { FILES_MAX } from "./files.js";
 import { isNotice } from "./notice.js";
@@ -21,7 +22,10 @@ const LABEL_MAX = 40, DETAIL_MAX = 200, WHY_MAX = 300, URL_MAX = 256, BRANCH_MAX
 const KEYS = ["A", "B", "C", "D", "E", "F"];
 const RULE_ID = /^r_[0-9a-z]{5}$/;
 // The kinds an agent may add. Never `deploy`: only the console itself makes that item (spec §5.7).
-const KINDS = ["pr", "choice", "preview", "question", "doc"] as const;
+const KINDS = ["pr", "choice", "preview", "question", "doc", "site"] as const satisfies readonly QueueKind[];
+// The most names one site list may carry: a bound of the body only. The site check
+// (server/sites/check.ts) refuses more than its own file limit with a line that says why.
+export const SITE_LIST_MAX = 1000;
 
 type Res<T> = { ok: true; value: T } | { ok: false; error: string };
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
@@ -48,6 +52,7 @@ export type AddInputValue = {
   doc?: { file: string };
   files?: { file: string }[];
   pin?: { widget: string };
+  site?: { dir: string; files: string[]; replaces?: string };
 };
 
 const option = z.object({
@@ -81,6 +86,15 @@ const filesBody = z.array(z.object({
 }).strict()).min(1).max(FILES_MAX);
 // A pin ticket: one widget of the agent's own (add.ts checks that it is there and not a page yet).
 const pinBody = z.object({ widget: z.unknown().refine(isWidgetId, "pin.widget must be a widget id") }).strict();
+// A site ticket: the folder of the site (relative to the agent's folder, as other ticket paths) and
+// the relative paths of its files, as `queue add` lists them. The server checks each name and reads
+// each file through the agent's boundary (add.ts): the list names files, it grants nothing.
+const notPath = (p: string) => !p.includes("\0");
+const siteBody = z.object({
+  dir: z.string().min(1).max(IMAGE_MAX).refine(notPath, "is not a path"),
+  files: z.array(z.string().min(1).max(IMAGE_MAX).refine(notPath, "is not a path")).min(1).max(SITE_LIST_MAX),
+  replaces: z.string().refine(isSiteId, "must be a site id").optional(),
+}).strict();
 const addBody = z.object({
   kind: z.enum(KINDS),
   // One line: control characters and whitespace runs collapse before the length check.
@@ -94,6 +108,7 @@ const addBody = z.object({
   doc: docBody.optional(),
   files: filesBody.optional(),
   pin: pinBody.optional(),
+  site: siteBody.optional(),
 }).superRefine((b, ctx) => {
   // One main form per ticket. With a page, the page carries the content and the body is its short
   // summary: Telegram, the master and a search read only the body, so it is required, and a long
@@ -124,7 +139,7 @@ const addBody = z.object({
     }
     if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for doc items" });
   }
-  const need = (name: "options" | "pr" | "preview" | "doc", kind: QueueKind): void => {
+  const need = (name: "options" | "pr" | "preview" | "doc" | "site", kind: QueueKind): void => {
     if (b.kind === kind && b[name] === undefined) ctx.addIssue({ code: "custom", path: [name], message: `is required for ${kind} items` });
     // A pr item may carry screenshots (overview decision 65): one ticket for a PR and its look.
     if (name === "preview" && b.kind === "pr") return;
@@ -132,7 +147,12 @@ const addBody = z.object({
       ctx.addIssue({ code: "custom", path: [name], message: name === "preview" ? "is only for preview and pr items" : `is only for ${kind} items` });
     }
   };
-  need("options", "choice"); need("pr", "pr"); need("preview", "preview"); need("doc", "doc");
+  need("options", "choice"); need("pr", "pr"); need("preview", "preview"); need("doc", "doc"); need("site", "site");
+  // A site ticket: the copy of the folder is what the person looks at.
+  if (b.kind === "site") {
+    if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for site tickets" });
+    if (b.files !== undefined) ctx.addIssue({ code: "custom", path: ["files"], message: "is not for site tickets" });
+  }
   // A pin ticket shows the live widget itself: no page of its own.
   if (b.pin !== undefined) {
     if (b.kind !== "question") ctx.addIssue({ code: "custom", path: ["pin"], message: "pin is only for question items" });
@@ -160,6 +180,7 @@ export function parseAddInput(body: unknown, o: { previewEnabled: boolean }): Re
   if (d.doc) v.doc = { file: d.doc.file };
   if (d.files) v.files = d.files.map((f) => ({ file: f.file }));
   if (d.pin) v.pin = { widget: d.pin.widget as string };
+  if (d.site) v.site = { dir: d.site.dir, files: d.site.files, ...(d.site.replaces !== undefined ? { replaces: d.site.replaces } : {}) };
   return { ok: true, value: v };
 }
 
@@ -218,6 +239,12 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
       }
       if (value === "reply") return done(true, true);
       return fail("value must be reply");
+    // A site ticket: only the person's keep (replace, for a new version of a kept site) or no.
+    case "site":
+      // The agent gets one word (lines.ts): no text goes with it.
+      if (text) return fail("a site answer takes no text");
+      if (item.site?.replaces) return value === "replace" || value === "no" ? done(false) : fail("value must be replace or no");
+      return value === "keep" || value === "no" ? done(false) : fail("value must be keep or no");
     // The console's own ticket (spec §5.7): no value is an answer. Deploy has its own route.
     case "deploy":
       return fail("a deploy ticket takes no answer: use Deploy");
@@ -243,6 +270,7 @@ export function parseRecommend(item: QueueItem, body: unknown): Res<{ value: str
   const ruleIds = [...new Set(r.data.ruleIds)];
   // Only the person answers a pin ticket, so nothing suggests an answer to it.
   if (item.pin) return fail("a pin item takes no recommend");
+  if (item.kind === "site") return fail("a site item takes no recommend");
   if (item.kind === "choice") {
     if (!item.choice?.options.some((x) => x.key === value)) return fail("value must be an option key");
   } else if (item.kind === "question") {

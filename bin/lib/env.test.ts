@@ -51,13 +51,15 @@ describe("env schema", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("carries the three switches of the agents with no terminal as commented core keys, example 1", () => {
+  it("carries the switches of the agents with no terminal as commented core keys, example 1", () => {
     for (const k of NO_TERMINAL_KEYS) {
       expect(byKey(k), k).toMatchObject({ group: "core", commentedInExample: true, example: "1" });
-      expect(byKey(k).comment, k).toMatch(/new install/);
+      if (k !== "CLAUDE_ONE_SIGN_IN") expect(byKey(k).comment, k).toMatch(/Unset or 1/);
+      else expect(byKey(k).comment, k).toMatch(/new install/);
     }
     // A lead of strong protection moves only after the one sign-in.
     expect(byKey("AGENT_HEADLESS_LEADS").comment).toMatch(/one Claude sign-in/);
+    expect(byKey("AGENT_HEADLESS_CHIEF").comment).toMatch(/one Claude sign-in/);
   });
 
   it("carries the issues keys as commented examples in the right groups", () => {

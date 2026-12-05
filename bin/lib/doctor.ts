@@ -175,6 +175,36 @@ function agentAccountUids(env: Record<string, string>): number[] | null {
   return chief === null ? [agent] : [agent, chief];
 }
 
+// The edition of this install (CHOIBOT_EDITION): "local-mac" and "local-windows" are the console in a
+// small Linux system on a person's own computer (deploy/local/guest-setup.sh writes the key); any
+// other value, or none, is a server. Read here by itself: the environment first, then the settings.
+export const LOCAL_EDITIONS = ["local-mac", "local-windows"] as const;
+export function editionOf(opts: DoctorOpts, dotEnv: () => Map<string, string>): string {
+  let v = (opts.env ? opts.env.get("CHOIBOT_EDITION") : process.env.CHOIBOT_EDITION)?.trim();
+  if (!v) {
+    try {
+      v = dotEnv().get("CHOIBOT_EDITION")?.trim();
+    } catch {
+      v = undefined;
+    }
+  }
+  return v && (LOCAL_EDITIONS as readonly string[]).includes(v) ? v : "server";
+}
+
+// The clock: does the system say that it is in step with a time server (systemd's NTPSynchronized:
+// chrony or timesyncd)? A computer that slept can be behind by the sleep time; sign-ins and links
+// then fail. Not required: a server keeps its time, and this line only names the cause.
+export async function clockCheck(): Promise<{ ok: boolean; detail: string; hint: string }> {
+  const r = await run("timedatectl", ["show", "--property=NTPSynchronized", "--value"], { timeoutMs: 5000 });
+  const v = r.stdout.trim();
+  const ok = r.code === 0 && v === "yes";
+  return {
+    ok,
+    detail: ok ? "in step with a time server" : r.code === 0 && v === "no" ? "not in step with a time server" : "unknown (timedatectl gave no answer)",
+    hint: "Check the time service: chronyc tracking, or timedatectl timesync-status",
+  };
+}
+
 function checks(repoDir: string, opts: DoctorOpts): Check[] {
   const dotEnv = (): Map<string, string> => opts.env ?? readDotEnv(repoDir);
   // A .env that cannot be read: no "jobs" line (the ".env" line names the problem).
@@ -191,7 +221,7 @@ function checks(repoDir: string, opts: DoctorOpts): Check[] {
       required: true,
       check: async () => ({
         ok: process.platform === "linux",
-        detail: process.platform,
+        detail: `${process.platform}, edition: ${editionOf(opts, dotEnv)}`,
         hint: `${DISPLAY_NAME} supports Linux with systemd only`,
       }),
     },
@@ -367,6 +397,7 @@ function checks(repoDir: string, opts: DoctorOpts): Check[] {
         };
       },
     },
+    { name: "clock", required: false, check: () => clockCheck() },
     { name: "command", required: false, check: () => commandCheck(repoDir) },
     // Only for a strong install.
     ...(jobUids === null ? [] : [{ name: "jobs", required: false, check: async () => jobsLine(jobUids, opts.jobsIo ?? realJobsIo) }]),

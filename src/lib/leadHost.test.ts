@@ -6,15 +6,17 @@ import { onReadLeadsNow, readLeadsNow } from "./useLiveLead";
 const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("leadActions: what the ⋯ menu offers, from the row and the pane's status only", () => {
-  it("a lead with no terminal: its log, and the move to a terminal (idle only)", () => {
-    expect(leadActions({ headless: true, running: false })).toEqual([
-      { key: "log", label: "Show its log" },
-      { key: "to-terminal", label: "Open in a terminal" },
-    ]);
-    expect(leadActions({ headless: true, running: true })[1]).toEqual({ key: "to-terminal", label: "Open in a terminal", disabled: true, title: MOVE_IDLE_TEXT });
-    expect(MOVE_IDLE_TEXT).toBe("Possible when the lead is idle.");
+  it("an agent with no terminal: its log only (the way back to terminals is in Settings)", () => {
+    expect(leadActions({ headless: true, running: false })).toEqual([{ key: "log", label: "Show its log" }]);
+    expect(leadActions({ headless: true, running: true })).toEqual([{ key: "log", label: "Show its log" }]);
+    expect(leadActions({ headless: true })).toEqual([{ key: "log", label: "Show its log" }]);
     // The row never offers the move to no terminal for such a lead; the page adds none.
-    expect(leadActions({ headless: true, running: false, noTerminal: {} }).map((a) => a.key)).toEqual(["log", "to-terminal"]);
+    expect(leadActions({ headless: true, running: false, noTerminal: {} }).map((a) => a.key)).toEqual(["log"]);
+    expect(MOVE_IDLE_TEXT).toBe("Possible when the lead is idle.");
+  });
+  it("the master and the Coordinator pass no noTerminal: in a terminal no item, with no terminal the log", () => {
+    expect(leadActions({ headless: false })).toEqual([]);
+    expect(leadActions({ headless: true }).map((a) => a.key)).toEqual(["log"]);
   });
 
   it("a lead in a terminal: the move to no terminal only as the row gives it (no rule of the page)", () => {
@@ -26,8 +28,7 @@ describe("leadActions: what the ⋯ menu offers, from the row and the pane's sta
   it("heldReason: an item that cannot run gives its reason for the status line (a tap starts no move)", () => {
     const why = "Leads of the second account keep their terminal for now.";
     expect(leadActions({ headless: false, running: false, noTerminal: { why } }).map(heldReason)).toEqual([why]);
-    expect(leadActions({ headless: true, running: true }).map(heldReason)).toEqual([null, MOVE_IDLE_TEXT]);
-    expect(leadActions({ headless: true, running: false }).map(heldReason)).toEqual([null, null]);
+    expect(leadActions({ headless: true, running: true }).map(heldReason)).toEqual([null]);
     expect(leadActions({ headless: false, running: false, noTerminal: {} }).map(heldReason)).toEqual([null]);
   });
 });

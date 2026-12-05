@@ -163,6 +163,14 @@ describe("leadSystemPrompt with a role", () => {
     expect(agents).toContain(LEAD_MODEL_RULE);
     expect(agents).not.toContain("not available");
   });
+  // The proof run of 2026-12-04: the lead told its worker to "reply with the path in your final
+  // answer", the worker obeyed, and no ticket came.
+  it("with a work folder: the lead orders a `doc` item and a message to it, never an answer in the thread", () => {
+    const agents = sections(r).Agents;
+    expect(agents).toContain("Say in each prompt that the worker hands over its document with a `doc` item and then sends you a short message");
+    expect(agents).toContain("Never ask for the document, its path or a summary in the worker's final answer: you do not get that answer.");
+    expect(sections(leadSystemPrompt({ ...base, env: {} })).Agents).not.toContain("hands over");
+  });
   it("the queue section names the doc item form", () => {
     expect(sections(r).Queue).toContain('A result is a document: add a `doc` item: {"kind":"doc","title":"…","body":"<summary, at most 500 characters>","doc":{"file":"<path>.md"}}');
   });

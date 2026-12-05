@@ -57,9 +57,16 @@ export type AgentTurnEndEvent = { type: "agent-turn-end"; agentId: string; lastM
 // Emitted by the hook route when an agent stops and its last turn was cut by its Claude login:
 // the plan or a model of it is at its limit, or the model does not work (agents/stopwhy.ts).
 export type AgentStopEvent = { type: "agent-stop"; agentId: string; why: "limit" | "model" | "login" };
+// A local edition (wake.ts): the computer slept while the agent was at work (`at`: the time of the
+// wake), or the mark is gone at its next turn start (`at` null).
+export type AgentSleptEvent = { type: "agent-slept"; agentId: string; at: number | null };
 // Emitted by the hook route for EVERY hook it accepts (SessionStart included).
-// The fleet master's inbox derives the master's turn state from it.
-export type AgentHookEvent = { type: "agent-hook"; agentId: string; event: string; source?: string };
+// The fleet master's inbox derives the master's turn state from it. endedAt: the time of the
+// result that the console's own "turn ended" mark speaks of (headless/wiring.ts TURN_ENDED).
+export type AgentHookEvent = { type: "agent-hook"; agentId: string; event: string; source?: string; endedAt?: number };
+// The source of that mark (a Notification hook). Here so that an inbox reads it with no import of
+// the wiring; headless/wiring.ts exports it too.
+export const TURN_ENDED = "turn-ended";
 
 // Every IssueStore write. The fleet master's events (server/master/events.ts) read it.
 export type IssueEvent = { type: "issue"; issue: Issue };
@@ -96,6 +103,7 @@ export type ConsoleEvent =
   | CronRunEvent
   | AgentTurnEndEvent
   | AgentStopEvent
+  | AgentSleptEvent
   | AgentHookEvent
   | IssueEvent
   | BrainEvent

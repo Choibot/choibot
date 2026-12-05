@@ -283,3 +283,43 @@ describe("planAction: a pin ticket", () => {
     expect(planAction({ t: "pin" }, ctx({ ...pin, status: "answered" } as QueueItem))).toBeNull();
   });
 });
+
+// A site ticket (an agent offers a frozen copy of its web files): only Keep (Replace for a new
+// version) or No answers it, never with text, and not optimistic (the `pin` path).
+describe("a site ticket", () => {
+  const facts = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+  const site = item({ kind: "site", choice: undefined, site: facts });
+  const next = item({ kind: "site", choice: undefined, site: { ...facts, replaces: "s00000002", replacesTitle: "Old" } });
+  it("keep and no answer a new site; replace and no a new version; nothing else answers", () => {
+    expect(planAction({ t: "keep" }, ctx(site))).toEqual({ t: "answer", item: site, value: "keep" });
+    expect(planAction({ t: "no" }, ctx(site))).toEqual({ t: "answer", item: site, value: "no" });
+    expect(planAction({ t: "replace" }, ctx(site))).toBeNull();
+    expect(planAction({ t: "replace" }, ctx(next))).toEqual({ t: "answer", item: next, value: "replace" });
+    expect(planAction({ t: "keep" }, ctx(next))).toBeNull();
+    expect(planAction({ t: "snooze" }, ctx(site))).toEqual({ t: "snooze", item: site, minutes: 60 });
+    const rsite = { ...site, recommend: { value: "keep", why: "w", ruleIds: [], by: "fleet-master", at: 1 } } as QueueItem;
+    for (const a of [{ t: "reply" }, { t: "changes" }, { t: "send" }, { t: "accept" }, { t: "pick", key: "A" }, { t: "approve" }, { t: "pin" }] as const) {
+      expect(planAction(a, ctx(rsite, { draft: "keep", images: ["i1.png"] })), a.t).toBeNull();
+    }
+  });
+  it("keep and replace do nothing on another item, read-only, or a ticket that is not open", () => {
+    for (const o of [{ kind: "question" as const, choice: undefined }, {}, { kind: "question" as const, choice: undefined, pin: { widget: "w" } }]) {
+      expect(planAction({ t: "keep" }, ctx(item(o)))).toBeNull();
+      expect(planAction({ t: "replace" }, ctx(item(o)))).toBeNull();
+    }
+    expect(planAction({ t: "keep" }, ctx(site, { readOnly: true }))).toBeNull();
+    expect(planAction({ t: "keep" }, ctx({ ...site, status: "answered" } as QueueItem))).toBeNull();
+  });
+  it("the answer goes to the person's path (not optimistic), never to respond; a wrong value is not sent", async () => {
+    const sent: unknown[][] = [];
+    const respond = async () => { throw new Error("respond on a site ticket"); };
+    const pin = async (...a: unknown[]) => { sent.push(a); return true; };
+    expect(await runAnswer({ t: "answer", item: site, value: "keep" }, { respond, clearDraft: () => {}, pin })).toBe(true);
+    expect(await runAnswer({ t: "answer", item: site, value: "no" }, { respond, clearDraft: () => {}, pin })).toBe(true);
+    expect(await runAnswer({ t: "answer", item: next, value: "replace" }, { respond, clearDraft: () => {}, pin })).toBe(true);
+    expect(await runAnswer({ t: "answer", item: site, value: "replace" }, { respond, clearDraft: () => {}, pin })).toBe(false);
+    expect(await runAnswer({ t: "answer", item: next, value: "keep" }, { respond, clearDraft: () => {}, pin })).toBe(false);
+    expect(await runAnswer({ t: "answer", item: site, value: "reply", text: "yes" }, { respond, clearDraft: () => {}, pin })).toBe(false);
+    expect(sent).toEqual([[site, "keep"], [site, "no"], [next, "replace"]]);
+  });
+});

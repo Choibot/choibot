@@ -3,7 +3,7 @@
 // only when the master is idle, the Master tab holds no unsent draft, the tab
 // has been quiet for 30 s, and (digest only) 60 s have passed since the last
 // digest. See spec §3 and, for pushConsole, chief-of-staff spec §5.4 step 3.
-import type { EventHub } from "../events.js";
+import { TURN_ENDED, type EventHub } from "../events.js";
 import type { InputTracker } from "./draft.js";
 import { FLEET_MASTER_ID } from "./paths.js";
 
@@ -93,6 +93,9 @@ export class MasterInbox {
   surface: Surface = "tab";
   private turnState: Turn = "idle";
   private lastSignalAt: number;
+  // The last UserPromptSubmit, or this inbox's own send: the start of the last turn. A "turn
+  // ended" mark of the console (TURN_ENDED) with an older result speaks of a turn before it.
+  private lastSubmitAt = Number.NEGATIVE_INFINITY;
   private timeoutArmed = true;
   // Ordered by `since` (ties keep arrival order); in-flight messages stay in it.
   private queue: Queued[] = [];
@@ -122,7 +125,7 @@ export class MasterInbox {
     this.lastSignalAt = this.now();
     this.timeoutArmed = true;
     this.unsub = this.d.hub.subscribe((e) => {
-      if (e.type === "agent-hook" && e.agentId === this.agentId) this.onHook(e.event, e.source);
+      if (e.type === "agent-hook" && e.agentId === this.agentId) this.onHook(e.event, e.source, e.endedAt);
     });
     const ms = opts.tickMs ?? TICK_MS;
     if (ms > 0) {
@@ -141,8 +144,19 @@ export class MasterInbox {
     this.timer = undefined;
   }
 
-  onHook(event: string, source?: string): void {
-    // A hook of a sub-agent says nothing about the turn: it must not move the busy limit.
+  onHook(event: string, source?: string, endedAt?: number): void {
+    if (event === "UserPromptSubmit") this.lastSubmitAt = this.now();
+    // The console's own "turn ended" mark (an agent with no terminal: an interrupted turn has no
+    // Stop, headless/wiring.ts settle): the turn ended, unless a new one began after its result.
+    if (event === "Notification" && source === TURN_ENDED) {
+      if (endedAt !== undefined && this.lastSubmitAt > endedAt) return;
+      this.lastSignalAt = this.now();
+      this.timeoutArmed = true;
+      this.turnState = "idle";
+      return;
+    }
+    // Claude's own Notification and a hook of a sub-agent say nothing about the turn: they must
+    // not move the busy limit.
     if (event === "Notification" || event === "SubagentStart" || event === "SubagentStop") return;
     this.lastSignalAt = this.now();
     this.timeoutArmed = true; // a real master hook event re-arms the busy timeout
@@ -328,6 +342,7 @@ export class MasterInbox {
       if (viaTimeout) this.timeoutArmed = false;
       this.turnState = "busy";
       this.lastSignalAt = this.now();
+      this.lastSubmitAt = this.now();
     } finally {
       this.delivering = false;
     }

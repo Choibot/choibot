@@ -16,7 +16,7 @@ export type NewItem = Omit<QueueItem, "id" | "createdAt" | "updatedAt" | "status
 
 export const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
 const FILE_RE = /^(q[0-9a-z]{8})\.json$/;
-const KINDS = ["pr", "choice", "preview", "question", "doc", "deploy", "limit", "service"] as const satisfies readonly QueueItem["kind"][];
+const KINDS = ["pr", "choice", "preview", "question", "doc", "site", "deploy", "limit", "service"] as const satisfies readonly QueueItem["kind"][];
 const STATUSES = ["open", "answered", "auto", "undone", "withdrawn", "snoozed"] as const satisfies readonly QueueItem["status"][];
 const NEW_ID_TRIES = 10;
 
@@ -67,6 +67,9 @@ const storedItem = obj({
   service: obj({ what: z.enum(["start", "failed"]), name: z.string() }).optional(),
   rule: obj({ id: z.string() }).optional(),
   pin: obj({ widget: z.string() }).optional(),
+  site: obj({ id: z.string(), replaces: z.string().optional(), replacesTitle: z.string().optional(),
+    files: z.number(), bytes: z.number(), names: z.array(z.string()), pictures: z.number(), fonts: z.number(),
+    warnings: z.array(obj({ file: z.string(), kind: z.string() })), checks: z.number(), topLinks: z.number() }).optional(),
   recommend: obj({ value: z.string(), why: z.string(), ruleIds: z.array(z.string()), by: z.string(), at: z.number() }).optional(),
   answer: answerShape.optional(), history: z.array(answerShape),
   delivery: deliveryShape.optional(), withdrawal: deliveryShape.optional(),
@@ -78,6 +81,7 @@ const storedItem = obj({
   && (i.kind !== "choice" || i.choice !== undefined)
   && (i.kind !== "preview" || i.preview !== undefined)
   && (i.kind !== "doc" || i.doc !== undefined)
+  && (i.kind !== "site" || i.site !== undefined)
   && (i.kind !== "deploy" || i.deploy !== undefined)
   && (i.kind !== "limit" || i.limit !== undefined)
   && (i.kind !== "service" || i.service !== undefined));

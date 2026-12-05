@@ -6,7 +6,7 @@ import { chiefFetch, refusalSentence } from "./chief";
 
 type Deps = { fetch?: typeof fetch; storage?: Pick<Storage, "getItem"> | null };
 
-export type PaneAction = { key: "log" | "to-terminal" | "to-headless"; label: string; disabled?: true; title?: string };
+export type PaneAction = { key: "log" | "to-headless"; label: string; disabled?: true; title?: string };
 
 // The server's MOVE_IDLE_ERR, as the item's title while the lead runs.
 export const MOVE_IDLE_TEXT = "Possible when the lead is idle.";
@@ -14,13 +14,9 @@ export const LOG_EMPTY = "No log lines yet.";
 export const LOG_READ_ERR = "The log could not be read.";
 
 // headless: the row's host is "headless". noTerminal: the row's item for a lead in a terminal.
-export function leadActions(o: { headless: boolean; running: boolean; noTerminal?: { why?: string } }): PaneAction[] {
-  if (o.headless) {
-    return [
-      { key: "log", label: "Show its log" },
-      { key: "to-terminal", label: "Open in a terminal", ...(o.running ? { disabled: true as const, title: MOVE_IDLE_TEXT } : {}) },
-    ];
-  }
+export function leadActions(o: { headless: boolean; running?: boolean; noTerminal?: { why?: string } }): PaneAction[] {
+  // No terminal: the log only. The way back to terminals is in Settings.
+  if (o.headless) return [{ key: "log", label: "Show its log" }];
   if (!o.noTerminal) return [];
   const why = o.noTerminal.why;
   return [{ key: "to-headless", label: "Run with no terminal", ...(why ? { disabled: true as const, title: why } : {}) }];

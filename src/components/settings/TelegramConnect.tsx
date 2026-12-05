@@ -20,6 +20,7 @@ import { StateLine } from "../StateLine";
 import { CheckIcon, ExternalIcon } from "../SideIcons";
 import { cx as k, Dot } from "./kit";
 import c from "./TelegramConnect.module.css";
+import { computerWord } from "../../lib/edition";
 
 const POLL_MS = 2500;
 
@@ -27,7 +28,7 @@ const POLL_MS = 2500;
 const ENDED: Record<Exclude<NonNullable<LinkView["last"]>["end"], "ok">, string> = {
   expired: "No message came in 10 minutes, so the code is off. Get a new code.",
   spent: "Too many wrong codes came in, so the code is off. Get a new code.",
-  "not-saved": "Your server could not save it. Nothing changed. Try again.",
+  get "not-saved"(): string { return `${computerWord({ start: true })} could not save it. Nothing changed. Try again.`; },
   refused: "Something is connected already, so nothing changed. Press the button again and confirm.",
 };
 

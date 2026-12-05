@@ -35,6 +35,9 @@ import { NoTerminalSettings } from "./NoTerminalSettings";
 // Secrets (its own lines).
 import { KeyIcon } from "../SideIcons";
 import { SecretsSettings } from "./SecretsSettings";
+// Sites (its own lines).
+import { PageIcon } from "../SideIcons";
+import { SitesSettings } from "./SitesSettings";
 
 export type SettingsSection = {
   id: string;          // the page's key for it: lowercase, stable (a link opens it by id)
@@ -57,6 +60,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "telegram", label: "Telegram", group: "Add-ons", icon: <SendIcon />, Body: TelegramSettings },
   { id: "github", label: "GitHub", group: "Add-ons", icon: <GitHubIcon />, Body: GitHubSettings },
   { id: "share", label: "Share outside", group: "Add-ons", icon: <ExternalIcon size={16} />, Body: ShareSettings },
+  { id: "sites", label: "Sites", group: "Add-ons", icon: <PageIcon />, Body: SitesSettings },
 
   // Brain (Rules, Devices) comes here.
   { id: "rules", label: "Rules", group: "Brain", icon: <RulesIcon />, Body: RulesSettings },

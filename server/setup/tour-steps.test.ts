@@ -10,7 +10,7 @@ import type { QueueItem } from "../chief/queue/types.js";
 import { consoleProbes } from "./probes.js";
 import { ROOMS, TourStore } from "./tour.js";
 import {
-  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PAGE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, HELPER_WORKS, LEAD_NEEDS_CLAUDE, LEAD_NONE, MERGE_TITLE_PR, MERGE_WAITS, NOT_CHECKED, ONE_SIGN_IN_NOTE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  ACCESS_HOSTED, ACCESS_TUNNEL, CLAUDE_UNCHECKED, HELPER_NONE, HELPER_PAGE, HELPER_PR, HELPER_STOPPED, HELPER_WAITS, HELPER_WORKS, LEAD_NEEDS_CLAUDE, LEAD_NONE, MERGE_TITLE_PR, MERGE_WAITS, NOT_CHECKED, ONE_SIGN_IN_NOTE, persistentNotReady, SIGNIN_UNCHECKED,
   STEPS, TOUR_STEPS, runSteps, stepOf, stepsFor,
   type BoxFacts, type OneSignInFacts, type Probes, type Step, type StepId, type StepStatus,
 } from "./steps.js";
@@ -117,7 +117,7 @@ describe("the lead card (two sign-ins)", () => {
   });
 
   it("a server that is not ready for the sign-in gets the fix, and no sign-in", async () => {
-    expect(await tour("lead", { persistentLogin: async () => ({ wanted: true, ready: false, loggedIn: false, waits: [] }) })).toMatchObject({ state: "todo", text: PERSISTENT_NOT_READY });
+    expect(await tour("lead", { persistentLogin: async () => ({ wanted: true, ready: false, loggedIn: false, waits: [] }) })).toMatchObject({ state: "todo", text: persistentNotReady() });
   });
 
   it("a read of the sign-in that failed is not a sign-out", async () => {
@@ -400,7 +400,7 @@ describe("one sign-in for your lead and your helpers (piece S)", () => {
       const persistentLogin = vi.fn(async () => r);
       const s = await tour("lead", { ...active(), persistentLogin });
       expect(s).toMatchObject({ state: "done", text: "1 lead at work" });
-      expect([LEAD_NEEDS_CLAUDE, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED]).not.toContain(s.text);
+      expect([LEAD_NEEDS_CLAUDE, persistentNotReady(), SIGNIN_UNCHECKED]).not.toContain(s.text);
       expect(persistentLogin).not.toHaveBeenCalled();
     }
     // The lead row still reads the leads.

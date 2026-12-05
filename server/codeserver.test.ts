@@ -4,7 +4,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import websocket from "@fastify/websocket";
 import { afterEach, describe, expect, it } from "vitest";
-import { registerEditorProxy } from "./codeserver.js";
+import { editorOff, registerEditorProxy } from "./codeserver.js";
 
 const open: FastifyInstance[] = [];
 afterEach(async () => { for (const a of open.splice(0)) await a.close(); });
@@ -76,5 +76,20 @@ describe("the editor proxy and the console's own sockets", () => {
     } finally {
       process.removeListener("uncaughtException", onThrow);
     }
+  });
+});
+
+// A local edition: code-server would listen with no password on a loopback port that the engine
+// forwards to the computer, outside the console's Host check. No editor there.
+describe("the editor in a local edition", () => {
+  it("is off; the server edition keeps it", async () => {
+    expect(editorOff({ CHOIBOT_EDITION: "local-mac" })).toBe(true);
+    expect(editorOff({ CHOIBOT_EDITION: "local-windows" })).toBe(true);
+    expect(editorOff({})).toBe(false);
+    const app = Fastify();
+    open.push(app);
+    registerEditorProxy(app, { CHOIBOT_EDITION: "local-mac" }, "http://127.0.0.1:9");
+    await app.ready();
+    expect((await app.inject({ method: "GET", url: "/editor/hello" })).statusCode).toBe(404);
   });
 });

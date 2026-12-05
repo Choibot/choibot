@@ -11,12 +11,12 @@ type Rec = { id: string; spawnedBy?: string; closedAt?: number };
 type Store = { getItem(k: string): string | null; setItem(k: string, v: string): void };
 // waits: it waits for the second sign-in (server/chief/chiefwait.ts). host, noTerminal: as LeadRow.
 // `hostKnown`: host and noTerminal come from a live row (useLiveLead); without it the host is not known yet.
-export type Lead = { id: string; area: string; status: string; waits?: boolean; waitsLogin?: boolean; model?: string; account?: string; host?: "headless"; noTerminal?: { why?: string }; hostKnown?: true; bg?: BgTask[] };
+export type Lead = { id: string; area: string; status: string; waits?: boolean; waitsLogin?: boolean; model?: string; account?: string; host?: "headless"; noTerminal?: { why?: string }; stopped?: { twice: boolean }; hostKnown?: true; bg?: BgTask[] };
 export type AgentGroups<T extends Rec, L extends { id: string } = Lead> = { leads: { lead: L; workers: T[] }[]; other: T[]; closed: T[] };
 
 // The started leads that have a record (the Master pane's rule for an openable lead), in order.
 export function leadsOf(rows: LeadRow[]): Lead[] {
-  return rows.flatMap((r) => (r.leadId && r.status != null ? [{ id: r.leadId, area: r.area, status: r.status, ...(r.waits ? { waits: true } : {}), ...(r.model ? { model: r.model } : {}), ...(r.account ? { account: r.account } : {}), ...(r.host ? { host: r.host } : {}), ...(r.noTerminal ? { noTerminal: r.noTerminal } : {}), ...(r.bg ? { bg: r.bg } : {}) }] : []));
+  return rows.flatMap((r) => (r.leadId && r.status != null ? [{ id: r.leadId, area: r.area, status: r.status, ...(r.waits ? { waits: true } : {}), ...(r.model ? { model: r.model } : {}), ...(r.account ? { account: r.account } : {}), ...(r.host ? { host: r.host } : {}), ...(r.noTerminal ? { noTerminal: r.noTerminal } : {}), ...(r.stopped ? { stopped: r.stopped } : {}), ...(r.bg ? { bg: r.bg } : {}) }] : []));
 }
 
 // Keeps the list order (the server's saved rail order) inside every section. A record whose id is

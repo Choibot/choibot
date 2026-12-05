@@ -26,8 +26,8 @@ const WAITS = { on: false, ready: true, why: SAVED_WAITS, canSave: false, saved:
 
 // The section as drawn: the status text, the row's line, the button and the error line.
 const unescape = (t: string) => t.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-function drawn(r: Read, phase: Phase = "idle", error = "") {
-  const html = renderToStaticMarkup(createElement(NoTerminalBody, { view: noTerminalView(r, phase, error), onPress: () => {} }));
+function drawn(r: Read, phase: Phase = "idle", error = "", pressed: "on" | "off" = "on") {
+  const html = renderToStaticMarkup(createElement(NoTerminalBody, { view: noTerminalView(r, phase, error, pressed), onPress: () => {} }));
   const pick = (re: RegExp) => { const m = html.match(re); return m ? unescape(m[1]) : null; };
   const btn = html.match(/<button([^>]*)>([^<]*)<\/button>/);
   return {
@@ -35,6 +35,7 @@ function drawn(r: Read, phase: Phase = "idle", error = "") {
     status: pick(/<p[^>]*role="status"[^>]*>.*?<span>([^<]*)<\/span><\/p>/),
     line: pick(/<span[^>]*role="status"[^>]*>([^<]*)<\/span>/),
     button: btn ? { label: btn[2], disabled: /disabled=""/.test(btn[1]) } : null,
+    labels: [...html.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)].map((m) => `${m[2]}${/disabled=""/.test(m[1]) ? " (disabled)" : ""}`),
     error: pick(/<p[^>]*role="alert"[^>]*>([^<]*)<\/p>/),
     buttons: (html.match(/<button/g) ?? []).length,
   };
@@ -86,13 +87,13 @@ describe("Settings > Agents with no terminal: the drawn state", () => {
   });
 
   it("on: the on line and no button", () => {
-    expect(drawn(ON)).toMatchObject({ status: "On", line: "You read and answer them in the thread.", button: null, buttons: 0 });
+    expect(drawn(ON)).toMatchObject({ status: "On", line: "New agents start with no terminal.", button: null, buttons: 0 });
   });
 
   it("on with a hold: the sentence, no button; not a sentence: the default line", () => {
     const hold = "New agents start in a terminal until the helper is updated.";
     expect(drawn({ ...ON, why: hold })).toMatchObject({ status: "On", line: hold, button: null, buttons: 0 });
-    expect(drawn({ ...ON, why: "pair-required" })).toMatchObject({ status: "On", line: "You read and answer them in the thread.", buttons: 0 });
+    expect(drawn({ ...ON, why: "pair-required" })).toMatchObject({ status: "On", line: "New agents start with no terminal.", buttons: 0 });
   });
 
   it("some on: Partly on, the some line and Turn on; a cannot-save sentence; saved first", () => {
@@ -102,6 +103,28 @@ describe("Settings > Agents with no terminal: the drawn state", () => {
     });
     expect(drawn({ ...SOME, canSave: false, why: HELPER_OLD })).toMatchObject({ status: "Partly on", line: HELPER_OLD, button: { label: "Turn on", disabled: true } });
     expect(drawn({ ...SOME, saved: true })).toMatchObject({ status: "Partly on", line: "Saved. The console must start again.", button: { label: "Restart now", disabled: false } });
+  });
+
+  it("on: with a headless key on, Use terminals is the one button; not on: Turn on and Use terminals", () => {
+    expect(drawn({ ...ON, any: true, canOff: true })).toMatchObject({ status: "On", line: "New agents start with no terminal.", labels: ["Use terminals"] });
+    expect(drawn({ ...ON, any: true, canOff: false })).toMatchObject({ labels: ["Use terminals (disabled)"] });
+    const PART = { on: false, ready: true, why: null, canSave: true, some: true, any: true, canOff: true };
+    expect(drawn(PART)).toMatchObject({ status: "Partly on", labels: ["Turn on", "Use terminals"] });
+    // No headless key on: Turn on alone.
+    expect(drawn({ ...OFF, any: false, canOff: false })).toMatchObject({ labels: ["Turn on"] });
+    // The way back is saved and not used yet: Restart now in its place.
+    expect(drawn({ ...ON, any: true, canOff: true, savedOff: true })).toMatchObject({ line: "Saved. The console must start again.", labels: ["Restart now"] });
+  });
+
+  it("a press: the pressed button shows its busy label, both are disabled", () => {
+    const PART = { on: false, ready: true, why: null, canSave: true, some: true, any: true, canOff: true };
+    expect(drawn(PART, "busy", "", "off")).toMatchObject({ labels: ["Turn on (disabled)", "Switching… (disabled)"] });
+    expect(drawn(PART, "busy", "", "on")).toMatchObject({ labels: ["Turning on… (disabled)", "Use terminals (disabled)"] });
+  });
+
+  it("waiting for idle agents: one line, no press", () => {
+    expect(drawn(OFF, "waiting")).toMatchObject({ status: "Restarting…", line: "The console restarts when your agents are idle.", labels: ["Turning on… (disabled)"] });
+    expect(drawn({ ...ON, any: true, canOff: true, waits: true })).toMatchObject({ line: "The console restarts when your agents are idle.", labels: ["Use terminals (disabled)"] });
   });
 
   it("a refusal: its sentence in the error line, the button free again", () => {
@@ -131,7 +154,7 @@ describe("Settings > Agents with no terminal: the press (pressTurnOn)", () => {
     const log: string[] = [];
     const d: PressDeps = {
       save: async () => { log.push("save"); return save; },
-      wait: async (bootAt) => { log.push(`wait ${bootAt}`); return o.back ?? true; },
+      wait: async (bootAt, waits) => { log.push(`wait ${bootAt}${waits ? " no limit" : ""}`); return o.back ?? true; },
       load: async () => { log.push("load"); return o.load ? o.load() : ON; },
       step: (p) => { log.push(`step ${p}`); },
     };
@@ -143,7 +166,7 @@ describe("Settings > Agents with no terminal: the press (pressTurnOn)", () => {
     const end = await pressTurnOn(d);
     expect(log).toEqual(["save", "step restarting", "wait 1234", "load"]);
     expect(end).toEqual({ phase: "idle", error: "", read: ON });
-    expect(drawn(end.read!, end.phase, end.error)).toMatchObject({ status: "On", line: "You read and answer them in the thread.", buttons: 0 });
+    expect(drawn(end.read!, end.phase, end.error)).toMatchObject({ status: "On", line: "New agents start with no terminal.", buttons: 0 });
   });
 
   it("a save with no restart: no wait, a new read; Restart now when the console can restart itself", async () => {
@@ -171,6 +194,13 @@ describe("Settings > Agents with no terminal: the press (pressTurnOn)", () => {
     });
     expect(log).toEqual(['POST /api/settings/no-terminal {"on":true}', "step restarting", "wait 1234", "load"]);
     expect(end).toEqual({ phase: "idle", error: "", read: ON });
+  });
+
+  it("a save that waits for idle agents: the waiting step, then the wait on the bootAt", async () => {
+    const { d, log } = deps({ ok: true, restarting: true, bootAt: 99, waits: true });
+    await pressTurnOn(d);
+    // With no time limit: the restart comes when the agents are idle.
+    expect(log).toEqual(["save", "step waiting", "wait 99 no limit", "load"]);
   });
 
   it("a restart with no bootAt in the answer: no wait, the reload line", async () => {

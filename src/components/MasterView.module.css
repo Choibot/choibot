@@ -18,13 +18,29 @@
 .termHost {
   height: 100%;
 }
+/* With the stopped line above it: the line keeps its size, the pane takes the rest. */
+.termHost[data-line] { display: flex; flex-direction: column; }
+.termHost[data-line] > :not(:first-child) { flex: 1; min-height: 0; }
 .placeholder {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 10px;
+  padding: 0 16px;
+  text-align: center;
   height: 100%;
   color: var(--ink-2);
   font-size: var(--text-sm);
+}
+.retry {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-2);
+  color: var(--ink-0);
+  font: inherit;
+  cursor: pointer;
 }
 /* The segmented control: a raised track, the active segment in the panel colour. Master keeps
    its place; the leads scroll sideways inside the track when the row is too narrow (no

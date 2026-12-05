@@ -1,0 +1,3 @@
+/* The wait card and the stopped line keep their size; the pane takes the rest. */
+.col { display: flex; flex-direction: column; min-height: 0; }
+.col > :last-child { flex: 1; min-height: 0; }

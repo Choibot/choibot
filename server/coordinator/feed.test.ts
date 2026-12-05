@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
+import { addHost, type AgentHost } from "../agents/host.js";
 import { holdOnRelaunch } from "../chief/leads/lead.js";
 import type { QueueItem } from "../chief/queue/types.js";
 import { EventHub } from "../events.js";
@@ -34,7 +35,7 @@ function queue(hub = new EventHub()) {
 }
 
 // `hello`: the session started one time (the default: a healthy Coordinator).
-function world(o: { attached?: boolean; hello?: boolean } = {}) {
+function world(o: { attached?: boolean; hello?: boolean; stoppedTwice?: () => Promise<boolean>; logs?: string[] } = {}) {
   let t = NOW;
   const hub = new EventHub();
   const events = queue(hub);
@@ -49,10 +50,11 @@ function world(o: { attached?: boolean; hello?: boolean } = {}) {
   };
   const file = join(dir, "coordinator", "feed.json");
   const feed = track(makeCoordinatorFeed({
-    hub, events, file, now: () => t, log: () => {},
+    hub, events, file, now: () => t, log: (l) => { o.logs?.push(l); },
     terminals: terminals as unknown as Parameters<typeof makeCoordinatorFeed>[0]["terminals"],
     ensure: async () => { starts++; attached = true; },
     dialog: async () => dialog,
+    ...(o.stoppedTwice ? { stoppedTwice: o.stoppedTwice } : {}),
   }));
   if (o.hello ?? true) feed.markHello();
   // The fleet master's inbox beside it, as index.ts builds it with the Coordinator on.
@@ -231,6 +233,33 @@ describe("a line is typed only into a session that is ready", () => {
     expect(w.feed.blocked()).toBeNull();
   });
 
+  it("with no terminal (a host of no terminal owns it): no dialog is asked, the line goes through that host, and a live one is not started", async () => {
+    const w = withEvent({ attached: false });
+    w.setDialog(true);
+    const sent: string[] = [];
+    let live = true;
+    const host: AgentHost = {
+      owns: (id) => id === COORDINATOR_ID, has: () => live, hasSession: async () => live, reattach: async () => live,
+      inputReady: () => true, kill: () => { live = false; },
+      send: async (_id, text) => { sent.push(text); return "sent"; },
+    };
+    const off = addHost(host);
+    try {
+      await w.feed.inbox.tick();
+      await flush();
+      expect(sent.filter((t) => t.includes("[events]"))).toHaveLength(1);
+      expect(w.typed).toEqual([]);
+      expect(w.feed.blocked()).toBeNull();
+      expect(w.starts()).toBe(0);
+      // Its program ended: the feed starts it again.
+      live = false;
+      w.events.addLead("lead-report", "web", "lead-web");
+      w.advance(DIGEST_GAP_MS);
+      await w.feed.inbox.tick();
+      expect(w.starts()).toBe(1);
+    } finally { off(); }
+  });
+
   it("a start or a relaunch: the new session must say hello first", async () => {
     const w = withEvent();
     w.feed.starting();
@@ -283,6 +312,28 @@ describe("a Coordinator that stopped", () => {
     await w.feed.inbox.tick();
     await flush();
     expect(w.starts()).toBe(2);
+  });
+
+  it("that stopped two times is not started by itself, with no log line; after \"Start again\" the tries are as before", async () => {
+    let twice = true;
+    const logs: string[] = [];
+    const w = world({ attached: false, stoppedTwice: async () => twice, logs });
+    w.feed.markKnown();
+    w.feed.inbox.start("idle", { tickMs: 0 });
+    w.events.add({ agentId: "nightly", repo: "", kind: "cron-failed" });
+    for (let i = 0; i < 3; i++) {
+      await w.feed.inbox.tick();
+      await flush();
+      w.advance(START_RETRY_MS);
+    }
+    expect(w.starts()).toBe(0);
+    expect(w.events.size()).toBe(1);
+    expect(logs).toEqual([]);
+    // The person presses "Start again" (the resume route): its record no longer says twice.
+    twice = false;
+    await w.feed.inbox.tick();
+    await flush();
+    expect(w.starts()).toBe(1);
   });
 
   it("with no record and no work nothing is started", async () => {

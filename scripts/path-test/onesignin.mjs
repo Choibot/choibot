@@ -10,7 +10,7 @@
 // Instance A: the fake helper WITH the one sign-in verbs (fakes/agent-exec-onesignin).
 // Instance B: the fake helper of today (fakes/agent-exec-old), with the switch on.
 // Instance N (the steps n0 and up; `--only n` runs only these): the one sign-in WITH agents that
-// have no terminal (AGENT_HEADLESS=1, AGENT_HEADLESS_LEADS=1). The fake helper of instance A gets
+// have no terminal (AGENT_HEADLESS=1, AGENT_HEADLESS_LEADS=1, AGENT_HEADLESS_CHIEF=1; A and B have 0). The fake helper of instance A gets
 // its knob (headless.conf): its h-verbs go to the fake helper of the unit tests
 // (server/agents/testdata/headless/fake-helper.mjs), which starts the real holder.sh with the
 // fake `claude -p` (fake-stream-claude.mjs). As in the product, each holder runs in a transient
@@ -299,7 +299,9 @@ class Inst {
     chmodSync(`${this.R}/bin/node`, 0o755);
     const lines = [
       ...(on ? ["CLAUDE_ONE_SIGN_IN=1"] : []),
-      ...(this.headless ? ["AGENT_HEADLESS_LEADS=1"] : []),
+      // No value would mean on: instances A and B keep their terminals with 0 (instance N: 1; its
+      // AGENT_HEADLESS=1 comes from env()).
+      ...(this.headless ? ["AGENT_HEADLESS_LEADS=1", "AGENT_HEADLESS_CHIEF=1"] : ["AGENT_HEADLESS=0", "AGENT_HEADLESS_LEADS=0", "AGENT_HEADLESS_CHIEF=0"]),
       `NODE_OPTIONS=--import=${join(this.F, "onesignin-preload.mjs")}`,
       "ONESIGNIN_ROOT_CLAUDE_FROM=/usr/local/lib/choibot/bin/claude",
       `ONESIGNIN_ROOT_CLAUDE=${join(this.F, "root-claude")}`,
@@ -630,7 +632,8 @@ async function restartInTurn(signal, name, ms, endsDown) {
   const rec = boot.split("\n").filter((l) => l.startsWith("[reconcile] "));
   must(rec.length === 1 && /\bresumed=0 cold=0 alive=2 failed=0\b/.test(rec[0]), `the [reconcile] line of the boot: ${rec.join(" | ") || "none"}`);
   must(boot.includes(AVAILABLE_LINE) && !boot.includes(OLD_HELPER_LINE), `the [sign-in] lines of the boot:\n${signInLines(boot).join("\n")}`);
-  must(boot.includes("[headless] on: new workers and leads start headless (both accounts)"), `the [headless] lines of the boot:\n${boot.split("\n").filter((l) => l.startsWith("[headless]")).join("\n")}`);
+  // With the one sign-in the fleet master and the Coordinator also start with no terminal.
+  must(boot.includes("[headless] on: new workers and leads, the fleet master and the Coordinator start headless (both accounts)"), `the [headless] lines of the boot:\n${boot.split("\n").filter((l) => l.startsWith("[headless]")).join("\n")}`);
   // Times only: the stop, and the stop with the boot (the time of the turn is `ms`).
   return { stopMs, bootMs };
 }

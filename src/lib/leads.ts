@@ -23,6 +23,8 @@ export type LeadRow = {
   terminal?: true;
   // The item "Run with no terminal" of its pane, as the server decides it; why: what holds it.
   noTerminal?: { why?: string };
+  // No terminal and its program ended with an error (twice: two ends in a row under 60 s from the start).
+  stopped?: { twice: boolean } | null;
   // The background work of the lead (src/lib/bgWork.ts); absent = not known.
   bg?: BgTask[];
 };

@@ -9,6 +9,7 @@ import { SPEC_FIRST_KEY, specFirst } from "../agents/method.js";
 import { gateUser, type ChiefGate } from "../chief/gate.js";
 import { envFileWritable, envWriteBusy, EnvWriteError, writeEnvFile } from "./envfile.js";
 import { NEEDS_CHIEF } from "./api.js";
+import { computerWord } from "../edition.js";
 
 export type MethodSettingsDeps = {
   envFile?: string;
@@ -49,7 +50,7 @@ export function registerMethodSettings(app: FastifyInstance, d: MethodSettingsDe
       await writeEnvFile(d.envFile, { [SPEC_FIRST_KEY]: value });
     } catch (e) {
       log(`[settings] build method not saved: ${e instanceof EnvWriteError ? e.message : "the write failed"}`);
-      return reply.code(500).send({ error: "Not saved: the settings file of your server could not be written." });
+      return reply.code(500).send({ error: `Not saved: the settings file of ${computerWord()} could not be written.` });
     }
     env[SPEC_FIRST_KEY] = value;
     log(`[settings] build method ${on ? "on" : "off"} by device ${caller.device ?? "?"}`);

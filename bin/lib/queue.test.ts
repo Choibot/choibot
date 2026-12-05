@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import { USER_ALONE_ERR } from "../../server/chief/gate.js";
 import { runQueue, type QueueDeps } from "./queue.js";
 
@@ -54,6 +57,79 @@ describe("choibot queue add", () => {
     const w = world({ "POST /api/queue": () => ({ status: 400, body: { error: "title too long" } }) }, { readStdin: async () => "{}" });
     expect(await runQueue("add", [], w.deps)).toBe(1);
     expect(w.err).toEqual(["title too long"]);
+  });
+});
+
+// A site ticket: the CLI runs as the agent, walks the site's folder (no link is followed) and adds
+// the list of its files. The console checks each name and reads each file itself.
+describe("choibot queue add: a site", () => {
+  let tmp: string;
+  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "queue-site-")); });
+  afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
+  const put = (rel: string, text = "x") => { mkdirSync(join(tmp, rel, ".."), { recursive: true }); writeFileSync(join(tmp, rel), text); };
+  const ask = (site: object) => JSON.stringify({ kind: "site", title: "Landing page", body: "Ready to look at.", site });
+  const run = async (site: object, reply: { status?: number; body?: unknown } = { body: { id: "q7k2m9x1a", site: "s1a2b3c4d" } }) => {
+    const w = world({ "POST /api/queue": () => reply }, { readStdin: async () => ask(site), cwd: () => tmp });
+    const code = await runQueue("add", [], w.deps);
+    return { code, ...w };
+  };
+
+  it("adds the relative names of every file, nested folders too, with forward slashes; prints {id, site}", async () => {
+    put("dist/index.html"); put("dist/css/a.css"); put("dist/img/deep/b.png"); put("dist/about.html"); put("other.txt");
+    const r = await run({ dir: "dist", replaces: "sabcdefgh" });
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].body.site).toEqual({ dir: "dist", replaces: "sabcdefgh", files: ["about.html", "css/a.css", "img/deep/b.png", "index.html"] });
+    expect(JSON.parse(r.out.join(""))).toEqual({ id: "q7k2m9x1a", site: "s1a2b3c4d" });
+  });
+
+  it("the list is the walk's own: a list the agent sends is replaced", async () => {
+    put("dist/index.html");
+    const r = await run({ dir: "dist", files: ["index.html", "../secret.txt"] });
+    expect(r.calls[0].body.site.files).toEqual(["index.html"]);
+  });
+
+  it("a link in the folder, or the folder itself as a link: refused, no request", async () => {
+    put("dist/index.html"); put("real.css");
+    symlinkSync(join(tmp, "real.css"), join(tmp, "dist", "a.css"));
+    let r = await run({ dir: "dist" });
+    expect([r.code, r.calls, r.err]).toEqual([1, [], ["site: dist/a.css is a link"]]);
+    rmSync(join(tmp, "dist", "a.css"));
+    mkdirSync(join(tmp, "elsewhere"));
+    symlinkSync(join(tmp, "elsewhere"), join(tmp, "dist", "css"));
+    r = await run({ dir: "dist" });
+    expect([r.code, r.calls, r.err]).toEqual([1, [], ["site: dist/css is a link"]]);
+    symlinkSync(join(tmp, "dist"), join(tmp, "out"));
+    r = await run({ dir: "out" });
+    expect([r.code, r.calls, r.err]).toEqual([1, [], ["site: out is a link"]]);
+  });
+
+  it("no folder, a file in place of the folder, no dir, more than 200 files: refused, no request", async () => {
+    put("page.html");
+    for (const [site, why] of [
+      [{ dir: "nope" }, "site: nope is not found"],
+      [{ dir: "page.html" }, "site: page.html is not a folder"],
+      [{}, 'site: needs "dir", the folder of the site'],
+    ] as const) {
+      const r = await run(site);
+      expect([r.code, r.calls, r.err], why).toEqual([1, [], [why]]);
+    }
+    for (let i = 0; i < 201; i++) put(`big/f${i}.css`);
+    const r = await run({ dir: "big" });
+    expect([r.code, r.calls, r.err]).toEqual([1, [], ["site: big has more than 200 files. The limit is 200."]]);
+  });
+
+  it("the console's refusal is told as it is", async () => {
+    put("dist/index.html");
+    const r = await run({ dir: "dist" }, { status: 400, body: { error: "site: The site is too large to copy." } });
+    expect([r.code, r.err]).toEqual([1, ["site: The site is too large to copy."]]);
+  });
+
+  it("another kind is sent unchanged, with no walk", async () => {
+    const raw = JSON.stringify({ kind: "question", title: "t", body: "b", site: { dir: "nope" } });
+    const w = world({ "POST /api/queue": () => ({ status: 400, body: { error: "site: is only for site items" } }) }, { readStdin: async () => raw, cwd: () => tmp });
+    expect(await runQueue("add", [], w.deps)).toBe(1);
+    expect(w.calls[0].body).toEqual(JSON.parse(raw));
   });
 });
 

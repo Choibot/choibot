@@ -15,6 +15,7 @@ import { Block, cx as s, Dot, Empty, HowTo, Row, StatusLine, type SectionProps }
 import { TelegramSetupForm } from "./TelegramSetupForm";
 import { TelegramConnect } from "./TelegramConnect";
 import { USER_CLI } from "../../../server/brand";
+import { computerWord } from "../../lib/edition";
 
 const seen = viewMemory<Read<TelegramView>>(1);
 
@@ -48,7 +49,7 @@ function SetUpHelp({ v }: { v: TelegramView }) {
   const own = (t: Target) => t.keys.filter((k) => k !== "TELEGRAM_BOT_TOKEN" && k !== "TELEGRAM_ISSUES_USER_ID" && k !== "CHIEF_ENABLED");
   return (
     <HowTo>
-      <p>The console reads these values from its <code>.env</code> file when it starts. Run <code>{USER_CLI} setup</code> on your server, or edit the file, then restart the console.</p>
+      <p>The console reads these values from its <code>.env</code> file when it starts. Run <code>{USER_CLI} setup</code> on {computerWord()}, or edit the file, then restart the console.</p>
       <ul>
         <li><code>TELEGRAM_BOT_TOKEN</code> · {v.token ? "set" : "not set: make a bot with @BotFather"}</li>
         <li><code>TELEGRAM_ISSUES_USER_ID</code> · {v.userId ? "set" : "not set: your own Telegram user id"}</li>

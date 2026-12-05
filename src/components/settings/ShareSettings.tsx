@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { fetchShareSetting, saveShareTool, type ShareSetting } from "../../lib/share";
 import { LOADING, type SectionStatus } from "../../lib/settings";
 import { Block, cx as s, ErrorLine, Field, Form, HowTo, Note, Row, StatusLine, type SectionProps } from "./kit";
+import { computerWord } from "../../lib/edition";
 
 type Read = ShareSetting | { error: string } | null;
 
@@ -55,7 +56,7 @@ export function ShareSettings(_: SectionProps) {
         </Row>
       </Block>
       <Form label="Share tool" onSubmit={() => void save(value.trim() || null)}>
-        <Field label="The full path of the program on your server">
+        <Field label={`The full path of the program on ${computerWord()}`}>
           <input
             className={s.input} value={value} disabled={busy || !st?.canSave} type="text" autoComplete="off" spellCheck={false}
             placeholder="/home/you/bin/share-tool" onChange={(e) => setValue(e.target.value)}
@@ -76,7 +77,7 @@ export function ShareSettings(_: SectionProps) {
         password, and you get one link with the password in it. Agents cannot share a page.
       </Note>
       <HowTo title="What a share tool must do">
-        <p>The console runs the program with these arguments, never through a shell, with a time limit and only the basic settings of your server (no keys):</p>
+        <p>The console runs the program with these arguments, never through a shell, with a time limit and only the basic settings of {computerWord()} (no keys):</p>
         <ul>
           <li><code>scan FILE.html</code>: print one line <code>BLOCKED text</code> or <code>warning text</code> for each thing that can be private. Exit 0, or 1 when it found something.</li>
           <li><code>add FILE.html</code> (and <code>--allow-sensitive</code> when you said yes to each hit): put the page online behind a password. Print <code>link: https://…</code>, and if it can, <code>one-tap: https://…#…</code> (the same address with the password after #) and <code>password: …</code>.</li>

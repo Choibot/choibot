@@ -160,6 +160,64 @@
 .secretActs { flex: none; display: inline-flex; align-items: center; gap: 4px; }
 .secretActs .btn { max-width: 100%; height: auto; min-height: 28px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .input.monoInput { font-family: var(--font-mono); font-size: var(--text-xs); }
+/* Sites: the section text, then one row per kept site: the title and "Private" over the facts,
+   and at the right the buttons (Look at it, Share and Remove). The facts are in the row's own
+   size. On the phone the buttons have a line of their own at the right. */
+.sitesText { margin: 0 2px 14px; color: var(--ink-1); font-size: var(--text-sm); line-height: 1.5; }
+.sites > .block { margin-bottom: 0; }
+.siteRow { align-items: center; }
+.siteHead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.siteTitle { min-width: 0; color: var(--ink-0); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.siteFacts { color: var(--ink-2); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.siteActs { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+/* Sharing with a link: the switch row's line, a shared row's link, Stop all sharing, the dialog. */
+.sites > .block + .block { margin-top: 12px; }
+.shareSub { color: var(--ink-1); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
+.shareErr { color: var(--err); font-size: var(--text-sm); line-height: 1.5; }
+/* The link on one line: cut with an ellipsis (the full link is in href and title; Copy copies it). */
+.siteRow .stack { grid-template-columns: minmax(0, 1fr); }
+.shareLinkLine { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.shareLinkLine > button { flex: none; }
+.shareLink {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ink-0); font-family: var(--font-mono); font-size: var(--text-sm); text-underline-offset: 2px;
+}
+.sitesFoot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-top: 10px; }
+.shareBody { display: grid; gap: 14px; padding: 16px; }
+.shareLine { margin: 0; color: var(--ink-0); font-size: var(--text-sm); line-height: 1.5; }
+.shareUntil { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.shareChoice, .shareCheck { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-0); font-size: var(--text-sm); cursor: pointer; }
+.shareCheck { align-items: flex-start; line-height: 1.45; overflow-wrap: anywhere; }
+.shareCheck input { margin-top: 3px; }
+.shareChecks { display: grid; gap: 8px; max-height: 40vh; overflow-y: auto; }
+.shareActs { display: flex; justify-content: flex-end; gap: 8px; }
+/* A site at a name: "Public at", the address (cut with an ellipsis, like a link), then its end (on a
+   second line when the name does not fit with it). */
+.publicLine { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; color: var(--ink-1); font-size: var(--text-sm); white-space: nowrap; }
+.publicUntil { flex: none; }
+/* The own domain: a titled block with its line, then numbered steps. Each step's first line is as
+   tall as a button, so the number, the line and the buttons stand level; the lines under it (the
+   steps of How, the address, a check's answer, a refusal) come below. */
+.sites > .block.ownBlock { margin-top: 22px; }
+.ownText { margin: 0 2px 8px; color: var(--ink-1); font-size: var(--text-sm); line-height: 1.5; }
+.ownRow { align-items: flex-start; padding-top: 7px; padding-bottom: 7px; }
+.ownNum { flex: none; width: 10px; color: var(--ink-2); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 28px; text-align: right; }
+.ownBody { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.ownHead { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 28px; }
+.ownLine { color: var(--ink-0); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.ownActs { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.ownActsEnd { align-self: flex-end; }
+.ownLabel { flex: none; color: var(--ink-1); font-size: var(--text-sm); }
+.ownField { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ownField > .input { flex: 1; min-width: 0; max-width: 420px; }
+.ownName { min-width: 0; color: var(--ink-0); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.ownAddress { color: var(--ink-0); font-family: var(--font-mono); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
+.ownSteps { margin: 2px 0 4px; padding-left: 18px; display: grid; gap: 4px; color: var(--ink-1); font-size: var(--text-sm); line-height: 1.5; }
+/* Names for one site: the add form (the name, the site, Until, Add in one line). */
+.nameForm { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 0.8fr) auto; align-items: end; gap: 10px; }
+.nameForm select.input { padding-right: 4px; }
+.nameChecks { grid-column: 1 / -1; }
+.formErr { margin: 0; color: var(--err); font-size: var(--text-sm); }
 /* A closed fold inside a form (the ids by hand of the Telegram form). */
 .foldHead { color: var(--ink-1); font-size: var(--text-xs); cursor: pointer; user-select: none; }
 .foldHead:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 4px; }
@@ -258,6 +316,21 @@
 .phoneBody .secretRow .stack { flex: 1 0 100%; }
 .phoneBody .secretName { font-size: var(--text-sm); }
 .phoneBody .secretTail { flex: 1 0 100%; }
+.phoneBody .siteRow { flex-wrap: wrap; row-gap: 4px; padding-top: 10px; padding-bottom: 8px; }
+.phoneBody .siteRow .stack { flex: 1 0 100%; }
+.phoneBody .siteActs { flex: 1 0 100%; justify-content: flex-end; }
+.phoneBody .sitesText, .phoneBody .siteFacts, .phoneBody .shareSub, .phoneBody .shareErr, .phoneBody .shareLink { font-size: var(--text-phone-body); }
+.phoneBody .ownRow { flex-wrap: wrap; row-gap: 6px; padding-top: 10px; padding-bottom: 8px; }
+.phoneBody .ownBody { flex: 1 1 0; }
+.phoneBody .ownActs { flex: 1 0 100%; justify-content: flex-end; }
+.phoneBody .ownHead { min-height: 36px; }
+.phoneBody .ownNum { line-height: 36px; }
+.phoneBody .ownField { flex-wrap: wrap; row-gap: 4px; }
+.phoneBody .ownField > .input { flex: 1 0 100%; max-width: none; }
+.phoneBody .ownText, .phoneBody .ownLine, .phoneBody .ownLabel, .phoneBody .ownAddress, .phoneBody .ownSteps,
+.phoneBody .publicLine, .phoneBody .formErr { font-size: var(--text-phone-body); }
+.phoneBody .nameForm { grid-template-columns: minmax(0, 1fr); }
+.phoneBody .nameAdd { justify-self: end; order: 1; }
 .phoneBody .used { flex: 1; min-width: 0; white-space: normal; font-size: var(--text-phone-sm); }
 /* The quiet buttons' words line up near the edge, so the last use has the width for one line. */
 .phoneBody .secretActs { min-width: 0; flex-wrap: wrap; justify-content: flex-end; margin-right: -8px; }

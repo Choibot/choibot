@@ -3,6 +3,7 @@
 // Read only: no login flow. Every error text is scrubbed of anything shaped like a token.
 import type { AppTokenView } from "../gh/appapi.js";
 import type { Repo } from "../gh/repos.js";
+import { computerWord } from "../edition.js";
 
 export type GhRun = (args: string[]) => Promise<string>;
 
@@ -30,7 +31,7 @@ export function scrubGh(text: string): string {
 
 const errText = (e: unknown): string => {
   const err = e as { code?: string; message?: string };
-  if (err?.code === "ENOENT" || /spawn gh ENOENT/.test(err?.message ?? "")) return "gh is not installed on your server";
+  if (err?.code === "ENOENT" || /spawn gh ENOENT/.test(err?.message ?? "")) return `gh is not installed on ${computerWord()}`;
   return scrubGh(err?.message ?? String(e));
 };
 

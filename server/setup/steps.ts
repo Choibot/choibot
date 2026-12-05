@@ -7,11 +7,13 @@
 //
 // What a user reads here (title, why, the text of a state) is plain words: no settings key, no
 // file path, no secret. The machine is "your server" for the user ("the box" is our word).
-// A leaf module (brand.ts only): bin/ and the browser bundle import it (src/lib/setup.ts). So the
-// import below has no ".js": the bundler of the browser does not map ".js" to a ".ts" file.
+// A leaf module (brand.ts and edition.ts only): bin/ and the browser bundle import it
+// (src/lib/setup.ts). So the imports below have no ".js": the bundler of the browser does not map
+// ".js" to a ".ts" file.
 import { CLI_NAME, DISPLAY_NAME, USER_CLI } from "../brand";
 import type { MissionState } from "./mission";
 import type { TourFacts } from "./next";
+import { computerWord, isLocal, thisWord, wordOf } from "../edition";
 
 export const NODE_MIN = 22;
 
@@ -22,7 +24,7 @@ export const ACCESS_TUNNEL = "Open through the SSH tunnel";
 // A hosted console: the web address of the service is the way in. No private address is needed.
 export const ACCESS_HOSTED = "Opens at your web address";
 // The step "Connect GitHub" with no GitHub login and a repo with no remote on the server.
-export const NO_GITHUB = "No GitHub: your code stays on your server. You can connect GitHub later in Settings.";
+export const noGithub = (): string => `No GitHub: your code stays on ${computerWord()}. You can connect GitHub later in Settings.`;
 
 // A probe that this reader does not have (the CLI has no probe of the running console).
 export class NotChecked extends Error {}
@@ -170,24 +172,25 @@ export const STEPS: Step[] = [
   {
     id: "install",
     title: `Install ${DISPLAY_NAME}`,
-    why: "Your server needs Node, some tools and the console service.",
+    get why(): string { return `${computerWord({ start: true })} needs Node, some tools and the console service.`; },
     on: "box",
     completes: { kind: "action", name: "setup", built: true },
     async check(p) {
       const b = await p.box();
       const major = Number(b.node.split(".")[0]);
-      if (!b.linux) return no(`This server does not run Linux. ${DISPLAY_NAME} needs Linux.`);
-      if (!(major >= NODE_MIN)) return no(`This server has ${major > 0 ? `Node ${major}` : "an unknown Node version"}. ${DISPLAY_NAME} needs Node ${NODE_MIN} or newer.`);
-      if (!b.userServices) return no("This user cannot run services on your server. Log in to your server as this user with SSH, not with su.");
-      if (b.missingTools.length) return no(`${list(b.missingTools)} ${b.missingTools.length === 1 ? "is" : "are"} not on your server.`);
+      if (!b.linux) return no(`${thisWord({ start: true })} does not run Linux. ${DISPLAY_NAME} needs Linux.`);
+      if (!(major >= NODE_MIN)) return no(`${thisWord({ start: true })} has ${major > 0 ? `Node ${major}` : "an unknown Node version"}. ${DISPLAY_NAME} needs Node ${NODE_MIN} or newer.`);
+      // A local edition: the person never logs in to the guest with SSH.
+      if (!b.userServices) return no(`This user cannot run services on ${computerWord()}.${isLocal() ? "" : ` Log in to ${computerWord()} as this user with SSH, not with su.`}`);
+      if (b.missingTools.length) return no(`${list(b.missingTools)} ${b.missingTools.length === 1 ? "is" : "are"} not on ${computerWord()}.`);
       if (!b.checkout) return no(`This folder is not an install of ${DISPLAY_NAME}.`);
       if (!b.settings) return no("The settings of the console are not complete.");
       if (!b.queue) return no("The Queue is on, but its settings are not complete.");
-      if (!b.staysOn) return no(`${DISPLAY_NAME} stops when you log out of your server.`);
+      if (!b.staysOn) return no(`${DISPLAY_NAME} stops when you log out of ${computerWord()}.`);
       if (b.unknownFailures > 0) return no("A technical check failed.");
       if (b.service === "none") return no(`The service of ${DISPLAY_NAME} is not installed.`);
       if (b.service === "stopped") return no(`The service of ${DISPLAY_NAME} does not run.`);
-      if (!b.answers) return no(`${DISPLAY_NAME} does not answer on this server.`);
+      if (!b.answers) return no(`${DISPLAY_NAME} does not answer on ${thisWord()}.`);
       return ok(`Node ${major}, the tools and the service are ready`);
     },
   },
@@ -201,10 +204,10 @@ export const STEPS: Step[] = [
       const one = await activeSignIn(p);
       if (one) return oneSignInOutcome(one);
       const c = await p.claude();
-      if (!c.installed) return no("The Claude program is not on your server.");
+      if (!c.installed) return no(`The Claude program is not on ${computerWord()}.`);
       // A read that failed is not a login that is gone: no new sign-in is asked for.
       if (c.unknown) return no(CLAUDE_UNCHECKED);
-      if (!c.loggedIn) return no(CLAUDE_NOT_IN);
+      if (!c.loggedIn) return no(claudeNotIn());
       return ok("Logged in");
     },
   },
@@ -231,8 +234,8 @@ export const STEPS: Step[] = [
         if (!(e instanceof NotChecked)) throw e;
       }
       if (paired) return ok(ACCESS_TUNNEL);
-      if (a.state === "none") return no("Tailscale is not on your server. It gives the console a private address.");
-      if (a.state === "signed-out") return no("Tailscale is on your server, but it is not signed in.");
+      if (a.state === "none") return no(`Tailscale is not on ${computerWord()}. It gives the console a private address.`);
+      if (a.state === "signed-out") return no(`Tailscale is on ${computerWord()}, but it is not signed in.`);
       return no("The console has no private address yet.");
     },
   },
@@ -262,19 +265,19 @@ export const STEPS: Step[] = [
       // fails: the check as below.
       const broke = g.problem === "app-refused" || g.problem === "app-ended";
       const r = !g.login && !broke ? await p.repos().catch(() => null) : null;
-      if (r && r.local >= 1) return { ...ok(NO_GITHUB), ...(r.firstLocal ? { local: r.firstLocal } : {}) };
-      if (!g.installed) return no("The GitHub tool is not on your server.");
+      if (r && r.local >= 1) return { ...ok(noGithub()), ...(r.firstLocal ? { local: r.firstLocal } : {}) };
+      if (!g.installed) return no(`The GitHub tool is not on ${computerWord()}.`);
       // Not connected yet: the normal start, not a failure. The row's own part says what to do.
       if (g.problem === "app-none") return no("GitHub is not connected.");
-      if (g.problem === "app-refused") return no("GitHub no longer takes the key of your server.", "Connect GitHub again.");
-      if (g.problem === "app-ended") return no("The GitHub key of your server ran out.", "Connect GitHub again.");
+      if (g.problem === "app-refused") return no(`GitHub no longer takes the key of ${computerWord()}.`, "Connect GitHub again.");
+      if (g.problem === "app-ended") return no(`The GitHub key of ${computerWord()} ran out.`, "Connect GitHub again.");
       // Signed out is the normal start: no warning before the first try (the card shows the
       // warning of a try that failed).
       if (!g.login) return g.problem === "signed-out" ? no("GitHub is not connected.") : no("GitHub is not connected.", "GitHub did not answer.");
       // The page keys its name form on the words "for commits" (needsCommitName).
       if (g.neutral) return no(`GitHub is connected as ${g.login}. Your commits get the name ChoiBot. Use your GitHub name and e-mail for commits.`);
-      if (!g.commitName) return no(`GitHub is connected as ${g.login}. Your server has no name and e-mail for commits yet.`);
-      return ok(g.unsaved ? `Connected as ${g.login}. Your server could not save the new key: after a restart, connect GitHub again.` : `Connected as ${g.login}`);
+      if (!g.commitName) return no(`GitHub is connected as ${g.login}. ${computerWord({ start: true })} has no name and e-mail for commits yet.`);
+      return ok(g.unsaved ? `Connected as ${g.login}. ${computerWord({ start: true })} could not save the new key: after a restart, connect GitHub again.` : `Connected as ${g.login}`);
     },
   },
   {
@@ -288,8 +291,8 @@ export const STEPS: Step[] = [
       const r = await p.repos();
       // No GitHub repo with push access: a repo with no remote does (its work stays on the server).
       if (r.local >= 1 && r.firstLocal && (r.onBox < 1 || !r.canPush)) return { ...ok(r.firstLocal), local: r.firstLocal };
-      if (r.onBox < 1) return no("No repo is on your server yet.");
-      if (!r.canPush) return no("GitHub gives no push access to the repos on your server. Agents cannot open pull requests there.");
+      if (r.onBox < 1) return no(`No repo is on ${computerWord()} yet.`);
+      if (!r.canPush) return no(`GitHub gives no push access to the repos on ${computerWord()}. Agents cannot open pull requests there.`);
       return ok(r.onBox === 1 ? r.canPush : `${r.canPush} and ${r.onBox - 1} more`);
     },
   },
@@ -392,7 +395,7 @@ export const STEPS: Step[] = [
       if (!s.wanted) throw new NotHere();
       // Asked for, but the server cannot make it yet: no sign-in is offered (the page shows
       // this text and no login card), and the fix is a command of the server.
-      if (!s.ready) return no(PERSISTENT_NOT_READY);
+      if (!s.ready) return no(persistentNotReady());
       if (s.unknown) return no(SIGNIN_UNCHECKED);
       if (s.loggedIn) return ok("Signed in");
       if (s.waits.length > 0) return no(`${list(s.waits.map(waiterName))} ${s.waits.length === 1 ? "waits" : "wait"} for this sign-in.`);
@@ -405,7 +408,7 @@ export const STEPS: Step[] = [
 // the row. The page offers Check again with it, and no sign-in (src/components/setup/SetupList.tsx).
 export const CLAUDE_UNCHECKED = "Could not check your Claude login.";
 export const SIGNIN_UNCHECKED = "Could not check this sign-in.";
-const CLAUDE_NOT_IN = "Claude is not logged in on your server.";
+const claudeNotIn = (): string => `Claude is not logged in on ${computerWord()}.`;
 // The note of step "claude" while the one sign-in is active.
 export const ONE_SIGN_IN_NOTE = "Logged in · your lead and your helpers";
 
@@ -425,14 +428,19 @@ async function activeSignIn(p: Probes): Promise<ActiveSignIn | null> {
 // Step "claude" while active. A token known not set comes first, then a read with no answer.
 // Both tokens set: the chief's own status decides.
 function oneSignInOutcome(s: ActiveSignIn): Outcome {
-  if (s.agent === false || s.chief === false) return no(CLAUDE_NOT_IN);
+  if (s.agent === false || s.chief === false) return no(claudeNotIn());
   if (s.agent === null || s.chief === null || s.chiefLoggedIn === null) return no(CLAUDE_UNCHECKED);
-  return s.chiefLoggedIn ? ok(ONE_SIGN_IN_NOTE) : no(CLAUDE_NOT_IN);
+  return s.chiefLoggedIn ? ok(ONE_SIGN_IN_NOTE) : no(claudeNotIn());
 }
 
 // The second sign-in is asked for, but the server is not ready for it: the row's text. The page
 // offers no sign-in with it (src/components/setup/SetupList.tsx).
-export const PERSISTENT_NOT_READY = "Your server is not ready for this sign-in yet. Run strong-setup again on your server, as root, then press Check again.";
+// `word`: the page passes its own computerWord (the page has no process.env of the console).
+export const persistentNotReady = (word: (o?: { start?: boolean }) => string = computerWord): string => `${word({ start: true })} is not ready for this sign-in yet. Run strong-setup again on ${word()}, as root, then press Check again.`;
+// The same text with the word of each edition: the page compares the server's text with these
+// (its own edition can be unknown yet).
+export const PERSISTENT_NOT_READY_TEXTS: readonly string[] = (["server", "local-mac", "local-windows"] as const)
+  .map((e) => persistentNotReady((o) => wordOf(e, o)));
 // The command that the page shows under it: the RUNBOOK's ("Strong protection", the first run).
 // (The row's text has no path: plain() turns a path into "a file".)
 export const PERSISTENT_FIX_COMMAND = `sudo /opt/${CLI_NAME}/bin/${CLI_NAME} strong-setup --user ${CLI_NAME}`;
@@ -498,7 +506,7 @@ const TOUR_LEAD: Step = {
     // The second sign-in: a console with no such reader (the CLI), or where it is not asked for.
     const s = await p.persistentLogin().catch((e: unknown) => { if (e instanceof NotChecked) return null; throw e; });
     if (s?.wanted) {
-      if (!s.ready) return no(PERSISTENT_NOT_READY);
+      if (!s.ready) return no(persistentNotReady());
       if (s.unknown) return no(SIGNIN_UNCHECKED);
       if (!s.loggedIn) return no(LEAD_NEEDS_CLAUDE);
     }
@@ -566,7 +574,19 @@ export const TOUR_STEPS: Step[] = [
 ];
 
 // The list of a console: the tour order, or the list of every other console.
-export const stepsFor = (tour: boolean): Step[] => (tour ? TOUR_STEPS : STEPS);
+// A local edition (the console on a person's own computer) has no private address and no phone
+// step: "access" and "phone" go out of the list, read at each call. The filtered tour list is
+// still a tour list (the runner checks the order by it).
+const LOCAL_SKIPS: StepId[] = ["access", "phone"];
+const TOUR_LISTS = new WeakSet<Step[]>([TOUR_STEPS]);
+// `local`: on the server, read from the env; the page gives the edition that it read.
+export function stepsFor(tour: boolean, local: boolean = isLocal()): Step[] {
+  const base = tour ? TOUR_STEPS : STEPS;
+  if (!local) return base;
+  const list = base.filter((s) => !LOCAL_SKIPS.includes(s.id));
+  if (tour) TOUR_LISTS.add(list);
+  return list;
+}
 
 // ------------------------------------------------------------------ the runner
 
@@ -624,7 +644,7 @@ export async function runSteps(
   const steps = opts.steps ?? STEPS;
   // The title of a step to do first: from the list that runs (the tour has its own titles).
   const titleOf = (id: StepId): string => (steps.find((s) => s.id === id) ?? stepOf(id)).title;
-  const inOrder = steps === TOUR_STEPS;
+  const inOrder = TOUR_LISTS.has(steps);
   for (const step of steps) {
     let outcome: Outcome;
     try {

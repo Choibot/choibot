@@ -14,7 +14,7 @@ import { viewMemory } from "../lib/viewCache";
 import DOMPurify from "dompurify";
 import { MESSAGE_PURIFY, renderMessageMarkdown } from "../lib/markdown";
 import {
-  fmtClock, fmtDay, fmtElapsed, fmtSpan, liveStep, newerSub, newerSubs, quietLabel, stepsSummary, subSteps, subView, subsLive, toBlocks,
+  emptyLine, fmtClock, fmtDay, fmtElapsed, fmtSpan, liveStep, newerSub, newerSubs, quietLabel, stepsSummary, subSteps, subView, subsLive, toBlocks,
   type Block, type Message, type Step, type SubagentState, type ThreadState,
 } from "../lib/thread";
 import { threadRows, type Row } from "../lib/threadTickets";
@@ -382,8 +382,10 @@ function SubsLine({ text, since, skew }: { text: string; since: number; skew: nu
 // `outbox`: what was sent and is not an entry of the agent's yet (lib/useOutbox):
 // its rows come after the last row of the thread, before the live line.
 const NO_OUT: OutRow[] = [];
-export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null, ask = null }: {
+export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null, ask = null, waitsFirst = false }: {
   state: ThreadState | null; status: string | null; skew: number; loadingOlder: boolean; onLoadOlder: () => void;
+  // An agent with no terminal that waits for its first message (no session file yet): lib/thread.ts emptyLine.
+  waitsFirst?: boolean;
   quiet?: number | null; agentId?: string; queue?: UseQueue; hideActivity?: boolean; outbox?: Outbox;
   // The line under the user's last message (a lead with no terminal only; lib/outbox.ts ackLine).
   ack?: "sending" | "sent" | null;
@@ -579,6 +581,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     }
     return <StepsRow key={b.key} b={b} open={open.has(b.key)} running={!!live && b === lastSteps} onToggle={toggle} />;
   };
+  const empty = emptyLine({ read: state !== null, waitsFirst, shown: (state ? rows.length : 0) + tail.length, busy: !!live || !!subsLine });
   return (
     <div className={s.root} ref={root}>
       <div className={s.view}>
@@ -591,8 +594,8 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
               </button>
             )}
             {state && state.start === null && rows.length > 0 && <div className={s.begin} data-earlier="">Start of the session</div>}
-            {state && rows.length === 0 && tail.length === 0 && !live && !subsLine && <div className={s.empty}>No messages yet.</div>}
-            {!state && <div className={`${s.empty} late`}>Loading the thread…</div>}
+            {empty === "none" && <div className={s.empty}>No messages yet.</div>}
+            {empty === "loading" && <div className={`${s.empty} late`}>Loading the thread…</div>}
             {rows.map((b) => withWho(b, heads))}
             {tail.map((b) => withWho(b, heads))}
             {subsLine && <SubsLine text={subsLine.text} since={subsLine.since} skew={skew} />}

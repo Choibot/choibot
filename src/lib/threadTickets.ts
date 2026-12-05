@@ -75,7 +75,7 @@ export function threadRows(items: Shown[], tickets: QueueItem[], now: number, da
   return out;
 }
 
-const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit", service: "Service", doc: "Document" };
+const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit", service: "Service", doc: "Document", site: "Site" };
 // The release variant of the console's own ticket (server/update) is an Update.
 // A branch ticket (a repo on the server, no GitHub) is a Branch: only the shown word, the kind stays "pr".
 export const kindWord = (i: QueueItem): string =>
@@ -142,5 +142,6 @@ export const closedAt = (i: QueueItem): number => (i.status !== "withdrawn" && i
 
 // True while the user can still take the answer back (the Queue view's rule). Never for a Pin: the
 // page stays, so the user unpins it in the sidebar (sections.ts isPinKept). Never for a notice: its
-// answer went to nobody, so there is nothing to take back.
-export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean => !readOnly && undoable(i, now, undoMs) && !isPinKept(i) && !isNotice(i);
+// answer went to nobody, so there is nothing to take back. Never for a site ticket: Keep or Replace
+// changed the kept sites and No deleted the offered copy (the server refuses it: SITE_NO_UNDO).
+export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean => !readOnly && undoable(i, now, undoMs) && !isPinKept(i) && !isNotice(i) && i.kind !== "site";

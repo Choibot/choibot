@@ -10,6 +10,7 @@ import type { CloneReason, CloneState, RepoPage } from "../../server/setup/repop
 import { chiefFetch } from "./chief";
 import type { RepoWait } from "./githubTrip";
 import type { SetupRow } from "./setup";
+import { computerWord, currentEdition } from "./edition";
 
 export type { CloneState, CommitNameView, FirstView, LoginView, RepoPage };
 export type PickRow = RepoPage["repos"][number];
@@ -132,11 +133,11 @@ export function loginProblem(reason: SetupLoginReason): string {
   switch (reason) {
     case "expired": return "The code ran out. Press New code.";
     case "denied": return "GitHub did not get your approval. Press New code, then approve on GitHub.";
-    case "no-gh": return "The GitHub tool (gh) is not on your server. The install line of the console gets it: paste the install line on your server again. Then press Connect GitHub.";
-    case "no-answer": return "GitHub did not answer your server. Check the internet connection of your server. Then press New code.";
-    case "env-token": return "Your server uses a GitHub token from its settings, so it takes no login. Remove that token from the settings of the console, or put in one that works. Then press Check again.";
+    case "no-gh": return `The GitHub tool (gh) is not on ${computerWord()}. The install line of the console gets it: paste the install line on ${computerWord()} again. Then press Connect GitHub.`;
+    case "no-answer": return `GitHub did not answer ${computerWord()}. Check the internet connection of ${computerWord()}. Then press New code.`;
+    case "env-token": return `${computerWord({ start: true })} uses a GitHub token from its settings, so it takes no login. Remove that token from the settings of the console, or put in one that works. Then press Check again.`;
     case "disabled": return "The ChoiBot app on GitHub takes no login with a code: its owner must turn on its device flow.";
-    case "bad-client": return "GitHub does not know the client id of the ChoiBot app in the settings of your server. Ask the person who runs your server to check it.";
+    case "bad-client": return `GitHub does not know the client id of the ChoiBot app in the settings of ${computerWord()}. Ask the person who runs ${computerWord()} to check it.`;
     default: return "The login did not work. Press New code.";
   }
 }
@@ -178,17 +179,17 @@ export function accessWord(r: PickRow): string {
 export function repoLine(r: PickRow, now: number): string {
   if (r.archived) return "This repo is archived on GitHub. Nobody can push to it.";
   if (!r.push) return "Agents cannot open pull requests here. Ask the owner for push access.";
-  const parts = [r.whose === "shared" ? "Shared with you" : null, r.private ? "Private" : null, r.language, r.pushedAt ? `pushed ${ago(r.pushedAt, now)}` : null, r.here ? "on your server" : null];
+  const parts = [r.whose === "shared" ? "Shared with you" : null, r.private ? "Private" : null, r.language, r.pushedAt ? `pushed ${ago(r.pushedAt, now)}` : null, r.here ? `on ${computerWord()}` : null];
   return parts.filter(Boolean).join(" · ");
 }
 
 export function cloneProblem(reason: CloneReason): string {
   switch (reason) {
     case "auth": return "GitHub refused the copy, also on a second try. Check on github.com that your account can read this repo. For a repo of an organisation, an owner must allow “GitHub CLI” first.";
-    case "disk": return "Your server has no free disk space for this repo. Make space, or pick a smaller repo.";
+    case "disk": return `${computerWord({ start: true })} has no free disk space for this repo. Make space, or pick a smaller repo.`;
     case "network": return "GitHub did not answer during the copy. Press the button again.";
     case "empty": return "This repo has no commit yet. Add a first file on github.com, or pick another repo.";
-    case "exists": return "A folder with the name of this repo is on your server already, with other content. Pick another repo.";
+    case "exists": return `A folder with the name of this repo is on ${computerWord()} already, with other content. Pick another repo.`;
     case "timeout": return "The copy took more than 30 minutes and was stopped. Try again, or pick a smaller repo.";
     default: return "The copy did not work. Press the button again.";
   }
@@ -197,7 +198,7 @@ export function cloneProblem(reason: CloneReason): string {
 // One line while a copy runs.
 export function cloneLine(s: Extract<CloneState, { state: "copying" }>): string {
   const far = s.percent === null ? "" : ` ${s.percent}%`;
-  return `Copying ${s.repo} to your server…${far}${s.big ? " This repo is big. The copy can take some minutes." : ""}`;
+  return `Copying ${s.repo} to ${computerWord()}…${far}${s.big ? " This repo is big. The copy can take some minutes." : ""}`;
 }
 
 // ------------------------------------------------------------- the first agent
@@ -226,7 +227,7 @@ export function firstSay(v: FirstView): FirstSay {
   if (!a) {
     return v.repo
       ? { tone: "off", line: "Takes 3 to 6 minutes.", acts: ["start"] }
-      : { tone: "warn", line: "No repo with push access is on your server. Do the step “Pick a repo” first.", acts: [] };
+      : { tone: "warn", line: `No repo with push access is on ${computerWord()}. Do the step “Pick a repo” first.`, acts: [] };
   }
   if (v.ticket?.state === "open") return { tone: "ok", line: "The pull request is open. Its ticket is in the next step.", acts: [] };
   if (v.ticket?.state === "merged") return { tone: "ok", line: "The pull request is merged.", acts: [] };
@@ -240,9 +241,11 @@ export function firstSay(v: FirstView): FirstSay {
   switch (a.state) {
     case "working": {
       const ms = v.now - a.startedAt;
+      // A local edition: the agent runs only while the computer is awake (both lines, slow or not).
+      const sleep = currentEdition() !== "server" ? `Agents work while ${computerWord()} is awake. Close the lid and they wait. Open it and they go on.` : null;
       return ms >= SLOW_MS
-        ? { tone: "run", line: `Working for ${since(ms)}. This takes longer than usual.`, hint: "You can close this page: the agent keeps working.", acts: [] }
-        : { tone: "run", line: `Working · started ${since(ms)} ago`, acts: [] };
+        ? { tone: "run", line: `Working for ${since(ms)}. This takes longer than usual.`, hint: sleep ?? "You can close this page: the agent keeps working.", acts: [] }
+        : { tone: "run", line: `Working · started ${since(ms)} ago`, ...(sleep ? { hint: sleep } : {}), acts: [] };
     }
     case "waiting":
       return a.pullRequest

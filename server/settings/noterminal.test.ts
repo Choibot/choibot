@@ -1,6 +1,6 @@
-// server/settings/noterminal.test.ts — Settings > Agents with no terminal: the one button that
-// turns on the three switches for an install from before. Only the paired user, a strict body,
-// the machine check before the write, the one .env writer, then one restart. A temp .env, a fake
+// server/settings/noterminal.test.ts — Settings > Agents with no terminal: two presses (Turn on, Use
+// terminals) over the four switches. Only the paired user, a strict body, the machine check before
+// the write of Turn on, the one .env writer, then one restart at an idle moment. A temp .env, a fake
 // restarter, a fake machine check. Made-up values only.
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../agents/store.js";
-import { WHY_TERMINAL, endHeadless, headlessHoldWhy, initHeadless, setupHeadless, type WiringDeps } from "../agents/headless/wiring.js";
+import { WHY_TERMINAL, endHeadless, headless, headlessHoldWhy, initHeadless, setupHeadless, type WiringDeps } from "../agents/headless/wiring.js";
 import { LocalTransport } from "../agents/headless/local.js";
 import { STREAM_MIN_CLAUDE } from "../agents/launch.js";
 import type { Caps } from "../agents/terminal.js";
@@ -23,7 +23,7 @@ const SECRET = "not-a-real-secret-0123456789abcdef";
 const ORIGINAL = `# mine\nPORT=3000\nCONSOLE_COOKIE_SECRET=${SECRET}\n\n# Agents with no terminal\n# AGENT_HEADLESS=1\nAGENT_HEADLESS_LEADS=0\n`;
 const READY: Ready = { ready: true, why: null };
 // The file after a press: the three keys "1".
-const SAVED = `# mine\nPORT=3000\nCONSOLE_COOKIE_SECRET=${SECRET}\n\n# Agents with no terminal\n# AGENT_HEADLESS=1\nAGENT_HEADLESS_LEADS=1\nCLAUDE_ONE_SIGN_IN=1\nAGENT_HEADLESS=1\n`;
+const SAVED = `# mine\nPORT=3000\nCONSOLE_COOKIE_SECRET=${SECRET}\n\n# Agents with no terminal\n# AGENT_HEADLESS=1\nAGENT_HEADLESS_LEADS=1\nCLAUDE_ONE_SIGN_IN=1\nAGENT_HEADLESS=1\nAGENT_HEADLESS_CHIEF=1\n`;
 const SAVED_WAITS = "Saved. It is used after the next restart of the console.";
 const RESTARTING = "The console restarts now. Try again after it is back.";
 
@@ -39,7 +39,7 @@ describe("Settings: Agents with no terminal", () => {
   let logs: string[];
   let ready: ReturnType<typeof vi.fn<() => Promise<Ready>>>;
   let restarter: Restarter & { armed: ReturnType<typeof vi.fn>; schedule: ReturnType<typeof vi.fn> };
-  const boot = async (o: { gate?: boolean; misconfigured?: string; envFile?: string | null; restarter?: Restarter | null; holdWhy?: () => string | null } = {}) => {
+  const boot = async (o: { gate?: boolean; misconfigured?: string; envFile?: string | null; restarter?: Restarter | null; holdWhy?: () => string | null; more?: Partial<Parameters<typeof registerNoTerminalSettings>[1]> } = {}) => {
     const devices = new DeviceStore(join(dir, "devices.json"));
     user = { [USER_HEADER]: await devices.add("laptop") };
     const gate = makeGate({ misconfigured: o.misconfigured ?? null, userAuth: "log", deps: { devices, agents: { load: async (id: string) => (id === "a1" ? rec : null) } } });
@@ -51,6 +51,7 @@ describe("Settings: Agents with no terminal", () => {
       restarter: o.restarter === null ? undefined : o.restarter ?? restarter,
       log: (s) => logs.push(s), bootAt: BOOT_AT,
       ...(o.holdWhy ? { holdWhy: o.holdWhy } : {}),
+      ...(o.more ?? {}),
     });
     await app.ready();
   };
@@ -58,7 +59,8 @@ describe("Settings: Agents with no terminal", () => {
     dir = mkdtempSync(join(tmpdir(), "noterminal-settings-"));
     file = join(dir, ".env");
     writeFileSync(file, ORIGINAL, { mode: 0o600 });
-    env = { CONSOLE_COOKIE_SECRET: SECRET };
+    // An install from before: the headless keys are "0" (no value would mean on).
+    env = { CONSOLE_COOKIE_SECRET: SECRET, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0" };
     logs = [];
     ready = vi.fn(async () => READY);
     restarter = { armed: vi.fn(async () => ({ ok: true as const })), schedule: vi.fn(async () => {}) };
@@ -83,49 +85,70 @@ describe("Settings: Agents with no terminal", () => {
     it("off and ready: the button can save", async () => {
       expect(await read()).toEqual({ on: false, ready: true, why: null, canSave: true, bootAt: BOOT_AT });
     });
-    it("on only with all three switches on in the running env", async () => {
-      Object.assign(env, { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1" });
-      expect(await read()).toMatchObject({ on: false, canSave: true, bootAt: BOOT_AT });
-      env.AGENT_HEADLESS_LEADS = " 1 ";
+    it("on when the three headless keys are on (basic protection)", async () => {
+      Object.assign(env, { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" });
+      expect(await read()).toMatchObject({ on: false, canSave: true, some: true, any: true, canOff: true });
+      env.AGENT_HEADLESS_CHIEF = " 1 ";
       ready.mockClear();
-      // On: no machine check (nothing to save), so "ready" is false.
-      expect(await read()).toEqual({ on: true, ready: false, why: null, canSave: false, bootAt: BOOT_AT });
+      // On: no machine check (nothing to save), so "ready" is false; the way back is open.
+      expect(await read()).toEqual({ on: true, ready: false, why: null, canSave: false, any: true, canOff: true, bootAt: BOOT_AT });
       expect(ready).not.toHaveBeenCalled();
+      // No value at all means on (the default rule).
+      for (const k of ["AGENT_HEADLESS", "AGENT_HEADLESS_LEADS", "AGENT_HEADLESS_CHIEF"]) delete env[k];
+      expect(await read()).toMatchObject({ on: true, any: true, canOff: true });
     });
-    // "some": one or two of the three switches on (agents/switches.mjs switchOn: the value, trimmed,
-    // is "1"). The rest of the answer is the answer of the switches off; no key name in it.
+    it("strong protection: on only with the one sign-in too; basic protection: not needed", async () => {
+      const strong = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "1001" };
+      for (const k of ["AGENT_HEADLESS", "AGENT_HEADLESS_LEADS", "AGENT_HEADLESS_CHIEF"]) delete env[k];
+      expect((await read()).on).toBe(true);
+      await app.close();
+      Object.assign(env, strong);
+      await boot();
+      expect(await read()).toMatchObject({ on: false, some: true, any: true, canOff: true });
+      env.CLAUDE_ONE_SIGN_IN = "1";
+      await app.close();
+      await boot();
+      expect((await read()).on).toBe(true);
+    });
+    // "some": not on, but a headless key is on (the rest of the answer is the answer of the switches
+    // off; no key name in it).
     it.each([
       ["zero", {}, false],
-      ["zero (a value that is not \"1\")", { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "yes" }, false],
+      ["zero (a value that is not 0 or 1)", { AGENT_HEADLESS: "no", AGENT_HEADLESS_LEADS: "yes" }, false],
       ["one", { AGENT_HEADLESS: "1" }, true],
-      ["two", { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS_LEADS: " 1 " }, true],
-    ] as const)("%s of the three switches on %j: \"some\" %s", async (_n, keys, some) => {
+      ["two", { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: " 1 " }, true],
+    ] as const)("%s of the headless keys on %j: \"some\" %s", async (_n, keys, some) => {
       Object.assign(env, keys);
+      const bits = some ? { any: true, canOff: true } : {};
       const r = await read();
-      expect(r).toEqual({ on: false, ready: true, why: null, canSave: true, ...(some ? { some: true } : {}), bootAt: BOOT_AT });
+      expect(r).toEqual({ on: false, ready: true, why: null, canSave: true, ...(some ? { some: true } : {}), ...bits, bootAt: BOOT_AT });
       expect(JSON.stringify(r)).not.toMatch(/CLAUDE_ONE_SIGN_IN|AGENT_HEADLESS/);
       ready.mockResolvedValue({ ready: false, why: WHY_TERMINAL.noScope });
       await app.close();
       await boot();
-      expect(await read()).toEqual({ on: false, ready: false, why: WHY_TERMINAL.noScope, canSave: false, ...(some ? { some: true } : {}), bootAt: BOOT_AT });
+      expect(await read()).toEqual({ on: false, ready: false, why: WHY_TERMINAL.noScope, canSave: false, ...(some ? { some: true } : {}), ...bits, bootAt: BOOT_AT });
     });
-    it("three of the three switches on: on, no \"some\"", async () => {
-      Object.assign(env, { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" });
-      expect(await read()).toEqual({ on: true, ready: false, why: null, canSave: false, bootAt: BOOT_AT });
-    });
-    it("one switch on and saved, not used yet: \"some\" with \"saved\"", async () => {
+    it("one key on and saved, not used yet: \"some\" with \"saved\"", async () => {
       env.AGENT_HEADLESS = "1";
       writeFileSync(file, SAVED);
-      expect(await read()).toEqual({ on: false, ready: true, why: null, canSave: true, saved: true, some: true, bootAt: BOOT_AT });
+      expect(await read()).toEqual({ on: false, ready: true, why: null, canSave: true, saved: true, some: true, any: true, canOff: true, bootAt: BOOT_AT });
+    });
+    it("the way back saved, not used yet: savedOff, the press restarts again", async () => {
+      Object.assign(env, { AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "1" });
+      writeFileSync(file, "AGENT_HEADLESS=0\nAGENT_HEADLESS_LEADS=0\nAGENT_HEADLESS_CHIEF=0\n");
+      expect(await read()).toEqual({ on: true, ready: false, why: null, canSave: false, any: true, canOff: true, savedOff: true, bootAt: BOOT_AT });
+      expect((await post({ on: false })).json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT });
+      expect(restarter.schedule).toHaveBeenCalledTimes(1);
+      expect(readFileSync(file, "utf8")).toBe("AGENT_HEADLESS=0\nAGENT_HEADLESS_LEADS=0\nAGENT_HEADLESS_CHIEF=0\n");
     });
 
     // On: "why" is the sentence of the boot's hold (index.ts gives headlessHoldWhy), else null.
     describe("on, with the wiring of the boot", () => {
-      const ON = { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" };
+      const ON = { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "1" };
       const quiet = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: () => {} };
       const wiring = (more: Partial<WiringDeps>) => {
         const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "noterminal-test-" };
-        initHeadless({ ...quiet, host, accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) }, workers: true, leads: true, env: {}, ...more });
+        initHeadless({ ...quiet, host, accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) }, workers: true, leads: true, chief: true, env: {}, ...more });
       };
       const readOn = async () => {
         Object.assign(env, ON);
@@ -142,17 +165,29 @@ describe("Settings: Agents with no terminal", () => {
         ["noAnswer", { holdCause: "otherForm" }, WHY_TERMINAL.otherForm],
       ] as const)("the hold %s %j: its sentence", async (hold, more, why) => {
         wiring({ hold, ...more });
-        expect(await readOn()).toEqual({ on: true, ready: false, why, canSave: false, bootAt: BOOT_AT });
+        expect(await readOn()).toEqual({ on: true, ready: false, why, canSave: false, any: true, canOff: true, bootAt: BOOT_AT });
         expect(ready).not.toHaveBeenCalled();
       });
       it("a wiring with no hold: null", async () => {
         wiring({});
-        expect(await readOn()).toEqual({ on: true, ready: false, why: null, canSave: false, bootAt: BOOT_AT });
+        expect(await readOn()).toEqual({ on: true, ready: false, why: null, canSave: false, any: true, canOff: true, bootAt: BOOT_AT });
+      });
+      // A failed stream check (wiring.ts fail()) holds every new agent: its sentence, also over a hold
+      // of the boot; after a check that passes again, the answer of the wiring with no failure.
+      it.each([
+        ["no hold", {}, null],
+        ["the hold noScope", { hold: "noScope" }, WHY_TERMINAL.noScope],
+      ] as const)("a failed stream check, %s: its sentence, until the check passes", async (_n, more, after) => {
+        wiring(more);
+        const failed = vi.spyOn(headless()!, "streamCheckFailed").mockReturnValue(true);
+        expect(await readOn()).toEqual({ on: true, ready: false, why: WHY_TERMINAL.checkFailed, canSave: false, any: true, canOff: true, bootAt: BOOT_AT });
+        failed.mockReturnValue(false);
+        expect((await read()).why).toBe(after);
       });
       it("no wiring (strong protection, no helper): the reason of no wiring", async () => {
         const strong = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "https://c.example", CHIEF_AGENT_UID: "1001", AGENT_HEADLESS: "1" };
         expect((await setupHeadless({ env: strong, deps: quiet })).wiring).toBeNull();
-        expect(await readOn()).toEqual({ on: true, ready: false, why: WHY_TERMINAL.noHelper, canSave: false, bootAt: BOOT_AT });
+        expect(await readOn()).toEqual({ on: true, ready: false, why: WHY_TERMINAL.noHelper, canSave: false, any: true, canOff: true, bootAt: BOOT_AT });
       });
     });
     it("not ready: the machine's reason, no save", async () => {
@@ -258,8 +293,8 @@ describe("Settings: Agents with no terminal", () => {
       expect(ready).not.toHaveBeenCalled();
       unchanged();
     });
-    it("a strict body: only { on: true }; no turn-off in this version", async () => {
-      for (const p of [{}, { on: false }, { on: "1" }, { on: 1 }, { on: null }, { on: true, extra: 1 }, []]) {
+    it("a strict body: only { on: boolean }", async () => {
+      for (const p of [{}, { on: "1" }, { on: 1 }, { on: null }, { on: true, extra: 1 }, { on: false, extra: 1 }, []]) {
         const r = await post(p);
         expect(r.statusCode, JSON.stringify(p)).toBe(400);
         expect(r.json()).toEqual({ error: "The request was not understood." });
@@ -290,12 +325,12 @@ describe("Settings: Agents with no terminal", () => {
       expect(r.json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT });
       const text = readFileSync(file, "utf8");
       // The active line of the leads is changed in place; the commented line stays a comment.
-      expect(text).toBe(`# mine\nPORT=3000\nCONSOLE_COOKIE_SECRET=${SECRET}\n\n# Agents with no terminal\n# AGENT_HEADLESS=1\nAGENT_HEADLESS_LEADS=1\nCLAUDE_ONE_SIGN_IN=1\nAGENT_HEADLESS=1\n`);
+      expect(text).toBe(`# mine\nPORT=3000\nCONSOLE_COOKIE_SECRET=${SECRET}\n\n# Agents with no terminal\n# AGENT_HEADLESS=1\nAGENT_HEADLESS_LEADS=1\nCLAUDE_ONE_SIGN_IN=1\nAGENT_HEADLESS=1\nAGENT_HEADLESS_CHIEF=1\n`);
       expect(readFileSync(`${file}.bak`, "utf8")).toBe(ORIGINAL);
       expect(restarter.armed).toHaveBeenCalledTimes(1);
       expect(restarter.schedule).toHaveBeenCalledTimes(1);
       // Not set live: the restart applies it.
-      expect([env.CLAUDE_ONE_SIGN_IN, env.AGENT_HEADLESS, env.AGENT_HEADLESS_LEADS]).toEqual([undefined, undefined, undefined]);
+      expect([env.CLAUDE_ONE_SIGN_IN, env.AGENT_HEADLESS, env.AGENT_HEADLESS_LEADS, env.AGENT_HEADLESS_CHIEF]).toEqual([undefined, "0", "0", "0"]);
       expect(logs).toHaveLength(1);
       expect(logs[0]).toMatch(/^\[settings\] agents with no terminal: turned on by device \S+; the console restarts$/);
     });
@@ -408,9 +443,86 @@ describe("Settings: Agents with no terminal", () => {
       expect(await read()).toEqual({ on: false, ready: false, why: NOT_READY.oldClaude, canSave: false, bootAt: BOOT_AT });
     });
     it("already on: nothing to do, nothing written", async () => {
-      Object.assign(env, { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" });
+      Object.assign(env, { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "1" });
       expect((await post({ on: true })).json()).toEqual({ ok: true, restarting: false, bootAt: BOOT_AT });
       unchanged();
+    });
+    describe("Use terminals (the way back)", () => {
+      const ON_ALL = { CLAUDE_ONE_SIGN_IN: "1", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "1" };
+      it("writes 0 to the three headless keys only, never the one sign-in; no machine check; one restart", async () => {
+        Object.assign(env, ON_ALL);
+        writeFileSync(file, `${ORIGINAL}CLAUDE_ONE_SIGN_IN=1\nAGENT_HEADLESS=1\n`);
+        const r = await post({ on: false });
+        expect(r.json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT });
+        const text = readFileSync(file, "utf8");
+        expect(text).toMatch(/^CLAUDE_ONE_SIGN_IN=1$/m);
+        expect(text).toMatch(/^AGENT_HEADLESS=0$/m);
+        expect(text).toMatch(/^AGENT_HEADLESS_LEADS=0$/m);
+        expect(text).toMatch(/^AGENT_HEADLESS_CHIEF=0$/m);
+        expect(ready).not.toHaveBeenCalled();
+        expect(restarter.schedule).toHaveBeenCalledTimes(1);
+        expect(logs[0]).toMatch(/turned off by device \S+; the console restarts$/);
+      });
+      it("no headless key on: nothing to do; not paired: refused", async () => {
+        expect((await post({ on: false })).json()).toEqual({ ok: true, restarting: false, bootAt: BOOT_AT });
+        unchanged();
+        env.AGENT_HEADLESS = "1";
+        for (const [who, h] of NOT_USER) expect((await post({ on: false }, h)).statusCode, who).toBe(403);
+        unchanged();
+      });
+    });
+    describe("the restart at an idle moment", () => {
+      // A fake clock: sleep moves it; busy answers from a list.
+      let clock: number;
+      let slept: number;
+      const sleepFake = async (ms: number) => { slept += 1; clock += ms; };
+      const bootIdle = async (busy: () => Promise<boolean>) => {
+        await app.close();
+        clock = 1_000_000; slept = 0;
+        await boot({ more: { busy, sleep: sleepFake, now: () => clock } });
+      };
+      const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+      it("not busy: the restart at once, no waits", async () => {
+        await bootIdle(async () => false);
+        expect((await post({ on: true })).json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT });
+        expect(restarter.schedule).toHaveBeenCalledTimes(1);
+      });
+      it("busy, then idle: answers waits at once, one schedule after the turn", async () => {
+        let n = 0;
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        await bootIdle(async () => { n += 1; if (n <= 3) return true; await gate; return false; });
+        const r = await post({ on: true });
+        expect(r.json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT, waits: true });
+        expect(readFileSync(file, "utf8")).toBe(SAVED);
+        expect(restarter.schedule).not.toHaveBeenCalled();
+        // A second press while it waits: the same answer, no second write, no second wait.
+        const before = n;
+        expect((await post({ on: true })).json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT, waits: true });
+        expect((await post({ on: false })).json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT, waits: true });
+        expect(readFileSync(file, "utf8")).toBe(SAVED);
+        expect(await read()).toMatchObject({ waits: true, canSave: false });
+        await settle();
+        expect(restarter.schedule).not.toHaveBeenCalled();
+        release();
+        await settle();
+        expect(restarter.schedule).toHaveBeenCalledTimes(1);
+        expect(n).toBeGreaterThan(before - 1);
+        expect(slept).toBeGreaterThanOrEqual(1);
+      });
+      it("busy all the time: the restart comes after 10 minutes", async () => {
+        await bootIdle(async () => true);
+        expect((await post({ on: true })).json()).toMatchObject({ waits: true });
+        await settle();
+        expect(restarter.schedule).toHaveBeenCalledTimes(1);
+        expect(clock - 1_000_000).toBeGreaterThanOrEqual(10 * 60_000);
+        expect(slept).toBe(120);
+      });
+      it("a busy that throws counts as not busy", async () => {
+        await bootIdle(async () => { throw new Error("no"); });
+        expect((await post({ on: true })).json()).toEqual({ ok: true, restarting: true, bootAt: BOOT_AT });
+        expect(restarter.schedule).toHaveBeenCalledTimes(1);
+      });
     });
     it("a settings file that is a symlink: 409, nothing written", async () => {
       const link = join(dir, "link.env");

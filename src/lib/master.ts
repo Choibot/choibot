@@ -10,6 +10,10 @@ export type MasterStatus = {
   waits?: boolean;
   // That wait is for a Claude login that was signed out in Settings, not for the second sign-in.
   waitsLogin?: boolean;
+  // Where it runs: "headless" has no terminal. An older server has no field: a terminal.
+  host?: "headless" | "terminal";
+  // No terminal and its program ended with an error. twice: two ends in a row under 60 s from the start.
+  stopped?: { twice: boolean } | null;
 };
 
 // A message of the Master tab while the master waits for the second sign-in: kept for its

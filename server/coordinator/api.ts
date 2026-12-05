@@ -5,7 +5,7 @@
 //                                the fleet master to the Coordinator (a SendMessage is peer text there).
 // Registered only with the chief flag on (no route = no row); 503 while misconfigured.
 import type { FastifyInstance } from "fastify";
-import type { SessionStore } from "../agents/store.js";
+import { hostWord, stoppedOf, type SessionStore, type Stopped } from "../agents/store.js";
 import { gateRoute, pairRequired, type ChiefGate } from "../chief/gate.js";
 import { COORDINATOR_ID, COORDINATOR_MODEL } from "./paths.js";
 import { bgWorks } from "../../src/lib/bgWork.js";
@@ -21,6 +21,8 @@ export type CoordinatorView = {
   id: string; state: CoordinatorState; lastActivityAt: number | null; queuedEvents: number; model: string; droppedEvents: number;
   // waits-sign-in for a Claude login that was signed out on the page (agents/loginhold.ts).
   waitsLogin?: true;
+  // The host of its last start, and its "dead chat" with no terminal (agents/store.ts stoppedOf).
+  host: "headless" | "terminal"; stopped: Stopped;
 };
 
 export function coordinatorState(status: string | undefined, o: { live?: boolean; blocked?: "dialog" | "starting" | null; bgWorks?: boolean } = {}): CoordinatorState {
@@ -76,6 +78,7 @@ export function registerCoordinatorApi(app: FastifyInstance, d: {
       state: waits ? "waits-sign-in" : coordinatorState(rec?.status, { bgWorks: rec ? bgWorks(rec) : false, live: d.live?.(), blocked: (await d.dialogOn?.().catch(() => false)) ? "dialog" : d.blocked?.() === "dialog" ? null : d.blocked?.() }),
       lastActivityAt: d.lastActivityAt(), queuedEvents: d.queuedEvents(), model: COORDINATOR_MODEL, droppedEvents: d.droppedEvents?.() ?? 0,
       ...(waits && d.waitsLogin?.() ? { waitsLogin: true as const } : {}),
+      host: hostWord(rec), stopped: stoppedOf(rec),
     };
   });
 }

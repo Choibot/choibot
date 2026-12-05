@@ -1289,7 +1289,7 @@ describe("an agent and a Claude login at its limit", () => {
       agentEnv: () => ({}), onExit: () => {}, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
       host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `accounts-api-${process.pid}-` },
       accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `accounts-api-${process.pid}-` }) },
-      workers: true, leads: false, chiefStateDir: join(hdir, "chief-state"),
+      workers: true, leads: false, chief: false, chiefStateDir: join(hdir, "chief-state"),
       now: () => clock, log: (l) => logs.push(l),
     });
     try {
@@ -1333,6 +1333,81 @@ describe("an agent and a Claude login at its limit", () => {
       expect(await goOn(T)).toBe("sent");
       expect(await goOn(T)).toBe("sent");
       expect(t.typed.filter((x) => x.id === T)).toHaveLength(4);
+    } finally {
+      vi.restoreAllMocks();
+      endHeadless();
+      await a.close();
+    }
+  });
+
+  // The fleet master with no terminal (AGENT_HEADLESS_CHIEF): the stop read of its hook, the
+  // ticket's Continue and the auto-continue go through its host, one line, as for a worker.
+  it("a headless fleet master: a limit marks it stopped, and the ticket's Continue reaches it through its host", async () => {
+    const { a, t, api } = await setUp({ usage: NONE_FULL });
+    let clock = 1_000_000;
+    const hdir = join(base, "headless-fm");
+    const M = "fleet-master";
+    const hw = initHeadless({
+      agentEnv: () => ({}), onExit: () => {}, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
+      host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `accounts-api-fm-${process.pid}-` },
+      accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `accounts-api-fm-${process.pid}-` }) },
+      workers: false, leads: false, chief: true, chiefStateDir: join(hdir, "chief-state"),
+      now: () => clock, log: () => {},
+    });
+    try {
+      await mkdir(join(hdir, "run", M), { recursive: true });
+      const sent: string[] = [];
+      vi.spyOn(hw.host, "has").mockImplementation((id) => id === M);
+      vi.spyOn(hw.host, "send").mockImplementation(async (id, text) => { sent.push(`${id} ${text}`); return "sent"; });
+      await worker(M, { kind: "fleet-master", status: "running", host: "headless" });
+      await cut();
+      await hook(a, M, "Stop");
+      expect((await store.load(M))?.stop?.why).toBe("limit");
+      expect(await api.limitOps.goOn(M)).toBe("sent");
+      expect(sent).toEqual([`${M} ${continueText()}`]);
+      // The auto-continue reads "running" in the guard's window: no second line.
+      expect(await hw.continueOne(api.limitOps)).toBe(M);
+      expect(sent).toHaveLength(1);
+      expect(t.typed).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+      endHeadless();
+      await a.close();
+    }
+  });
+
+  // Its program ends at the limit (the stream program exits: headless/wiring.ts leadEnded), so no
+  // program takes a line. The ticket's Continue starts it again on its session, with the go-on line
+  // as its first message; a second press in the guard's window sends nothing.
+  it("a headless fleet master whose program ended at the limit: the ticket's Continue starts it again on its session", async () => {
+    const { claudeRuntime } = await import("./runtimes/claude.js");
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const { a, t, api, events } = await setUp({ usage: NONE_FULL });
+    const hdir = join(base, "headless-fm-ended");
+    const M = "fleet-master";
+    const hw = initHeadless({
+      agentEnv: () => ({}), onExit: () => {}, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
+      host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `accounts-api-fme-${process.pid}-` },
+      accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `accounts-api-fme-${process.pid}-` }) },
+      workers: false, leads: false, chief: true, chiefStateDir: join(hdir, "chief-state"), log: () => {},
+    });
+    try {
+      // Its run folder: the headless host owns it; no program runs.
+      await mkdir(join(hdir, "run", M), { recursive: true });
+      vi.spyOn(hw.host, "has").mockReturnValue(false);
+      const launch = vi.spyOn(hw, "launch").mockResolvedValue("started");
+      const first = vi.spyOn(hw, "first").mockResolvedValue();
+      await worker(M, { kind: "fleet-master", status: "error", host: "headless", stop: { why: "limit", text: FABLE, at: 1 } });
+      await cut();
+      expect(await api.limitOps.goOn(M)).toBe("sent");
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(launch.mock.calls[0][1].args).toContain(`--resume=${SID}`);
+      expect(first.mock.calls).toEqual([[M, continueText()]]);
+      expect((await store.load(M))?.status).toBe("idle");
+      expect(events).toContainEqual({ type: "agent-status", agentId: M, status: "idle" });
+      expect(await api.limitOps.goOn(M)).toBe("running");
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect([t.spawned, t.typed]).toEqual([[], []]);
     } finally {
       vi.restoreAllMocks();
       endHeadless();

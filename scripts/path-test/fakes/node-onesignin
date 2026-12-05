@@ -4,7 +4,7 @@
 # folder of the instance's server, so `tsx server/index.ts` starts through it. It adds the KEY=VALUE
 # lines of <root>/onesignin.env (only the keys below) to the env, then runs the next `node` on
 # PATH. scripts/chief-instance.sh writes a fixed list of keys, so this is how a proof gives the
-# switch (CLAUDE_ONE_SIGN_IN), the switch of headless leads (AGENT_HEADLESS_LEADS) and the
+# switch (CLAUDE_ONE_SIGN_IN), the switches of the agents with no terminal (AGENT_HEADLESS, AGENT_HEADLESS_LEADS, AGENT_HEADLESS_CHIEF) and the
 # in-process stand-in (onesignin-preload.mjs). With no file, or an empty one, it changes nothing.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -12,7 +12,7 @@ conf=$here/../onesignin.env
 if [ -f "$conf" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     case $line in
-      CLAUDE_ONE_SIGN_IN=* | AGENT_HEADLESS_LEADS=* | NODE_OPTIONS=* | ONESIGNIN_ROOT_CLAUDE_FROM=* | ONESIGNIN_ROOT_CLAUDE=*) export "${line?}" ;;
+      CLAUDE_ONE_SIGN_IN=* | AGENT_HEADLESS=* | AGENT_HEADLESS_LEADS=* | AGENT_HEADLESS_CHIEF=* | NODE_OPTIONS=* | ONESIGNIN_ROOT_CLAUDE_FROM=* | ONESIGNIN_ROOT_CLAUDE=*) export "${line?}" ;;
     esac
   done <"$conf"
 fi

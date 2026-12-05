@@ -11,6 +11,19 @@ export type { ItemKind, QueueKind } from "../kinds.js";
 /** An image of a user's answer (answerImages.ts): `name` is the ticket's copy in its media folder
  *  (a<seq>-<n>.<ext>), `path` the copy that the agent reads (the composer's upload path). */
 export type AnswerImage = { name: string; path: string };
+/** What the scan of a site's files found (server/sites/check.ts): the file and the kind, never the value. */
+export type SiteWarning = { file: string; kind: "key" | "password" | "email" | "top-links" };
+/** A site ticket's part: `id` names the offered copy in the sites store; `replaces` and
+ *  `replacesTitle` name the kept site that a Replace changes. The rest is the card's summary:
+ *  the file count and size, the first names (pages, styles, scripts; index.html first), the
+ *  pictures and fonts by count, and the scan's warnings: at most 5 of each kind here (the site's
+ *  record has all of them), with the counts of all: `checks` (key, password, e-mail) and
+ *  `topLinks` (links from the top). */
+export type SiteTicket = {
+  id: string; replaces?: string; replacesTitle?: string;
+  files: number; bytes: number; names: string[]; pictures: number; fonts: number;
+  warnings: SiteWarning[]; checks: number; topLinks: number;
+};
 export type Answer = {
   value: string; text?: string; by: "user" | "master"; via: "tab" | "telegram" | "cli";
   at: number; ruleIds?: string[]; confidence?: number; images?: AnswerImage[];
@@ -59,6 +72,10 @@ export type QueueItem = {
   /** A pin ticket only (a question): the agent asks the person to keep this widget of its own as a
    *  page in the sidebar (server/pages). Only the person answers it, with pin or no. */
   pin?: { widget: string };
+  /** A site ticket only (server/sites): the frozen copy of a folder of web files that the agent
+   *  offers. The files are in the console's sites store (SitesStore), never in the item. Only the
+   *  person answers it, from the console tab: keep (or replace, with `replaces`) or no. */
+  site?: SiteTicket;
   recommend?: { value: string; why: string; ruleIds: string[]; by: string; at: number };
   answer?: Answer; history: Answer[];
   delivery?: Delivery;

@@ -16,7 +16,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import type { AgentRecord, SessionStore } from "../../agents/store.js";
+import { stoppedOf, type AgentRecord, type SessionStore } from "../../agents/store.js";
 import type { EventQueue } from "../../master/events.js";
 import { LEAD_REPORT_NEEDS, leadReportIsAlert } from "../../master/quiet.js";
 import { atomicWrite, onChain, readText } from "../files.js";
@@ -254,6 +254,8 @@ export function registerLeadsApi(app: FastifyInstance, d: LeadsApiDeps): void {
         ...(rec?.host === "headless" ? { host: "headless" as const } : {}),
         ...(rec?.terminal === true ? { terminal: true as const } : {}),
         ...(offer ? { noTerminal: offer } : {}),
+        // Its program with no terminal stopped (agents/store.ts stoppedOf); null: not stopped.
+        stopped: stoppedOf(rec),
       });
     }
     if (d.leadsOn?.()) reply.header("x-leads-no-terminal", "1");

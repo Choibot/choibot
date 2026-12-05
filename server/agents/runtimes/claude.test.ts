@@ -500,6 +500,55 @@ describe("claude prepare: a lead's folder trust", () => {
     for (const c of warn.mock.calls) expect(String(c[0])).toMatch(/^\[chief\] /);
   });
 
+  // The work folder of a role lead's worker is made by the console (chief/leads/workdir.ts): nobody
+  // answers the dialog there. The mark is for that one folder of this workspace only.
+  describe("the work folder of a role lead's worker", () => {
+    const worker = (cwd: string, over: Partial<AgentRecord> = {}) => rec({ id: "w1", spawnedBy: "lead-research", worktree: cwd, cwd, ...over });
+    async function workspace(): Promise<{ ws: string; dir: string }> {
+      const ws = await tmp("ws-");
+      const dir = join(ws, "lead-work", "research");
+      await mkdir(dir, { recursive: true });
+      return { ws, dir };
+    }
+    const prepareIn = async (r: AgentRecord, ws: string, accounts: AccountPaths) =>
+      claudeRuntime.prepare(r, { ...ctx(accounts), workspaceDir: ws });
+
+    it("is marked trusted at each start, in the config of the worker's login", async () => {
+      const accounts = await accountsFx();
+      const { ws, dir } = await workspace();
+      await prepareIn(worker(dir), ws, accounts);
+      expect(await trusted(accounts.defaultClaudeJson, dir)).toBe(true);
+      const projects = JSON.parse(await readFile(accounts.defaultClaudeJson, "utf8")).projects;
+      expect(Object.keys(projects).sort()).toEqual([dir, "/ws"].sort());
+      await prepareIn(worker(dir, { account: "office" }), ws, accounts);
+      expect(await trusted(join(accounts.root, "office", ".claude.json"), dir)).toBe(true);
+    });
+
+    it("no other folder is marked: the workspace, the parent, a sub-folder, another workspace, a repo worker, a link", async () => {
+      const accounts = await accountsFx();
+      const { ws, dir } = await workspace();
+      const other = await workspace();
+      await mkdir(join(dir, "sub"));
+      const outside = await tmp("outside-");
+      await symlink(outside, join(ws, "lead-work", "linked"));
+      for (const r of [
+        worker(ws), worker(join(ws, "lead-work")), worker(join(dir, "sub")), worker(other.dir),
+        worker(dir, { repo: "/ws/app" }), worker(join(ws, "lead-work", "linked")), worker(join(ws, "lead-work", "gone")),
+      ]) {
+        await prepareIn(r, ws, accounts);
+        expect(await readFile(accounts.defaultClaudeJson, "utf8"), r.cwd).toBe(BASE);
+      }
+    });
+
+    it("strong protection: no write", async () => {
+      const accounts = await accountsFx();
+      const { ws, dir } = await workspace();
+      hardened();
+      await prepareIn(worker(dir), ws, accounts);
+      expect(await readFile(accounts.defaultClaudeJson, "utf8")).toBe(BASE);
+    });
+  });
+
   it("hardened: no write, with the helper (agent-owned AGENT_CLAUDE_CONFIG_DIR) or without it", async () => {
     const accounts = await accountsFx();
     const agentCfg = await tmp("agent-claude-");

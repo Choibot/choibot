@@ -9,6 +9,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { EventHub } from "../../events.js";
 import { isAgentId } from "../../ids.js";
+import type { ScopeKind } from "../kinds.js";
 import { PR_URL_RE } from "../../master/events.js";
 import { DEVICE_LABEL_RE, type Caller, type DeviceStore } from "../auth.js";
 import { readText } from "../files.js";
@@ -107,10 +108,17 @@ const baseName = (inMax: number, outMax: number) => z.string().min(1).max(inMax)
 const nonBlank = (s: string) => s.trim().length > 0;
 
 const ruleText = z.string().min(1).max(RULE_TEXT_MAX).refine(nonBlank);
+// The kinds a rule's scope can name (chief/kinds.ts ScopeKind).
+export const SCOPE_KINDS = ["pr", "choice", "preview", "question", "doc"] as const satisfies readonly ScopeKind[];
+export const SITE_SCOPE_ERR = "a rule cannot be about site tickets: only the user answers them";
 const scopeBody = z.object({
   area: z.string().regex(AREA_RE),
   repo: baseName(256, 100).optional(),
-  kind: z.enum(["pr", "choice", "preview", "question", "doc"]).optional(),
+  // Not `site`: only the person's press answers a site ticket, so no rule is about one.
+  kind: z.string().optional().superRefine((k, ctx) => {
+    if (k === undefined || (SCOPE_KINDS as readonly string[]).includes(k)) return;
+    ctx.addIssue({ code: "custom", message: k === "site" ? SITE_SCOPE_ERR : `must be one of ${SCOPE_KINDS.join(", ")}` });
+  }).transform((k) => k as ScopeKind | undefined),
   audience: z.enum(["all", "workers", "master"]).optional(),
 });
 // `via` over HTTP is the confirm line's tab | cli, never telegram (§6.1).
@@ -239,6 +247,9 @@ function registerBrainRoutes(app: FastifyInstance, d: Deps): void {
   };
 
   const invalid = (reply: FastifyReply) => reply.code(400).send({ error: ERR.invalid });
+  // A scope that names `site` gets its own error line; any other bad field is "invalid body".
+  const refused = (reply: FastifyReply, e: z.ZodError) =>
+    e.issues.some((i) => i.message === SITE_SCOPE_ERR) ? reply.code(400).send({ error: SITE_SCOPE_ERR }) : invalid(reply);
 
   // Any session.
   app.get("/api/brain", guard(async (_req, reply) => {
@@ -271,7 +282,7 @@ function registerBrainRoutes(app: FastifyInstance, d: Deps): void {
     const caller = await userOrMaster(req, reply);
     if (!caller) return reply;
     const body = addBody.safeParse(req.body);
-    if (!body.success) return invalid(reply);
+    if (!body.success) return refused(reply, body.error);
     const b = body.data;
     const ids = { ...(b.agent !== undefined && { agentId: b.agent }), ...(b.pr !== undefined && { prUrl: b.pr }) };
 
@@ -311,7 +322,7 @@ function registerBrainRoutes(app: FastifyInstance, d: Deps): void {
     const { id } = req.params as { id: string };
     if (!RULE_ID.test(id)) return reply.code(404).send({ error: ERR.unknownRule });
     const body = editBody.safeParse(bodyOf(req));
-    if (!body.success) return invalid(reply);
+    if (!body.success) return refused(reply, body.error);
     const b = body.data;
     const via = b.via ?? "tab";
     let rule: Rule;

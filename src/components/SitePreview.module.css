@@ -1,0 +1,30 @@
+/* src/components/SitePreview.module.css — "Look at it" (SitePreview.tsx): the site over the whole
+   window, under one bar: the title, who made it and the file count, Close. On the console tokens:
+   one hairline under the bar, no card. The frame's own page is white, as in a tab of its own. */
+.overlay { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; background: var(--bg-0); font-family: var(--font-sans); }
+.bar {
+  flex: none; display: flex; align-items: center; gap: 12px; min-width: 0; height: 44px;
+  padding: 0 8px 0 16px; padding-top: env(safe-area-inset-top, 0px); box-sizing: content-box;
+  border-bottom: 1px solid var(--line); background: var(--bg-1); color: var(--ink-0); font-size: var(--text-sm);
+}
+.title { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-semibold); }
+.by { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-1); }
+.close {
+  flex: none; margin-left: auto; height: 28px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: var(--radius-sm);
+  background: none; color: var(--ink-0); font: var(--weight-medium) var(--text-sm)/1 var(--font-sans); cursor: pointer; touch-action: manipulation;
+}
+@media (hover: hover) { .close:hover { background: var(--bg-2); } }
+.close:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+.frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
+.frame:focus-visible { outline: 2px solid var(--ink-1); outline-offset: -2px; }
+/* A narrow screen: the bar wraps. Line 1: the title and Close; line 2: who made it and the file
+   count, whole (no ellipsis). */
+@media (max-width: 640px) {
+  .bar {
+    flex-wrap: wrap; height: auto; min-height: 44px; column-gap: 8px; row-gap: 2px;
+    padding: 6px 8px 8px 12px; padding-top: calc(6px + env(safe-area-inset-top, 0px)); box-sizing: border-box;
+  }
+  .title { order: 1; flex: 1 1 0; min-width: 0; max-width: none; }
+  .close { order: 2; }
+  .by { order: 3; flex: 1 0 100%; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+}

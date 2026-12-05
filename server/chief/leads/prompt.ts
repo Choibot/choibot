@@ -67,6 +67,8 @@ function leadWorkParts(o: { cli: string; repos: string[]; env?: Env; role?: Role
       ? `Run \`${cli} agents spawn|list|stop|resume|close|rename\` to manage your workers. ` +
         `Spawn a worker with {"title":"<2-5 words>","prompt":"..."} and no other field: the title names its task in 2 to 5 words. ` +
         `Each worker starts in your work folder ${o.workDir} and writes its files there; name in the prompt the file it writes. ` +
+        "Say in each prompt that the worker hands over its document with a `doc` item and then sends you a short message (`msg send --to lead`). " +
+        "Never ask for the document, its path or a summary in the worker's final answer: you do not get that answer. " +
         `\`delete\` is refused for leads. ${LEAD_MODEL_RULE}\n\n${roleClosePrompt()}`
       : "Workers for this role are not available on this console yet: do the work yourself and add a `doc` item.";
     return [

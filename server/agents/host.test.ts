@@ -4,7 +4,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addHost, hostOf, type AgentHost } from "./host.js";
+import { addHost, dialogOf, hostOf, liveOn, type AgentHost } from "./host.js";
 import { typeIntoAgentWhy } from "../issues/reply.js";
 import { ComposerGate } from "./composer.js";
 import { sweepDeadAgents } from "./sweep.js";
@@ -66,6 +66,26 @@ describe("hostOf", () => {
     remove();
     remove = null;
     expect(hostOf("a1")).toBeNull();
+  });
+});
+
+describe("liveOn and dialogOf (the live checks of the fleet master and the Coordinator)", () => {
+  it("ask the host that owns the agent, never its terminal; no dialog with no terminal", async () => {
+    const f = fakeHost(["a1"], ["a1"]);
+    remove = addHost(f.host);
+    const terms = { ...noTerminal(), dialogOn: async (id: string) => { throw new Error(`terminal dialogOn ${id}`); } };
+    expect(await liveOn(terms, "a1")).toBe(true);
+    expect(await dialogOf(terms, "a1")).toBe(false);
+    expect(terms.calls).toEqual([]);
+    f.host.kill("a1");
+    expect(await liveOn(terms, "a1")).toBe(false);
+  });
+
+  it("ask the terminal for an agent that no host owns", async () => {
+    const terms = { has: () => false, hasSession: async () => true, dialogOn: async () => true };
+    expect(await liveOn(terms, "a2")).toBe(true);
+    expect(await dialogOf(terms, "a2")).toBe(true);
+    expect(await liveOn({ has: () => false, hasSession: async () => false }, "a2")).toBe(false);
   });
 });
 

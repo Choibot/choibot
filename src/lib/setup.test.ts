@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { STEPS, TOUR_STEPS, type StepStatus } from "../../server/setup/steps";
+import { loadEdition, resetEdition } from "./edition";
 import { fetchSetup, fetchSetupHome, firstTurn, headline, progress, readHomeHint, setupRows, setupStatus, stateWord, writeHomeHint, SETUP_HOME_KEY, type SetupAnswer } from "./setup";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -289,5 +290,31 @@ describe("the list of a console with a tour", () => {
     expect(await of({ mission: "x" })).not.toHaveProperty("mission");
     expect((await of({ making: { busy: true, failed: "yes" } })).making).toEqual({ busy: true, failed: false });
     expect(await of({})).not.toHaveProperty("making");
+  });
+});
+
+// A local edition: the server's answer has no step "access" and no step "phone"; the page's rows
+// have none either, so the list can be complete.
+describe("setupRows in a local edition", () => {
+  it("has no rows for access and phone, and every required step done is complete", async () => {
+    resetEdition();
+    await loadEdition({ fetch: (async () => json(200, { edition: "local-mac" })) as never });
+    try {
+      const done = answer(STEPS.filter((s) => s.id !== "access" && s.id !== "phone").map((s) => step(s.id, "done", "Done")));
+      const rows = setupRows(done);
+      expect(rows.map((r) => r.id)).not.toContain("access");
+      expect(rows.map((r) => r.id)).not.toContain("phone");
+      const p = progress(rows);
+      expect(p.done).toBe(p.total);
+    } finally {
+      resetEdition();
+    }
+  });
+
+  it("the server edition keeps the two rows", () => {
+    resetEdition();
+    const ids = setupRows(answer([])).map((r) => r.id);
+    expect(ids).toContain("access");
+    expect(ids).toContain("phone");
   });
 });

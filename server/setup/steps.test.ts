@@ -2,7 +2,7 @@
 // rule that only a passing check makes a step done.
 import { describe, expect, it, vi } from "vitest";
 import { CLI_NAME, DISPLAY_NAME } from "../brand.js";
-import { ACCESS_READY, ACCESS_TUNNEL, NO_GITHUB, PERSISTENT_NOT_READY,
+import { ACCESS_READY, ACCESS_TUNNEL, noGithub, persistentNotReady,
   CHECK_FAILED, NOT_CHECKED, STEPS, cli, plain, runSteps, stepOf,
   type BoxFacts, type Probes, type StepId, type StepStatus,
 } from "./steps.js";
@@ -250,7 +250,7 @@ describe("each check", () => {
     ["lead", "no lead", { leads: async () => ({ on: true, live: 0 }) }, "No lead runs yet."],
     ["persistent", "not signed in", { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: [] }) }, "Not signed in yet. Sign in when you want them."],
     ["persistent", "agents wait", { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: ["fleet-master", "coordinator", "lead-app"] }) }, "The fleet master, the helper for tickets and the lead for app wait for this sign-in."],
-    ["persistent", "not ready (its settings or its helper): no sign-in offered, the command of the server", { persistentLogin: async () => ({ wanted: true, ready: false, loggedIn: false, waits: ["fleet-master"] }) }, PERSISTENT_NOT_READY],
+    ["persistent", "not ready (its settings or its helper): no sign-in offered, the command of the server", { persistentLogin: async () => ({ wanted: true, ready: false, loggedIn: false, waits: ["fleet-master"] }) }, persistentNotReady()],
     ["persistent", "one waits", { persistentLogin: async () => ({ wanted: true, ready: true, loggedIn: false, waits: ["lead-app"] }) }, "The lead for app waits for this sign-in."],
   ];
 
@@ -261,7 +261,7 @@ describe("each check", () => {
     const { persistentLogin: _gone, ...noProbe } = good();
     expect((await runSteps(noProbe)).map((s) => s.id)).not.toContain("persistent");
     // Not ready: the command of the server (the RUNBOOK's), and no technical cause on the page.
-    expect(PERSISTENT_NOT_READY).toBe("Your server is not ready for this sign-in yet. Run strong-setup again on your server, as root, then press Check again.");
+    expect(persistentNotReady()).toBe("Your server is not ready for this sign-in yet. Run strong-setup again on your server, as root, then press Check again.");
     // Its words name no account, uid or folder.
     const step = STEPS.find((s) => s.id === "persistent")!;
     expect(`${step.title} ${step.why}`).not.toMatch(/uid|folder|Linux|account on|choibot-|CHIEF_/i);
@@ -348,7 +348,7 @@ describe("a repo with no remote", () => {
   const LOCAL = { repos: async () => ({ onBox: 0, canPush: null, local: 1, firstLocal: "my-project" }) };
 
   it("github step ok with a local repo and no GitHub", async () => {
-    expect(NO_GITHUB).toBe("No GitHub: your code stays on your server. You can connect GitHub later in Settings.");
+    expect(noGithub()).toBe("No GitHub: your code stays on your server. You can connect GitHub later in Settings.");
     const noLogin: Probes["github"][] = [
       async () => ({ installed: true, login: null, problem: "app-none", commitName: false }),
       async () => ({ installed: true, login: null, problem: "signed-out", commitName: true }),
@@ -357,7 +357,7 @@ describe("a repo with no remote", () => {
     ];
     for (const github of noLogin) {
       const steps = await runSteps(good({ ...LOCAL, github }));
-      expect(by(steps, "github")).toMatchObject({ state: "done", text: NO_GITHUB, local: "my-project" });
+      expect(by(steps, "github")).toMatchObject({ state: "done", text: noGithub(), local: "my-project" });
       expect(by(steps, "github").error).toBeUndefined();
       // The next step is not blocked by GitHub.
       expect(by(steps, "repo")).toMatchObject({ state: "done", text: "my-project", local: "my-project" });
@@ -380,9 +380,9 @@ describe("a repo with no remote", () => {
       .toMatchObject({ state: "todo", text: "GitHub no longer takes the key of your server.", error: "Connect GitHub again." });
     // The app is not connected, or the GitHub tool is not there: no GitHub.
     expect(await one("github", { ...LOCAL, github: async () => ({ installed: true, login: null, problem: "app-none", commitName: false }) }))
-      .toMatchObject({ state: "done", text: NO_GITHUB });
+      .toMatchObject({ state: "done", text: noGithub() });
     expect(await one("github", { ...LOCAL, github: async () => ({ installed: false, login: null, commitName: false }) }))
-      .toMatchObject({ state: "done", text: NO_GITHUB });
+      .toMatchObject({ state: "done", text: noGithub() });
   });
 
   it("a GitHub login on a server with the neutral pair asks for the GitHub name", async () => {

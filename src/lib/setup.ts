@@ -3,10 +3,12 @@
 // imports too: the rows are on screen at once, and the answer of the server fills in each state.
 // Only a machine check on the server marks a step done; nothing here can.
 import { stepsFor, type StepId, type StepStatus } from "../../server/setup/steps";
+import { currentEdition } from "./edition";
 import type { NextLine } from "../../server/setup/next";
 import type { MissionView } from "../../server/setup/mission"; // type-only: mission.ts has node imports
 import { USER_CLI } from "../../server/brand";
 import { chiefFetch } from "./chief";
+import { computerWord } from "./edition";
 
 // protection: "strong" when the agents run under their own account on the server.
 // githubApp: the ChoiBot GitHub app switch is on: "Connect GitHub" and "Pick a repo" are one row.
@@ -57,8 +59,8 @@ export type SetupRow = {
 };
 
 // The one line of a done step with a repo on the server that has no GitHub.
-export const noGithubLine = (repo: string): string => `No GitHub. Your code is in ${repo} on your server.`;
-export const localRepoLine = (repo: string): string => `Your repo: ${repo}, on your server.`;
+export const noGithubLine = (repo: string): string => `No GitHub. Your code is in ${repo} on ${computerWord()}.`;
+export const localRepoLine = (repo: string): string => `Your repo: ${repo}, on ${computerWord()}.`;
 
 const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -67,7 +69,7 @@ const str = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 // may leave out (`sometimes`: the second sign-in) is shown only when the answer holds it.
 export function setupRows(answer: SetupAnswer | null): SetupRow[] {
   const got = new Map((answer?.steps ?? []).filter((s) => s && str(s.id)).map((s) => [s.id, s]));
-  const rows = stepsFor(answer?.tour === true).filter((step) => !step.sometimes || got.has(step.id)).map((step): SetupRow => {
+  const rows = stepsFor(answer?.tour === true, currentEdition() !== "server").filter((step) => !step.sometimes || got.has(step.id)).map((step): SetupRow => {
     const optional = step.optional === true;
     const s = got.get(step.id);
     const tour = answer?.tour === true;
@@ -200,4 +202,4 @@ export function writeHomeHint(home: boolean, store: Store | null = browserStore(
 // What a user does today for the step "access" (its own action is a later part). The row of
 // the list and the "Add a device" panel both say it. The command does the server side that
 // needs no root, and shows the commands that only root can run (bin/lib/access.ts).
-export const ACCESS_TODAY = `Run \`${USER_CLI} access\` on your server. It says how to install Tailscale and to sign in, and then it turns the private address on. Use the same Tailscale account on each device.`;
+export const accessToday = (): string => `Run \`${USER_CLI} access\` on ${computerWord()}. It says how to install Tailscale and to sign in, and then it turns the private address on. Use the same Tailscale account on each device.`;

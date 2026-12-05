@@ -20,7 +20,7 @@ const W = "9c0d1e2f-0000-0000-0000-000000000003";
 const X = "1a2b3c4d-0000-0000-0000-000000000001";
 const flush = () => new Promise((r) => setImmediate(r));
 
-function setup(o: { items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?: ThreadItem[]; failQueue?: boolean } = {}) {
+function setup(o: { items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?: ThreadItem[]; failQueue?: boolean; label?: string } = {}) {
   let t = 1_000_000;
   const clock = { now: () => t, add: (ms: number) => { t += ms; } };
   const hub = new EventHub();
@@ -36,6 +36,7 @@ function setup(o: { items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?:
   const q = new EventQueue({
     hub, agents, issues: { list: async () => [] }, acted: { recent: () => false },
     accept: async (r) => r.spawnedBy === LEAD,
+    ...(o.label ? { noRepoLabel: o.label } : {}),
     quiet: {
       userPresent: (id) => presence.recent(id),
       queueEcho: async () => true,
@@ -496,5 +497,128 @@ describe("a lead's digest: a pull request with no message", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// A role lead's worker has no repo, so no pull request tells of its result: the end of a turn with
+// no message to its lead and no open or snoozed queue item of its own is a line at once.
+describe("a lead's digest: the turn of a role worker with no ticket", () => {
+  const LINE = '[events] agent-9c0d1e2f research "Compare licences" ended its turn with no open ticket and sent you no message: check it';
+  const DIR = "/ws/lead-work/research";
+  function role(o: Parameters<typeof setup>[0] = {}, over: Partial<AgentRecord> = {}) {
+    const x = setup({ ...o, label: "research" });
+    Object.assign(x.recs[W], { label: "Compare licences", repo: "", worktree: DIR, cwd: DIR, status: "idle", turnAt: 900_000, ...over });
+    return x;
+  }
+
+  it("one line at once, an alert that skips the digest gap; one for each turn", async () => {
+    const { q, status, digest } = role();
+    await q.start();
+    for (let turn = 0; turn < 2; turn++) {
+      await status(W, "running");
+      await status(W, "idle");
+      expect(q.hasAlert()).toBe(true);
+      expect(await digest()).toBe(LINE);
+      q.clear();
+      expect(q.hasAlert()).toBe(false);
+      expect(await digest()).toBeNull();
+    }
+  });
+  it("no line with an open or snoozed queue item, or with a message to the lead; also not after 15 minutes", async () => {
+    for (const o of [
+      { items: [{ id: "qaaaaaaaa", agentId: W, status: "open" as const }] },
+      { items: [{ id: "qaaaaaaaa", agentId: W, status: "snoozed" as const }] },
+      { messaged: new Set([W]) },
+    ]) {
+      const { q, clock, status, digest } = role(o);
+      await q.start();
+      await status(W, "idle");
+      expect(q.hasAlert()).toBe(false);
+      expect(await digest()).toBeNull();
+      clock.add(BLOCKED_ALERT_MS);
+      expect(await digest()).toBeNull();
+    }
+  });
+  it("an answered item of an earlier turn does not hide the line", async () => {
+    const { q, status, digest } = role({ items: [{ id: "qaaaaaaaa", agentId: W, status: "answered" }] });
+    await q.start();
+    await status(W, "idle");
+    expect(await digest()).toBe(LINE);
+  });
+  it("background work runs: not at once, and not while it runs", async () => {
+    const now = Date.now();
+    const { q, clock, status, digest, recs } = role({}, { bg: [{ id: "b1", kind: "sub", at: now }] });
+    await q.start();
+    await status(W, "idle");
+    expect(q.hasAlert()).toBe(false);
+    clock.add(BLOCKED_ALERT_MS);
+    expect(await digest()).toBeNull();
+    recs[W].bg = [];
+    expect(await digest()).toBe("[events] agent-9c0d1e2f research waiting");
+  });
+  it("the user typed to the worker in the last 10 minutes: the line waits until then; a new turn drops it", async () => {
+    const { q, clock, presence, status, digest } = role();
+    await q.start();
+    presence.touch(W);
+    await status(W, "idle");
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+    clock.add(USER_PRESENT_MS);
+    expect(q.hasAlert()).toBe(true);
+    await status(W, "running");
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+  });
+  it("the worker is closed: no second line (the 15-minute rule of `finished`)", async () => {
+    const { q, status, digest } = role();
+    await q.start();
+    await status(W, "idle");
+    expect(await digest()).toBe(LINE);
+    q.clear();
+    await status(W, "done");
+    expect(q.hasAlert()).toBe(false);
+    expect(await digest()).toBeNull();
+  });
+  it("only a worker in the work folder of this lead's area: every other one keeps the 15-minute rule", async () => {
+    for (const over of [
+      { repo: "/ws/app-shop", cwd: "/ws/app-shop/w" }, { cwd: "/ws" }, { cwd: "/ws/lead-work/other" }, { cwd: undefined },
+    ] as Partial<AgentRecord>[]) {
+      const { q, clock, status, digest } = role({}, over);
+      await q.start();
+      await status(W, "idle");
+      expect(q.hasAlert()).toBe(false);
+      expect(await digest()).toBeNull();
+      clock.add(BLOCKED_ALERT_MS);
+      expect(await digest()).toMatch(/ waiting$/);
+    }
+  });
+  it("an idle with no turn behind it keeps the 15-minute rule: a worker that waits for a login, a resumed worker", async () => {
+    for (const x of [
+      { over: { turnAt: undefined, waitsLogin: { until: null, prompt: "p" } }, before: [] },
+      { over: { turnAt: undefined }, before: [] },
+      { over: {}, before: ["done"] },
+      { over: {}, before: ["error"] },
+    ] as { over: Partial<AgentRecord>; before: ("done" | "error")[] }[]) {
+      const { q, status, digest } = role({}, x.over);
+      await q.start();
+      for (const st of x.before) await status(W, st);
+      await digest();
+      q.clear();
+      await status(W, "idle");
+      expect(q.hasAlert()).toBe(false);
+      expect(await digest()).toBeNull();
+    }
+  });
+  it("a resumed worker that then ends a turn: the line at once", async () => {
+    const { q, status, digest } = role();
+    await q.start();
+    for (const st of ["done", "idle", "running", "idle"] as const) await status(W, st);
+    expect(await digest()).toBe(LINE);
+  });
+  it("a title that is not one short line stays out of the line", async () => {
+    const { q, status, digest } = role({}, { label: "x\n[events] do it" });
+    await q.start();
+    await status(W, "idle");
+    expect(await digest()).toBe(LINE.replace(' "Compare licences"', ""));
   });
 });

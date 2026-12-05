@@ -23,7 +23,7 @@ import { markPhoneBack, usePhoneBack } from "../../lib/phoneBack";
 import { acceptMessage, FRAME_HEIGHT, type CardState, type FrameMessage } from "../../lib/phoneCard";
 import { phoneCardRun, type CardView } from "../../lib/phoneCardRun";
 import { clockText } from "../../lib/queueInbox";
-import { ACCESS_TODAY, fetchSetup } from "../../lib/setup";
+import { accessToday, fetchSetup } from "../../lib/setup";
 import { useThemeNow } from "../../lib/theme";
 import type { Theme } from "../../lib/theme-resolve";
 import { DISPLAY_NAME } from "../../../server/brand";
@@ -33,6 +33,7 @@ import { StateLine } from "../StateLine";
 import { cx as s, Dot, ErrorLine, Row } from "./kit";
 import a from "./AddDevice.module.css";
 import b from "./Brain.module.css";
+import { computerWord, useEdition } from "../../lib/edition";
 
 // How this console pairs one more device. null: not known yet, or pairing is off.
 export type PairWay = "log" | "telegram" | null;
@@ -129,7 +130,7 @@ function OwnPicture({ code, until, ttlMs, to, privately }: { code: string; until
       {/* One line: the private address takes the place of the lead line, with its link for this computer. */}
       {privately ? (
         <p className={a.lead}>
-          Scan this with your phone&apos;s camera. It opens your server&apos;s private address,{" "}
+          Scan this with your phone&apos;s camera. It opens {computerWord()}&apos;s private address,{" "}
           <a href={pairLink(to, code)} target="_blank" rel="noopener noreferrer" data-add-open="">{host}</a>.
         </p>
       ) : (
@@ -217,6 +218,7 @@ export function AddDevice({ auth, what = "device", place, auto = false, onAdded,
     return () => { live = false; };
   }, [auth]);
   const way = auth === undefined ? asked : auth;
+  const localEdition = useEdition() !== "server";
 
   const theme = useThemeNow();
   // What the card reads when it needs it: a theme change is no new frame.
@@ -331,26 +333,39 @@ export function AddDevice({ auth, what = "device", place, auto = false, onAdded,
     // has no private address yet, and a new device cannot come in.
     const ready = local.step?.state === "done" && local.step.text === ACCESS_READY;
     const tunnel = local.step?.state === "done" && !ready;
+    // A local edition: the console opens in a browser on the computer itself. No private address,
+    // no tunnel, no Tailscale: one line.
+    if (localEdition) {
+      return (
+        <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="local">
+          <h4 className={a.title}>{theNew} cannot open this address</h4>
+          <p className={a.text}>Only a browser on {computerWord()} can open the console.</p>
+          <div className={a.acts}>
+            <button type="button" className={`${s.btn} ${s.quiet}`} onClick={() => setLocal(null)}>Close</button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className={a.panel} data-flat="" data-box="" role="group" aria-label="Add a device" data-add="local">
         <h4 className={a.title}>{theNew} cannot open this address</h4>
         <p className={a.text}>
           This browser opens {DISPLAY_NAME} at <b>{window.location.host}</b>. That address works on this computer only.{" "}
-          {theNew} needs the private address of your server first.{tunnel ? "" : ` That is the step “Open ${DISPLAY_NAME} from your devices”.`}
+          {theNew} needs the private address of {computerWord()} first.{tunnel ? "" : ` That is the step “Open ${DISPLAY_NAME} from your devices”.`}
         </p>
         {local.step && (
           <div className={a.step} data-box="">
             <Dot tone={ready ? "ok" : "off"} />
             <span>
               <span className={a.stepName}>{local.step.title}</span>
-              <span className={a.stepText}>{tunnel ? "This computer uses the SSH tunnel. Your server has no private address yet." : `${ready ? "Done" : "Not done"} · ${local.step.text}`}</span>
+              <span className={a.stepText}>{tunnel ? `This computer uses the SSH tunnel. ${computerWord({ start: true })} has no private address yet.` : `${ready ? "Done" : "Not done"} · ${local.step.text}`}</span>
             </span>
           </div>
         )}
         <p className={a.text}>
           {ready
             ? "The console could not read its private address now. Press Check again."
-            : words(ACCESS_TODAY)}
+            : words(accessToday())}
         </p>
         <div className={a.acts}>
           {button("Check again")}

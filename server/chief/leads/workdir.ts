@@ -4,7 +4,7 @@
 // The parent is one plain folder of the workspace: the repos lists and the Changes scan skip it
 // by name, and it has no .git (refused below). Strong protection has no work folder on this
 // version (R3b).
-import { lstat, mkdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isPersistentKind, type AgentRecord } from "../../agents/store.js";
 import { hardenedDeployment } from "../hardened.js";
@@ -87,6 +87,36 @@ export async function checkAreaWorkDir(workspaceDir: string, area: string, dir: 
   });
   if (real !== want) throw new Error(`the work folder ${dir} is not the work folder of ${area} in this workspace (a link, or another workspace)`);
   if (!(await stat(real)).isDirectory()) throw new Error(NOT_FOLDER(dir));
+}
+
+// The work folder of a role lead's worker when it is this workspace's own by its real path, else
+// null (every other agent; a link, a missing folder, another workspace). For what the console does
+// only with a folder that it made: the trust mark (runtimes/claude.ts) and the worker's file list.
+export async function ownWorkFolder(rec: Pick<AgentRecord, "repo" | "kind" | "cwd">, workspaceDir: string): Promise<string | null> {
+  const area = workFolderArea(rec, workspaceDir);
+  if (area === null) return null;
+  const dir = rec.cwd as string;
+  return checkAreaWorkDir(workspaceDir, area, dir).then(() => dir, () => null);
+}
+
+// The files of a work folder, by path, for its worker's Files panel: regular files only (a link is
+// never followed), no name with a dot in front (the console's uploads are in .choibot), and at most
+// `max` files and folders. At the limit the documents of a folder stay before its other files.
+const WORK_FILES_MAX = 500;
+const isDoc = (name: string): boolean => name.toLowerCase().endsWith(".md");
+export async function workFiles(dir: string, max = WORK_FILES_MAX): Promise<string[]> {
+  const out: string[] = [];
+  const dirs = [""];
+  for (let i = 0; i < dirs.length && i < max; i++) {
+    const all = await readdir(join(dir, dirs[i]), { withFileTypes: true }).catch(() => []);
+    for (const e of [...all.filter((e) => isDoc(e.name)), ...all.filter((e) => !isDoc(e.name))]) {
+      if (e.name.startsWith(".")) continue;
+      const rel = dirs[i] ? `${dirs[i]}/${e.name}` : e.name;
+      if (e.isDirectory()) dirs.push(rel);
+      else if (e.isFile() && out.push(rel) >= max) return out.sort();
+    }
+  }
+  return out.sort();
 }
 
 // The role prompt of a worker at each launch (agents/spawn.ts, recovery.ts). A worker in a work

@@ -3,11 +3,11 @@
 // copy manifest, the signers file and the join of several signatures.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName } from "./release.mjs";
+import { COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, WORK_PREFIX, buildPathProblems, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, cleanStage, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName, workNameIn } from "./release.mjs";
 
 const COMMIT = "33c531a" + "1".repeat(33);
 const facts = { version: 840, commit: COMMIT, channel: "test", builtAt: "2026-11-26T19:00:00Z", node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0" };
@@ -69,12 +69,14 @@ describe("the release tree", () => {
     file("app/.env", "CONSOLE_COOKIE_SECRET=x");
     dirs("app/.agent-data");
     dirs("app/.pages-data");
+    dirs("app/.sites-data");
     dirs("app/.next/cache");
     const p = checkTree(stage);
     expect(p).toContain("the top folders are app, data, gh, node, not app, node, gh");
     expect(p).toContain("app/.env: it must not be in a release");
     expect(p).toContain("app/.agent-data: it must not be in a release");
     expect(p).toContain("app/.pages-data: it must not be in a release");
+    expect(p).toContain("app/.sites-data: it must not be in a release");
     expect(p).toContain("app/.next/cache: it must not be in a release");
   });
 
@@ -133,6 +135,148 @@ describe("the release tree", () => {
     expect(() => checkFacts({ ...facts, file: "other.tar.gz" }, ["file"])).toThrow(/file/);
     expect(() => checkIndex({ v: 1 })).toThrow(/the index has the fields/);
     expect(cleanNote("  a\tb  ")).toBe("a b");
+  });
+});
+
+// The names are made here from two parts: this file is in the tar too, and the tar names no work folder.
+const WORK_NAME = WORK_PREFIX + "Ab3dE6gH";
+const OTHER_NAME = WORK_PREFIX + "z9Y8x7W6";
+
+describe("the build's work folder: no file of the release names it, no shim sets NODE_PATH", () => {
+  let stage: string;
+  let work: string;
+  const put = (p: string, text: string | Buffer, mode = 0o644) => {
+    mkdirSync(join(stage, p, ".."), { recursive: true });
+    writeFileSync(join(stage, p), text);
+    chmodSync(join(stage, p), mode);
+  };
+  const read = (p: string) => readFileSync(join(stage, p), "utf8");
+  beforeEach(() => {
+    work = mkdtempSync(join(tmpdir(), "release-work-"));
+    stage = join(work, "stage");
+    for (const top of ["app", "node", "gh"]) mkdirSync(join(stage, top), { recursive: true });
+    put("app/package.json", "{}");
+    put("node/bin/node", "elf", 0o755);
+    put("app/node_modules/.bin/tsx", '#!/bin/sh\nexec node "$basedir/../tsx/dist/cli.mjs" "$@"\n', 0o755);
+  });
+  afterEach(() => { rmSync(work, { recursive: true, force: true }); });
+
+  it("finds a name of mktemp's form only: 8 letters or digits, not the template, not a 9th", () => {
+    expect(workNameIn(Buffer.from(`x /tmp/${WORK_NAME}/stage/app y`))).toBe(WORK_NAME);
+    expect(workNameIn(Buffer.from(`"${WORK_NAME}"`))).toBe(WORK_NAME);
+    expect(workNameIn(Buffer.from(`%2Ftmp%2F${WORK_NAME}%2Fstage`))).toBe(WORK_NAME);
+    expect(workNameIn(Buffer.from(`${WORK_PREFIX}XXXXXXXX ${WORK_NAME}`))).toBe(WORK_NAME);
+    expect(workNameIn(Buffer.from(`mktemp -d /tmp/${WORK_PREFIX}XXXXXXXX`))).toBeNull();
+    expect(workNameIn(Buffer.from(`${WORK_PREFIX}source-XXXXXXXX ${WORK_PREFIX}main.123`))).toBeNull();
+    expect(workNameIn(Buffer.from(`${WORK_NAME}9`))).toBeNull();
+    expect(workNameIn(Buffer.from(`${WORK_PREFIX}Ab3d`))).toBeNull();
+    expect(workNameIn(Buffer.from(WORK_PREFIX.slice(0, -1)))).toBeNull();
+  });
+
+  it("passes a tree with no name of a work folder and no NODE_PATH in a shim", () => {
+    put("app/scripts/release/build.sh", `WORK=$(mktemp -d "/tmp/${WORK_PREFIX}XXXXXXXX")\n`);
+    put("app/server/x.ts", "process.env.NODE_PATH; // not in a .bin folder\n");
+    expect(buildPathProblems(stage, work)).toEqual([]);
+    expect(buildPathProblems(stage)).toEqual([]);
+  });
+
+  it("stops on a .bin shim that sets NODE_PATH, also one deep in node_modules", () => {
+    put("app/node_modules/.bin/next", '#!/bin/sh\nexport NODE_PATH="/opt/x/node_modules"\nexec node x\n', 0o755);
+    put("app/node_modules/.pnpm/a@1/node_modules/a/node_modules/.bin/b", 'if [ -z "$NODE_PATH" ]; then :; fi\n', 0o755);
+    expect(buildPathProblems(stage)).toEqual([
+      "app/node_modules/.bin/next: a .bin shim that sets NODE_PATH",
+      "app/node_modules/.pnpm/a@1/node_modules/a/node_modules/.bin/b: a .bin shim that sets NODE_PATH",
+    ]);
+  });
+
+  it("stops on a file or a link text that names a work folder: by its form, or by the exact name given", () => {
+    put("app/.next/server/a.js", `createProxy("/tmp/${OTHER_NAME}/stage/app/src/a.tsx")`);
+    put("gh/share/b.bin", Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(`\\/tmp\\/${WORK_NAME}\\/stage`), Buffer.from([0xff])]));
+    symlinkSync(`../../${WORK_NAME}/x`, join(stage, "node/bin/l"));
+    // In the order of the walk: app, node, gh.
+    expect(buildPathProblems(stage)).toEqual([
+      `app/.next/server/a.js: names the build's work folder ${OTHER_NAME}`,
+      `node/bin/l: a link to the build's work folder ${WORK_NAME}`,
+      `gh/share/b.bin: names the build's work folder ${WORK_NAME}`,
+    ]);
+    // Another template of mktemp: only the exact name of the work folder finds it.
+    rmSync(join(stage, "app/.next"), { recursive: true });
+    rmSync(join(stage, "gh/share"), { recursive: true });
+    rmSync(join(stage, "node/bin/l"));
+    const odd = join(tmpdir(), "release-odd-123");
+    put("app/a.txt", `cd ${odd}/stage`);
+    expect(buildPathProblems(stage)).toEqual([]);
+    expect(buildPathProblems(stage, odd)).toEqual(["app/a.txt: names the build's work folder release-odd-123"]);
+  });
+
+  it("clean: pnpm's state, node-gyp's files and Next's paths go; the built .node file, the modes and the rest stay", () => {
+    const app = join(stage, "app");
+    put("app/node_modules/.modules.yaml", `storeDir: ${work}/pnpm-store\n`);
+    put("app/node_modules/.pnpm-workspace-state-v1.json", `{"dir":"${app}"}`);
+    const ptyIn = ".pnpm/node-pty@1.1.0/node_modules/node-pty";
+    const pty = `app/node_modules/${ptyIn}`;
+    put(`${pty}/build/config.gypi`, `"nodedir": "${work}/home/.cache"`);
+    put(`${pty}/build/Makefile`, `srcdir := ${app}`);
+    put(`${pty}/build/binding.Makefile`, "export builddir_name ?= ./build/.");
+    put(`${pty}/build/pty.target.mk`, `-I${work}/home`);
+    put(`${pty}/build/Release/.deps/Release/pty.node.d`, `cmd_x := ${work}`);
+    put(`${pty}/build/Release/obj.target/pty/src/unix/pty.o`, `${work}`);
+    put(`${pty}/build/Release/pty.node`, "elf", 0o755);
+    put(`${pty}/lib/index.js`, "module.exports = 1;");
+    put("app/node_modules/.pnpm/node-pty@1.1.0/node-addon-api@7.1.1/node_modules/node-addon-api/node_addon_api.target.mk", `${work}`);
+    put("app/node_modules/.pnpm/a@1/node_modules/a/build/index.js", "build output of a package, no config.gypi");
+    put("app/.next/trace", `[{"tags":{"name":"${app}/x"}}]`);
+    put("app/.next/types/app/page.ts", `import * as entry from '${app}/src/app/page.js'`);
+    put("app/.next/server/app/page.js", `a("${app}/src/app/page.tsx");b("${app}");c("${app}/src/c.tsx")`, 0o755);
+    put("app/.next/server/app/page_client-reference-manifest.js", `{"${app.replaceAll("/", "\\/")}\\/src\\/c.tsx":1}`);
+    put("app/.next/server/app/icon.svg/route.js", `filePath=${encodeURIComponent(`${app}/src/app/icon.svg`)}&x=0`);
+    put("app/.next/server/next-font-manifest.json", `{"app":{"${app}/src/app/layout":["a.woff2"]}}`);
+    put("app/.next/BUILD_ID", "c0ffee");
+
+    expect(cleanStage(stage)).toEqual({ removed: 11, written: 4 });
+    const gone = [".modules.yaml", ".pnpm-workspace-state-v1.json", `${ptyIn}/build/config.gypi`, `${ptyIn}/build/Makefile`, `${ptyIn}/build/binding.Makefile`,
+      `${ptyIn}/build/pty.target.mk`, `${ptyIn}/build/Release/.deps`, `${ptyIn}/build/Release/obj.target`, ".pnpm/node-pty@1.1.0/node-addon-api@7.1.1/node_modules/node-addon-api/node_addon_api.target.mk"];
+    for (const g of gone) expect(existsSync(join(app, "node_modules", g)), g).toBe(false);
+    expect(existsSync(join(app, ".next/trace"))).toBe(false);
+    expect(existsSync(join(app, ".next/types"))).toBe(false);
+    expect(read(`${pty}/build/Release/pty.node`)).toBe("elf");
+    expect(read(`${pty}/lib/index.js`)).toBe("module.exports = 1;");
+    expect(read("app/node_modules/.pnpm/a@1/node_modules/a/build/index.js")).toBe("build output of a package, no config.gypi");
+    expect(read("app/.next/server/app/page.js")).toBe('a("./src/app/page.tsx");b(".");c("./src/c.tsx")');
+    expect(statSync(join(app, ".next/server/app/page.js")).mode & 0o777).toBe(0o755);
+    expect(read("app/.next/server/app/page_client-reference-manifest.js")).toBe('{".\\/src\\/c.tsx":1}');
+    expect(read("app/.next/server/app/icon.svg/route.js")).toBe(`filePath=.${encodeURIComponent("/src/app/icon.svg")}&x=0`);
+    expect(read("app/.next/server/next-font-manifest.json")).toBe('{"app":{"./src/app/layout":["a.woff2"]}}');
+    expect(read("app/.next/BUILD_ID")).toBe("c0ffee");
+    expect(buildPathProblems(stage, work)).toEqual([]);
+    // Again: nothing more to do.
+    expect(cleanStage(stage)).toEqual({ removed: 0, written: 0 });
+  });
+
+  it("clean: a stage given through a link, whose path is the end of the real one: both paths become \".\"", () => {
+    // The real folder ends with the path of the link: the longer one must go first.
+    const real = join(work, "r", work, "w");
+    mkdirSync(join(real, "stage", "app", ".next"), { recursive: true });
+    symlinkSync(real, join(work, "w"));
+    const via = join(work, "w", "stage");
+    writeFileSync(join(via, "app", ".next", "a.js"), `x("${join(real, "stage", "app")}/src/a.tsx");y("${join(via, "app")}/src/b.tsx")`);
+    expect(cleanStage(via)).toEqual({ removed: 0, written: 1 });
+    expect(readFileSync(join(real, "stage", "app", ".next", "a.js"), "utf8")).toBe('x("./src/a.tsx");y("./src/b.tsx")');
+  });
+
+  it("the commands: clean, then no-build-path with exit 0; a shim with NODE_PATH: exit 1", () => {
+    const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+    const run = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { encoding: "utf8", timeout: 60_000 });
+    put("app/.next/server/a.js", `x("${join(stage, "app")}/src/a.tsx")`);
+    expect(run("no-build-path", stage, work)).toMatchObject({ status: 1, stderr: expect.stringContaining("app/.next/server/a.js: names the build's work folder") });
+    expect(run("clean", stage)).toMatchObject({ status: 0, stdout: "0 removed, 1 written again\n" });
+    expect(run("no-build-path", stage, work)).toMatchObject({ status: 0, stderr: "" });
+    put("app/node_modules/.bin/next", 'export NODE_PATH="/x"\n', 0o755);
+    const r = run("no-build-path", stage);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("  - app/node_modules/.bin/next: a .bin shim that sets NODE_PATH");
+    expect(r.stderr).toContain("✖ the release names the build's work folder or sets NODE_PATH (above)");
+    expect(run("no-build-path")).toMatchObject({ status: 1, stderr: expect.stringContaining("give the folder") });
   });
 });
 

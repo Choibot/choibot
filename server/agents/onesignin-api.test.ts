@@ -894,7 +894,7 @@ describe("one sign-in: a headless worker that meets the helper's 78 at its start
       agentEnv: () => ({}), onExit: exit, held: exit.held, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
       host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `one-api-${process.pid}-` },
       accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `one-api-${process.pid}-` }) },
-      workers: true, leads: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
+      workers: true, leads: false, chief: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
     });
     const launch = vi.spyOn(hw, "launch").mockResolvedValueOnce("no-sign-in").mockResolvedValue("started");
     const sent: Array<[string, string | undefined]> = [];
@@ -939,7 +939,7 @@ describe("one sign-in: a headless worker that meets the helper's 78 at its start
       agentEnv: () => ({}), onExit: exit, held: exit.held, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
       host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `one-api-${process.pid}-` },
       accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `one-api-${process.pid}-` }) },
-      workers: true, leads: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
+      workers: true, leads: false, chief: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
     });
     vi.spyOn(hw, "launch").mockResolvedValue("no-sign-in");
     const first = vi.spyOn(hw, "first").mockResolvedValue();
@@ -970,7 +970,7 @@ describe("one sign-in: a headless worker that meets the helper's 78 at its start
       agentEnv: () => ({}), onExit: exit, held: exit.held, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
       host: { runDir: join(hdir, "run"), stateDir: join(hdir, "state"), unitPrefix: `one-api-${process.pid}-` },
       accounts: { agent: new LocalTransport({ runDir: join(hdir, "run"), unitPrefix: `one-api-${process.pid}-` }) },
-      workers: true, leads: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
+      workers: true, leads: false, chief: false, chiefStateDir: join(hdir, "chief-state"), log: () => {},
     });
     // The host's start waits until the test opens it, then gives the helper's 78 (no Claude sign-in).
     let open!: () => void;

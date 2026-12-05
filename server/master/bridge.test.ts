@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { MasterBridge, NOT_RUNNING_TEXT, WAITS_TEXT, type MasterTgConfig } from "./telegram.js";
 import { EventHub } from "../events.js";
+import { addHost, liveOn, type AgentHost } from "../agents/host.js";
+import { FLEET_MASTER_ID } from "./paths.js";
 import { fakeBotApi, clientFor, tgMessage, USER_ID } from "../issues/testkit.js";
 import type { TgMessage } from "../issues/telegram.js";
 
@@ -40,6 +42,35 @@ function setup(o: { live?: boolean; reviveFires?: boolean; timeoutMs?: number; r
 }
 
 describe("MasterBridge inbound", () => {
+  it("a master with no terminal is live through its host: the text is queued, no revive, no terminal asked", async () => {
+    const held = new Set([FLEET_MASTER_ID]);
+    const host = {
+      owns: (id: string) => id === FLEET_MASTER_ID, has: (id: string) => held.has(id), hasSession: async () => false,
+      reattach: async () => false, inputReady: () => true, kill: () => {}, send: async () => "sent" as const,
+    } as AgentHost;
+    const off = addHost(host);
+    const terminals = { has: (): boolean => { throw new Error("terminal asked"); }, hasSession: async (): Promise<boolean> => { throw new Error("terminal asked"); } };
+    try {
+      const hub = new EventHub();
+      const bot = fakeBotApi();
+      const pushed: string[] = [];
+      let revives = 0;
+      const inbox = { surface: "tab" as "tab" | "telegram", pushTelegram: (t: string) => { pushed.push(t); } };
+      const bridge = new MasterBridge({
+        tg: clientFor(bot), cfg: CFG, inbox, hub, reviveTimeoutMs: 20,
+        isLive: () => liveOn(terminals, FLEET_MASTER_ID),
+        revive: async () => { revives++; },
+      });
+      bridge.start();
+      await bridge.onMessage(topicMsg(1, "status?"));
+      expect([pushed, revives, bot.sent()]).toEqual([["status?"], 0, []]);
+      // Its program stopped: not live, so the bridge revives it.
+      held.clear();
+      await bridge.onMessage(topicMsg(2, "again"));
+      expect(revives).toBe(1);
+    } finally { off(); }
+  });
+
   it("a photo message carries the saved screenshot paths and notes", async () => {
     const s = setup({ savePhoto: async () => ({ paths: ["/m/inbox/1-1.jpg"], notes: ["(one photo was too big)"] }) });
     await s.bridge.onMessage({ ...topicMsg(1, ""), text: undefined, caption: "button broken", photo: [{ file_id: "f", width: 1, height: 1 }] });

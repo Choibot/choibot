@@ -19,6 +19,11 @@
 //                                             then the held line above. While the user typed
 //                                             to the worker within USER_PRESENT_MS it waits,
 //                                             and a new turn drops it (the user saw the PR)
+//   turn-silent (status idle of a worker in  a line, at once, for each such turn: the result of
+//     the work folder of a role lead, with    a role lead's worker has no PR. Not when the worker
+//     no background work of its own)          sent its lead a message in that turn, or has an open
+//                                             or snoozed queue item of its own; the rest as
+//                                             pr-silent
 //   errored, at-limit, model-error, login-out a line, at once: it skips the digest gap
 //   queue pr | preview | choice | question |  a line (the lead reads them and may recommend)
 //     doc

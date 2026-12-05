@@ -14,7 +14,8 @@ import { Places } from "./places.js";
 import { isBuild, parseProcStat, ProcScan, programName, sessionOf } from "./procs.js";
 import { cpuPercent, diskOf, parseCpu, parseLoad, parseMeminfo, parseMounts, parseOsName, parseUptime, pickMounts, readDisks } from "./sys.js";
 import { CPU_HELD_MS, HEADLESS_HELPER_NO_ANSWER, HEADLESS_HELPER_OLD, HEADLESS_NO_SCOPE, HEADLESS_OLD_CLAUDE, levelOf, MEMORY_HELD_MS, warningsOf, type Warning } from "./warn.js";
-import { registerHealthApi } from "./api.js";
+import { makeHealth, registerHealthApi } from "./api.js";
+import { SHARING_STOPPED_WARNING, sharingStoppedWarning } from "../sites/sharing.js";
 import Fastify from "fastify";
 import { diskName, percent, size, span } from "./words.js";
 
@@ -309,8 +310,8 @@ describe("the helper of the agents with no terminal", () => {
     expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
     expect(logs.filter((l) => /too old/.test(l))).toHaveLength(2);
 
-    // With no switch at 1: no caps call, no wiring, no warning.
-    for (const off of [{}, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "" }]) {
+    // With the three switches off: no caps call, no wiring, no warning.
+    for (const off of [{ AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0" }, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true", AGENT_HEADLESS_CHIEF: "no" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "no", AGENT_HEADLESS_CHIEF: "0" }]) {
       const none = await setupHeadless({ env: { ...strong(), ...off }, agentExec: hr.exec, chiefExec: hr.exec, deps: deps(logs) });
       expect(none).toEqual({ wiring: null, warning: null });
     }
@@ -332,7 +333,8 @@ describe("the helper of the agents with no terminal", () => {
     // (Only a helper runs an own clone: the reason of a clone names the local transport.)
     expect(r.wiring!.whyTerminal({ clone: true })).toBe(WHY_TERMINAL.clone);
     expect(r.wiring!.eligible({ kind: "lead" })).toBe(true);
-    expect(logs).toEqual(["[headless] on: new workers and leads start headless"]);
+    // The chief switch has no value here: on.
+    expect(logs).toEqual(["[headless] on: new workers and leads, the fleet master and the Coordinator start headless"]);
   });
 
   it("basic protection with no user scope: a wiring that holds new starts, the warning of the Server page, one log line", async () => {
@@ -379,9 +381,9 @@ describe("the helper of the agents with no terminal", () => {
     expect(r.wiring?.hold).toBe("oldClaude");
   });
 
-  it("basic protection with both switches off: no probe at all", async () => {
+  it("basic protection with the three switches off: no probe at all", async () => {
     const scopeProbe = vi.fn(async (): Promise<ScopeProbe> => ({ ok: false, why: "x" }));
-    for (const off of [{}, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "" }]) {
+    for (const off of [{ AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0" }, { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "true", AGENT_HEADLESS_CHIEF: "no" }, { AGENT_HEADLESS: "yes", AGENT_HEADLESS_LEADS: "no", AGENT_HEADLESS_CHIEF: "0" }]) {
       expect(await setupHeadless({ env: { ...off, AGENT_HEADLESS_DIR: join(tmp, "headless") }, deps: deps([]), scopeProbe })).toEqual({ wiring: null, warning: null });
     }
     // Strong protection never probes a user scope of the console: the helper runs the scopes.
@@ -468,5 +470,50 @@ describe("the helper of the agents with no terminal", () => {
     const n = make();
     n.sample();
     expect(n.view().warnings).toEqual([]);
+  });
+
+  // As index.ts: the count of shared sites (the Server page's quiet line) and the warning of lost
+  // protection (an extra warning, sites/sharing.ts) until sharing is on again.
+  it("the shared sites: the count in the view; the warning while lost protection keeps sharing off", async () => {
+    const p = join(tmp, "proc");
+    mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, "stat"), "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 1 1 1 1\n");
+    writeFileSync(join(p, "meminfo"), "MemTotal: 8000000 kB\nMemAvailable: 6000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+    writeFileSync(join(p, "loadavg"), "0.10 0.20 0.30 1/5 99\n");
+    writeFileSync(join(p, "uptime"), "7200.00 1.00\n");
+    writeFileSync(join(p, "mounts"), "");
+    let shared = 0;
+    let stopped = false;
+    const sharing = { sharedCount: () => shared, protectionStopped: () => stopped };
+    const m = new HealthMonitor({
+      workDir: tmp, procRoot: p, facts: { name: "box-1", system: "Made-up OS 1", kernel: "1.0" },
+      scan: new ProcScan({ procRoot: p, cgroupRoot: join(tmp, "cgroup"), selfPid: 50, pageSize: 4096 }),
+      places: new Places({ input: async () => ({ workDir: tmp, worktreeDir: ".agent-worktrees", agents: [], fixed: [] }) }),
+      agents: async () => [], sessionName: (id) => `choibot-${id}`,
+      sitesShared: () => sharing.sharedCount(),
+      extraWarnings: () => [sharingStoppedWarning(sharing)].filter((w) => w !== null),
+    });
+    m.sample();
+    expect(m.view()).toMatchObject({ sitesShared: 0, level: "ok", warnings: [] });
+    shared = 3;
+    expect(m.view().sitesShared).toBe(3);
+    shared = 0;
+    stopped = true;
+    expect(m.view()).toMatchObject({ sitesShared: 0, level: "warn", warnings: [SHARING_STOPPED_WARNING] });
+    stopped = false;
+    expect(m.view().warnings).toEqual([]);
+    // A count that throws is none; no count: none.
+    const t = new HealthMonitor({
+      workDir: tmp, procRoot: p, facts: { name: "box-1", system: "Made-up OS 1", kernel: "1.0" },
+      scan: new ProcScan({ procRoot: p, cgroupRoot: join(tmp, "cgroup"), selfPid: 50, pageSize: 4096 }),
+      places: new Places({ input: async () => ({ workDir: tmp, worktreeDir: ".agent-worktrees", agents: [], fixed: [] }) }),
+      agents: async () => [], sessionName: (id) => `choibot-${id}`,
+      sitesShared: () => { throw new Error("made-up"); },
+    });
+    t.sample();
+    expect(t.view().sitesShared).toBe(0);
+    // makeHealth gives the count to the monitor.
+    const { monitor } = makeHealth({ workDir: tmp, agents: async () => [], sessionName: (id) => id, fixed: [], worktreeDir: ".agent-worktrees", sitesShared: () => 2 });
+    expect(monitor.view().sitesShared).toBe(2);
   });
 });

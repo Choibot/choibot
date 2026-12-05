@@ -19,6 +19,7 @@ import { CleanUpTab } from "./CleanUpTab";
 import { FilesTab } from "./FilesTab";
 import { LineChart } from "./LineChart";
 import { Services } from "./Services";
+import { SitesShared } from "./SitesShared";
 import s from "./Server.module.css";
 
 // The limits of the server's own warnings (server/health/warn.ts), for the colour of a bar.
@@ -220,8 +221,10 @@ function Tabs({ tab, set }: { tab: Tab; set: (t: Tab) => void }) {
   );
 }
 
-export function ServerPage({ onBack, onOpenAgent, onOpenExplorer, onOpenTicket, service, onServiceShown }: {
+export function ServerPage({ onBack, onOpenAgent, onOpenExplorer, onOpenTicket, service, onServiceShown, onOpenSettings }: {
   onBack?: () => void; onOpenAgent: (id: string) => void;
+  // Settings > Sites (the line of the shared sites). Absent: the line with no link.
+  onOpenSettings?: () => void;
   // A ticket of the Queue ("" = the Queue alone).
   onOpenTicket: (id: string) => void;
   // The service a link asks for (#service=): the page goes to Health and opens it one time.
@@ -237,6 +240,7 @@ export function ServerPage({ onBack, onOpenAgent, onOpenExplorer, onOpenTicket, 
   const body = view ? (
     <>
       <Warnings view={view} />
+      <SitesShared count={view.sitesShared} onOpen={onOpenSettings} />
       <Now view={view} />
       <OverTime view={view} />
       <Agents view={view} onOpenAgent={onOpenAgent} />

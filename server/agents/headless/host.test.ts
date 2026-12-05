@@ -392,7 +392,7 @@ describe.skipIf(!userSystemd()).each(["local", "helper"] as const)("HeadlessHost
     await r.h.send("w1", "after");
     await until("its result", () => results(r).length === 1);
     expect(results(r).map((e) => e.text)).toEqual(["echo: after"]);
-    expect(r.events.slice(before).map((e) => e.kind === "lifecycle" ? e.state : e.kind)).toEqual(["queued", "started", "init", "ack", "result", "completed"]);
+    expect(r.events.slice(before).map((e) => e.kind === "lifecycle" ? e.state : e.kind)).toEqual(["queued", "started", "init", "ack", "assistant", "result", "completed"]);
     expect(readFileSync(out, "utf8").startsWith("\n")).toBe(true); // the holder's "\n" before a start
   });
 

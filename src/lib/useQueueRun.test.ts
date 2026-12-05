@@ -151,6 +151,27 @@ describe("prCheckSource: what a view gives to the automatic check", () => {
   });
 });
 
+describe("pin: the person's answer to a site ticket (Keep, Replace, No)", () => {
+  const facts = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+  const siteItem = (id: string): QueueItem => item({ id, kind: "site", title: "Landing page", pr: undefined, site: facts });
+  const answered = (i: QueueItem, value: string): QueueItem => ({ ...i, status: "answered", answer: { value, by: "user", via: "tab", at: NOW }, updatedAt: NOW });
+  it("Keep: one POST {value: keep}, no optimistic change, the answered item; the pages list does not reload", async () => {
+    const i = siteItem("s1");
+    const f = setup([{ ok: true, item: answered(i, "keep") }]);
+    expect(await f.run.pin(i, "keep")).toBe(true);
+    expect(f.posts).toEqual([{ id: "s1", body: { value: "keep" } }]);
+    expect(f.events).toEqual([{ t: "confirmed", item: answered(i, "keep"), now: NOW }]);
+    expect(f.reloads()).toBe(0);
+  });
+  it("a refusal (the copy is gone): the text shows at the buttons, the ticket stays open", async () => {
+    const i = siteItem("s2");
+    const f = setup([{ ok: false, status: 409, error: "This site is no longer there." }]);
+    expect(await f.run.pin(i, "replace")).toBe(false);
+    expect(f.events).toEqual([]);
+    expect(pinAnswerState("s2")).toEqual({ busy: false, error: "This site is no longer there." });
+  });
+});
+
 describe("pin: the person's answer to a pin ticket", () => {
   const pinItem = (o: Partial<QueueItem> = {}): QueueItem => item({ kind: "question", title: "Keep Shop numbers?", pr: undefined, pin: { widget: "w1" }, ...o });
   const answered = (i: QueueItem, value: string): QueueItem => ({ ...i, status: "answered", answer: { value, by: "user", via: "tab", at: NOW }, updatedAt: NOW });

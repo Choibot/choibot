@@ -6,7 +6,10 @@ import { isStuckAnswer } from "../../server/chief/queue/sections";
 import { isNotice } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
 import type { QueueAction } from "./useQueueKeys";
-import { canAccept, githubUrl, isPin, localPrHref, replyValue } from "./queueDetail";
+import { canAccept, githubUrl, isPin, isSite, localPrHref, replyValue, siteMain } from "./queueDetail";
+
+// The answers that only the person gives, from this tab, and not optimistic (lib/useQueueRun pin).
+export type PersonValue = "pin" | "keep" | "replace" | "no";
 
 export type ActionPlan =
   | { t: "answer"; item: QueueItem; value: string; text?: string; images?: string[]; sent?: true }
@@ -42,6 +45,11 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   // A pin ticket: only Pin or No answers it. No reply box, no typed text, no suggestion.
   if (isPin(f)) {
     if (a.t === "pin" || a.t === "no") return { t: "answer", item: f, value: a.t };
+    return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
+  }
+  // A site ticket: only Keep (Replace for a new version) or No answers it, with no text.
+  if (isSite(f)) {
+    if (a.t === siteMain(f) || a.t === "no") return { t: "answer", item: f, value: a.t };
     return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
   }
   switch (a.t) {
@@ -100,15 +108,17 @@ export function undeliveredText(i: QueueItem): string {
 
 // Runs an answer plan. A typed reply's draft is cleared only once the server took the answer:
 // a 409 (answered elsewhere), a 400 or a network error keeps the text (I2).
-// A pin ticket's Pin or No goes to `pin` (lib/useQueueRun: not optimistic); no other value is sent.
+// A pin ticket's Pin or No, and a site ticket's Keep, Replace or No, go to `pin` (lib/useQueueRun:
+// not optimistic); no other value is sent.
 export async function runAnswer(
   plan: Extract<ActionPlan, { t: "answer" }>,
   d: {
     respond(item: QueueItem, value: string, text?: string, images?: string[]): Promise<boolean>; clearDraft(id: string): void;
-    pin(item: QueueItem, value: "pin" | "no"): Promise<boolean>;
+    pin(item: QueueItem, value: PersonValue): Promise<boolean>;
   },
 ): Promise<boolean> {
   if (isPin(plan.item)) return plan.value === "pin" || plan.value === "no" ? d.pin(plan.item, plan.value) : false;
+  if (isSite(plan.item)) return plan.value === siteMain(plan.item) || plan.value === "no" ? d.pin(plan.item, plan.value as PersonValue) : false;
   const ok = await d.respond(plan.item, plan.value, plan.text, plan.images);
   if (ok && plan.sent) d.clearDraft(plan.item.id);
   return ok;

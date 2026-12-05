@@ -21,6 +21,7 @@ import { SetupStage } from "./Stage";
 import type { SetupNav } from "./SetupList";
 import c from "./Setup.module.css";
 import s from "./Stage.module.css";
+import { useEdition } from "../../lib/edition";
 
 // From this width of the page, the guide is a column next to the stage.
 const WIDE_PX = 940;
@@ -60,6 +61,7 @@ function Sheet({ onClose, children }: { onClose: () => void; children: ReactNode
 // `brand` and `headTools` (the desktop's whole-page stage of the tour, design C7): the brand at the
 // left of the head, and what is always shown (the account, the gear, the theme) at its right.
 export function SetupPage({ setup, nav, onBack, brand, headTools }: { setup: SetupView; nav: SetupNav; onBack?: () => void; brand?: ReactNode; headTools?: ReactNode }) {
+  useEdition(); // the words of the page change when a local edition is known
   const rows = setupRows(setup.answer);
   const { done, total } = progress(rows);
   const over = setup.answer !== null && total > 0 && done === total;

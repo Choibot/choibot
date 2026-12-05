@@ -9,7 +9,7 @@
 //   console      the token of the console's own account (consoletoken.ts): a short list;
 //   none         no credential that verifies: the one allow-list of the front proxy's gate
 //                (server/frontproxy.ts allowedWithoutDevice: the app's shell, /_next/static, the
-//                icons, PAIRING_ROUTES) and, on this listener only, the routes with a token of
+//                icons, PAIRING_ROUTES, the files of a site preview) and, on this listener only, the routes with a token of
 //                their own (OWN_TOKEN_ROUTES); for a TRUE loopback peer only (LOOPBACK_ROUTES),
 //                the version that runs.
 // FAIL CLOSED: a route that no list names is refused for every level but user, so a new route
@@ -62,8 +62,9 @@ export const NONE_ROUTES: ReadonlySet<RouteKey> = new Set([...PAIRING_ROUTES, ..
 // paired device's.
 export const LOOPBACK_ROUTES: ReadonlySet<RouteKey> = new Set([`GET ${VERSION_ROUTE}`]);
 // A loopback request with one of these headers came through a proxy on this server (tailscale
-// serve, a tunnel) for another peer: it is not a true loopback peer.
-export const FORWARDED_HEADERS: readonly string[] = ["x-forwarded-for", "forwarded", "x-real-ip"];
+// serve, a tunnel) for another peer: it is not a true loopback peer. The last three are the ones
+// of the tunnel of sharing (server/sites/tunnel.ts), on each request that it brings.
+export const FORWARDED_HEADERS: readonly string[] = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "cf-ray", "cdn-loop"];
 // The check of it, for the hook below and for the notice route (queue/api.ts), in both modes.
 export const trueLoopback = (req: FastifyRequest): boolean =>
   listenerKind(req) === "loopback" && !FORWARDED_HEADERS.some((h) => req.headers[h] !== undefined);

@@ -19,6 +19,15 @@ export function readRailOpen(storage: Pick<Storage, "getItem"> | null, width: nu
   return width >= RAIL_WIDE_PX;
 }
 
+// The words of the files button in an agent's header. `n` null: not known yet. `workFolder`: a role
+// lead's worker, whose files are all files of its folder (no git). `text` is on the button, `label`
+// is the phone's, `what` follows "Show" and "Hide", `still` is for a button that only counts.
+export function filesButton(n: number | null, workFolder: boolean): { text: string; label: string; what: string; still: string } {
+  const text = n === null ? "Files" : n === 1 ? "1 file" : `${n} files`;
+  if (workFolder) return { text, label: text, what: "the files", still: "The files of this worker" };
+  return { text, label: n === null ? "Changed files" : `${text} changed`, what: "the changed files", still: "Changed files in the worktree: see the Changes rail" };
+}
+
 export type FileSection = { label: "Uncommitted" | "Committed"; files: ChangedFile[] };
 
 // Work in the tree first (edits not committed and new files), then what the

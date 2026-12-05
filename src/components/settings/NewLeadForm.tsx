@@ -78,8 +78,9 @@ export function JobLeadFields({ f, onChange, onCancel }: { f: JobForm; onChange:
 }
 
 
-export function NewLeadForm({ allRepos, leads, removed, onStarted, onCancel }: {
-  allRepos: string[]; leads: LeadRow[]; removed: RemovedLeadRow[]; onStarted: (area: string) => void; onCancel: () => void;
+// `onKind`: the pick of "For code" or "For a job" (the form opens with "For code").
+export function NewLeadForm({ allRepos, leads, removed, onStarted, onCancel, onKind }: {
+  allRepos: string[]; leads: LeadRow[]; removed: RemovedLeadRow[]; onStarted: (area: string) => void; onCancel: () => void; onKind?: (kind: LeadKind) => void;
 }) {
   const areas = leads.map((l) => l.area);
   // The form is filled in at once: the first repo with no lead, and the name made from it.
@@ -146,7 +147,7 @@ export function NewLeadForm({ allRepos, leads, removed, onStarted, onCancel }: {
 
   return (
     <Form label="New lead" onSubmit={() => void submit()}>
-      <LeadKindChoice kind={leadKind} disabled={busy} onPick={(k) => { setLeadKind(k); setErr(""); }} />
+      <LeadKindChoice kind={leadKind} disabled={busy} onPick={(k) => { setLeadKind(k); setErr(""); onKind?.(k); }} />
       {leadKind === "job" ? <JobLeadFields f={jobForm} onChange={changeJob} onCancel={onCancel} /> : <>
       <Field label="Area name">
         <input className={s.input} value={name} autoFocus disabled={busy} placeholder="app"

@@ -82,6 +82,10 @@ export async function fakeTelegram() {
       const entities = text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0].length }] : undefined;
       push({ message: { message_id: nextMessage++, date: Math.floor(Date.now() / 1000), from: TG_USER, chat: { id: TG_USER.id, type: "private", first_name: TG_USER.first_name }, text, ...(entities ? { entities } : {}) } });
     },
+    // The person writes in a topic of a group (the fleet master's topic: a negative chat id).
+    topic(chatId, threadId, text) {
+      push({ message: { message_id: nextMessage++, date: Math.floor(Date.now() / 1000), from: TG_USER, chat: { id: Number(chatId), type: "supergroup" }, message_thread_id: Number(threadId), is_topic_message: true, text } });
+    },
     // The person taps a button under a message of the bot.
     tap(message, data) {
       push({ callback_query: { id: String(nextUpdate), from: TG_USER, chat_instance: "1", data, message: { message_id: message.message_id, date: Math.floor(message.at / 1000), chat: { id: Number(message.chat_id), type: "private" }, text: message.text ?? "" } } });

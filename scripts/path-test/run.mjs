@@ -5,6 +5,7 @@
 // it proves, what it cannot prove, and the checks a person does on the first real server.
 //
 //   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path [--keep] [--until <step>] [--out <folder>] [--only a|b|c] [--terminal] [--headless-leads]
+//   CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path:local [--keep] [--until <step>] [--out <folder>] [--pictures <folder>]
 //
 // Default: each install is as set-up makes it: its settings file has the three switches of
 // agents with no terminal, so every lead and helper runs with no terminal.
@@ -20,13 +21,19 @@
 //   B  "laptop only, and things go wrong": the SSH tunnel address, and the failures that the
 //      design names and that a script can make happen.
 //   C  "no GitHub": the repo stays on the server; the helper's branch is merged on the server.
+// --edition local-mac (pnpm test:path:local): in place of A, B and C, ONE install, L: the console
+// of a person's own Mac (CHOIBOT_EDITION=local-mac, server/edition.ts), opened at
+// http://localhost:<port>. Path L checks the Host check, the pairing at localhost, the words of
+// Set-up and of "Add a device", and the line "This computer slept". --pictures <folder>: its six
+// pictures also go to that folder, with plain names.
 // Nothing of a console that runs on this machine is touched: the last steps prove it.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QRCodeSVG } from "qrcode.react";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -35,19 +42,29 @@ import {
 } from "./lib/harness.mjs";
 import { TG_USER, fakePrivateAddress, fakeTelegram } from "./lib/net.mjs";
 // The three switches of agents with no terminal, as set-up writes them.
-import { NO_TERMINAL_KEYS } from "../../server/agents/switches.mjs";
+import { HEADLESS_KEYS, NO_TERMINAL_KEYS, ONE_SIGN_IN_KEY } from "../../server/agents/switches.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const KEEP = flag("--keep");
-// --terminal: each install is one from before. Set-up writes the three switches; the fake
-// systemctl removes them from the settings file before the first start of the console (for B: the
-// first start that succeeds), from state/drop-env.
+// --terminal: each install is one from before. Set-up writes the four switches; the fake
+// systemctl, before the first start of the console (for B: the first start that succeeds), removes
+// the one sign-in from the settings file (state/drop-env) and gives the three headless switches the
+// value 0 (state/zero-env): with no value they would be on.
 const TERMINAL = flag("--terminal");
 const NO_TERMINAL = !TERMINAL;
 // --headless-leads: no effect; with --terminal, exit 2.
 if (TERMINAL && flag("--headless-leads")) { console.error("--terminal and --headless-leads: give one of them."); process.exit(2); }
+// --edition local-mac: path L only (one install with CHOIBOT_EDITION=local-mac), then z1-z4.
+const EDITION = value("--edition");
+if (flag("--edition") && EDITION !== "local-mac") { console.error(`--edition: the only value is local-mac (got “${EDITION ?? ""}”).`); process.exit(2); }
+const LOCAL = EDITION === "local-mac";
+if (LOCAL && (flag("--only") || TERMINAL)) { console.error("--edition runs path L only: give no --only and no --terminal with it."); process.exit(2); }
+// --pictures <folder>: the pictures of path L also go there, with plain names.
+const PICTURES = value("--pictures");
+if (flag("--pictures") && !PICTURES) { console.error("--pictures: give a folder."); process.exit(2); }
+if (PICTURES) mkdirSync(PICTURES, { recursive: true });
 // The systemd scope of an agent with no terminal: a real transient scope of this user
 // (headless/local.ts runs the real systemd-run). Each console of the run has its own tag (the
 // test seam CHIEF_TEST_UNIT_TAG, server/testseams.ts: the run's tag + the letter of the install),
@@ -94,7 +111,7 @@ async function haltRun(why) {
   S.stopped = true;
   S.stopReason = "the run stopped: an agent ran in a scope with no tag";
   stopCommands();
-  for (const R of [A, B, C]) await R.down().catch(() => {});
+  for (const R of ROOTS) await R.down().catch(() => {});
   throw new Fail(why);
 }
 const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
@@ -134,20 +151,25 @@ if (!chromium) {
   ].join("\n"));
   process.exit(2);
 }
-if (!haveOpenssl()) { console.error("The path test needs `openssl` for the certificate of its fake private address."); process.exit(2); }
+if (!LOCAL && !haveOpenssl()) { console.error("The path test needs `openssl` for the certificate of its fake private address."); process.exit(2); }
 
 const S = new Steps(OUT, { until: value("--until") });
 const A = new Root(`/tmp/choibot-it-pa${tag}`, await freePort());
 const B = new Root(`/tmp/choibot-it-pb${tag}`, await freePort());
 const C = new Root(`/tmp/choibot-it-pc${tag}`, await freePort());
 // "pt" first: a tag never looks like the start of a worker id (hex).
-const UNIT_TAG = new Map([[A, `pt${tag}a`], [B, `pt${tag}b`], [C, `pt${tag}c`]]);
+// Path L: one more install, only with --edition. A, B and C are then not made.
+const L = LOCAL ? new Root(`/tmp/choibot-it-pl${tag}`, await freePort()) : null;
+const UNIT_TAG = new Map([[A, `pt${tag}a`], [B, `pt${tag}b`], [C, `pt${tag}c`], ...(L ? [[L, `pt${tag}l`]] : [])]);
+// The installs that this run makes: the end steps check each one.
+const ROOTS = L ? [L] : [A, B, C];
 if (![...UNIT_TAG.values()].every((t) => /^[a-z0-9]{1,16}$/.test(t))) { console.error(`A bad unit tag: ${tag}`); process.exit(2); }
 // The env of each console of the run (the fake systemctl adds it to the unit's own at each start).
-const consoleEnv = (R) => ({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())], env: { CHIEF_TEST_UNIT_TAG: UNIT_TAG.get(R) } });
+// L also gets the mark of its edition.
+const consoleEnv = (R) => ({ telegramApi: tg.api, ports: [Number(tg.api.split(":").pop())], env: { CHIEF_TEST_UNIT_TAG: UNIT_TAG.get(R), ...(R === L ? { CHOIBOT_EDITION: EDITION } : {}) } });
 let tg, address, browser, laptop, page, phone;
 const before = await snapshot();
-console.log(`The new-server test. Output folder of a failed step: ${OUT}\n`);
+console.log(LOCAL ? `The local edition test (path L, ${EDITION}). Output folder of a failed step: ${OUT}\n` : `The new-server test. Output folder of a failed step: ${OUT}\n`);
 
 // ------------------------------------------------------------------ helpers
 
@@ -473,7 +495,7 @@ function flows(root, pg, { repo: repoName = "hello" } = {}) {
   return {
     row, open, state, recheck, seeStep, connectGithub, expiredCode, commitName, repo, makeLead, tellLead, setupPage, stageLine,
     helpers, agentLog, noDialog, mission, missionSend, missionIs, noButton, missionsSent, pinTicket,
-    LEAD, claudeLog, logSizes, tuiFiles, leadHasNoTerminal, helperHasNoTerminal,
+    LEAD, claudeLog, logSizes, tuiFiles, leadHasNoTerminal, helperHasNoTerminal, scopeIsLive,
   };
 }
 
@@ -489,24 +511,28 @@ function helperFiles(root) {
   return { id, env: join(dir, name), input: join(dir, `${id}.${NO_TERMINAL ? "stream" : "input"}`) };
 }
 
-// The settings file of an install, and its lines of the three switches.
+// The settings file of an install, and its lines of the switches.
 const settingsOf = (root) => join(root.home, "choibot/app/.env");
 const SWITCH_LINE = new RegExp(`^(${NO_TERMINAL_KEYS.join("|")})=`);
-// After the install line: the three switches = 1 (the set-up of a new install), or none of them
-// (--terminal: set-up wrote them, and the fake systemctl removed them before the first start that
-// succeeded).
+// After the install line: the four switches = 1 (the set-up of a new install), or (--terminal: set-up
+// wrote them, and the fake systemctl changed them before the first start that succeeded) the one
+// sign-in absent and the three headless switches = 0.
 function switchesAfterInstall(root) {
   const t = root.read("home/choibot/app/.env");
   const got = NO_TERMINAL_KEYS.map((k) => [k, new RegExp(`^${k}=(.*)$`, "m").exec(t)?.[1]]);
   const said = got.map(([k, v]) => (v === undefined ? `${k} (none)` : `${k}=${v}`)).join(", ");
-  if (NO_TERMINAL) must(got.every(([, v]) => v === "1"), `The settings file of the new install does not have the three switches = 1: ${said}.`);
-  else must(got.every(([, v]) => v === undefined), `--terminal: a switch is in the settings file of an install from before: ${said}.`);
+  if (NO_TERMINAL) must(got.every(([, v]) => v === "1"), `The settings file of the new install does not have the four switches = 1: ${said}.`);
+  else must(got.every(([k, v]) => (k === ONE_SIGN_IN_KEY ? v === undefined : v === "0")), `--terminal: the settings file of an install from before does not have the one sign-in absent and the three headless switches = 0: ${said}.`);
 }
-// --terminal: the state of an install from before. Set-up writes the three switches; the fake
-// systemctl removes them from the settings file before the first start of the console that
-// succeeds (state/drop-env, used once; for B that is step b2), so the console never runs with them
-// before the Settings steps.
-const asBefore = (root) => { if (TERMINAL) root.set("drop-env", NO_TERMINAL_KEYS.join("\n")); };
+// --terminal: the state of an install from before. Set-up writes the four switches; the fake
+// systemctl, before the first start of the console that succeeds (state/drop-env and state/zero-env,
+// used once; for B that is step b2), removes the one sign-in and sets the three headless switches to
+// 0, so the console never runs with them on before the Settings steps.
+const asBefore = (root) => {
+  if (!TERMINAL) return;
+  root.set("drop-env", ONE_SIGN_IN_KEY);
+  root.set("zero-env", HEADLESS_KEYS.join("\n"));
+};
 
 // The pairing screen, and no other answer, at one address of a console with no paired device.
 async function lockedAt(pg, base) {
@@ -570,8 +596,10 @@ const plainOutput = (out, where) => {
 
 async function main() {
   tg = await fakeTelegram();
-  address = await fakePrivateAddress({ name: PRIVATE_NAME, target: A.port, dir: OUT });
-  browser = await chromium.launch({ headless: true, args: ["--no-sandbox", `--host-resolver-rules=MAP ${PRIVATE_NAME} 127.0.0.1:${address.port}`] });
+  // Path L has no private address: the browser has no map of names, and opens http://localhost:<port>.
+  if (!LOCAL) address = await fakePrivateAddress({ name: PRIVATE_NAME, target: A.port, dir: OUT });
+  browser = await chromium.launch({ headless: true, args: ["--no-sandbox", ...(address ? [`--host-resolver-rules=MAP ${PRIVATE_NAME} 127.0.0.1:${address.port}`] : [])] });
+  if (LOCAL) { await pathL(); return; }
   laptop = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 900 } });
   page = await laptop.newPage();
   S.pages.set("laptop", page);
@@ -2546,6 +2574,277 @@ async function settingsPress() {
   }, ["s4"]);
 }
 
+// ----------------------------------------------------------------- install L
+
+// The titles of the two steps that a local edition has not (server/setup/steps.ts).
+const STEPS_TS = readFileSync(fileURLToPath(new URL("../../server/setup/steps.ts", import.meta.url)), "utf8");
+const stepTitle = (id) => {
+  const m = new RegExp(`id: "${id}",\\s*title: (?:"([^"]+)"|\`([^\`]+)\`)`).exec(STEPS_TS);
+  const t = (m?.[1] ?? m?.[2])?.replace("${DISPLAY_NAME}", "ChoiBot");
+  if (!t) throw new Error(`server/setup/steps.ts has no title for the step “${id}” that this test reads`);
+  return t;
+};
+
+// One request to the console of L with an explicit Host header (fetch cannot set one). It goes to
+// 127.0.0.1:<port>; only the Host header changes. `socket`: a WebSocket upgrade. The answer: the
+// status, the content type and the body (an event stream: its head only; a socket that the
+// console takes: 101).
+function hostCall(port, host, path, { socket = false, headers = {}, ms = 10_000 } = {}) {
+  return new Promise((done, fail) => {
+    const up = socket ? { connection: "Upgrade", upgrade: "websocket", "sec-websocket-key": randomBytes(16).toString("base64"), "sec-websocket-version": "13" } : {};
+    const req = httpRequest({ host: "127.0.0.1", port, path, method: "GET", agent: false, headers: { host, ...up, ...headers } });
+    let timer;
+    const end = (v, e) => { clearTimeout(timer); if (e) fail(e); else done(v); req.destroy(); };
+    timer = setTimeout(() => end(null, new Error(`no answer to ${path} with the Host ${host} in ${ms / 1000} s`)), ms);
+    req.on("upgrade", (res, sock) => { sock.destroy(); end({ status: res.statusCode, type: "", body: "" }); });
+    req.on("response", (res) => {
+      const type = res.headers["content-type"] ?? "";
+      if (type.startsWith("text/event-stream")) { res.destroy(); end({ status: res.statusCode, type, body: "" }); return; }
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { body += c; });
+      res.on("end", () => end({ status: res.statusCode, type, body }));
+      res.on("error", (e) => end(null, e));
+    });
+    req.on("error", (e) => end(null, e));
+    req.end();
+  });
+}
+
+// A picture of path L in OUT, and with --pictures also in that folder. `phone`: at 390x844.
+// `ready`: what must show after the change of size (it can open the part again).
+async function lPicture(pg, name, { phone = false, ready } = {}) {
+  const size = pg.viewportSize();
+  try {
+    if (phone) await pg.setViewportSize({ width: 390, height: 844 });
+    await sleep(1000);
+    if (ready) await ready();
+    // A picture holds test data only: no e-mail address, no name of this machine.
+    const seen = await pg.locator("body").innerText();
+    const mail = seen.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/);
+    must(!mail, `The picture ${name} would show the e-mail address “${mail?.[0]}”.`);
+    const host = hostname();
+    must(host.length < 4 || !seen.toLowerCase().includes(host.toLowerCase()), `The picture ${name} would show the name of this machine.`);
+    const file = join(OUT, `${name}.png`);
+    await pg.screenshot({ path: file, timeout: 10_000 });
+    if (PICTURES) copyFileSync(file, join(PICTURES, `${name}.png`));
+  } finally {
+    if (phone && size) { await pg.setViewportSize(size).catch(() => {}); await sleep(1000); }
+  }
+}
+
+// An agent record as the store writes it (server/agents/store.ts write): the whole JSON in a temp
+// file of the same folder with the mode of the file, then a rename. L uses it for its test login file too.
+function writeRecord(file, rec) {
+  const mode = statSync(file).mode & 0o777;
+  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, JSON.stringify(rec, null, 2), { flag: "wx", mode });
+    chmodSync(tmp, mode);
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+async function pathL() {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pg = await ctx.newPage();
+  S.pages.set("laptop L", pg);
+  S.logs.set("console L", () => L.logTail());
+  const f = flows(L, pg, { repo: LOCAL_REPO });
+  const port = L.port;
+  const REFUSAL = `Open ChoiBot at http://localhost:${port}.\n`;
+  const LOOPBACK = [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`];
+  // A page, an /api route, the event stream, and a socket on an /api/ path.
+  const KINDS = [["a page", "/", {}], ["an /api route", "/api/version", {}], ["the event stream", "/api/events", {}], ["a socket", "/api/agents/x/terminal", { socket: true }]];
+  const json = (b) => { try { return JSON.parse(b); } catch { return null; } };
+  const said = (r) => `${r.status} ${JSON.stringify(r.body.slice(0, 160))}`;
+  let out = "", code = "";
+
+  await S.step("l1", "L · The install line, and the console runs with CHOIBOT_EDITION=local-mac", async () => {
+    await L.make();
+    L.serviceEnv(consoleEnv(L));
+    await L.tool("tailscale", "none");
+    asBefore(L);
+    mustTagged(L);
+    // A failed install step asks "Log in to Claude now?" (the install agent): the person answers
+    // no, so a failed install line ends at once and the step fails with its output.
+    const r = await L.install(["ANSWER=Log in to Claude now=>n"]);
+    out = r.out;
+    writeFileSync(join(OUT, "l-install.txt"), out);
+    S.logs.set("install L", () => out.split("\n").slice(-40).join("\n"));
+    must(r.code === 0, `The install line ended with exit code ${r.code}.\n${out.slice(-1500)}`);
+    switchesAfterInstall(L);
+    code = CODE_RE.exec(out.split("Pair your first device")[1] ?? "")?.[0] ?? "";
+    must(code, "The install line printed no code for the first device.");
+    // GitHub is not connected: no call of gh leaves the machine.
+    writeFileSync(join(L.dir, "fakebin/gh"), noLoginGh(L));
+    chmodSync(join(L.dir, "fakebin/gh"), 0o755);
+    must(L.read("state/service-env").split("\n").includes(`CHOIBOT_EDITION=${EDITION}`), `The env file of the console (state/service-env) has no line CHOIBOT_EDITION=${EDITION}.`);
+    must(await L.up(), `The console of L does not answer on port ${port}.\n${L.logTail()}`);
+    const pid = L.servicePid();
+    let env = [];
+    try { env = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0"); } catch { /* gone */ }
+    must(env.includes(`CHOIBOT_EDITION=${EDITION}`), `The process of the console (pid ${pid}) does not run with CHOIBOT_EDITION=${EDITION}.`);
+    const v = await hostCall(port, `localhost:${port}`, "/api/version");
+    must(v.status === 200 && json(v.body)?.edition === EDITION, `GET /api/version at localhost:${port} does not say the edition ${EDITION}: ${said(v)}`);
+  });
+
+  await S.step("l2", "L · The Host check: a foreign Host gets 403 and one line (page, /api, event stream, socket); the loopback Hosts get the answer of before", async () => {
+    const foreign = [`evil.example:${port}`, `127.0.0.2:${port}`, `localhost:${port + 1}`, "localhost"];
+    const bad = [];
+    for (const host of foreign) {
+      for (const [what, path, o] of KINDS) {
+        const r = await hostCall(port, host, path, o);
+        if (r.status !== 403 || r.body !== REFUSAL) bad.push(`${what} (${path}) with the Host ${host} → ${said(r)}`);
+      }
+    }
+    must(bad.length === 0, `A foreign Host is not refused with the line “${REFUSAL.trim()}”:\n  ${bad.join("\n  ")}`);
+    // Before the pairing each loopback Host gets what the server edition gives: the pairing
+    // screen, the version, and the lock of the pairing (403 "pair-required", JSON) on the event
+    // stream and the socket. Never the line of the Host check.
+    const want = { "/": 200, "/api/version": 200, "/api/events": 403, "/api/agents/x/terminal": 403 };
+    const first = {};
+    for (const host of LOOPBACK) {
+      for (const [what, path, o] of KINDS) {
+        const r = await hostCall(port, host, path, o);
+        const ok = r.body !== REFUSAL && r.status === want[path]
+          && (r.status !== 403 || json(r.body)?.error === "pair-required")
+          && (path !== "/" || r.type.startsWith("text/html"))
+          && (path !== "/api/version" || (first[path] ?? r.body) === r.body);
+        first[path] ??= r.body;
+        if (!ok) bad.push(`${what} (${path}) with the Host ${host} → ${said(r)} (want ${want[path]}${want[path] === 403 ? " pair-required" : ""})`);
+      }
+    }
+    must(bad.length === 0, `A loopback Host does not get the answer of before:\n  ${bad.join("\n  ")}`);
+  }, { needs: ["l1"] });
+
+  await S.step("l3", "L · Before the pairing: at http://localhost:<port> the browser sees only the pairing screen, and the routes of a paired device refuse", async () => {
+    await lockedAt(pg, L.base);
+  }, { needs: ["l1"] });
+
+  await S.step("l4", "L · Pair the first device at localhost, and log in to Claude on the page; then the loopback Hosts open the event stream and a socket", async () => {
+    await pg.goto(L.base, { waitUntil: "load" });
+    await pairWith(pg, code);
+    mustHave(await body(pg), "This device is paired.", "The pairing screen");
+    await pg.getByRole("button", { name: "Open ChoiBot" }).click();
+    await see(pg.locator("body"), "Set up ChoiBot", "The console did not open after the pairing");
+    const r = await f.open("claude");
+    await r.getByRole("button", { name: "Log in to Claude", exact: true }).click();
+    const card = r.locator("[data-part=claude-login]");
+    await card.locator("input").waitFor({ timeout: 20_000 });
+    await card.locator("input").fill("good-code-1234#state");
+    await r.getByRole("button", { name: "Finish", exact: true }).click();
+    await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
+    await see(pg.locator("section[data-step=github]").first(), "Connect GitHub", "After the login the step to do now is not Connect GitHub");
+    // The made-up login has an e-mail address, and the side footer shows it. The pictures of L show
+    // no e-mail address: take it out of the login of the test home (the footer then says "Claude").
+    const login = join(L.dir, "home/.claude.json");
+    const account = JSON.parse(readFileSync(login, "utf8"));
+    if (account.oauthAccount) delete account.oauthAccount.emailAddress;
+    writeRecord(login, account);
+    // The paired device's token (the page keeps it): with it each loopback Host opens the event
+    // stream (200), and the console takes a socket (101). A foreign Host is still refused.
+    const token = await pg.evaluate(() => localStorage.getItem("choibot.userToken"));
+    must(token, "The page has no token of the paired device.");
+    const bad = [];
+    for (const host of LOOPBACK) {
+      const e = await hostCall(port, host, "/api/events", { headers: { "x-choibot-user": token } });
+      if (e.status !== 200 || !e.type.startsWith("text/event-stream")) bad.push(`the event stream with the Host ${host} → ${said(e)}`);
+      const w = await hostCall(port, host, "/api/agents/x/terminal", { socket: true, headers: { "sec-websocket-protocol": token } });
+      if (w.status !== 101) bad.push(`a socket with the Host ${host} → ${said(w)}`);
+    }
+    for (const [what, path, o] of KINDS) {
+      const r2 = await hostCall(port, `evil.example:${port}`, path, { ...o, headers: o.socket ? { "sec-websocket-protocol": token } : { "x-choibot-user": token } });
+      if (r2.status !== 403 || r2.body !== REFUSAL) bad.push(`${what} (${path}) with the Host evil.example:${port} and the token → ${said(r2)}`);
+    }
+    must(bad.length === 0, `After the pairing:\n  ${bad.join("\n  ")}`);
+  }, { needs: ["l1"] });
+
+  await S.step("l5", "L · The Set-up page says “this Mac”, never “your server”, and has no step of the private address or the phone", async () => {
+    const ids = Object.keys(await steps(pg));
+    must(ids.length > 0 && !ids.includes("access") && !ids.includes("phone"), `The step list of the console has “access” or “phone”: ${ids.join(", ")}`);
+    // All the rows: the fold "All steps" of the stage.
+    const all = pg.getByRole("button", { name: /^All steps/ });
+    await all.first().waitFor({ timeout: 20_000 });
+    if ((await all.first().getAttribute("aria-expanded")) === "false") await all.first().click();
+    await until(async () => await pg.locator("li[data-step]").last().isVisible(), "The fold “All steps” shows no rows");
+    const words = await see(pg.locator("body"), "this Mac", "The Set-up page does not say “this Mac”");
+    const server = words.split("\n").filter((l) => /your server/i.test(l));
+    must(server.length === 0, `The Set-up page says “your server”:\n  ${server.join("\n  ")}`);
+    for (const id of ["access", "phone"]) {
+      const t = stepTitle(id);
+      must(!words.includes(t), `The Set-up page has the step “${t}”.`);
+    }
+    const stage = () => see(pg.locator("section[data-step=github]").first(), "Connect GitHub", "The Set-up page is not there");
+    await lPicture(pg, "setup-1280", { ready: stage });
+    await lPicture(pg, "setup-390", { phone: true, ready: stage });
+  }, { needs: ["l4"] });
+
+  await S.step("l6", "L · Settings › Devices › Add a device at localhost: “Only a browser on this Mac can open the console.”, and no tunnel or Tailscale help", async () => {
+    const part = pg.locator("[data-add=local]");
+    const add = pg.getByRole("button", { name: /Add a device/ }).first();
+    // Settings › Devices › Add a device. At phone size the page draws the section again and the
+    // part is closed: "Add a device" opens it again.
+    const open = async () => {
+      if (await part.isVisible().catch(() => false)) return;
+      if (!(await add.isVisible().catch(() => false))) {
+        await press(pg.getByRole("button", { name: "Settings", exact: true }), async () => (await pg.getByRole("button", { name: "Devices", exact: true }).count()) > 0, "Settings did not open");
+        await pg.getByRole("button", { name: "Devices", exact: true }).first().click();
+      }
+      await press(add, async () => await part.isVisible().catch(() => false), "“Add a device” does not open its part");
+      await part.scrollIntoViewIfNeeded();
+    };
+    await open();
+    const words = await text(part);
+    mustHave(words, "Only a browser on this Mac can open the console.", "The part Add a device");
+    const help = ["SSH tunnel", "Tailscale", "private address"].filter((w) => words.toLowerCase().includes(w.toLowerCase()));
+    must(help.length === 0, `The part Add a device has ${help.map((w) => `“${w}”`).join(", ")}:\n${words}`);
+    await lPicture(pg, "settings-1280", { ready: open });
+    await lPicture(pg, "settings-390", { phone: true, ready: open });
+  }, { needs: ["l4"] });
+
+  await S.step("l7", "L · An agent with the mark “This computer slept”: the line shows under its header, and goes after “go on”", async () => {
+    L.set("agent-mode", "stop");   // the agent takes each message and does nothing more
+    const r = await apiPost(pg, "/api/agents", { prompt: "Read the README and say what it is about.", title: "First task" });
+    must(r.status === 202 && r.body?.id, `POST /api/agents answered ${r.status} ${JSON.stringify(r.body)}.`);
+    const id = r.body.id;
+    const rec = `home/choibot/app/.agent-data/${id}.json`;
+    await until(() => new RegExp(`^\\[${id}\\] stopped with no pull request`, "m").test(L.read("state/agent.log")), `The agent did not end its first turn${f.agentLog()}`, 60_000, 500);
+    await f.scopeIsLive(id, "The agent");
+    await until(async () => (await api(pg, `/api/agents/${id}`)).body?.status === "idle", "The agent is not idle after its turn", 30_000, 500);
+    // The mark as the wake check of the console sets it (server/wake.ts).
+    const file = join(L.dir, rec);
+    const before = JSON.parse(readFileSync(file, "utf8"));
+    must(before.slept === undefined, "A new agent has the mark “slept”.");
+    writeRecord(file, { ...before, slept: Date.now() });
+    must(typeof JSON.parse(L.read(rec)).slept === "number", "The record has no mark “slept” after the write.");
+    // Its page: the row in the sidebar. While the set-up runs, the rooms are closed: "Open all
+    // rooms" opens them (the steps l5 and l6 are done).
+    await pg.goto(L.base, { waitUntil: "load" });
+    await press(pg.getByRole("button", { name: "Open all rooms", exact: true }).first(), async () => (await api(pg, "/api/setup/tour")).body?.allOpen === true, "“Open all rooms” did not open every room");
+    const row = pg.locator(`[data-open-agent="${id}"] button`, { hasText: "First task" }).first();
+    const line = pg.getByRole("status").filter({ hasText: "This computer slept." });
+    await press(row, async () => (await line.count()) > 0, "The page of the agent does not show “This computer slept.”");
+    mustHave(await text(line.first()), "If the agent stopped, send “go on”.", "The line under the agent's header");
+    const shows = () => until(async () => (await line.count()) > 0 && (await line.first().isVisible()), "The line “This computer slept.” does not show", 10_000);
+    await lPicture(pg, "agent-slept-1280", { ready: shows });
+    await lPicture(pg, "agent-slept-390", { phone: true, ready: shows });
+    // "go on": the agent's next turn starts (its UserPromptSubmit hook), and the mark goes.
+    const box = pg.locator("[data-composer] textarea");
+    await box.waitFor({ timeout: 20_000 });
+    await box.fill("go on");
+    await box.press("Enter");
+    await until(() => new RegExp(`^\\[${id}\\] message \\d+: go on$`, "m").test(L.read("state/agent.log")), `The agent did not get “go on”${f.agentLog()}`, 30_000, 500);
+    await until(async () => (await line.count()) === 0, "The line “This computer slept.” stays after “go on”", 20_000);
+    await until(() => !("slept" in (json(L.read(rec)) ?? { slept: 0 })), "The record still has the mark “slept” after “go on”", 20_000, 300);
+  }, { needs: ["l4"] });
+  await ctx.close().catch(() => {});
+  S.pages.delete("laptop L");
+}
+
 // ------------------------------------------------------------- the end of a run
 
 // Ctrl-C, or a stop from outside: no process and no folder of the test stays behind.
@@ -2560,12 +2859,8 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     stopCommands();   // an install that runs now must not write into a folder that goes away
     await sleep(500);
     await browser?.close().catch(() => {});
-    await A.down().catch(() => {});
-    await B.down().catch(() => {});
-    await C.down().catch(() => {});
-    A.remove();
-    B.remove();
-    C.remove();
+    for (const R of ROOTS) await R.down().catch(() => {});
+    for (const R of ROOTS) R.remove();
     process.exit(130);
   });
 }
@@ -2576,12 +2871,12 @@ try { await main(); } catch (e) { crashed = e; }
 if (halted) { S.stopped = false; S.stopReason = undefined; }
 
 await S.step("z1", "Every port of the test listens on 127.0.0.1 only", async () => {
-  const l = await listenersOf([...A.pids(), ...B.pids(), ...C.pids(), process.pid]);
+  const l = await listenersOf([...ROOTS.flatMap((R) => R.pids()), process.pid]);
   must(l.open.length === 0, `These ports of the test are open to other machines: ${l.open.join(", ")}`);
 });
 
 await S.step("z2", "No process of the test called another console of this machine", async () => {
-  const tried = `${A.read("state/net.log")}${B.read("state/net.log")}${C.read("state/net.log")}`.split("\n").filter(Boolean);
+  const tried = ROOTS.map((R) => R.read("state/net.log")).join("").split("\n").filter(Boolean);
   const outside = [...new Set(tried.map((l) => l.split(" ")[0]))];
   if (outside.length) S.note(`The guard stopped these connections (the product tried them): ${outside.join(", ")}`);
   const local = tried.filter((l) => /^(localhost|127\.0\.0\.1|\[?::1\]?):/.test(l));
@@ -2589,28 +2884,25 @@ await S.step("z2", "No process of the test called another console of this machin
 });
 
 if (KEEP) {
-  console.log(`\n--keep: the test roots stay. A: ${A.dir} (${P} → port ${A.port}), B: ${B.dir} (${B.base}), C: ${C.dir} (${C.base}).`);
+  if (L) console.log(`\n--keep: the test root stays. L: ${L.dir} (${L.base}).`);
+  else console.log(`\n--keep: the test roots stay. A: ${A.dir} (${P} → port ${A.port}), B: ${B.dir} (${B.base}), C: ${C.dir} (${C.base}).`);
   if (scopes.size) console.log(`The systemd scopes of their agents go with them: ${[...scopes.keys()].join(", ")}`);
-  console.log(`To stop them: scripts/install-test/run.sh down ${A.dir}; scripts/install-test/run.sh down ${B.dir}; scripts/install-test/run.sh down ${C.dir}`);
+  console.log(`To stop them: ${ROOTS.map((R) => `scripts/install-test/run.sh down ${R.dir}`).join("; ")}`);
 } else {
   await browser?.close().catch(() => {});
-  await A.down();
-  await B.down();
-  await C.down();
+  for (const R of ROOTS) await R.down();
   await address?.close();
   await tg?.close();
   await S.step("z3", "The throwaway folders are gone, and no process of the test is left", async () => {
-    A.remove();
-    B.remove();
-    C.remove();
-    const left = [...A.pids(), ...B.pids(), ...C.pids()];
+    for (const R of ROOTS) R.remove();
+    const left = ROOTS.flatMap((R) => R.pids());
     must(left.length === 0, `Processes of the test are left: ${left.join(", ")}`);
-    must(!A.has("") && !B.has("") && !C.has(""), "A folder of the test is left.");
+    must(ROOTS.every((R) => !R.has("")), "A folder of the test is left.");
     // The holder of an agent with no terminal ends with its program; systemd then drops the scope.
     // Each scope that the run saw, by its exact name; then every unit of the run, also one that no
     // step saw: a list (it only reads) by the exact prefix of each console. Never a stop by pattern.
     for (const unit of scopes.keys()) await until(async () => !(await scopeLive(unit)), `A systemd scope of the test is left: ${unit}. Stop it: systemctl --user stop ${unit}`, 60_000, 500);
-    const ofRun = async () => [...await scopesOf(A), ...await scopesOf(B), ...await scopesOf(C)];
+    const ofRun = async () => { const all = []; for (const R of ROOTS) all.push(...await scopesOf(R)); return all; };
     const end = Date.now() + 60_000;
     let units = await ofRun();
     while (units.length && Date.now() < end) { await sleep(500); units = await ofRun(); }

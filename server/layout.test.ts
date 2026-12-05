@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { SETTINGS_NAME, agentDataDir, pagesDataDir, releaseLayout, servicesDataDir, settingsFile, widgetsDataDir } from "./layout.js";
+import { SETTINGS_NAME, agentDataDir, pagesDataDir, releaseLayout, servicesDataDir, settingsFile, sitesDataDir, widgetsDataDir } from "./layout.js";
+import { sitesDirProblem } from "./sites/store.js";
 import { isRefused, refusalFor } from "./files/refused.js";
 import { names } from "./names.mjs";
 
@@ -28,6 +29,7 @@ describe("the layout of an install", () => {
     expect(servicesDataDir(env(), app)).toBe(join(app, ".services-data"));
     expect(widgetsDataDir(env(), app)).toBe(join(app, ".widgets-data"));
     expect(pagesDataDir(env(), app)).toBe(join(app, ".pages-data"));
+    expect(sitesDataDir(env(), app)).toBe(join(app, ".sites-data"));
   });
 
   it("ignores a console.env next to a code folder that is not a release (a git checkout)", () => {
@@ -53,13 +55,15 @@ describe("the layout of an install", () => {
     expect(widgetsDataDir(env(), app)).toBe(join(home, "widgets"));
     // The pin list: private, never beside the widgets.
     expect(pagesDataDir(env(), app)).toBe(join(home, "user", ".local", "share", DATA, "pages"));
+    // The copies of the sites: private, never beside the widgets.
+    expect(sitesDataDir(env(), app)).toBe(join(home, "user", ".local", "share", DATA, "sites"));
   });
 
   it("a key of the settings wins in both layouts, relative to the code folder as before", () => {
-    const keys = { ...env(), AGENT_DATA_DIR: "/data/agents", SERVICES_DATA_DIR: "svc", WIDGETS_DATA_DIR: " /data/w ", PAGES_DATA_DIR: "pg" };
+    const keys = { ...env(), AGENT_DATA_DIR: "/data/agents", SERVICES_DATA_DIR: "svc", WIDGETS_DATA_DIR: " /data/w ", PAGES_DATA_DIR: "pg", SITES_DATA_DIR: "st" };
     for (const release of [false, true]) {
       if (release) { writeFileSync(join(app, "release.json"), "{}"); writeFileSync(join(home, SETTINGS_NAME), ""); }
-      expect([release, agentDataDir(keys, app), servicesDataDir(keys, app), widgetsDataDir(keys, app), pagesDataDir(keys, app)]).toEqual([release, "/data/agents", join(app, "svc"), "/data/w", join(app, "pg")]);
+      expect([release, agentDataDir(keys, app), servicesDataDir(keys, app), widgetsDataDir(keys, app), pagesDataDir(keys, app), sitesDataDir(keys, app)]).toEqual([release, "/data/agents", join(app, "svc"), "/data/w", join(app, "pg"), join(app, "st")]);
     }
   });
 
@@ -72,6 +76,26 @@ describe("the layout of an install", () => {
     expect(isRefused(join(home, "user", ".local", "share", DATA, "agents", "a1.json"), r)).toBe(true);
     expect(isRefused(join(home, "user", ".local", "share", DATA, "pages", "pages.json"), r)).toBe(true);
     expect(isRefused(join(home, "other", ".pages-data", "pages.json"), refusalFor({ env: env(), checkout: join(home, "other") }))).toBe(true);
+    expect(isRefused(join(home, "user", ".local", "share", DATA, "sites", "s12345678", "site.json"), r)).toBe(true);
+    expect(isRefused(join(home, "other", ".sites-data", "log.jsonl"), refusalFor({ env: env(), checkout: join(home, "other") }))).toBe(true);
     expect(isRefused(join(app, "server", "index.ts"), r)).toBe(false);
+  });
+
+  // The copies of the sites are the console's own: never in a folder that the agents reach.
+  it("the sites folder is never in the widgets folder or an agent's folder, in both layouts", () => {
+    const work = join(home, "work");
+    for (const release of [false, true]) {
+      if (release) { writeFileSync(join(app, "release.json"), "{}"); writeFileSync(join(home, SETTINGS_NAME), ""); }
+      const sites = sitesDataDir(env(), app);
+      expect(sitesDirProblem(sites, { widgets: widgetsDataDir(env(), app), agentRoots: [work, join(home, "agents-home")] })).toBeNull();
+    }
+    const widgets = join(home, "widgets");
+    expect(sitesDirProblem(join(widgets, "sites"), { widgets, agentRoots: [work] })).toMatch(/widgets folder/);
+    expect(sitesDirProblem(widgets, { widgets, agentRoots: [work] })).toMatch(/widgets folder/);
+    expect(sitesDirProblem(home, { widgets, agentRoots: [work] })).toMatch(/widgets folder/);
+    expect(sitesDirProblem(join(work, "x", "sites"), { widgets, agentRoots: [work] })).toMatch(/agent's folder/);
+    expect(sitesDirProblem(join(home, "sites"), { widgets, agentRoots: [join(home, "sites", "a1")] })).toMatch(/agent's folder/);
+    // A path boundary: /a/bc is not in /a/b.
+    expect(sitesDirProblem(join(home, "widgets-x"), { widgets, agentRoots: [join(home, "wor")] })).toBeNull();
   });
 });

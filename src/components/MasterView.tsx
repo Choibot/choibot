@@ -20,8 +20,14 @@ import { useBgClock } from "../lib/useBgClock";
 import type { UseQueue } from "../lib/useQueue";
 import s from "./MasterView.module.css";
 import { WaitsForSignIn } from "./WaitsForSignIn";
+import { StoppedLine } from "./StoppedLine";
 
 const STATUS_POLL_MS = 5_000;
+// The pane's `headless` for an agent whose status carries `host`: null while the status is not read.
+export const masterHeadless = (st: { host?: "headless" | "terminal" } | null | undefined): boolean | null => (st ? st.host === "headless" : null);
+// The stopped line and the pane are siblings: their keys differ. With one key for both, React
+// keeps the old line on the page when it goes (a line that says "Starting…" for ever).
+export const stoppedLineKey = (id: string): string => `${id}:stopped`;
 const VIEW = "master";
 const NO_LEADS: LeadRow[] = [];
 const masterIds = viewMemory<string | null>(1);
@@ -39,21 +45,26 @@ export async function prefetchMasterView(): Promise<void> {
 // `queue`: the page's one useQueue(); the pane's thread shows the tickets of the master, or of
 // the lead that is open, from it. `onBack` (the phone shell): the header's back arrow.
 // onSetup: open the Set-up page (where the second sign-in is), for an agent that waits for it.
-export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBack?: () => void; onSetup?: () => void } = {}) {
+// onSettings: open Settings at a section (the way back to terminals, for an agent that stopped).
+export function MasterView({ queue, onBack, onSetup, onSettings }: { queue?: UseQueue; onBack?: () => void; onSetup?: () => void; onSettings?: (section: string) => void } = {}) {
   // The id is fixed: with its thread already read (the master exists), the pane shows at once
   // while the start call runs.
   const [masterId, setMasterId] = useRemembered(masterIds, VIEW, threadKnown(FLEET_MASTER_ID) ? FLEET_MASTER_ID : null);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useRemembered(statuses, VIEW, null);
   const didInit = useRef(false); // StrictMode double-mount guard
+  // The start call; "Try again" runs it again.
+  const start = useCallback(() => {
+    // A remembered id shows the pane at once; the answer replaces it (a failure drops it: no pane).
+    void ensureFleetMaster().then(setMasterId).catch((e) => { setMasterId(null); setError(String(e)); });
+  }, [setMasterId]);
   useEffect(() => {
     if (didInit.current) return;
     didInit.current = true;
     // The master's id is fixed: its thread is read beside the start call, not after it.
     prefetchThread(FLEET_MASTER_ID);
-    // A remembered id shows the pane at once; the answer replaces it (a failure drops it: no pane).
-    void ensureFleetMaster().then(setMasterId).catch((e) => { setMasterId(null); setError(String(e)); });
-  }, []);
+    start();
+  }, [start]);
   useEffect(() => {
     let live = true;
     const load = () => { void fetchMasterStatus().then((st) => { if (live) setStatus(st); }).catch(() => {}); };
@@ -92,20 +103,27 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
   const switchScroll = useRef(0);
   useBgClock(leads.map((l) => ({ status: l.status ?? "", bg: l.bg })));
   const leadSwitch = leads.length > 0 && <LeadSwitch leads={leads} openLead={openLead} onOpen={setOpenLead} scrollMemo={switchScroll} />;
+  const shownStopped = (openLead ? shownLead?.stopped : status?.stopped) || null;
   const statusText = status ? masterStatusLine(status) : undefined;
   return (
     <div className={s.view}>
       {/* Until the pane is up, the phone screen still needs its header (the back arrow). */}
       {!shownId && onBack && <PhoneHeader onBack={onBack} title="Fleet master" sub={statusText} extra={leadSwitch || undefined} />}
       <div className={s.center}>
-        {!openLead && error && <div className={s.placeholder}>The fleet master did not start: {error}</div>}
+        {!openLead && error && (
+          <div className={s.placeholder}>
+            <span>The fleet master did not start: {error}</span>
+            <button type="button" className={s.retry} onClick={() => { setError(null); start(); }}>Try again</button>
+          </div>
+        )}
         {!openLead && !error && !masterId && <div className={`${s.placeholder} late`}>Starting the fleet master…</div>}
         {/* It waits for the second sign-in: no session yet, so its card, not its pane. */}
         {!openLead && status?.waits && <WaitsForSignIn who="The fleet master" keep login={status.waitsLogin === true} />}
         {openLead && shownLead?.waits && <WaitsForSignIn who="Your lead" login={shownLead.waitsLogin === true} />}
         {/* A master and a lead are persistent: the pane gets no Stop. */}
         {shownId && !(openLead ? shownLead?.waits : status?.waits) && (
-          <div className={s.termHost}>
+          <div className={s.termHost} data-line={shownStopped ? "" : undefined}>
+            {shownStopped && <StoppedLine key={stoppedLineKey(shownId)} id={shownId} stopped={shownStopped} onSettings={onSettings} />}
             <AgentPane
               key={shownId} agentId={shownId}
               label={openLead ? `Lead · ${shownLead?.area ?? "lead"}` : "Fleet master"}
@@ -120,8 +138,9 @@ export function MasterView({ queue, onBack, onSetup }: { queue?: UseQueue; onBac
               avatar={shownLead && onBack ? <LeadAvatar area={shownLead.area} size={36} /> : undefined}
               onBack={onBack}
               // An open lead: its host from its row (no terminal: thread only, the ⋯ items).
-              headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : false}
-              leadHost={openLead ? (shownLead?.noTerminal ? { noTerminal: shownLead.noTerminal } : {}) : undefined}
+              // The master: its host from its status (null until read; an older server has no host: a terminal).
+              headless={openLead ? (shownLead ? shownLead.host === "headless" : null) : masterHeadless(status)}
+              leadHost={openLead ? (shownLead?.noTerminal ? { noTerminal: shownLead.noTerminal } : {}) : {}}
             />
           </div>
         )}

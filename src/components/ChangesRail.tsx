@@ -3,6 +3,7 @@
 // PR's checks line, Review and Open in editor, then the body. Changes lists the
 // agent's edited files in sections (Uncommitted, Committed); Docs switches the
 // center to the repo's docs. Workspace agents have no single worktree: no Docs tab.
+// A role lead's worker (`workFolder`) has no git: the rail is the plain list of its folder's files.
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentChangedFiles, changedFilesMemory, discardAgentFile, type ChangedFile } from "../lib/agents";
@@ -60,6 +61,7 @@ export function ChangesRail({
   docs,
   onToggleDocs,
   workspace,
+  workFolder = false,
   usage = true,
 }: {
   agentId: string;
@@ -83,6 +85,7 @@ export function ChangesRail({
   // Workspace (no-repo) agent: no single HEAD/base, so the git-state bar is
   // meaningless and changed-file paths are namespaced `<repo>/<path>`.
   workspace?: boolean;
+  workFolder?: boolean;
   // The usage section at the bottom (the phone's Changes sheet). The desktop shell shows usage in
   // the sidebar footer instead.
   usage?: boolean;
@@ -116,12 +119,13 @@ export function ChangesRail({
   // a much slower clock than the local file/git polls above.
   const [pr, setPr] = useRemembered(prs, agentId, null);
   useEffect(() => {
+    if (workFolder) return;
     let live = true;
     const load = () => { void fetchAgentPr(agentId).then((p) => { if (live) setPr(p); }); };
     load();
     const t = setInterval(load, 60_000);
     return () => { live = false; clearInterval(t); };
-  }, [agentId, setPr]);
+  }, [agentId, setPr, workFolder]);
 
   const openPr = pr && pr.state === "OPEN" ? pr : null;
 
@@ -155,6 +159,37 @@ export function ChangesRail({
   // as a plain label: a toggle with one state would only look pressable.
   const tab = (on: boolean) => `${s.tab} ${on ? s.tabOn : ""}`;
   const count = <span className={s.pill} style={filesKnown ? undefined : { visibility: "hidden" }}>{files.length}</span>;
+
+  if (workFolder) {
+    return (
+      <div className={s.rail}>
+        <div className={s.tabs} role="group" aria-label="Inspector"><span className={tab(true)}>Files {count}</span></div>
+        <AccountBar agentId={agentId} status={status} />
+        {files.length === 0 ? (
+          <div className={s.empty} style={filesKnown ? undefined : { visibility: "hidden" }}>No files yet.</div>
+        ) : (
+          <div className={s.list}>
+            <ul className={s.files}>
+              {files.map((f) => {
+                const { dir, base } = splitPath(f.rel);
+                return (
+                  <li key={f.rel} className={s.row}>
+                    <button
+                      type="button" className={`${s.item} ${f.rel === activeFile ? s.itemActive : ""}`}
+                      aria-current={f.rel === activeFile ? "true" : undefined} onClick={() => onSelectFile(f.rel)} title={f.rel}
+                    >
+                      <span className={s.path}><bdi>{dir && <span className={s.dir}>{dir}</span>}<b className={s.base}>{base}</b></bdi></span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+        {usage && <UsageMeter />}
+      </div>
+    );
+  }
 
   return (
     <div className={s.rail}>

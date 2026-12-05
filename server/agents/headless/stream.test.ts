@@ -24,14 +24,27 @@ const oursOf = (ls: string[]) => ls.map((l) => JSON.parse(l) as Record<string, u
   .filter((v) => v.type === "command_lifecycle" && v.state === "queued").map((v) => v.command_uuid as string);
 
 describe("parseEvent on the captured lines of 2.1.332", () => {
-  it("reads the 5 kinds and skips every other line", () => {
+  it("reads the 7 kinds and skips every other line", () => {
     expect(kindsOf(lines)).toBe([
-      "- - - - - - - - - - queued started init ack - - queued - - - ack started - - - - completed result completed", // hooks; a tool turn; a message joins it
-      "queued started init ack - - - control - result cancelled",                       // an interrupt
-      "queued started init - ack result completed",                                     // /model
-      "queued started - - - - - - - - - - - - init - - - ack ack result completed",     // /compact
-      "queued started init - - ack - - result completed",                               // a last message
+      "- - - - - - - - - - queued started init ack assistant - queued - - - ack started thinking thinking assistant assistant completed result completed", // hooks; a tool turn; a message joins it
+      "queued started init ack assistant - thinking control - result cancelled",                      // an interrupt
+      "queued started init assistant ack result completed",                                           // /model
+      "queued started - - - - - - - - - - - - init - - assistant ack ack result completed",           // /compact
+      "queued started init thinking thinking ack assistant assistant result completed",               // a last message: thinking before its replay
     ].join(" "));
+  });
+
+  // The stream check takes a thinking_tokens line, or an assistant line, as a line of the message
+  // when its user_message_uuid is the uuid of our line (the command_uuid of its "queued").
+  it("thinking_tokens and assistant lines: user_message_uuid is the uuid of the turn's first message; a later assistant line has none", () => {
+    const ours = oursOf(lines);
+    const ev = lines.map((l) => parseEvent(l)).filter((e): e is StreamEvent => e !== null);
+    const thinking = ev.filter((e) => e.kind === "thinking");
+    expect(thinking).toHaveLength(5);
+    expect(thinking.map((e) => e.userUuid)).toEqual([ours[0], ours[0], ours[2], ours[5], ours[5]]); // ours[1] joined the turn of ours[0]
+    const assistant = ev.filter((e) => e.kind === "assistant");
+    expect(assistant.map((e) => e.userUuid)).toEqual([ours[0], null, null, ours[2], null, null, ours[5], null]);
+    expect(parseEvent(JSON.stringify({ type: "system", subtype: "thinking_tokens", user_message_uuid: 7 }))).toEqual({ kind: "thinking", userUuid: null });
   });
 
   it("gives the fields that the host uses", () => {
@@ -157,13 +170,16 @@ describe("the captured commands of 2.1.332 (/clear, an unknown command, a text t
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
   const TEXTS = ["/clear", "/nosuchcmd now", "/tmp/x is full", "Reply with the single word END."];
 
-  it("reads the 5 kinds; conversation_reset is skipped", () => {
+  it("reads the 7 kinds; conversation_reset is skipped", () => {
     expect(kindsOf(commands)).toBe([
       "- - - - - - - - - - queued started - - - - - - - - - - - - init ack result completed", // hooks; /clear: conversation_reset, a task note, the hooks again
-      "queued started init - - ack - - - result completed",                                  // /nosuchcmd now: to the model
-      "queued started init ack - - - - - - - - - - - - result completed",                     // /tmp/x is full: 2 tool calls
-      "queued started init ack - result completed",                                           // a last message
+      "queued started init thinking thinking ack assistant assistant - result completed",     // /nosuchcmd now: to the model
+      "queued started init ack assistant assistant - thinking thinking assistant assistant - thinking thinking assistant assistant result completed", // /tmp/x is full: 2 tool calls
+      "queued started init ack assistant result completed",                                   // a last message
     ].join(" "));
+    const ours = oursOf(commands);
+    const thinking = commands.map((l) => parseEvent(l)).filter((e) => e?.kind === "thinking");
+    expect(thinking.map((e) => e && "userUuid" in e && e.userUuid)).toEqual([ours[1], ours[1], ours[2], ours[2], ours[2], ours[2]]);
     const reset = commands.map((l) => JSON.parse(l) as Record<string, unknown>).find((v) => v.type === "conversation_reset");
     expect(reset).toMatchObject({ trigger: "clear", user_message_uuid: oursOf(commands)[0] });
     expect(parseEvent(reset)).toBeNull();

@@ -17,9 +17,11 @@
 #   --stay       leave the console running; it prints the port and how to stop it.
 #
 # Like the updater: the size and the SHA-256 of the tar against index.json, then the tar
-# extracted with no owner, then `node/bin/pnpm start` in app/, as the console's unit does.
+# extracted with no owner, then `node/bin/pnpm start` in app/, as the console's unit does. Before
+# the start: no file of the tar names the build's work folder, and no .bin shim sets NODE_PATH.
 set -euo pipefail
 umask 022
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 say() { printf '%s\n' "$*"; }
 die() { printf '✖ %s\n' "$*" >&2; exit 1; }
 
@@ -61,6 +63,9 @@ chmod 0700 "$ROOT/dtach"
 tar -xzf "$REL/$FILE" -C "$ROOT/rel" --no-same-owner --no-same-permissions
 APP=$ROOT/rel/app
 [ "$(tr -d '\n' < "$APP/.next/BUILD_ID")" = "$COMMIT" ] || die "app/.next/BUILD_ID is not the index's commit"
+# The tar names no work folder of the build and its .bin shims set no NODE_PATH (release.mjs).
+"$ROOT/rel/node/bin/node" "$HERE/release.mjs" no-build-path "$ROOT/rel" || die "a file of the tar names the build's work folder, or a shim sets NODE_PATH"
+say "✔ the tar names no work folder of the build; no .bin shim sets NODE_PATH"
 # The fakes of the instance (scripts/chief-instance.sh): no real Claude, no real GitHub login.
 install -m 0755 "$APP/scripts/chief-fake-claude.sh" "$ROOT/bin/claude"
 install -m 0755 "$APP/scripts/chief-fake-gh.sh" "$ROOT/bin/gh"

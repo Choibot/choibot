@@ -15,7 +15,9 @@ import { AGENT_HEADER, AGENT_TOKEN_HEADER, USER_HEADER, type CallerDeps } from "
 import { AreaStore } from "../chief/leads/areas.js";
 import { WORK_FOLDER, areaWorkDir } from "../chief/leads/workdir.js";
 import { MOVE_IDLE_ERR } from "./recovery.js";
-import { WHY_TERMINAL, endHeadless, setHeadlessOffHost } from "./headless/wiring.js";
+import { TURN_ENDED, WHY_TERMINAL, endHeadless, initHeadless, setHeadlessOffHost } from "./headless/wiring.js";
+import { LocalTransport } from "./headless/local.js";
+import { claudeRuntime, LEAD_STREAM_FLAGS } from "./runtimes/claude.js";
 import { HelperTransport } from "./headless/helper.js";
 import { helperRig } from "./testdata/headless/helper-rig.js";
 import { configureMask } from "../secrets/mask.js";
@@ -1125,6 +1127,109 @@ describe("agents api", () => {
     ]);
   });
 
+  // The console's "turn ended" mark (headless/wiring.ts settle) of an agent with no terminal.
+  it("POST /api/agents/:id/hook: a turn-ended mark while the agent is in a turn again, or while a line waits for it, is dropped (200, no status, no event); else it passes its ended_at as endedAt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hook-mark-"));
+    const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-mark-" };
+    const w = initHeadless({
+      agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {},
+      host, accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
+      workers: true, leads: true, chief: true,
+    });
+    const inner = (w as unknown as { state: (id: string) => { busy: boolean } }).state("fm1");
+    try {
+      const app = Fastify();
+      const hub = new EventHub();
+      const events: any[] = [];
+      hub.subscribe((e) => events.push(e));
+      registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub, workspaceDir: "/tmp" });
+      await store.save({
+        id: "fm1", label: "M", repo: "/tmp", worktree: "/tmp/w", kind: "fleet-master", host: "headless",
+        branch: "", baseBranch: "", sessionId: "s1", hookToken: "sekret", status: "running", createdAt: 1,
+      });
+      const mark = { hook_event_name: "Notification", session_id: "s1", message: "the turn ended", source: TURN_ENDED, ended_at: 1234 };
+      const hook = (payload: object) => app.inject({ method: "POST", url: "/api/agents/fm1/hook?token=sekret", payload });
+      inner.busy = true;
+      const dropped = await hook(mark);
+      expect([dropped.statusCode, dropped.json()]).toEqual([200, {}]);
+      expect((await store.load("fm1"))?.status).toBe("running");
+      expect(events).toEqual([]);
+      // Not in a turn yet, but a line waits for its program (sent, no ack): dropped too.
+      inner.busy = false;
+      const pending = vi.spyOn(w.host, "pending").mockReturnValueOnce([{ uuid: "u1", text: "next line", at: 1 } as never]);
+      const waits = await hook(mark);
+      expect([waits.statusCode, waits.json()]).toEqual([200, {}]);
+      expect(pending).toHaveBeenCalledWith("fm1");
+      expect((await store.load("fm1"))?.status).toBe("running");
+      expect(events).toEqual([]);
+      // An id that the host never saw: no line, and no throw.
+      for (const id of ["a0000000-0000-4000-8000-000000000000", "../no"]) expect(w.hostFor(id).pending(id)).toEqual([]);
+      // Not in a turn and no line waits: as today (idle), and the event carries the time of the result.
+      await hook(mark);
+      expect((await store.load("fm1"))?.status).toBe("idle");
+      expect(events.filter((e) => e.type === "agent-hook")).toEqual([{ type: "agent-hook", agentId: "fm1", event: "Notification", source: TURN_ENDED, endedAt: 1234 }]);
+      // An ended_at that is not a finite number: no endedAt.
+      await hook({ ...mark, ended_at: "soon" });
+      expect(events.filter((e) => e.type === "agent-hook").at(-1)).toEqual({ type: "agent-hook", agentId: "fm1", event: "Notification", source: TURN_ENDED });
+    } finally {
+      endHeadless();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("POST /api/agents/:id/hook: a Stop (a turn that ended well) drops the quick ends; another hook keeps them", async () => {
+    const app = Fastify();
+    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
+    await store.save({
+      id: "qe1", label: "M", repo: "/tmp", worktree: "/tmp/w", kind: "fleet-master", host: "headless",
+      branch: "", baseBranch: "", sessionId: "s1", hookToken: "sekret", status: "idle", createdAt: 1, quickEnds: 2,
+    });
+    const hook = (payload: object) => app.inject({ method: "POST", url: "/api/agents/qe1/hook?token=sekret", payload });
+    await hook({ hook_event_name: "UserPromptSubmit", session_id: "s1" });
+    expect((await store.load("qe1"))?.quickEnds).toBe(2);
+    await hook({ hook_event_name: "Stop", session_id: "s1" });
+    expect((await store.load("qe1"))?.quickEnds).toBeUndefined();
+  });
+
+  // "Start again" of the page for a fleet master whose program with no terminal stopped.
+  it("POST /api/agents/:id/resume starts a headless fleet master in \"error\" again with no terminal, on its session", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    const dir = await mkdtemp(join(tmpdir(), "resume-fm-"));
+    const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-resume-fm-" };
+    const w = initHeadless({
+      agentEnv: () => ({}), onExit: () => {}, load: (id) => store.load(id), postHook: async () => {}, tellUser: () => {},
+      host, chiefStateDir: join(dir, "chief-state"), accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
+      workers: false, leads: false, chief: true,
+    });
+    const launch = vi.spyOn(w, "launch").mockResolvedValue("started");
+    vi.spyOn(w, "first").mockResolvedValue();
+    try {
+      // No live program: its terminal has no session to take back.
+      const t = { ...fakeTerminals(), hasSession: async () => false, reattach: async () => null };
+      const hub = new EventHub();
+      const events: any[] = [];
+      hub.subscribe((e) => events.push(e));
+      const app = Fastify();
+      registerAgentApi(app, { terminals: t as any, store, hub, workspaceDir: dir });
+      await store.save({
+        id: "fleet-master", label: "M", repo: "", worktree: join(dir, "m"), cwd: join(dir, "m"), kind: "fleet-master", host: "headless",
+        branch: "", baseBranch: "", sessionId: "SID", hookToken: "t", status: "error", createdAt: 1, quickEnds: 2,
+      });
+      const r = await app.inject({ method: "POST", url: "/api/agents/fleet-master/resume" });
+      expect([r.statusCode, r.json()]).toEqual([202, { id: "fleet-master", outcome: "resumed" }]);
+      expect(t.spawned).toEqual([]);
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(launch.mock.calls[0][1].args).toEqual(expect.arrayContaining(["--resume=SID", ...LEAD_STREAM_FLAGS]));
+      const rec = (await store.load("fleet-master"))!;
+      expect([rec.status, rec.host]).toEqual(["idle", "headless"]);
+      expect(events).toContainEqual({ type: "agent-status", agentId: "fleet-master", status: "idle" });
+    } finally {
+      endHeadless();
+      vi.restoreAllMocks();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   // The quiet rule of a lead (chief/leads/quiet.ts messagedInLog): the start of the last turn.
   it("POST /api/agents/:id/hook sets turnAt on UserPromptSubmit only, in the same write as running", async () => {
     const app = Fastify();
@@ -1152,6 +1257,31 @@ describe("agents api", () => {
     for (const ev of ["Notification", "Stop", "SessionStart"]) await hook({ hook_event_name: ev, session_id: "s1" });
     expect((await store.load("ta1"))!.turnAt).toBe(at);
     patches.mockRestore();
+  });
+
+  // A local edition (server/wake.ts): the mark "This computer slept" goes at the next turn start.
+  it("POST /api/agents/:id/hook clears the slept mark on UserPromptSubmit only, with one event", async () => {
+    const app = Fastify();
+    const hub = new EventHub();
+    const events: unknown[] = [];
+    hub.subscribe((e) => { events.push(e); });
+    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub, workspaceDir: "/tmp" });
+    await store.save({
+      id: "sl1", label: "G", repo: "/tmp", worktree: "/tmp/w",
+      branch: "agent/sl1", baseBranch: "main", sessionId: null, hookToken: "sekret",
+      status: "running", createdAt: 1, slept: 1_700_000_000_000,
+    });
+    const hook = (payload: object) =>
+      app.inject({ method: "POST", url: "/api/agents/sl1/hook?token=sekret", payload });
+    for (const ev of ["Notification", "Stop", "SessionStart"]) await hook({ hook_event_name: ev, session_id: "s1" });
+    expect((await store.load("sl1"))!.slept).toBe(1_700_000_000_000);
+    expect(events.filter((e) => (e as { type: string }).type === "agent-slept")).toEqual([]);
+    await hook({ hook_event_name: "UserPromptSubmit", session_id: "s1" });
+    expect((await store.load("sl1"))!.slept).toBeUndefined();
+    expect(events.filter((e) => (e as { type: string }).type === "agent-slept")).toEqual([{ type: "agent-slept", agentId: "sl1", at: null }]);
+    // No mark (the server edition never sets one): no event.
+    await hook({ hook_event_name: "UserPromptSubmit", session_id: "s1" });
+    expect(events.filter((e) => (e as { type: string }).type === "agent-slept")).toHaveLength(1);
   });
 
   it("marks stop/resume/delete as acted BEFORE the status event, only with the fleet-master header", async () => {
@@ -1975,8 +2105,11 @@ describe("POST /api/agents/:id/host", () => {
     // It runs in a terminal already: no relaunch, and the choice is kept for its next starts.
     expect(moves).toEqual([]);
     expect((await store.load("lead-b"))?.terminal).toBe(true);
-    // No wiring of the leads: no move to headless, with the reason.
-    const off = await post("lead-b", { to: "headless" });
+    // The leads' switch is 0 (no value would mean on): no move to headless, with the reason.
+    const was = process.env.AGENT_HEADLESS_LEADS;
+    process.env.AGENT_HEADLESS_LEADS = "0";
+    let off;
+    try { off = await post("lead-b", { to: "headless" }); } finally { if (was === undefined) delete process.env.AGENT_HEADLESS_LEADS; else process.env.AGENT_HEADLESS_LEADS = was; }
     expect([off.statusCode, off.json()]).toEqual([409, { error: WHY_TERMINAL.leadsOff }]);
     expect((await store.load("lead-b"))?.terminal).toBe(true);
   });

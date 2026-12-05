@@ -54,6 +54,20 @@ describe("detailActions", () => {
     expect(ids(item({ kind: "question", choice: undefined, pin: { widget: "rate-x" }, recommend: rec }))).toEqual(["pin", "no", "snooze", "withdraw"]);
     expect(ids(pin, true)).toEqual([]);
   });
+  it("a site item offers Keep and No, or Replace and No for a new version; Keep and Replace have no key", () => {
+    const facts = { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 };
+    const site = item({ kind: "site", choice: undefined, site: facts });
+    expect(detailActions(site, false)).toEqual([
+      { id: "keep", label: "Keep" },
+      { id: "no", label: "No", key: "n" },
+      { id: "snooze", label: "Snooze 1 h", key: "s" },
+      { id: "withdraw", label: "Withdraw" },
+    ]);
+    const next = item({ kind: "site", choice: undefined, site: { ...facts, replaces: "s00000002" }, recommend: rec });
+    expect(detailActions(next, false).slice(0, 2)).toEqual([{ id: "replace", label: "Replace" }, { id: "no", label: "No", key: "n" }]);
+    expect(ids(next)).toEqual(["replace", "no", "snooze", "withdraw"]);
+    expect(ids(site, true)).toEqual([]);
+  });
   it("a notice: Done first, then the reply; never an accept and no Withdraw; another question of the console has no Done", () => {
     const notice = item({ kind: "question", choice: undefined, agentId: "console", createdBy: { agentId: "console", kind: "script" } });
     expect(detailActions(notice, false)).toEqual([

@@ -4,6 +4,29 @@ import { FILES_ITEM_RULE, queueAgentPrompt, queueRichPrompt, queueRolePrompt } f
 import { RICH_BODY_MAX, RICH_HEIGHT_MAX, RICH_HEIGHT_MIN, RICH_MAX_TEXT } from "./rich.js";
 import { BODY_MAX } from "./schema.js";
 
+const SITE_RULE = "Do not make a port or a site public yourself. To show a site to the user, add a site ticket: "
+  + '{"kind":"site","title":"…","body":"…","site":{"dir":"<folder with index.html>"}}; a new version of a kept site: "site":{"dir":"…","replaces":"<site id>"}. '
+  + "The console keeps a frozen copy: build the site with relative links (style.css, not /style.css).";
+
+describe("the site rule", () => {
+  it("is once in each prompt, with the site kind in the list of kinds", () => {
+    for (const p of [queueAgentPrompt("CLI"), queueRolePrompt("CLI")]) {
+      expect(p.split(SITE_RULE)).toHaveLength(2);
+      expect(p).toContain("| question | site");
+    }
+    expect(queueRolePrompt("CLI")).toContain("kind doc | choice | preview | question | site");
+  });
+});
+
+describe("queueRolePrompt", () => {
+  // The answered item keeps the copy of the old version, so the user sees the new one only in a new item.
+  it("orders a new doc item for the new version after a change request, and one open item per document", () => {
+    const p = queueRolePrompt("CLI");
+    expect(p).toContain("One ask is one item: never add a second item for a document or a question that is still open.");
+    expect(p).toContain("After `changes requested` that item is closed and keeps the old version: add a new `doc` item with the new version, in the same turn.");
+  });
+});
+
 describe("queueAgentPrompt", () => {
   const p = queueAgentPrompt("CLI");
   it("renders the cli and keeps no placeholder", () => {
@@ -18,7 +41,7 @@ describe("queueAgentPrompt", () => {
   });
   // Overview decision 65: one ask is one ticket. The screenshots of a UI PR go in its pr item.
   it("asks for one item per ask: the screenshots of UI work go in the pr item, a preview item only with no PR", () => {
-    expect(p).toContain("kind pr | choice | preview | question");
+    expect(p).toContain("kind pr | choice | preview | question | site");
     expect(p).toContain("One ask is one item: never add a second item for the same PR or the same question.");
     expect(p).toContain('For UI work, put 1–4 PNG screenshots saved as `.choibot/previews/<topic>-<n>.png` in the `pr` item itself: '
       + '{"kind":"pr","title":"…","body":"…","pr":{"url":"https://…"},"preview":{"images":[".choibot/previews/<topic>-1.png"]}}.');

@@ -205,6 +205,7 @@ describe("doctor", () => {
       "workspace",
       "agent env",
       "linger",
+      "clock",
       "command",
       "gh",
       "code-server",
@@ -769,5 +770,33 @@ describe("doctor: the tsconfig line (the helper's CHIEF_TSCONFIG)", () => {
     expect(await line(both, io("CHIEF_TSCONFIG=\n"))).toMatchObject({ ok: false, hint: TSCONFIG_HINT });
     expect(await line(both, io(null))).toMatchObject({ ok: false, detail: `${HELPER_CONF} is missing`, hint: TSCONFIG_HINT });
     expect(await line(both, io({ unreadable: "EACCES" }))).toMatchObject({ ok: false, detail: `${HELPER_CONF} is not readable (EACCES)` });
+  });
+});
+
+describe("doctor: the edition and the clock", () => {
+  beforeEach(() => {
+    vi.mocked(which).mockResolvedValue("/usr/bin/tool");
+    vi.mocked(run).mockResolvedValue({ code: 0, stdout: "", stderr: "" });
+  });
+  const lineOf = async (name: string, env?: Map<string, string>) =>
+    (await runChecks("/nonexistent-repo", env ? { env } : {})).find((r) => r.name === name)!;
+
+  it("names the edition in the platform line: a local edition, else a server", async () => {
+    expect((await lineOf("platform", new Map([["CHOIBOT_EDITION", "local-mac"]]))).detail).toBe(`${process.platform}, edition: local-mac`);
+    expect((await lineOf("platform", new Map([["CHOIBOT_EDITION", "local-windows"]]))).detail).toBe(`${process.platform}, edition: local-windows`);
+    expect((await lineOf("platform", new Map([["CHOIBOT_EDITION", "something-else"]]))).detail).toBe(`${process.platform}, edition: server`);
+    expect((await lineOf("platform", new Map())).detail).toBe(`${process.platform}, edition: server`);
+  });
+
+  it("clock: in step, not in step, no answer; never required", async () => {
+    const answer = (code: number, stdout: string) =>
+      vi.mocked(run).mockImplementation(async (cmd) => (cmd === "timedatectl" ? { code, stdout, stderr: "" } : { code: 0, stdout: "", stderr: "" }));
+    answer(0, "yes\n");
+    expect(await lineOf("clock", new Map())).toMatchObject({ ok: true, required: false, detail: "in step with a time server" });
+    answer(0, "no\n");
+    expect(await lineOf("clock", new Map())).toMatchObject({ ok: false, required: false, detail: "not in step with a time server" });
+    answer(1, "");
+    expect(await lineOf("clock", new Map())).toMatchObject({ ok: false, required: false, detail: "unknown (timedatectl gave no answer)" });
+    expect(vi.mocked(run)).toHaveBeenCalledWith("timedatectl", ["show", "--property=NTPSynchronized", "--value"], { timeoutMs: 5000 });
   });
 });

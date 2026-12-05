@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RELEASE_FILE, installKind, readRelease, registerVersionApi, versionInfo } from "./release.js";
 
 const COMMIT = "33c531a" + "0".repeat(33);
@@ -85,6 +85,23 @@ describe("release", () => {
     const res = await app.inject({ method: "GET", url: "/api/version" });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ kind: "release", version: 840, commit: COMMIT, buildId: COMMIT });
+    await app.close();
+  });
+
+  it("adds the edition to GET /api/version in a local edition only", async () => {
+    put(RELEASE_FILE, JSON.stringify(release));
+    put(".next/BUILD_ID", COMMIT);
+    const app = Fastify();
+    registerVersionApi(app, versionInfo(dir));
+    const server = await app.inject({ method: "GET", url: "/api/version" });
+    expect(Object.keys(server.json())).not.toContain("edition");
+    vi.stubEnv("CHOIBOT_EDITION", "local-mac");
+    try {
+      const local = await app.inject({ method: "GET", url: "/api/version" });
+      expect(local.json()).toMatchObject({ kind: "release", version: 840, edition: "local-mac" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
     await app.close();
   });
 });

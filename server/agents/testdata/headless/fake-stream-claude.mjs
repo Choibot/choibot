@@ -26,8 +26,15 @@
 //     with a text. The turn that runs goes on; the next init has the new model.
 // Knobs at the start of a message: "[fake sleep=<ms> split=<ms>]": the turn takes <ms>; the
 // result line is written in two parts, <ms> apart. "[fake limit]": the plan is at its limit: init,
-// the replay, an error result with claude's limit words, then exit 1. "[fake model=refuse]" and
+// the replay, an error result with claude's limit words, then exit 1 (with FAKE_TRANSCRIPT=1, the
+// limit words also go into the session file, as claude's API error line: isApiErrorMessage). "[fake model=refuse]" and
 // "[fake model=silent]": each later set_model is refused, or gets no answer.
+// "[fake wait=<ms>]": no line for <ms> after the init (as a long wait for the model's first byte).
+// "[fake think=<ms>]": thinking_tokens lines for <ms> before the replay (as 2.1.337 on a long
+// first thinking); with "otheruuid" their user_message_uuid is not ours. "[fake noreplay]": after
+// the init (and the wait and the thinking, if asked), the result: no replay and no line of the
+// assistant ("[fake noreplay error]": an error result, as an interrupt before the replay). "[fake otherturn]": first a turn of no message (init,
+// a thinking_tokens line of another uuid, a result), then the turn of this one.
 // FAKE_SIGNED_OUT=1: the login is signed out: claude's sign-out words on stderr about 300 ms after
 // the start, before any init, then exit (FAKE_EXIT, else 1).
 // FAKE_EXIT=<code>: exit with that code about 300 ms after the start, with no output (with
@@ -85,11 +92,11 @@ function init() {
   });
 }
 // One line of the session file (FAKE_TRANSCRIPT=1).
-function transcript(type, message, uuid) {
+function transcript(type, message, uuid, extra = {}) {
   if (process.env.FAKE_TRANSCRIPT !== "1") return;
   const dir = pathJoin(process.env.CLAUDE_CONFIG_DIR || pathJoin(process.env.HOME ?? "", ".claude"), "projects", process.cwd().replace(/[/.]/g, "-"));
   mkdirSync(dir, { recursive: true });
-  appendFileSync(pathJoin(dir, `${sessionId}.jsonl`), `${JSON.stringify({ parentUuid: null, isSidechain: false, type, message, uuid, timestamp: new Date().toISOString(), sessionId, cwd: process.cwd() })}\n`);
+  appendFileSync(pathJoin(dir, `${sessionId}.jsonl`), `${JSON.stringify({ parentUuid: null, isSidechain: false, type, message, uuid, timestamp: new Date().toISOString(), sessionId, cwd: process.cwd(), ...extra })}\n`);
 }
 const assistant = (text) => {
   lastText = text;
@@ -116,7 +123,8 @@ function knobs(text) {
   const m = /^\[fake([^\]]*)\]/.exec(text);
   const get = (k) => Number((new RegExp(`${k}=(\\d+)`).exec(m?.[1] ?? "") ?? [])[1] ?? 0);
   const model = /model=(refuse|silent)/.exec(m?.[1] ?? "")?.[1] ?? "";
-  return { sleep: get("sleep"), split: get("split"), model, limit: /(^|\s)limit(\s|$)/.test(m?.[1] ?? "") };
+  const word = (w) => new RegExp(`(^|\\s)${w}(\\s|$)`).test(m?.[1] ?? "");
+  return { sleep: get("sleep"), split: get("split"), think: get("think"), wait: get("wait"), model, limit: word("limit"), noreplay: word("noreplay"), error: word("error"), otheruuid: word("otheruuid"), otherturn: word("otherturn") };
 }
 
 // The end of a turn: completed of the joined messages, the result line (whole or in two parts: a
@@ -173,11 +181,45 @@ function next() {
   const k = knobs(text);
   if (k.model) modelKnob = k.model;
   const uuid = msg.uuid ?? randomUUID();
+  if (k.otherturn) otherTurn();
   lifecycle(uuid, "started");
   init();
+  const go = () => {
+    if (k.noreplay) end([uuid], k.error ? result("error_during_execution", "", 0, true) : result("success", "", 1), 0);
+    else answer(msg, text, k, uuid);
+  };
+  const thinkThenGo = () => { turn = null; if (k.think) think(k, uuid, go); else go(); };
+  if (k.wait) turn = { uuids: [uuid], joinable: false, timer: setTimeout(thinkThenGo, k.wait) };
+  else thinkThenGo();
+}
+
+// As 2.1.337 on a long first thinking: a thinking_tokens line each 100 ms for <ms> (its
+// user_message_uuid: our uuid, as captured in stream-2.1.332-commands.txt; with "otheruuid" a
+// new uuid), then then().
+function think(k, uuid, then) {
+  const thinkFor = k.otheruuid ? randomUUID() : uuid;
+  let tokens = 0;
+  const tick = setInterval(() => {
+    tokens += 40;
+    out({ type: "system", subtype: "thinking_tokens", estimated_tokens: tokens, estimated_tokens_delta: 40, session_id: sessionId, uuid: randomUUID(), user_message_uuid: thinkFor });
+  }, 100);
+  turn = { uuids: [uuid], joinable: false, timer: setTimeout(() => { clearInterval(tick); turn = null; then(); }, k.think) };
+}
+
+// A turn that is not of this message (as one that Claude begins by itself), before it: an init, a
+// thinking_tokens line of another message, a result. No line of this message.
+function otherTurn() {
+  init();
+  out({ type: "system", subtype: "thinking_tokens", estimated_tokens: 40, estimated_tokens_delta: 40, session_id: sessionId, uuid: randomUUID(), user_message_uuid: randomUUID() });
+  out(result("success", "", 1));
+}
+
+function answer(msg, text, k, uuid) {
   replay(msg.message, uuid);
   if (k.limit) {
-    out({ ...result("success", "", 1), is_error: true, result: "You've hit your limit · resets 5pm" });
+    const words = "You've hit your limit · resets 5pm";
+    transcript("assistant", { id: `msg_${randomUUID().slice(0, 8)}`, type: "message", role: "assistant", model: "<synthetic>", content: [{ type: "text", text: words }], stop_reason: "stop_sequence", usage }, randomUUID(), { isApiErrorMessage: true });
+    out({ ...result("success", "", 1), is_error: true, result: words });
     process.exit(1);
   }
   assistant(`echo: ${text.slice(0, 40)}`);

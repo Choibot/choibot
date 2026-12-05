@@ -4,6 +4,8 @@
 // release's own Node, before any package exists.
 //
 //   node release.mjs check <stage>                         the entry rules of the stage folder
+//   node release.mjs clean <stage>                         remove the build's leftovers, write Next's paths as "."
+//   node release.mjs no-build-path <folder> [<work>]       no file names a work folder, no .bin shim sets NODE_PATH
 //   node release.mjs release-json <stage> <facts.json>     write <stage>/app/release.json
 //   node release.mjs index <out> <facts.json> <stage>      write <out>/index.json (and check it)
 //   node release.mjs source <file> [<first parent's file>]  a public tree's version: "<version> <source commit>"
@@ -26,7 +28,7 @@
 // build.sh. Every value is checked here again: a wrong one stops the build.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,10 +133,138 @@ export function checkTree(stage) {
     walk(top, join(stage, top));
   }
   // What must never be in a release (format section 3, "NOT in the tar").
-  for (const p of [".env", ".agent-data", ".services-data", ".widgets-data", ".pages-data", ".git", ".next/cache", ".next-build", ".next-prev", ".next-failed", "install.log", "failed-step.log", ".tmp"]) {
+  for (const p of [".env", ".agent-data", ".services-data", ".widgets-data", ".pages-data", ".sites-data", ".git", ".next/cache", ".next-build", ".next-prev", ".next-failed", "install.log", "failed-step.log", ".tmp"]) {
     try { lstatSync(join(stage, "app", p)); add(`app/${p}: it must not be in a release`); } catch { /* not there: good */ }
   }
   return problems;
+}
+
+// The build's work folder is a mktemp folder in TMPDIR (/tmp): on a server, any account can make a
+// folder of that name. A release names no such folder: no file and no link text holds a work
+// folder's name, and no .bin shim sets NODE_PATH (a shim of pnpm can put folders of the build into
+// it, and Node looks there for a module that the app does not have).
+export const WORK_PREFIX = "choibot-release-";
+const ALNUM = (b) => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+const TEMPLATE = Buffer.from("XXXXXXXX");
+
+// A work folder name in `buf`: the prefix, then the 8 letters or digits of mktemp and no 9th (the
+// template "XXXXXXXX" itself is not a name). Returns the name or null.
+export function workNameIn(buf) {
+  const prefix = Buffer.from(WORK_PREFIX);
+  for (let at = buf.indexOf(prefix); at !== -1; at = buf.indexOf(prefix, at + 1)) {
+    const s = at + prefix.length;
+    if (s + 8 > buf.length) break;
+    let k = 0;
+    while (k < 8 && ALNUM(buf[s + k])) k++;
+    if (k < 8 || (s + 8 < buf.length && ALNUM(buf[s + 8]))) continue;
+    if (buf.subarray(s, s + 8).equals(TEMPLATE)) continue;
+    return buf.subarray(at, s + 8).toString("latin1");
+  }
+  return null;
+}
+
+// The problems of `root` (a stage, or an extracted tar: app/, node/, gh/), [] when it is good: a
+// regular file or a link text that holds a work folder name (`work`, when given, by its exact name
+// too), and a regular file in a .bin folder that holds "NODE_PATH". At most 20 problems.
+export function buildPathProblems(root, work) {
+  const problems = [];
+  const add = (p) => { if (problems.length < 20) problems.push(p); };
+  const exact = work ? Buffer.from(basename(resolve(work))) : null;
+  const nodePath = Buffer.from("NODE_PATH");
+  const names = (buf) => workNameIn(buf) ?? (exact && buf.includes(exact) ? exact.toString("latin1") : null);
+  const walk = (dir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name);
+      const rel = relative(root, p).split(sep).join("/");
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) {
+        const n = names(readlinkSync(p, { encoding: "buffer" }));
+        if (n) add(`${rel}: a link to the build's work folder ${n}`);
+      } else if (st.isDirectory()) {
+        walk(p);
+      } else if (st.isFile()) {
+        const buf = readFileSync(p);
+        const n = names(buf);
+        if (n) add(`${rel}: names the build's work folder ${n}`);
+        if (basename(dir) === ".bin" && buf.includes(nodePath)) add(`${rel}: a .bin shim that sets NODE_PATH`);
+      }
+    }
+  };
+  for (const top of TOPS) {
+    let st;
+    try { st = lstatSync(join(root, top)); } catch { continue; }
+    if (st.isDirectory()) walk(join(root, top));
+  }
+  return problems;
+}
+
+// What the build leaves in the stage and a release never uses, made clean before the checks:
+//   - pnpm's state of the install (app/node_modules/.modules.yaml and .pnpm-workspace-state-v1.json):
+//     it names the store and the work folder; a release never runs pnpm install;
+//   - node-gyp's build files of a native package (config.gypi, the Makefiles and the *.target.mk
+//     files, the object files): they hold the build's paths. The built .node file stays;
+//   - Next's build trace (.next/trace) and its type files for tsc (.next/types);
+//   - the absolute path of the app in Next's other files (as is, with "\/" and URL-encoded): it
+//     becomes "." in each one. Next uses these texts as names (the keys of its manifests and the
+//     ids of the modules in its chunks), each the same in all files: the names stay equal.
+// The modes of the files stay. Returns the number of files removed and of files written again.
+export function cleanStage(stage) {
+  const app = join(resolve(stage), "app");
+  const nm = join(app, "node_modules");
+  let removed = 0;
+  let written = 0;
+  const remove = (p) => {
+    try { lstatSync(p); } catch { return; }
+    rmSync(p, { recursive: true, force: true });
+    removed++;
+  };
+  remove(join(nm, ".modules.yaml"));
+  remove(join(nm, ".pnpm-workspace-state-v1.json"));
+  const gyp = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      const st = lstatSync(p);
+      if (st.isDirectory()) {
+        if (name === "build" && existsSync(join(p, "config.gypi"))) {
+          for (const f of ["config.gypi", "Makefile", "binding.Makefile", "Release/obj.target", "Release/.deps", "Debug/obj.target", "Debug/.deps"]) remove(join(p, f));
+        }
+        gyp(p);
+      } else if (st.isFile() && name.endsWith(".target.mk")) {
+        remove(p);
+      }
+    }
+  };
+  if (existsSync(nm)) gyp(nm);
+  const next = join(app, ".next");
+  if (!existsSync(next)) return { removed, written };
+  remove(join(next, "trace"));
+  remove(join(next, "types"));
+  const roots = [...new Set([app, realpathSync(app)])];
+  // The longest first: one path can be the end of another (a TMPDIR through a link).
+  const forms = roots.flatMap((r) => [r, r.replaceAll("/", "\\/"), encodeURIComponent(r)]).sort((x, y) => y.length - x.length).map((f) => Buffer.from(f));
+  const dot = Buffer.from(".");
+  const rewrite = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      const st = lstatSync(p);
+      if (st.isDirectory()) { rewrite(p); continue; }
+      if (!st.isFile()) continue;
+      let buf = readFileSync(p);
+      let changed = false;
+      for (const f of forms) {
+        if (!buf.includes(f)) continue;
+        const parts = [];
+        let from = 0;
+        for (let at = buf.indexOf(f); at !== -1; at = buf.indexOf(f, from)) { parts.push(buf.subarray(from, at), dot); from = at + f.length; }
+        parts.push(buf.subarray(from));
+        buf = Buffer.concat(parts);
+        changed = true;
+      }
+      if (changed) { writeFileSync(p, buf); written++; }
+    }
+  };
+  rewrite(next);
+  return { removed, written };
 }
 
 // The facts that build.sh gives, checked. `need` names the optional fields that this use needs.
@@ -659,6 +789,17 @@ function main(argv) {
     if (problems.length) fail("the release tree breaks the entry rules (above)");
     return;
   }
+  if (cmd === "clean") {
+    const r = cleanStage(a ?? fail("give the stage folder"));
+    process.stdout.write(`${r.removed} removed, ${r.written} written again\n`);
+    return;
+  }
+  if (cmd === "no-build-path") {
+    const problems = buildPathProblems(resolve(a ?? fail("give the folder")), b);
+    for (const p of problems) console.error(`  - ${p}`);
+    if (problems.length) fail("the release names the build's work folder or sets NODE_PATH (above)");
+    return;
+  }
   if (cmd === "source") {
     const s = sourceVersion(readFileSync(a, "utf8"), b ? readFileSync(b, "utf8") : null);
     process.stdout.write(`${s.version} ${s.commit}\n`);
@@ -742,7 +883,7 @@ function main(argv) {
     if (hex !== named) fail(`the root copy of the ${kind} is ${hex}, the index names ${named}`);
     return;
   }
-  fail("usage: release.mjs check <stage> | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
+  fail("usage: release.mjs check <stage> | clean <stage> | no-build-path <folder> [<work>] | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

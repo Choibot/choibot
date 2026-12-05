@@ -3,6 +3,7 @@
 // and "Not my account", the sign-out confirm with its date, the wait card, the row in Settings,
 // Claude accounts, and the offer. Pure: the parts only call these. With no one sign-in (no
 // `oneSignIn` in GET /api/accounts, no `one` on a view or a row) each choice gives today's page.
+import { thisWord } from "./edition";
 import {
   claudeLoginDone, loginMeta, loginName, signOutNote,
   type AccountInfo, type ClaudeLoginReason, type ClaudeLoginView, type OneSignInState, type SignOutFacts,
@@ -53,7 +54,7 @@ export function oneDate(ms: number): string {
 
 // The sign-out confirm of the one sign-in. `endsAt`: the end of the token; null: not known.
 export function signOutWords(endsAt: number | null): string {
-  const head = "Signs out on this server only.";
+  const head = `Signs out on ${thisWord()} only.`;
   return endsAt === null ? `${head} The token still works.` : `${head} The token works until ${oneDate(endsAt)}.`;
 }
 

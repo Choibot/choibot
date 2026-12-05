@@ -73,4 +73,7 @@ So in 2.1.332 each input gets a replay; the host also closes an entry at the end
 says what it does, and what is a guess). The host tests run it in a real systemd user scope.
 Its limit and sign-out knobs (`[fake limit]`, `FAKE_SIGNED_OUT`, `FAKE_EXIT`) use the words of
 Claude Code's error reference (see `server/agents/loginwords.mjs` and `stopwhy.ts`); where they
-appear (a result line, stderr) is a guess, not a capture.
+appear (a result line, stderr) is a guess, not a capture. Its stream check knobs (`[fake think=<ms>]`:
+thinking_tokens lines before the replay, as here in the last message, for a longer time;
+`[fake noreplay]`: a turn with no replay) follow the captures; that a later version writes the
+replay only after a long first thinking comes from the log of a console, not from a capture here.

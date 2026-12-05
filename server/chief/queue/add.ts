@@ -20,6 +20,8 @@ import type { NewItem, QueueStore } from "./store.js";
 import { newItemId, type QueueItem } from "./types.js";
 import { CLONE_NO_HELPER, agentClones, isClone, readAsAgent } from "../../agents/agentclone.js";
 import type { AsAgent } from "./media.js";
+import { copySite, siteTicketOf } from "../../sites/copy.js";
+import type { SiteRecord, SiteStore } from "../../sites/store.js";
 
 export type AddDeps = {
   store: QueueStore; agents: Pick<SessionStore, "load">; workspaceDir: string;
@@ -42,11 +44,16 @@ export type AddDeps = {
   // Tests only: a smaller cap of all tickets' files, a shorter wait for the copy lock, a shorter
   // turn of one copy (files.ts).
   filesMaxBytes?: number; fileLockWaitMs?: number; fileCopyMaxMs?: number;
+  // The copies of the sites (server/sites/store.ts). Absent: no site ticket is made.
+  sites?: SiteStore;
+  // Tests only: the time limit of a site's copy and its clock (server/sites/copy.ts).
+  siteCopyMs?: number; siteNow?: () => number;
 };
 export class QueueAddError extends Error {
   constructor(readonly status: 400 | 404 | 409 | 503 | 507, message: string) { super(message); this.name = "QueueAddError"; }
 }
 export const PIN_TICKET_OFF = "pin tickets are not available on this console";
+export const SITE_TICKET_OFF = "site tickets are not available on this console";
 // A branch ticket names the branch of the filer's own record only (the merge binds to that record).
 export const LOCAL_PR_OWN_BRANCH = "a local pr names your own branch only";
 export type CreatedBy = QueueItem["createdBy"];
@@ -78,9 +85,20 @@ async function urlPr(d: AddDeps, url: string): Promise<NonNullable<NewItem["pr"]
   } catch { return pr; } // a gh failure stores the item without checks
 }
 
-export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean; note?: string }> {
+export async function addItem(d: AddDeps, agentId: string, input: AddInputValue, createdBy: CreatedBy): Promise<{ id: string; created: boolean; note?: string; site?: string }> {
   const rec = await d.agents.load(agentId);
   if (!rec) throw new QueueAddError(404, "unknown agent");
+  // A site ticket: the store must be there, and a new version names a kept site. Checked before
+  // any copy.
+  let replacesTitle: string | undefined;
+  if (input.site) {
+    if (!d.sites) throw new QueueAddError(503, SITE_TICKET_OFF);
+    if (input.site.replaces !== undefined) {
+      const target = await d.sites.get(input.site.replaces).catch(() => null);
+      if (target?.state !== "kept") throw new QueueAddError(400, `site.replaces: ${input.site.replaces} is not a kept site`);
+      replacesTitle = target.title;
+    }
+  }
   // A pin ticket names a widget of the agent's own that is not a page yet. Fail closed: with no
   // check, or a check that throws, no ticket is made.
   if (input.pin) {
@@ -220,6 +238,23 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
       files.push({ name: r.name, bytes: r.bytes });
     }
   }
+  // The site (server/sites/copy.ts): checked and copied into a new offered copy, inside this
+  // request. A refusal leaves no part copy; a copy with no ticket is deleted below.
+  let site: SiteRecord | undefined;
+  if (input.site && d.sites) {
+    const r = await copySite({
+      store: d.sites, roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, dir: input.site.dir, files: input.site.files, ...asAgentOpt(rec),
+      meta: { title: input.title, agentId, agentName: rec.label, ...(input.site.replaces !== undefined ? { replaces: input.site.replaces } : {}) },
+      ...(d.siteCopyMs !== undefined ? { maxMs: d.siteCopyMs } : {}), ...(d.siteNow ? { now: d.siteNow } : {}),
+    });
+    if (!r.ok) throw new QueueAddError(400, `site: ${r.error}`);
+    site = r.site;
+  }
+  const dropSite = async (): Promise<void> => {
+    if (site) await d.sites!.drop(site.id, "no ticket").catch((err: unknown) => {
+      console.warn(`[chief] queue add: site copy ${site!.id} not removed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  };
   const item: NewItem = {
     kind: input.kind, agentId, createdBy, repo, area, title: input.title, body: input.body,
     blocking: input.blocking ?? (input.kind === "question" || input.kind === "choice"),
@@ -230,7 +265,18 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     ...(doc ? { doc: { name: doc.name, bytes: Buffer.byteLength(doc.text, "utf8") } } : {}),
     ...(files ? { files } : {}),
     ...(page !== undefined ? { html: { bytes: Buffer.byteLength(page, "utf8"), ...(input.html?.height !== undefined ? { height: input.html.height } : {}) } } : {}),
+    ...(site ? { site: siteTicketOf(site, replacesTitle) } : {}),
   };
+  if (site) {
+    try {
+      const r = await d.store.add(item);
+      if (!r.created) { await dropSite(); return r; } // the store's dedup is for pr items only
+      return { ...r, site: site.id };
+    } catch (e) {
+      await dropSite();
+      throw e;
+    }
+  }
   if (id === undefined) return d.store.add(item);
   try {
     const r = await d.store.add(item, { id });

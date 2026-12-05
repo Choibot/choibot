@@ -65,3 +65,17 @@ export function hostOf(id: string): AgentHost | null {
   for (const h of hosts) if (h.owns(id)) return h;
   return null;
 }
+
+// The agent's program lives: a held one, or one that a reattach can take back. Asked of the host
+// that owns it, else of the terminal (the fleet master and the Coordinator: index.ts, the
+// Telegram bridge).
+export async function liveOn(terminals: Pick<AgentHost, "has" | "hasSession">, id: string): Promise<boolean> {
+  const t = hostOf(id) ?? terminals;
+  return t.has(id) || (await t.hasSession(id));
+}
+
+// A dialog on the agent's screen. A host of no terminal shows no screen: never a dialog.
+export function dialogOf(terminals: { dialogOn(id: string): Promise<boolean> }, id: string): Promise<boolean> {
+  const h = hostOf(id);
+  return h ? (h.dialogOn ? h.dialogOn(id) : Promise.resolve(false)) : terminals.dialogOn(id);
+}

@@ -21,7 +21,7 @@ import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { isTypingTarget, useQueueKeys, type QueueAction } from "../lib/useQueueKeys";
-import { branchOf, detailActions, isPin, isReview, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { branchOf, detailActions, isPin, isReview, isSite, openLinkAttrs, type DetailAction, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { deliverySlot, optimisticDelivery, planAction, runAnswer, undeliveredText } from "../lib/queueActions";
 import {
   HOLD_QUIET_MS, enterGuardBlocks, holdBlocks, holdOnKey, holdOnLeave, holdOnReturn, isHeld, mayTakeFocus, pageAway, replyBlurEnds,
@@ -37,6 +37,7 @@ import { DeployPanel } from "./DeployPanel";
 import { QueueDoc } from "./QueueDoc";
 import { QueueFiles } from "./QueueFiles";
 import { PinPreview } from "./PinPreview";
+import { SiteAsk } from "./SiteAsk";
 import { LimitPanel } from "./LimitPanel";
 import { ServicePanel } from "./ServicePanel";
 import { askMerge, MergeButton, MergeHooksContext, MergeLine, MoreMenu, useMergeOff, type MoreItem } from "./QueueMerge";
@@ -93,8 +94,9 @@ function TicketText({ item: i }: { item: QueueItem }) {
 const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 // The console's own tickets (deploy, usage limit, service): no share, no reply box.
 const isConsoleTicket = (i: QueueItem): boolean => i.kind === "deploy" || i.kind === "limit" || i.kind === "service";
-// A notice has no share too: its text is for the person of this console.
-const canShare = (i: QueueItem): boolean => !isConsoleTicket(i) && !isNotice(i);
+// A notice has no share too: its text is for the person of this console. A site ticket neither:
+// the site's own "Look at it" and Keep are its parts.
+const canShare = (i: QueueItem): boolean => !isConsoleTicket(i) && !isNotice(i) && !isSite(i);
 const headWords = (i: QueueItem, chipText: string) => [kindWord(i), ...chipText.split(" · ").slice(1).map(cap)];
 // The dot of the head, as on the thread's ticket card: blue = the agent waits on you (and the
 // console's own tickets), amber = waits on a PR, green = answered, hollow = the rest.
@@ -455,7 +457,8 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       case "answer":
         // A pin ticket: not optimistic (lib/useQueueRun pin). It stays on screen until the server
         // took the Pin or No, and a refusal shows at its buttons; focus moves only after a commit.
-        if (isPin(plan.item)) {
+        // A site ticket's Keep, Replace or No the same.
+        if (isPin(plan.item) || isSite(plan.item)) {
           void runAnswer(plan, { respond, clearDraft, pin }).then((ok) => { if (ok && fromDetail) afterDetailCommit(); });
           return;
         }
@@ -835,7 +838,7 @@ type DetailProps = PaneProps & {
   replyRef: RefObject<HTMLTextAreaElement | null>; onReplyFocus(el: HTMLTextAreaElement): void; onReplyBlur(el: HTMLTextAreaElement): void;
   onZoom(name: string, n: number): void;
   // The file of the open diff ("": the first changed file), null while the diff is closed.
-  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: "accept" | "approve" | "changes" | "reply" | "pin" | "no" | "snooze" | "withdraw"): void;
+  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: DetailAction["id"]): void;
   onSend(): void;
 };
 
@@ -869,6 +872,8 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
   // A pin ticket: its buttons sit under the widget (PinPreview), so it has no foot.
   const pinAsk = isPin(i);
   const pinCls = { b: s.b, pri: s.pri, key: s.key, err: s.why, acts: s.footActs };
+  // A site ticket: the same, its buttons under its lines (SiteAsk), no foot.
+  const siteAsk = isSite(i);
   // An open pr item (decision 60): its state in place of Approve, and the one action that takes
   // the user to where the merge is made. Shown read-only too: it answers nothing.
   const wait = prWait(i);
@@ -992,6 +997,8 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
           <PinPreview item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })}>
             {i.body && <Md text={i.body} />}
           </PinPreview>
+        ) : siteAsk ? (
+          <SiteAsk item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })} />
         ) : <TicketText item={i} />}
         {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
         {i.doc && <QueueDoc item={i} />}
@@ -1065,7 +1072,7 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
         )}
         {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
       </div>
-      {isConsoleTicket(i) || (pinAsk && !readOnly) ? null : readOnly ? (
+      {isConsoleTicket(i) || ((pinAsk || siteAsk) && !readOnly) ? null : readOnly ? (
         <div className={s.foot} data-closed="">
           <span className={`${s.why} ${s.grow}`}>Read-only. Pair this device to answer.</span>
           {wait && <div className={s.footActs}>{waitLink(s.b)}{merges && <MergeButton item={i} readOnly userAuth={userAuth} phone={!!onBack} />}</div>}

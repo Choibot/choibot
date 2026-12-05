@@ -13,10 +13,11 @@ import { StateLine } from "../StateLine";
 import { cx as k } from "../settings/kit";
 import { useStepHead } from "./StepHead";
 import c from "./Setup.module.css";
+import { computerWord } from "../../lib/edition";
 
 const DEFAULT_NAME = "my-project";
-export const LOCAL_LINK = "No GitHub? Keep the code on your server";
-export const LOCAL_TITLE = "Keep the code on your server";
+export const localLink = (): string => `No GitHub? Keep the code on ${computerWord()}`;
+export const localTitle = (): string => `Keep the code on ${computerWord()}`;
 export const BACK_LINK = "Use GitHub";
 
 // Where the second way shows: only where the mount offers it (`offer`: the set-up list's own
@@ -30,7 +31,7 @@ export function offersLocalRepo(row: SetupRow, offer: boolean, login: Pick<Login
 // `gitTooOld`: the server's line when its git is too old for a repo with no GitHub. `onBack`: the
 // link back to the GitHub card.
 export function LocalRepo({ gitTooOld, onDone, onBack }: { gitTooOld?: string; onDone: () => Promise<void>; onBack: () => void }) {
-  useStepHead({ title: LOCAL_TITLE, why: null });
+  useStepHead({ title: localTitle(), why: null });
   const [name, setName] = useState(DEFAULT_NAME);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -49,7 +50,7 @@ export function LocalRepo({ gitTooOld, onDone, onBack }: { gitTooOld?: string; o
     );
   }
   return (
-    <form className={c.embed} data-part="local-repo" aria-label="A repo on your server" onSubmit={(e) => void make(e)}>
+    <form className={c.embed} data-part="local-repo" aria-label={`A repo on ${computerWord()}`} onSubmit={(e) => void make(e)}>
       <div className={c.acts}>
         <input
           className={k.input} type="text" value={name} aria-label="Name of the repo" autoComplete="off" autoCapitalize="none" spellCheck={false}

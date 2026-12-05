@@ -1,24 +1,31 @@
-// server/settings/noterminal.ts — Settings > Agents with no terminal: one button that turns on
-// the three switches (agents/switches.mjs NO_TERMINAL_KEYS) for an install from before. A new
-// install gets them from set-up (bin/lib/steps.ts).
-//   GET  /api/settings/no-terminal   any session: { on, ready, why, canSave, saved?, some?, bootAt };
-//                                    "ready" is false when the check did not run (on, or a save
-//                                    cannot follow); "saved": the file has the keys and the
-//                                    running console does not use them yet; "some": true when one
-//                                    or two of the three switches are on (never a key name). On:
-//                                    "why" is the sentence of the boot's hold, else null
+// server/settings/noterminal.ts — Settings > Agents with no terminal: two presses over the four
+// switches (agents/switches.mjs NO_TERMINAL_KEYS). "Turn on" writes "1" to the four keys; "Use
+// terminals" writes "0" to the three headless keys (never to CLAUDE_ONE_SIGN_IN). A new install gets
+// the keys from set-up (bin/lib/steps.ts).
+//   GET  /api/settings/no-terminal   any session: { on, any, ready, why, canSave, canOff, saved?,
+//                                    savedOff?, some?, waits?, bootAt }. "on": the running env has
+//                                    the three headless keys on (default rule) and, with strong
+//                                    protection, the one sign-in. "any": at least one headless key
+//                                    is on (the page offers "Use terminals"). "ready" is false when
+//                                    the check did not run (on, or a save cannot follow); "saved" /
+//                                    "savedOff": the file holds the new state and the running
+//                                    console does not use it yet; "some": not on, but a headless key is on
+//                                    (never a key name); "waits": the console restarts when
+//                                    the agents are idle. On: "why" is the sentence of a failed
+//                                    stream check or of the boot's hold, else null
 //                                    (headless/wiring.ts headlessHoldWhy)
-//   POST /api/settings/no-terminal   USER (gateUser): { on: true } only; 200 is { ok, restarting,
-//                                    bootAt }. bootAt: when this console started (the value of the
-//                                    Telegram route, api.ts): the page sees the restart as a new
-//                                    value. In this order: the gate,
-//                                    the body, no other save or restart running, the machine
-//                                    check again, the write of the three keys "1" through the one
-//                                    .env writer (envfile.ts), then the restart that applies them.
+//   POST /api/settings/no-terminal   USER (gateUser): { on: boolean } only; 200 is { ok, restarting,
+//                                    bootAt, waits? }. bootAt: when this console started (the value
+//                                    of the Telegram route, api.ts): the page sees the restart as a
+//                                    new value. In this order: the gate, the body, no other save or
+//                                    restart running, (for on:true) the machine check again, the
+//                                    write through the one .env writer (envfile.ts), then the
+//                                    restart that applies it. The restart waits until no lead, fleet
+//                                    master or Coordinator is in a turn (deps.busy; every 5 s, at most
+//                                    10 min): then "waits": true. A press while it waits answers
+//                                    "restarting" again: no second wait, no second write.
 //                                    Keys saved and not used yet: no write, the restart again.
 //                                    The running env is not changed: the restart reads the file.
-// This version only turns the switches on. A turn-off is not part of it (the body refuses
-// { on: false }); the settings file stays the place to change them back.
 //
 // "ready" is the machine check: basic protection can start a systemd user scope (the probe of
 // agents/headless/local.ts); strong protection has a helper with the h-verbs for the workers'
@@ -27,7 +34,7 @@
 // line holds a path or a value: each reason is a fixed sentence.
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { NO_TERMINAL_KEYS, noTerminalOn, switchOn } from "../agents/switches.mjs";
+import { HEADLESS_KEYS, NO_TERMINAL_KEYS, headlessOn, keyOn, noTerminalOn, oneSignInOn } from "../agents/switches.mjs";
 import { WHY_TERMINAL } from "../agents/headless/wiring.js";
 import { streamClaudeOld } from "../agents/launch.js";
 import { oneRetry, probeUserScope, type ScopeProbe } from "../agents/headless/local.js";
@@ -37,17 +44,18 @@ import { gateUser, type ChiefGate } from "../chief/gate.js";
 import { envFileWritable, envWriteBusy, readEnvFileKeys, writeEnvFile, type EnvChanges } from "./envfile.js";
 import { NEEDS_CHIEF } from "./api.js";
 import type { Restarter } from "./setup.js";
+import { computerWord } from "../edition.js";
 
 type Env = Record<string, string | undefined>;
 export type Ready = { ready: boolean; why: string | null };
 
 // The reasons of the machine check (basic protection: WHY_TERMINAL.noScope).
 export const NOT_READY = {
-  helperOld: "Your server's helper is too old for agents with no terminal. Update it first.",
-  noHelper: "Your server's helper does not answer. Agents with no terminal need it.",
-  oldClaude: "Claude on your server is too old for agents with no terminal. Update Claude first.",
-  failed: "The check of your server did not work. Try again in a moment.",
-} as const;
+  get helperOld(): string { return `${computerWord({ start: true })}'s helper is too old for agents with no terminal. Update it first.`; },
+  get noHelper(): string { return `${computerWord({ start: true })}'s helper does not answer. Agents with no terminal need it.`; },
+  get oldClaude(): string { return `Claude on ${computerWord()} is too old for agents with no terminal. Update Claude first.`; },
+  get failed(): string { return `The check of ${computerWord()} did not work. Try again in a moment.`; },
+};
 
 const BUSY = "Another save is running. Try again in a moment.";
 const RESTARTING = "The console restarts now. Try again after it is back.";
@@ -55,7 +63,7 @@ const SAVED_WAITS = "Saved. It is used after the next restart of the console.";
 const NO_GATE = "Saving needs a paired device: the chief of staff is off";
 // The words of the Telegram card for the same case (TelegramSettings.tsx), with no detail.
 const CHIEF_BROKEN = "Saving needs a paired device: the chief of staff does not start";
-const NOT_WRITTEN = "Not saved: the settings file of your server could not be written.";
+const notWritten = (): string => `Not saved: the settings file of ${computerWord()} could not be written.`;
 // The machine check of a read is kept this long (a press always checks again).
 const READY_TTL_MS = 30_000;
 
@@ -110,26 +118,45 @@ export type NoTerminalSettingsDeps = {
   // When this console started (epoch ms): index.ts gives the Telegram route (api.ts) the same value.
   bootAt: number;
   // With the switches on: why new agents still start in a terminal, or null (index.ts gives
-  // headless/wiring.ts headlessHoldWhy: the wiring's hold; with no wiring, headlessOffWhy).
+  // headless/wiring.ts headlessHoldWhy: a failed stream check, else the wiring's hold; with no
+  // wiring, headlessOffWhy).
   holdWhy?: () => string | null;
   now?: () => number;
+  // True while a lead, the fleet master or the Coordinator is in a turn (index.ts). With it, a save
+  // restarts the console at an idle moment.
+  busy?: () => Promise<boolean>;
+  // The pause between two idle checks (tests inject a fake clock).
+  sleep?: (ms: number) => Promise<void>;
   log?: (s: string) => void;
 };
 
-// No turn-off in this version: true is the only value.
-const saveBody = z.object({ on: z.literal(true) }).strict();
+const saveBody = z.object({ on: z.boolean() }).strict();
 
 const ALL_ON: EnvChanges = Object.fromEntries(NO_TERMINAL_KEYS.map((k) => [k, "1"]));
+// The way back: the three headless keys "0"; the one sign-in is never touched.
+const HEADLESS_OFF: EnvChanges = Object.fromEntries(HEADLESS_KEYS.map((k) => [k, "0"]));
+
+// The idle wait before a restart.
+export const IDLE_CHECK_MS = 5_000;
+export const IDLE_MAX_MS = 10 * 60_000;
 
 export function registerNoTerminalSettings(app: FastifyInstance, d: NoTerminalSettingsDeps): void {
   const env = d.env ?? process.env;
   const now = d.now ?? Date.now;
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref?.(); }));
   const log = d.log ?? ((s: string) => console.warn(s));
   const bootAt = d.bootAt;
-  const done = (restarting: boolean) => ({ ok: true as const, restarting, bootAt });
+  const done = (restarting: boolean, waits = false) => ({ ok: true as const, restarting, bootAt, ...(waits ? { waits: true as const } : {}) });
   // As the Telegram form (api.ts): the restarter's pending, else a restart from here.
   let restartedHere = false;
-  const restarting = (): boolean => (d.restarter?.pending ? d.restarter.pending() : restartedHere);
+  // True from a save until the restart is scheduled (the idle wait).
+  let waiting = false;
+  const restarting = (): boolean => waiting || (d.restarter?.pending ? d.restarter.pending() : restartedHere);
+
+  // The card's state: the three headless keys on and, with strong protection, the one sign-in.
+  const strong = hardenedDeployment(env);
+  const stateOn = (e: Env): boolean => headlessOn(e) && (!strong || oneSignInOn(e));
+  const anyHeadless = (e: Env): boolean => HEADLESS_KEYS.some((k) => keyOn(k, e));
 
   // The check, never a throw: a check that throws is "not ready" with a fixed reason.
   const check = async (): Promise<Ready> => {
@@ -145,10 +172,18 @@ export function registerNoTerminalSettings(app: FastifyInstance, d: NoTerminalSe
   };
   const readyForRead = async (): Promise<Ready> => (kept && now() - kept.at < READY_TTL_MS ? kept.r : fresh());
 
-  // Saved and not used yet: the file has the three keys "1", the running env does not.
-  const savedNotUsed = async (): Promise<boolean> => {
-    if (!d.envFile) return false;
-    try { return noTerminalOn(await readEnvFileKeys(d.envFile)); } catch { return false; }
+  // Saved and not used yet: the file gives another state than the running env.
+  const fileKeys = async (): Promise<Env | null> => {
+    if (!d.envFile) return null;
+    try { return await readEnvFileKeys(d.envFile); } catch { return null; }
+  };
+  const savedOn = async (): Promise<boolean> => {
+    const k = await fileKeys();
+    return !!k && noTerminalOn(k);
+  };
+  const savedOff = async (): Promise<boolean> => {
+    const k = await fileKeys();
+    return !!k && !anyHeadless(k);
   };
 
   // The console can restart itself: it is the main process of its unit.
@@ -166,17 +201,48 @@ export function registerNoTerminalSettings(app: FastifyInstance, d: NoTerminalSe
     return true;
   };
 
-  // The machine check runs only when a save could follow: switches off, a gate that works, a
-  // writable file, no restart pending, nothing saved that is not used yet. Else "ready" is false
-  // and "why" gives the first reason. Saved and not used yet: "saved" true and no machine check
-  // (the press, the same POST, restarts the console with no check) when the console can restart
-  // itself, else no press and "why" says so.
+  const isBusy = async (): Promise<boolean> => {
+    if (!d.busy) return false;
+    try { return await d.busy(); } catch { return false; }
+  };
+
+  // The restart at an idle moment: now when no lead, fleet master or Coordinator is in a turn, else
+  // after the turn (checked every 5 s, at most 10 min, then anyway). The answer comes at once.
+  const restartWhenIdle = async (): Promise<{ scheduled: boolean; waits: boolean }> => {
+    if (!d.restarter) return { scheduled: false, waits: false };
+    if (!(await isBusy())) return { scheduled: await restartNow(), waits: false };
+    if (!(await armedOk())) return { scheduled: false, waits: false };
+    waiting = true;
+    void (async () => {
+      const start = now();
+      try {
+        for (;;) {
+          await sleep(IDLE_CHECK_MS);
+          if (!(await isBusy()) || now() - start >= IDLE_MAX_MS) break;
+        }
+        waiting = false;
+        const ok = await restartNow();
+        log(`[settings] agents with no terminal: ${ok ? "the console restarts" : "restart the console to use it"}`);
+      } catch {
+        log("[settings] agents with no terminal: the restart did not start");
+      } finally {
+        waiting = false;
+      }
+    })();
+    return { scheduled: true, waits: true };
+  };
+
+  // The machine check runs only when a save could follow: not on, a gate that works, a writable
+  // file, no restart pending, nothing saved that is not used yet. Else "ready" is false and "why"
+  // gives the first reason. Saved and not used yet: "saved" true and no machine check (the press,
+  // the same POST, restarts the console with no check) when the console can restart itself, else no
+  // press and "why" says so. "Use terminals" needs no machine check: "canOff".
   app.get("/api/settings/no-terminal", async () => {
-    const on = noTerminalOn(env);
-    // On: "why" is the boot's hold (new agents still start in a terminal), else null.
-    if (on) return { on, ready: false, why: d.holdWhy?.() ?? null, canSave: false, bootAt };
-    // Not all three on: "some" when one or two are on (agents/switches.mjs, the one reader).
-    const some = NO_TERMINAL_KEYS.some((k) => switchOn(env[k])) ? { some: true as const } : {};
+    const on = stateOn(env);
+    const any = anyHeadless(env);
+    const waits = waiting ? { waits: true as const } : {};
+    // Partly: one or two headless keys on, not the card's state.
+    const some = !on && any ? { some: true as const } : {};
     const before = async (): Promise<string | null> => {
       if (!d.gate) return NO_GATE;
       if (d.gate.misconfigured !== null) return CHIEF_BROKEN;
@@ -185,15 +251,25 @@ export function registerNoTerminalSettings(app: FastifyInstance, d: NoTerminalSe
       return restarting() ? RESTARTING : null;
     };
     const stop = await before();
-    if (stop !== null) return { on, ready: false, why: stop, canSave: false, ...some, bootAt };
-    if (await savedNotUsed()) {
+    // "Use terminals": any headless key on, nothing stops a save. Saved already: the restart again.
+    let canOff = false;
+    let savedOffNow = false;
+    if (any && stop === null) {
+      savedOffNow = await savedOff();
+      canOff = savedOffNow ? await armedOk() : true;
+    }
+    const offBits = any ? { any: true as const, canOff, ...(savedOffNow ? { savedOff: true as const } : {}) } : {};
+    // On: "why" is a failed stream check or the boot's hold (new agents still start in a terminal), else null.
+    if (on) return { on, ready: false, why: d.holdWhy?.() ?? null, canSave: false, ...offBits, ...waits, bootAt };
+    if (stop !== null) return { on, ready: false, why: waiting ? null : stop, canSave: false, ...offBits, ...some, ...waits, bootAt };
+    if (await savedOn()) {
       return (await armedOk())
-        ? { on, ready: true, why: null, canSave: true, saved: true, ...some, bootAt }
-        : { on, ready: true, why: SAVED_WAITS, canSave: false, saved: true, ...some, bootAt };
+        ? { on, ready: true, why: null, canSave: true, saved: true, ...offBits, ...some, bootAt }
+        : { on, ready: true, why: SAVED_WAITS, canSave: false, saved: true, ...offBits, ...some, bootAt };
     }
     const r = await readyForRead();
-    if (!r.ready) return { on, ready: false, why: r.why, canSave: false, ...some, bootAt };
-    return { on, ready: true, why: null, canSave: true, ...some, bootAt };
+    if (!r.ready) return { on, ready: false, why: r.why, canSave: false, ...offBits, ...some, bootAt };
+    return { on, ready: true, why: null, canSave: true, ...offBits, ...some, bootAt };
   });
 
   app.post("/api/settings/no-terminal", async (req, reply) => {
@@ -203,37 +279,44 @@ export function registerNoTerminalSettings(app: FastifyInstance, d: NoTerminalSe
     if (!caller) return reply;
     const b = saveBody.safeParse(req.body ?? {});
     if (!b.success) return reply.code(400).send({ error: "The request was not understood." });
-    if (noTerminalOn(env)) return done(false);
+    const turnOn = b.data.on;
+    // A press while the console waits for an idle moment: the same answer, no second wait or write.
+    if (waiting) return done(true, true);
+    if (turnOn ? stateOn(env) : !anyHeadless(env)) return done(false);
     if (envWriteBusy()) return reply.code(409).send({ error: BUSY });
     if (restarting()) return reply.code(409).send({ error: RESTARTING });
+    const device = caller.device ?? "?";
+    const verb = turnOn ? "turned on" : "turned off";
     // Saved by an earlier press and not used yet (no restart came, or it did not start): nothing
     // more to write; the restart is tried again.
-    if (await savedNotUsed()) {
-      const again = await restartNow();
-      log(`[settings] agents with no terminal: saved before; ${again ? "the console restarts" : "restart the console to use it"}`);
-      return done(again);
+    if (turnOn ? await savedOn() : await savedOff()) {
+      const again = await restartWhenIdle();
+      log(`[settings] agents with no terminal: saved before; ${again.scheduled ? "the console restarts" : "restart the console to use it"}`);
+      return done(again.scheduled, again.waits);
     }
     const file = await envFileWritable(d.envFile);
     if (!file.ok) return reply.code(409).send({ error: `Saving is off: ${file.why}` });
-    const r = await fresh();
-    if (!r.ready) {
-      const why = r.why ?? NOT_READY.failed;
-      log(`[settings] agents with no terminal not turned on: ${why}`);
-      return reply.code(409).send({ error: why, why });
+    if (turnOn) {
+      const r = await fresh();
+      if (!r.ready) {
+        const why = r.why ?? NOT_READY.failed;
+        log(`[settings] agents with no terminal not turned on: ${why}`);
+        return reply.code(409).send({ error: why, why });
+      }
+      // The check took time: a save or a restart may have started meanwhile.
+      if (waiting) return done(true, true);
+      if (envWriteBusy()) return reply.code(409).send({ error: BUSY });
+      if (restarting()) return reply.code(409).send({ error: RESTARTING });
     }
-    // The check took time: a save or a restart may have started meanwhile.
-    if (envWriteBusy()) return reply.code(409).send({ error: BUSY });
-    if (restarting()) return reply.code(409).send({ error: RESTARTING });
     try {
-      await writeEnvFile(d.envFile, ALL_ON);
+      await writeEnvFile(d.envFile, turnOn ? ALL_ON : HEADLESS_OFF);
     } catch {
       // The writer's error names the file: not for the answer or the log.
       log("[settings] agents with no terminal not saved: the settings file could not be written");
-      return reply.code(500).send({ error: NOT_WRITTEN });
+      return reply.code(500).send({ error: notWritten() });
     }
-    const device = caller.device ?? "?";
-    const scheduled = await restartNow();
-    log(`[settings] agents with no terminal: turned on by device ${device}; ${scheduled ? "the console restarts" : "restart the console to use it"}`);
-    return done(scheduled);
+    const r = await restartWhenIdle();
+    log(`[settings] agents with no terminal: ${verb} by device ${device}; ${r.scheduled ? (r.waits ? "the console restarts when idle" : "the console restarts") : "restart the console to use it"}`);
+    return done(r.scheduled, r.waits);
   });
 }

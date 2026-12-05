@@ -19,6 +19,7 @@ export type ConsoleEvent =
   // The agent has another model: the word that the page shows.
   | { type: "agent-model"; agentId: string; model: string }
   | { type: "agent-turn-end"; agentId: string; lastMessage: string }
+  | { type: "agent-slept"; agentId: string; at: number | null }
   | { type: "agent-hook"; agentId: string; event: string; source?: string }
   // Mirrors AgentPromptEvent in server/events.ts. A terminal dialog appeared,
   // changed (new rev) or went away (kind null, rev ""). The event has no screen

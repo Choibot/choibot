@@ -12,6 +12,7 @@ import { AddDevice, DeviceRow } from "./AddDevice";
 import { Block, cx as s, Empty, ErrorLine, Note, Row, StatusLine, type SectionProps } from "./kit";
 import b from "./Brain.module.css";
 import { USER_CLI } from "../../../server/brand";
+import { computerWord } from "../../lib/edition";
 
 const seen = viewMemory<Read<Device>>(1);
 const brainSeen = viewMemory<BrainView>(1);
@@ -57,7 +58,7 @@ export function DevicesSettings(_: SectionProps) {
       {!off && (
         <Note>
           A paired device acts as you.
-          {way === "log" && !paired && <> To pair this device, press “Add a device” on a paired device. With no paired device at hand, run <code>{USER_CLI} brain pair &lt;name&gt;</code> on your server: it prints a link for this device.</>}
+          {way === "log" && !paired && <> To pair this device, press “Add a device” on a paired device. With no paired device at hand, run <code>{USER_CLI} brain pair &lt;name&gt;</code> on {computerWord()}: it prints a link for this device.</>}
         </Note>
       )}
     </>

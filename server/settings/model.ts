@@ -10,6 +10,7 @@ import { AGENT_MODELS, DEFAULT_AGENT_MODEL, isAgentModel, MODEL_REFUSAL, MODEL_S
 import { gateUser, type ChiefGate } from "../chief/gate.js";
 import { envFileWritable, envWriteBusy, EnvWriteError, writeEnvFile } from "./envfile.js";
 import { NEEDS_CHIEF } from "./api.js";
+import { computerWord } from "../edition.js";
 
 export type ModelSettingsDeps = {
   envFile?: string;
@@ -58,7 +59,7 @@ export function registerModelSettings(app: FastifyInstance, d: ModelSettingsDeps
       await writeEnvFile(d.envFile, { [MODEL_SETTING_KEY]: next });
     } catch (e) {
       log(`[settings] model not saved: ${e instanceof EnvWriteError ? e.message : "the write failed"}`);
-      return reply.code(500).send({ error: "Not saved: the settings file of your server could not be written." });
+      return reply.code(500).send({ error: `Not saved: the settings file of ${computerWord()} could not be written.` });
     }
     env[MODEL_SETTING_KEY] = next;
     log(`[settings] model of new agents set to ${next} by device ${caller.device ?? "?"}`);

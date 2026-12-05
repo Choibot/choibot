@@ -12,6 +12,7 @@
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { TerminalManager } from "../agents/terminal.js";
+import { hostOf } from "../agents/host.js";
 import type { EventHub } from "../events.js";
 import { typeIntoAgent, withTypingLock, type ReplyTerminals } from "../issues/reply.js";
 import { atomicWrite, onChain, readJson } from "../chief/files.js";
@@ -99,8 +100,13 @@ export type CoordinatorFeedDeps = {
   // ensureCoordinator, bound (coordinator.ts). Called when the Coordinator is not live (its
   // record exists, or a digest or a line waits), at most once per START_RETRY_MS.
   ensure: () => Promise<unknown>;
+  // True when the Coordinator stopped two times in a row soon after its start (agents/store.ts
+  // stoppedOf, twice). Then no automatic start: a start would only add one more stop. The person
+  // starts it ("Start again", POST /api/agents/:id/resume); the next try after that is as before.
+  stoppedTwice?: () => Promise<boolean>;
   // True while Claude shows a dialog on the Coordinator's screen (the prompt watcher): a
   // line typed there answers the dialog (Enter at the folder trust dialog is "No, exit").
+  // Not asked while it runs with no terminal (no screen, no dialog).
   dialog?: () => Promise<boolean>;
   now?: () => number;
   log?: (s: string) => void;
@@ -147,18 +153,26 @@ export function makeCoordinatorFeed(d: CoordinatorFeedDeps): CoordinatorFeed {
 
   // A session that never says hello and shows no dialog gets its lines after HELLO_WAIT_MS (a
   // hook lost in a console restart must not stop the feed for good).
+  // The host that holds it now: the host of no terminal that owns it (agents/host.ts), else the
+  // terminal.
+  const live = (): boolean => (hostOf(COORDINATOR_ID) ?? d.terminals).has(COORDINATOR_ID);
   const mayType = async (): Promise<boolean> => {
     // Not attached in this process: no screen to check yet (`ready` starts or reattaches it).
-    if (!d.terminals.has(COORDINATOR_ID)) return false;
-    dialogSeen = d.dialog ? await d.dialog().catch(() => false) : false;
+    if (!live()) return false;
+    dialogSeen = d.dialog && !hostOf(COORDINATOR_ID) ? await d.dialog().catch(() => false) : false;
     if (dialogSeen) return false;
     return hello || now() - waitingSince >= HELLO_WAIT_MS;
   };
 
+  // A Coordinator that stopped two times is not started (no log line: the page shows it).
   const startIfDown = (): void => {
     if (now() - lastTry < START_RETRY_MS) return;
     lastTry = now();
-    void d.ensure().then(() => { known = true; }, (e) => log(`[coordinator] start failed: ${e instanceof Error ? e.message : String(e)}`));
+    void (async () => {
+      if (d.stoppedTwice && (await d.stoppedTwice().catch(() => false))) return;
+      await d.ensure();
+      known = true;
+    })().catch((e: unknown) => log(`[coordinator] start failed: ${e instanceof Error ? e.message : String(e)}`));
   };
 
   const events = {
@@ -183,7 +197,7 @@ export function makeCoordinatorFeed(d: CoordinatorFeedDeps): CoordinatorFeed {
     // outlived a restart is reattached, a dead one is resumed). A Coordinator that has a record
     // is started also with no work: a stopped one must not wait for the next event.
     ready: () => {
-      if ((known || d.events.size() > 0 || inbox.queuedMessages() > 0) && !d.terminals.has(COORDINATOR_ID)) startIfDown();
+      if ((known || d.events.size() > 0 || inbox.queuedMessages() > 0) && !live()) startIfDown();
       return known;
     },
   });

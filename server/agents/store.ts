@@ -76,6 +76,9 @@ export type AgentRecord = {
   // at its limit, or the model does not work for the login (stopwhy.ts). Set when the agent
   // stops; gone when it works again.
   stop?: { why: "limit" | "model" | "login"; text: string; at: number };
+  // A local edition only (wake.ts): the computer slept while the agent was at work. The time of
+  // the wake. Gone at its next turn start.
+  slept?: number;
   // Strong protection stopped or refused this agent (a lead with a role or a role worker,
   // recovery.ts refuseRoleAgent): the reason. Gone at its next start.
   refused?: { text: string; at: number };
@@ -106,10 +109,16 @@ export type AgentRecord = {
   // ms of the last UserPromptSubmit: the start of the agent's last turn.
   turnAt?: number;
   // "headless": the agent runs as `claude -p` with stream-json (agents/headless/), not in a
-  // terminal. A worker: set at spawn only, while a switch of headless/wiring.ts is on. A lead:
-  // set at each start, from AGENT_HEADLESS_LEADS and its `terminal` choice (recovery.ts
+  // terminal. A worker: set at spawn only, while a switch of headless/wiring.ts is on. A lead,
+  // the fleet master and the Coordinator: set at each start, from their switch
+  // (AGENT_HEADLESS_LEADS, AGENT_HEADLESS_CHIEF) and the `terminal` choice (recovery.ts
   // wantedHost). Absent = a terminal.
   host?: "headless";
+  // A persistent agent with no terminal: the error ends in a row that each came less than 60 s
+  // after its start (a launch that threw counts as one; headless/wiring.ts quickEnd). An error end
+  // after a longer run, a Stop hook (a turn that ended well) or a start in a terminal drops it.
+  // The page reads 2 or more as "it stopped twice" (stoppedOf). Absent = none.
+  quickEnds?: number;
   // The agent keeps its terminal (the user's choice): never a headless start (headless/wiring.ts
   // eligible). Absent = no choice.
   terminal?: true;
@@ -130,6 +139,23 @@ export function isMasterKind(kind?: string): boolean {
 // Coordinator (server/coordinator). The Coordinator is not a master: isMasterKind is false for it.
 export function isPersistentKind(kind?: string): boolean {
   return isMasterKind(kind) || kind === "lead" || kind === "coordinator";
+}
+
+// The "dead chat" of a persistent agent with no terminal, as the page shows it (GET
+// /api/master/status, GET /api/coordinator, each row of GET /api/leads): its status is "error"
+// and it ran with no terminal (host "headless"), or its last start was a try with no terminal that
+// threw (quickEnds). twice: it stopped twice in a row soon after its start. null: not stopped.
+export type Stopped = { twice: boolean } | null;
+export function stoppedOf(rec: AgentRecord | null | undefined): Stopped {
+  if (!rec || !isPersistentKind(rec.kind) || rec.status !== "error") return null;
+  const quick = rec.quickEnds ?? 0;
+  if (rec.host !== "headless" && quick < 1) return null;
+  return { twice: quick >= 2 };
+}
+
+// The host of the record's last start, in the word of the page.
+export function hostWord(rec: AgentRecord | null | undefined): "headless" | "terminal" {
+  return rec?.host === "headless" ? "headless" : "terminal";
 }
 
 // A record file that is not valid JSON: one warn line per file and boot.

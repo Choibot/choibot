@@ -13,6 +13,7 @@ import type { GitHubStatus } from "../../server/settings/github";
 import type { AppReposView, AppTokenView } from "../../server/gh/appapi";
 import type { UsedSource } from "../../server/gh/appused";
 import type { LinkKind, LinkView, Restart } from "../../server/settings/link";
+import { computerWord } from "./edition";
 
 // The dot of a status line: ok (set up and working), off (not set up), warn (set up, but
 // something needs the user), err (broken or cannot be read), load (not known yet).
@@ -311,12 +312,12 @@ export function githubStatusLine(r: Read<GitHubStatus>): SectionStatus {
   const key = s.app?.key;
   if (key && key.state !== "ok") {
     if (key.state === "none") return { tone: "off", text: "Not connected: ChoiBot is not connected" };
-    return { tone: "err", text: key.why === "refused" ? "GitHub no longer takes the key of your server. Connect again." : "The GitHub key of your server ran out. Connect again." };
+    return { tone: "err", text: key.why === "refused" ? `GitHub no longer takes the key of ${computerWord()}. Connect again.` : `The GitHub key of ${computerWord()} ran out. Connect again.` };
   }
   if (key?.unsaved && s.login) return { tone: "warn", text: `Connected as ${s.login} · the new key is not saved: after a restart, connect again` };
   if (!s.login) {
     return s.error === "gh is not logged in"
-      ? { tone: "off", text: "Not connected: GitHub is not logged in on your server" }
+      ? { tone: "off", text: `Not connected: GitHub is not logged in on ${computerWord()}` }
       : { tone: "err", text: s.error ?? "gh did not answer" };
   }
   const blocked = s.repos.filter((x) => !x.read).length;
@@ -350,15 +351,16 @@ export const RESTART_NOT_BACK = "The console is not back yet. Reload the page in
 // Asks every 2 s until the start time is not `bootAt` (the start time of the console that took
 // the save). true: the console is back. false: not back after 90 s, `live()` is false (the page
 // went away), or no base (null): with no base, the first answer would end the wait too early.
+// `noLimit`: no 90 s limit (a save that waits for idle agents: the restart can come much later).
 export async function waitForRestart(
   bootAt: number | null, live: () => boolean,
-  deps: { read?: () => Promise<{ bootAt?: number | null }>; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+  deps: { read?: () => Promise<{ bootAt?: number | null }>; sleep?: (ms: number) => Promise<void>; now?: () => number; noLimit?: boolean } = {},
 ): Promise<boolean> {
   if (typeof bootAt !== "number") return false;
   const read = deps.read ?? (() => fetchTelegram());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
-  const until = now() + RESTART_WAIT_MS;
+  const until = deps.noLimit ? Infinity : now() + RESTART_WAIT_MS;
   while (live() && now() < until) {
     await sleep(RESTART_POLL_MS);
     const v = await read().catch(() => null);

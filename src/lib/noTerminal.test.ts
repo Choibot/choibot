@@ -1,7 +1,7 @@
 // src/lib/noTerminal.test.ts — the client of Settings > Agents with no terminal: what it sends and
 // how a refusal becomes a sentence.
 import { describe, expect, it } from "vitest";
-import { fetchNoTerminal, turnOnNoTerminal } from "./noTerminal";
+import { fetchNoTerminal, turnOffNoTerminal, turnOnNoTerminal } from "./noTerminal";
 
 const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const fixed = (status: number, body: unknown) => (async () => answer(status, body)) as typeof globalThis.fetch;
@@ -26,6 +26,13 @@ describe("lib/noTerminal", () => {
     expect(JSON.parse(String(sent?.init?.body))).toEqual({ on: true });
     expect(await turnOn(200, { ok: true, restarting: false })).toEqual({ ok: true, restarting: false, bootAt: null });
     expect(await turnOn(200, { ok: true, restarting: true, bootAt: "1234" })).toEqual({ ok: true, restarting: true, bootAt: null });
+  });
+
+  it("posts { on: false } for Use terminals, and passes waits on", async () => {
+    let body = "";
+    const fetch = (async (_u: string, init?: RequestInit) => { body = String(init?.body); return answer(200, { ok: true, restarting: true, bootAt: 5, waits: true }); }) as typeof globalThis.fetch;
+    expect(await turnOffNoTerminal({ fetch, storage: null })).toEqual({ ok: true, restarting: true, bootAt: 5, waits: true });
+    expect(JSON.parse(body)).toEqual({ on: false });
   });
 
   it("turns a refusal into a sentence, never a code word", async () => {

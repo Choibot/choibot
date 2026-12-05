@@ -3,6 +3,7 @@
 // All rule text and device labels are untrusted: callers render them as plain text.
 import { chiefFetch, MISCONFIGURED_TEXT, refusalSentence } from "./chief";
 import { plural, type Read, type SectionStatus } from "./settings";
+import { computerWord } from "./edition";
 
 export type BrainData = {
   hardened: boolean; userAuth: "telegram" | "log";
@@ -50,11 +51,11 @@ export function userAuthLabel(b: { hardened: boolean }): "strong" | "weak" {
 export function protectionWords(b: BrainData): { level: string; telegram: string } {
   return {
     level: b.hardened
-      ? "Strong. Your agents run under their own account on your server, so they cannot read the key of a paired device."
-      : "Basic. Your agents and the console run under the same account on your server. A paired device is the only proof that an action comes from you. But the console cannot keep an agent out of its own files: give your agents only repos and tasks that you trust.",
+      ? `Strong. Your agents run under their own account on ${computerWord()}, so they cannot read the key of a paired device.`
+      : `Basic. Your agents and the console run under the same account on ${computerWord()}. A paired device is the only proof that an action comes from you. But the console cannot keep an agent out of its own files: give your agents only repos and tasks that you trust.`,
     telegram: b.userAuth === "telegram"
       ? "Your Telegram account also counts as you: a tap on a card answers as you."
-      : "Devices pair from your server, not from Telegram. When Telegram is connected, a tap on a ticket card there answers as you. The console never answers a ticket by itself.",
+      : `Devices pair from ${computerWord()}, not from Telegram. When Telegram is connected, a tap on a ticket card there answers as you. The console never answers a ticket by itself.`,
   };
 }
 

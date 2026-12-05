@@ -15,6 +15,7 @@ import { writeFileNoFollow } from "../nofollow.js";
 import { runsAsChief } from "../../chief/chiefaccount.js";
 import { hardenedDeployment, helperSpawn } from "../../chief/hardened.js";
 import { consoleHomeDir } from "../../chief/homes.js";
+import { ownWorkFolder } from "../../chief/leads/workdir.js";
 import { resolveClaudeBin } from "../../defaults.js";
 import { names } from "../../names.mjs";
 import { CLONE_NO_HELPER, cloneFolders, isClone, ownClonePath, ownFolderProblem } from "../agentclone.js";
@@ -258,7 +259,7 @@ export const claudeRuntime: AgentRuntime = {
     // the folder-trust dialog. Never blocks the spawn (claude-trust.ts).
     // The same for the other homes that the console itself makes: the Coordinator's (it has no
     // tab where somebody would see the dialog) and the fleet master's (a new install).
-    // A worker's folder is the user's: there the user answers the dialog in the agent's pane.
+    // A worker's project folder is the user's: there the user answers the dialog in the agent's pane.
     // Hardened (ruling 2c-7-a): no write; the console never writes into agent-owned dirs. Through
     // the helper the agent's launcher writes that mark itself (helperLaunch above).
     // Never for an agent's own clone (strong protection): the console writes no trust there (its
@@ -266,6 +267,10 @@ export const claudeRuntime: AgentRuntime = {
     if (CONSOLE_HOME_KINDS.has(rec.kind ?? "") && !hardenedDeployment() && !isClone(rec)) {
       trustClaudeDir(claudeJsonPath(rec.account, paths), rec.cwd ?? (rec.repo ? rec.worktree : ctx.workspaceDir));
     }
+    // The one worker folder that the console makes itself: the work folder of a role lead's worker
+    // (chief/leads/workdir.ts), this workspace's own by its real path. No other folder.
+    const work = hardenedDeployment() ? null : await ownWorkFolder(rec, ctx.workspaceDir);
+    if (work !== null) trustClaudeDir(claudeJsonPath(rec.account, paths), work);
     if (isDefaultAccount(rec.account)) return { settingsPath };
     return { settingsPath, env: claudeAccountEnv(rec.account, paths) };
   },

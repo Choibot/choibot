@@ -8,7 +8,9 @@ import { EventHub } from "../../events.js";
 import type { Caller } from "../auth.js";
 import { FULL_ERR } from "../../pages/store.js";
 import { AGENT_GONE } from "../../widgets/api.js";
-import { PIN_IN_CONSOLE, PIN_NO_UNDO, PIN_OFF, QueueActions, userAnswersOnly, type QueueActionsDeps } from "./actions.js";
+import { PIN_IN_CONSOLE, PIN_NO_UNDO, PIN_OFF, QueueActions, SITE_ALREADY_KEPT, SITE_NO_UNDO, SITE_OFF, siteAlreadyReplaced, userAnswersOnly, type QueueActionsDeps } from "./actions.js";
+import { SITE_GONE, SiteStore, TARGET_GONE } from "../../sites/store.js";
+import { formatAnswerLine } from "./lines.js";
 import { get, harness, lines, ok, patch, raw, reset, ruleEvents } from "./actions.fixture.js";
 import { Deliverer } from "./deliver.js";
 import { closedMerged } from "./lines.js";
@@ -36,7 +38,7 @@ const USER: Caller = { level: "user", agentHeaders: false, device: "phone" };
 const agent = (agentId: string): Caller => ({ level: "agent", agentHeaders: true, agentId, kind: "worker" });
 
 // The shared harness (actions.fixture.ts) and QueueActions over it.
-function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState>; pin?: QueueActionsDeps["pin"]; agents?: QueueActionsDeps["agents"] } = {}) {
+function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState>; pin?: QueueActionsDeps["pin"]; site?: QueueActionsDeps["site"]; agents?: QueueActionsDeps["agents"] } = {}) {
   const h = harness(root, () => clock, o);
   const actions = new QueueActions({
     store: h.store, rules: h.rules, decisions: h.decisions,
@@ -46,6 +48,7 @@ function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean;
     undoMs: 600_000, now: () => clock, log: h.log,
     mergeState: o.mergeState ?? (async () => ({ state: "not-merged", detail: "open" })),
     ...(o.pin ? { pin: o.pin } : {}),
+    ...(o.site ? { site: o.site } : {}),
   });
   return { ...h, actions };
 }
@@ -960,5 +963,153 @@ describe("answerUser: a pin ticket", () => {
     const { id: plain } = await f.store.add(question);
     expect(await userAnswersOnly(await get(f, id), worker)).toBe(true);
     expect(await userAnswersOnly(await get(f, plain), worker)).toBe(false);
+  });
+});
+
+// A site ticket (server/sites): the agent offers a copy of a folder; only the person's Keep (or
+// Replace, for a new version of a kept site) in the console keeps it, before the answer commits.
+describe("answerUser: a site ticket", () => {
+  const ticketOf = (id: string, replaces?: string, replacesTitle?: string): NewItem => ({
+    ...base, kind: "site", title: "Landing page", blocking: false,
+    site: { id, ...(replaces ? { replaces, replacesTitle } : {}), files: 1, bytes: 1, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 },
+  });
+  const sitesOf = (store: SiteStore): NonNullable<QueueActionsDeps["site"]> => ({
+    keep: (id, device) => store.keep(id, device), replace: (id, target, device) => store.replace(id, target, device),
+    done: (id, target) => store.done(id, target),
+  });
+  const stillOpen = async (f: F, id: string) => {
+    const it = await get(f, id);
+    expect(it.status).toBe("open");
+    expect(it.answer).toBeUndefined();
+    expect(f.kicks).toEqual([]);
+    expect(await lines(f)).toEqual([]);
+  };
+  async function offered(store: SiteStore, text = "x", replaces?: string) {
+    const d = await store.begin();
+    await d.add("index.html", Buffer.from(text));
+    return d.finish({ title: "Landing page", agentId: W, agentName: "Shop front", warnings: [], ...(replaces ? { replaces } : {}) });
+  }
+
+  it("Keep keeps the copy, then commits; the agent's word is kept", async () => {
+    const sites = new SiteStore(join(root, "sites"));
+    const f = setup({ site: sitesOf(sites) });
+    const rec = await offered(sites);
+    const { id } = await f.store.add(ticketOf(rec.id));
+    const item = ok(await f.actions.answerUser(id, { value: "keep" }, "tab", "laptop"));
+    expect(item).toMatchObject({ status: "answered", answer: { value: "keep", by: "user", via: "tab" } });
+    expect(await sites.get(rec.id)).toMatchObject({ state: "kept" });
+    expect(formatAnswerLine(item, item.answer!)).toBe(`[queue ${id}] site: kept`);
+    expect(f.kicks).toEqual([id]);
+  });
+
+  it("Replace puts the files in the kept site, which keeps its id; the agent's word is replaced", async () => {
+    const sites = new SiteStore(join(root, "sites"));
+    const f = setup({ site: sitesOf(sites) });
+    const first = await offered(sites, "v1");
+    await sites.keep(first.id, "laptop");
+    const next = await offered(sites, "v2", first.id);
+    const { id } = await f.store.add(ticketOf(next.id, first.id, "Landing page"));
+    expect((await f.actions.answerUser(id, { value: "keep" }, "tab")).code).toBe(400);
+    const item = ok(await f.actions.answerUser(id, { value: "replace" }, "tab", "phone"));
+    expect(await sites.get(first.id)).toMatchObject({ state: "kept", files: next.files });
+    expect(await sites.get(next.id)).toBeNull();
+    expect(formatAnswerLine(item, item.answer!)).toBe(`[queue ${id}] site: replaced`);
+  });
+
+  it("No commits with no store call; the agent's word is no", async () => {
+    const keep = vi.fn(), replace = vi.fn();
+    const f = setup({ site: { keep, replace } });
+    const { id } = await f.store.add(ticketOf("s00000001"));
+    const item = ok(await f.actions.answerUser(id, { value: "no" }, "tab"));
+    expect(keep).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    expect(formatAnswerLine(item, item.answer!)).toBe(`[queue ${id}] site: no`);
+  });
+
+  it("Keep done but the ticket write failed: No is refused (the ticket stays open); Keep again closes it", async () => {
+    const sites = new SiteStore(join(root, "sites"));
+    const f = setup({ site: sitesOf(sites) });
+    const rec = await offered(sites);
+    const { id } = await f.store.add(ticketOf(rec.id));
+    // The first press kept the copy; its ticket write did not happen.
+    expect((await sites.keep(rec.id, "laptop")).ok).toBe(true);
+    expect(await f.actions.answerUser(id, { value: "no" }, "tab")).toEqual({ code: 409, body: { error: SITE_ALREADY_KEPT } });
+    expect(SITE_ALREADY_KEPT).toBe("This site is already kept. Press Keep to close the ticket.");
+    await stillOpen(f, id);
+    const item = ok(await f.actions.answerUser(id, { value: "keep" }, "tab", "laptop"));
+    expect(item).toMatchObject({ status: "answered", answer: { value: "keep" } });
+    expect(await sites.get(rec.id)).toMatchObject({ state: "kept" });
+  });
+
+  it("Replace done but the ticket write failed: No is refused with the kept site's title; Replace again closes it", async () => {
+    const sites = new SiteStore(join(root, "sites"));
+    const f = setup({ site: sitesOf(sites) });
+    const first = await offered(sites, "v1");
+    await sites.keep(first.id, "laptop");
+    const next = await offered(sites, "v2", first.id);
+    const { id } = await f.store.add(ticketOf(next.id, first.id, "Shop front page"));
+    expect((await sites.replace(next.id, first.id, "phone")).ok).toBe(true);
+    expect(await f.actions.answerUser(id, { value: "no" }, "tab")).toEqual({
+      code: 409, body: { error: "This site already replaced Shop front page. Press Replace to close the ticket." },
+    });
+    expect(siteAlreadyReplaced("X")).toBe("This site already replaced X. Press Replace to close the ticket.");
+    await stillOpen(f, id);
+    const item = ok(await f.actions.answerUser(id, { value: "replace" }, "tab", "phone"));
+    expect(item).toMatchObject({ status: "answered", answer: { value: "replace" } });
+    expect(await sites.get(first.id)).toMatchObject({ state: "kept", files: next.files, replacedBy: next.id });
+    // A No on a ticket whose copy is still offered: taken.
+    const other = await offered(sites, "v3");
+    const { id: no } = await f.store.add(ticketOf(other.id));
+    expect(ok(await f.actions.answerUser(no, { value: "no" }, "tab"))).toMatchObject({ status: "answered", answer: { value: "no" } });
+  });
+
+  it("a refused Keep or Replace leaves the ticket open; no store → 503", async () => {
+    const sites = new SiteStore(join(root, "sites"));
+    const f = setup({ site: sitesOf(sites) });
+    const { id } = await f.store.add(ticketOf("s00000001"));
+    expect(await f.actions.answerUser(id, { value: "keep" }, "tab")).toEqual({ code: 409, body: { error: SITE_GONE } });
+    const rec = await offered(sites);
+    const { id: rep } = await f.store.add(ticketOf(rec.id, "s00000002", "Old"));
+    expect(await f.actions.answerUser(rep, { value: "replace" }, "tab")).toEqual({ code: 409, body: { error: TARGET_GONE } });
+    await stillOpen(f, id);
+    await stillOpen(f, rep);
+    const none = setup();
+    const { id: off } = await none.store.add(ticketOf(rec.id));
+    expect(await none.actions.answerUser(off, { value: "keep" }, "tab")).toEqual({ code: 503, body: { error: SITE_OFF } });
+    expect(await sites.get(rec.id)).toMatchObject({ state: "offered" });
+  });
+
+  it("only the console answers it: Telegram, a reply, a text or an image is refused", async () => {
+    const keep = vi.fn(async () => ({ ok: true as const }));
+    const f = setup({ site: { keep, replace: keep } });
+    const { id } = await f.store.add(ticketOf("s00000001"));
+    for (const value of ["keep", "no"]) {
+      expect(await f.actions.answerUser(id, { value }, "telegram")).toEqual({ code: 400, body: { error: PIN_IN_CONSOLE } });
+    }
+    expect((await f.actions.answerUser(id, { value: "reply", text: "keep it" }, "tab")).code).toBe(400);
+    expect((await f.actions.answerUser(id, { value: "keep", text: "yes" }, "tab")).code).toBe(400);
+    expect((await f.actions.answerUser(id, { value: "keep", images: ["1.png"] }, "tab")).code).toBe(400);
+    expect(keep).not.toHaveBeenCalled();
+    await stillOpen(f, id);
+  });
+
+  it("no site answer is undone", async () => {
+    const f = setup({ site: { keep: async () => ({ ok: true }), replace: async () => ({ ok: true }) } });
+    for (const value of ["keep", "no"]) {
+      const { id } = await f.store.add(ticketOf("s00000001"));
+      const done = ok(await f.actions.answerUser(id, { value }, "tab"));
+      expect(await f.actions.undo(id, USER)).toEqual({ code: 409, body: { error: SITE_NO_UNDO, item: done } });
+    }
+  });
+
+  it("userAnswersOnly is true; a recommend is refused", async () => {
+    const worker = { load: async () => ({ id: W, kind: "worker" }) as unknown as AgentRecord };
+    const f = setup({ agents: worker });
+    const { id } = await f.store.add(ticketOf("s00000001"));
+    expect(await userAnswersOnly(await get(f, id), worker)).toBe(true);
+    const MASTER: Caller = { level: "master", agentHeaders: true, agentId: "fleet-master", kind: "fleet-master" };
+    const r = await f.actions.recommend(id, { value: "keep", why: "w", ruleIds: ["r_ab12c"] }, MASTER);
+    expect(r).toMatchObject({ code: 409, body: { error: "the user answers this item" } });
+    await stillOpen(f, id);
   });
 });

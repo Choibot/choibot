@@ -291,10 +291,12 @@ fetch() {
 
 # The build's own env: no caller's setting, the release's Node first, every cache in WORK. pnpm
 # reads its store and its import method from the build's own .npmrc (pnpm prune takes no such
-# option): files are copies, so the tar holds no link into a store. Every step that can run Python
+# option): files are copies, so the tar holds no link into a store. extend-node-path=false: the
+# shims in node_modules/.bin set no NODE_PATH (pnpm puts folders of the work folder into it, which
+# do not exist on a server and which any account there can make). Every step that can run Python
 # under the stage (node-gyp of pnpm in pnpm install) runs with this env: Python writes no byte code
 # (__pycache__) into node/, which a signer could not compare with a published file.
-printf 'store-dir=%s\npackage-import-method=copy\n' "$WORK/pnpm-store" > "$WORK/home/.npmrc"
+printf 'store-dir=%s\npackage-import-method=copy\nextend-node-path=false\n' "$WORK/pnpm-store" > "$WORK/home/.npmrc"
 B=(env -i "HOME=$WORK/home" "PATH=$STAGE/node/bin:/usr/bin:/bin" LANG=C.UTF-8 "TMPDIR=$WORK/tmp" CI=1
   NEXT_TELEMETRY_DISABLED=1 "npm_config_cache=$WORK/npm-cache" npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
   PYTHONDONTWRITEBYTECODE=1)
@@ -337,6 +339,9 @@ step "only the production packages (pnpm prune --prod)"
   || { tail -30 "$WORK/prune.log"; die "pnpm prune --prod failed"; }
 [ -x "$STAGE/app/node_modules/.bin/tsx" ] || die "tsx is not in the production packages: the console cannot start"
 
+step "the build's leftovers (pnpm's state, node-gyp's files, Next's paths of the work folder)"
+"$STAGE/node/bin/node" "$HERE/release.mjs" clean "$STAGE"
+
 # ------------------------------------------------------------------ release.json, the tree, the tar
 
 if [ -n "$UPDATER_COMMIT" ]; then
@@ -376,6 +381,9 @@ FACTS=$WORK/facts.json
 # Modes: folders 0755, files 0644 or 0755, no setuid, setgid or sticky bit.
 chmod -R u+rwX,go+rX,go-w,ug-s,-t "$STAGE"
 "$STAGE/node/bin/node" "$HERE/release.mjs" check "$STAGE"
+# No file of the tar names the work folder (any account of a server can make a folder of its name
+# in /tmp), and no .bin shim sets NODE_PATH. A build that has one stops here.
+"$STAGE/node/bin/node" "$HERE/release.mjs" no-build-path "$STAGE" "$WORK"
 # No Python byte code in node/ or gh/: a signer compares each of their bytes with the Node and gh
 # archives and the pnpm package of the pins, and no published file gives the bytes of a .pyc. The
 # env above prevents it; a build that has one all the same stops here (nothing is removed).

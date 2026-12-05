@@ -14,10 +14,12 @@ import { ComposerGate, leadStartComes } from "../composer.js";
 import { hostOf } from "../host.js";
 import { typeIntoAgentWhy, type ReplyTerminals } from "../../issues/reply.js";
 import { HEADLESS_MAX_BYTES, HeadlessHost, cleanLogLine } from "./host.js";
+import type { StreamEvent } from "./stream.js";
 import { HelperTransport } from "./helper.js";
 import { LocalTransport } from "./local.js";
 import {
-  HEADLESS_HELD, HEADLESS_NOT_STOPPED, HeadlessWiring, STREAM_FLAGS, WHY_TERMINAL, acceptInbound, endHeadless, endLeftHeadless, headless, headlessOffWhy,
+  HEADLESS_HELD, HEADLESS_NOT_STOPPED, HeadlessWiring, QUICK_END_MS, STREAM_FLAGS, TURN_ENDED, WHY_TERMINAL, acceptInbound, chiefHeadlessWanted, endHeadless,
+  endLeftHeadless, headless, headlessOffWhy,
   headlessLog, headlessRemover, headlessWanted, hookPoster, initHeadless, leadsHeadlessWanted, leftHeadless, leadNeedsOneSignIn, removeHeadless,
   setHeadlessOffHost, setupHeadless, startHeadless, stopHeadlessOff, streamEnv, type WiringDeps,
 } from "./wiring.js";
@@ -147,7 +149,7 @@ function deps(r: Omit<Rig, "w">, over: Partial<WiringDeps> = {}): WiringDeps {
     host,
     // Basic protection: one local transport for every id, on the host's run folder.
     accounts: { agent: new LocalTransport({ runDir: host.runDir!, unitPrefix: host.unitPrefix }) },
-    workers: true, leads: false,
+    workers: true, leads: false, chief: false,
     chiefStateDir: join(tmp, "chief-state"),
     settleMs: 60, checkMs: 600,
     ...over,
@@ -189,10 +191,9 @@ const argvOf = (id: string) => readFileSync(`/proc/${pidOf(id)}/cmdline`, "utf8"
 const idlePosts = (r: Rig, id: string) => r.posts.filter(([x, , b]) => x === id && b.hook_event_name === "Notification");
 
 describe("the flag", () => {
-  it("is on only for AGENT_HEADLESS=1 (spaces trimmed); with no wiring, no host answers and headless() is null", () => {
-    expect(headlessWanted({ AGENT_HEADLESS: "1" })).toBe(true);
-    expect(headlessWanted({ AGENT_HEADLESS: " 1" })).toBe(true);
-    for (const v of [undefined, "", "0", "true", "yes", "11"]) expect(headlessWanted({ AGENT_HEADLESS: v })).toBe(false);
+  it("is on with no value, blank or 1 (spaces trimmed), off for any other value; with no wiring, no host answers and headless() is null", () => {
+    for (const v of [undefined, "", " ", "1", " 1"]) expect(headlessWanted({ AGENT_HEADLESS: v })).toBe(true);
+    for (const v of ["0", " 0 ", "true", "yes", "11"]) expect(headlessWanted({ AGENT_HEADLESS: v })).toBe(false);
     expect(headless()).toBeNull();
     mkdirSync(join(tmp, "run", "w1"), { recursive: true });
     expect(hostOf("w1")).toBeNull();
@@ -274,7 +275,7 @@ describe("args, settings and env", () => {
     }
     // The switch off: main's text, word for word.
     expect(WHY_TERMINAL.secondAccount).toBe("Leads of the second account keep their terminal for now.");
-    expect(WHY_TERMINAL.needsOneSignIn).toBe("This lead keeps its terminal until you sign in to Claude once for your lead and your helpers.");
+    expect(WHY_TERMINAL.needsOneSignIn).toBe("This agent keeps its terminal until you sign in to Claude once for your agents.");
     // Through the wiring: eligible() is false exactly when whyTerminal() gives a reason.
     for (const [k, v] of Object.entries(STRONG_CHIEF)) vi.stubEnv(k, v);
     const agent = helperOf(join(tmp, "a-state"));
@@ -328,10 +329,63 @@ describe("args, settings and env", () => {
     expect([w.whyTerminal(lead), w.eligible(lead)]).toEqual([WHY_TERMINAL.secondAccount, false]);
   });
 
-  it("the switch of the leads: exactly 1 (spaces trimmed)", () => {
-    expect(leadsHeadlessWanted({ AGENT_HEADLESS_LEADS: "1" })).toBe(true);
-    expect(leadsHeadlessWanted({ AGENT_HEADLESS_LEADS: " 1 " })).toBe(true);
-    for (const v of [undefined, "", "0", "true", "yes", "11"]) expect(leadsHeadlessWanted({ AGENT_HEADLESS_LEADS: v })).toBe(false);
+  it("the switch of the leads: no value, blank or 1 (spaces trimmed) is on; 0 or any other value is off", () => {
+    for (const v of [undefined, "", "1", " 1 "]) expect(leadsHeadlessWanted({ AGENT_HEADLESS_LEADS: v })).toBe(true);
+    for (const v of ["0", "true", "yes", "11"]) expect(leadsHeadlessWanted({ AGENT_HEADLESS_LEADS: v })).toBe(false);
+  });
+
+  it("the switch of the fleet master and the Coordinator: no value, blank or 1 is on; 0 or any other value is off; it reads only AGENT_HEADLESS_CHIEF", () => {
+    for (const v of [undefined, "", "1", " 1 "]) expect(chiefHeadlessWanted({ AGENT_HEADLESS_CHIEF: v })).toBe(true);
+    for (const v of ["0", "true", "yes", "11"]) expect(chiefHeadlessWanted({ AGENT_HEADLESS_CHIEF: v })).toBe(false);
+    expect(chiefHeadlessWanted({ AGENT_HEADLESS_CHIEF: "1", AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0" })).toBe(true);
+    expect(chiefHeadlessWanted({ AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1" })).toBe(false);
+  });
+
+  it("whyTerminal per kind: a worker reads the workers' switch, a lead the leads' switch, the fleet master and the Coordinator the chief switch; any other kind keeps its terminal", () => {
+    type Sw = { workers: boolean; leads: boolean; chief: boolean };
+    const sw = (workers: boolean, leads: boolean, chief: boolean): Sw => ({ workers, leads, chief });
+    const rows: Array<[AgentRecord["kind"], Sw, string | null]> = [
+      [undefined, sw(true, false, false), null], [undefined, sw(false, true, true), WHY_TERMINAL.workersOff],
+      ["issue", sw(true, false, false), null], ["issue", sw(false, true, true), WHY_TERMINAL.workersOff],
+      ["lead", sw(false, true, false), null], ["lead", sw(true, false, true), WHY_TERMINAL.leadsOff],
+      ["fleet-master", sw(false, false, true), null], ["fleet-master", sw(true, true, false), WHY_TERMINAL.chiefOff],
+      ["coordinator", sw(false, false, true), null], ["coordinator", sw(true, true, false), WHY_TERMINAL.chiefOff],
+      ["other" as never, sw(true, true, true), WHY_TERMINAL.kind],
+    ];
+    for (const [kind, x, want] of rows) {
+      const { w } = rig(x);
+      expect([kind, x, w.whyTerminal({ kind }), w.eligible({ kind })]).toEqual([kind, x, want, want === null]);
+    }
+    expect(WHY_TERMINAL.chiefOff).toBe("The fleet master and the Coordinator start in a terminal (the switch AGENT_HEADLESS_CHIEF is 0).");
+    expect(rig({ chief: true }).w.chiefOn).toBe(true);
+    expect(rig().w.chiefOn).toBe(false);
+  });
+
+  it("the fleet master and the Coordinator on strong protection: the rules of a lead of the second account (no transport: a terminal with no error; the one sign-in rule)", () => {
+    for (const [k, v] of Object.entries(STRONG_CHIEF)) vi.stubEnv(k, v);
+    const agent = helperOf(join(tmp, "a-state"));
+    const why = (w: HeadlessWiring, kind: AgentRecord["kind"]) => [w.whyTerminal({ kind }), w.eligible({ kind })];
+    for (const kind of ["fleet-master", "coordinator"] as const) {
+      // No transport of the second account: a terminal, with the reason, never a throw.
+      expect(why(rig({ accounts: { agent }, chief: true }).w, kind)).toEqual([WHY_TERMINAL.noHelper, false]);
+      // Its helper, the one sign-in not active and not offered: main's reason.
+      expect(why(rig({ accounts: { agent, chief: helperOf(join(tmp, `c-${kind}`)) }, chief: true }).w, kind)).toEqual([WHY_TERMINAL.secondAccount, false]);
+    }
+    vi.stubEnv("CLAUDE_ONE_SIGN_IN", "1");
+    const { w } = rig({ accounts: { agent, chief: helperOf(join(tmp, "c2-state")) }, chief: true });
+    setOneSignIn({ available: true, active: false });
+    try {
+      expect(why(w, "fleet-master")).toEqual([WHY_TERMINAL.needsOneSignIn, false]);
+      setOneSignIn({ available: true, active: true });
+      expect(why(w, "fleet-master")).toEqual([null, true]);
+      expect(why(w, "coordinator")).toEqual([null, true]);
+      // The leads' switch is not the master's.
+      expect(why(w, "lead")).toEqual([WHY_TERMINAL.leadsOff, false]);
+    } finally { setOneSignIn({ available: false, active: false }); }
+    // With no second account the master runs as the workers' account: its helper starts it headless.
+    vi.unstubAllEnvs();
+    for (const [k, v] of Object.entries(STRONG)) vi.stubEnv(k, v);
+    expect(why(rig({ accounts: { agent }, chief: true }).w, "fleet-master")).toEqual([null, true]);
   });
 });
 
@@ -414,7 +468,7 @@ describe("the hosts per account", () => {
   it("setupHeadless on strong protection: a helper transport per account whose caps has the h-verbs, each on its own state folder", async () => {
     const hr = helperRig(tmp);
     const logs: string[] = [];
-    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
     const tOf = (h: HeadlessHost) => (h as unknown as { t: { kind: string; stateDir: string } }).t;
 
@@ -446,7 +500,7 @@ describe("the hosts per account", () => {
 
     // Only the leads' switch, no second account: the workers keep their terminal; a lead (the
     // workers' account) starts headless.
-    const leadEnv = { ...STRONG, AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const leadEnv = { ...STRONG, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "1", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     const leads = (await setupHeadless({ env: leadEnv, agentExec: hr.exec, deps: base })).wiring!;
     expect(leads.eligible({})).toBe(false);
     expect(leads.eligible({ kind: "lead" })).toBe(true);
@@ -568,7 +622,7 @@ describe("the hosts per account", () => {
   it("setupHeadless with only the workers' switch: no caps of the second account, so its helper gives no warning", async () => {
     const hr = helperRig(tmp);
     const logs: string[] = [];
-    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "1", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
     // A helper of the second account that would fail its caps.
     const r = await setupHeadless({ env, agentExec: hr.exec, chiefExec: { ...hr.exec, helper: join(tmp, "no-such-helper") }, deps: base, capsTimeoutMs: 300 });
@@ -577,6 +631,155 @@ describe("the hosts per account", () => {
     expect(r.wiring?.eligible({ clone: true })).toBe(true);
     expect(hr.calls().map((c) => c.verb)).toEqual(["caps"]);
     expect(logs.filter((l) => l.includes("second account"))).toEqual([]);
+  });
+
+  it("setupHeadless with only the chief switch: a wiring, the caps of the second account, and the log names the fleet master and the Coordinator", async () => {
+    const hr = helperRig(tmp);
+    const logs: string[] = [];
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "1", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const r = await setupHeadless({ env, agentExec: hr.exec, chiefExec: hr.exec, deps: base });
+    expect(r.warning).toBeNull();
+    const w = r.wiring!;
+    expect([w.chiefOn, w.leadsOn, w.chiefHost !== null]).toEqual([true, false, true]);
+    expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(w.eligible({})).toBe(false);
+    // The one sign-in not active: the master of the second account keeps its terminal; one line says why.
+    expect(w.whyTerminal({ kind: "fleet-master" })).toBe(WHY_TERMINAL.secondAccount);
+    expect(logs).toEqual([`[headless] the fleet master and the Coordinator start in a terminal: ${WHY_TERMINAL.secondAccount}`]);
+    endHeadless();
+    // Basic protection: the master runs as the console's account; the line says that they start headless.
+    const basic = { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const b = await setupHeadless({ env: basic, deps: base, scopeProbe: async () => ({ ok: true as const }) });
+    expect(b.wiring!.eligible({ kind: "coordinator" })).toBe(true);
+    expect(b.wiring!.eligible({ kind: "lead" })).toBe(false);
+    expect(logs.at(-1)).toBe("[headless] on: the fleet master and the Coordinator start headless");
+    endHeadless();
+    // All three on: one line.
+    await setupHeadless({ env: { ...basic, AGENT_HEADLESS: "", AGENT_HEADLESS_LEADS: "" }, deps: base, scopeProbe: async () => ({ ok: true as const }) });
+    expect(logs.at(-1)).toBe("[headless] on: new workers and leads, the fleet master and the Coordinator start headless");
+    endHeadless();
+  });
+
+  it("setupHeadless with the three switches off: a wiring only when a run is left; its switches are off, the second account's caps run, one line, no warning", async () => {
+    const hr = helperRig(tmp);
+    const logs: string[] = [];
+    const base = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: (l: string) => { logs.push(l); } };
+    const off = { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const scope = async () => ({ ok: true as const });
+    // No left, left false, or a left that throws: no wiring, as before.
+    for (const left of [undefined, async () => false, async (): Promise<boolean> => { throw new Error("no list"); }]) {
+      expect(await setupHeadless({ env: off, deps: base, scopeProbe: scope, ...(left ? { left } : {}) })).toEqual({ wiring: null, warning: null });
+      expect(headless()).toBeNull();
+    }
+    expect(logs).toEqual([]);
+    // A run is left: a wiring with the three switches off. No new start goes headless.
+    const b = await setupHeadless({ env: off, deps: base, scopeProbe: scope, left: async () => true });
+    const w = b.wiring!;
+    expect(b.warning).toBeNull();
+    expect(headless()).toBe(w);
+    expect([w.switchesOff, w.leadsOn, w.chiefOn, w.hold]).toEqual([true, false, false, null]);
+    expect(w.whyTerminal({})).toBe(WHY_TERMINAL.workersOff);
+    expect(w.whyTerminal({ kind: "lead" })).toBe(WHY_TERMINAL.leadsOff);
+    expect(w.whyTerminal({ kind: "fleet-master" })).toBe(WHY_TERMINAL.chiefOff);
+    expect(wantedHost(record("lead-a", { kind: "lead" }))).toBe("terminal");
+    expect(logs).toEqual(["[headless] the switches are off; agents that run with no terminal now go on until they move"]);
+    endHeadless();
+    // No user scope: the wiring keeps its hold, and the page gets no warning.
+    const ns = await setupHeadless({ env: off, deps: base, scopeProbe: async () => ({ ok: false as const, why: "no bus" }), left: async () => true });
+    expect([ns.wiring?.hold, ns.wiring?.switchesOff, ns.warning]).toEqual(["noScope", true, null]);
+    endHeadless();
+    // Strong protection: the caps of both accounts, so a persistent agent of the second account is taken back.
+    const s = await setupHeadless({ env: { ...STRONG_CHIEF, ...off }, agentExec: hr.exec, chiefExec: hr.exec, deps: base, left: async () => true });
+    expect(s.warning).toBeNull();
+    expect(s.wiring?.chiefHost).not.toBeNull();
+    expect(hr.calls().map((c) => c.verb)).toEqual(["caps", "caps"]);
+    expect(s.wiring!.whyTerminal({ kind: "coordinator" })).toBe(WHY_TERMINAL.chiefOff);
+    expect(s.wiring!.whyTerminal({ kind: "lead" })).toBe(WHY_TERMINAL.leadsOff);
+    endHeadless();
+  });
+});
+
+// The end of a turn and the end of a program, with no program: the stream events and the exit go
+// straight to the wiring (its private onEvent and onExit), on a clock of the test.
+describe("the turn-ended mark and the quick ends", () => {
+  const ev = (w: HeadlessWiring, id: string, e: StreamEvent) => (w as unknown as { onEvent: (id: string, e: StreamEvent) => void }).onEvent(id, e);
+  const exit = (w: HeadlessWiring, id: string, code: number | null, killed = false) =>
+    (w as unknown as { onExit: (id: string, code: number | null, killed: boolean) => void }).onExit(id, code, killed);
+  type Inner = { lastSend: number; startedAt?: number; lead?: { login: string; init: boolean; errBefore: string } };
+  const inner = (w: HeadlessWiring, id: string) => (w as unknown as { state: (id: string) => Inner }).state(id);
+  const RESULT: StreamEvent = { kind: "result", subtype: "success", isError: false, sessionId: "S1", text: "done", turns: 1 };
+  const INIT: StreamEvent = { kind: "init", sessionId: "S1", model: null, version: null };
+  const ACK: StreamEvent = { kind: "ack", uuid: null, text: "x", local: false };
+
+  it("the mark has the source TURN_ENDED and the time of the result; no mark while busy again (an init or an ack after the result) or after a send since the result", async () => {
+    let t = 5_000;
+    const r = rig({ now: () => t });
+    r.recs.set("w1", record("w1"));
+    ev(r.w, "w1", RESULT);
+    await until("the mark", () => idlePosts(r, "w1").length === 1);
+    expect(idlePosts(r, "w1")[0]).toEqual(["w1", "tok-w1", { hook_event_name: "Notification", session_id: "S1", message: "the turn ended", source: TURN_ENDED, ended_at: 5_000 }]);
+    expect(r.w.inTurn("w1")).toBe(false);
+    // An init after the result: a turn again.
+    t = 6_000;
+    ev(r.w, "w1", RESULT);
+    ev(r.w, "w1", INIT);
+    expect(r.w.inTurn("w1")).toBe(true);
+    // An ack after the result.
+    t = 7_000;
+    ev(r.w, "w1", RESULT);
+    ev(r.w, "w1", ACK);
+    // A send since the result (no init or ack of it yet).
+    t = 8_000;
+    ev(r.w, "w1", RESULT);
+    inner(r.w, "w1").lastSend = 8_001;
+    await sleep(300);
+    expect(idlePosts(r, "w1")).toHaveLength(1);
+    // The record says idle (Claude's Stop came): no mark.
+    r.recs.set("w1", record("w1", { status: "idle" }));
+    t = 9_000;
+    ev(r.w, "w1", RESULT);
+    await sleep(300);
+    expect(idlePosts(r, "w1")).toHaveLength(1);
+  });
+
+  it("quick ends: an error end less than 60 s after this console's start is quick, a later one is not; a kill, code 0 and the holder's 78 note nothing; a launch that threw is quick", async () => {
+    let t = 1_000_000;
+    const ends: Array<[string, boolean, number]> = [];
+    const r: Rig = rig({ now: () => t, quickEnd: async (id, quick) => { ends.push([id, quick, r.exits.length]); } });
+    const started = (id: string) => {
+      const s = inner(r.w, id);
+      s.startedAt = t;
+      s.lead = { login: "default", init: false, errBefore: "" };
+    };
+    started("fm");
+    t += QUICK_END_MS - 1;
+    exit(r.w, "fm", 1);
+    await until("the exit", () => r.exits.length === 1);
+    started("fm");
+    t += QUICK_END_MS;
+    exit(r.w, "fm", 1);
+    await until("the second exit", () => r.exits.length === 2);
+    // The quick end is written before the exit handler runs.
+    expect(ends).toEqual([["fm", true, 0], ["fm", false, 1]]);
+    for (const [code, killed] of [[0, false], [1, true], [78, false]] as const) {
+      started("fm");
+      exit(r.w, "fm", code, killed);
+    }
+    expect(r.exits).toHaveLength(5);
+    // A program that this console did not start (taken back at its boot, or a worker): not quick.
+    exit(r.w, "w1", 1);
+    expect(r.exits).toHaveLength(6);
+    await sleep(20);
+    expect(ends).toEqual([["fm", true, 0], ["fm", false, 1], ["w1", false, 5]]);
+    await r.w.launchFailed("fm");
+    expect(ends.at(-1)).toEqual(["fm", true, 6]);
+    // A write that fails: one log line, the exit still runs.
+    const bad = rig({ quickEnd: async () => { throw new Error("disk full"); } });
+    inner(bad.w, "fm").startedAt = Date.now();
+    exit(bad.w, "fm", 1);
+    await until("the exit", () => bad.exits.length === 1);
+    expect(bad.logs).toEqual(["[headless] fm: the quick end was not written: disk full"]);
   });
 });
 
@@ -762,13 +965,143 @@ describe.skipIf(!SYSTEMD)("a headless worker", () => {
     await r.w.first("w1", "hello");
     await until("the failure", () => r.w.streamCheckFailed(), 3_000);
     expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
-      "[headless] the stream check failed for w1 (claude version unknown): no init and no ack within 0 s of a send. New workers start in a terminal.",
+      "[headless] the stream check failed for w1 (claude version unknown): no init and no ack within 0 s of a send. New agents start in a terminal.",
     ]);
     expect(r.w.eligible({})).toBe(false);
     // One line only.
     expect(await r.w.seam.send("w1", "more")).toBe("sent");
     await sleep(700);
     expect(r.logs.filter((l) => l.includes("stream check"))).toHaveLength(1);
+  });
+
+  // As claude 2.1.337 on a long first thinking: init, thinking_tokens lines (user_message_uuid: the
+  // uuid of our line) for longer than the limit, and only then the replay.
+  it("the stream check: after the init there is no time limit, so a long first thinking is no failure", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake think=1200] hello")).toBe("sent");
+    await until("the end of its turn", () => idlePosts(r, "w1").length === 1, 5_000);
+    await sleep(500);
+    expect(r.w.streamCheckFailed()).toBe(false);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([]);
+  });
+
+  it("the stream check: thinking_tokens lines with another user_message_uuid are no proof: the turn that ends with no replay fails", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake think=600 otheruuid noreplay] hello")).toBe("sent");
+    await until("the failure", () => r.w.streamCheckFailed(), 3_000);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
+      "[headless] the stream check failed for w1 (claude 2.1.332): no ack before the end of the turn. New agents start in a terminal.",
+    ]);
+  });
+
+  // As a long wait for the model's first byte (a large context, retries after an overload answer).
+  it("the stream check: init, then no line for longer than the limit, then thinking, the replay and the result: no failure", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake wait=900 think=300] hello")).toBe("sent");
+    await until("the end of its turn", () => idlePosts(r, "w1").length === 1, 5_000);
+    await sleep(200);
+    expect(r.w.streamCheckFailed()).toBe(false);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([]);
+  });
+
+  it("the stream check: init, then no line for longer than the limit, then a result of its own turn with no line of the message: a failure", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake wait=900 noreplay] hello")).toBe("sent");
+    await sleep(700);
+    expect(r.w.streamCheckFailed()).toBe(false);
+    await until("the failure", () => r.w.streamCheckFailed(), 3_000);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
+      "[headless] the stream check failed for w1 (claude 2.1.332): no ack before the end of the turn. New agents start in a terminal.",
+    ]);
+  });
+
+  it("the stream check: a turn that ends with no replay and no other line of the message fails at its end, before the limit", async () => {
+    const r = rig({ checkMs: 20_000 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake noreplay] hello")).toBe("sent");
+    await until("the failure", () => r.w.streamCheckFailed(), 3_000);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
+      "[headless] the stream check failed for w1 (claude 2.1.332): no ack before the end of the turn. New agents start in a terminal.",
+    ]);
+    expect(r.w.whyTerminal({})).toBe(WHY_TERMINAL.checkFailed);
+  });
+
+  it("the stream check: a turn that ends in an error with no line of the message (a stop before the replay) gives no verdict", async () => {
+    const r = rig({ checkMs: 20_000 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    expect(await r.w.seam.send("w1", "[fake noreplay error] hello")).toBe("sent");
+    await until("the end of its turn", () => idlePosts(r, "w1").length === 1, 5_000);
+    await sleep(200);
+    expect(r.w.streamCheckFailed()).toBe(false);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([]);
+  });
+
+  it("the stream check: the result of a turn before the turn of the message (no \"started\" of its uuid) ends the check with no verdict", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w1", record("w1"));
+    await launchFake(r.w, "w1");
+    // Kept, the check would fail at the result of the message's own turn (no replay).
+    expect(await r.w.seam.send("w1", "[fake otherturn noreplay] hello")).toBe("sent");
+    await until("the end of its turn", () => idlePosts(r, "w1").length === 1, 5_000);
+    await sleep(200);
+    expect(r.w.streamCheckFailed()).toBe(false);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([]);
+  });
+
+  it("the stream check: a check armed in one failure does not end a later one", async () => {
+    const r = rig({ checkMs: 400 });
+    for (const id of ["w2", "w3"]) { r.recs.set(id, record(id)); await launchFake(r.w, id); }
+    await r.w.launch(record("w1"), { cwd: tmp, command: silent(), args: [] });
+    await r.w.launch(record("w4"), { cwd: tmp, command: silent(), args: [] });
+    await r.w.first("w1", "hello");
+    await until("the failure", () => r.w.streamCheckFailed(), 3_000);
+    // Armed in the first failure; its replay comes after the second one.
+    expect(await r.w.seam.send("w2", "[fake think=2000] slow")).toBe("sent");
+    expect(await r.w.seam.send("w3", "quick")).toBe("sent");
+    await until("the pass", () => !r.w.streamCheckFailed(), 3_000);
+    await r.w.first("w4", "hello");
+    await until("the second failure", () => r.w.streamCheckFailed(), 3_000);
+    await until("the end of the slow turn", () => idlePosts(r, "w2").length === 1, 5_000);
+    await sleep(200);
+    expect(r.w.streamCheckFailed()).toBe(true);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
+      "[headless] the stream check failed for w1 (claude version unknown): no init and no ack within 0 s of a send. New agents start in a terminal.",
+      "[headless] the stream check passed for w3 (claude 2.1.332): new agents start with no terminal again.",
+      "[headless] the stream check failed for w4 (claude 2.1.332): no init and no ack within 0 s of a send. New agents start in a terminal.",
+    ]);
+  });
+
+  it("the stream check: a send after a failure that passes the check ends the failure (one log line); a check armed before the failure does not", async () => {
+    const r = rig({ checkMs: 400 });
+    r.recs.set("w2", record("w2"));
+    await launchFake(r.w, "w2");
+    await r.w.launch(record("w1"), { cwd: tmp, command: silent(), args: [] });
+    // Armed before the failure: it passes after it.
+    expect(await r.w.seam.send("w2", "[fake think=1500] early")).toBe("sent");
+    await r.w.first("w1", "hello");
+    await until("the failure", () => r.w.streamCheckFailed(), 3_000);
+    await until("the end of the early turn", () => idlePosts(r, "w2").length === 1, 5_000);
+    await sleep(200);
+    expect(r.w.streamCheckFailed()).toBe(true);
+    expect(r.w.eligible({})).toBe(false);
+    // A send after the failure passes: new agents start with no terminal again.
+    expect(await r.w.seam.send("w2", "later")).toBe("sent");
+    await until("the pass", () => !r.w.streamCheckFailed(), 3_000);
+    expect(r.w.eligible({})).toBe(true);
+    expect(r.logs.filter((l) => l.includes("stream check"))).toEqual([
+      "[headless] the stream check failed for w1 (claude 2.1.332): no init and no ack within 0 s of a send. New agents start in a terminal.",
+      "[headless] the stream check passed for w2 (claude 2.1.332): new agents start with no terminal again.",
+    ]);
   });
 
   it("the stream check: a program that ended is not a failure (its exit says it)", async () => {
@@ -1583,7 +1916,7 @@ describe("no wiring on strong protection: the helper of the id's account", () =>
 
   it("an account with no helper: its stop is not stopped, its close or delete failed (never a quiet success)", async () => {
     const hr = helperRig(tmp);
-    const env = { ...STRONG_CHIEF, AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     expect(await setupHeadless({ env, deps: base })).toEqual({ wiring: null, warning: null });
     for (const id of [S, L]) {
       await expect(stopHeadlessOff(id)).rejects.toThrow(HEADLESS_NOT_STOPPED);
@@ -1596,10 +1929,10 @@ describe("no wiring on strong protection: the helper of the id's account", () =>
     expect(hr.calls().map((c) => [c.verb, c.args[0]])).toEqual([["hkill", S], ["halive", S]]);
   });
 
-  it.skipIf(!SYSTEMD)("both switches off: a stop ends the helper's run (no holder after) on the id's account; a delete purges first, the mark goes only after; a failed hkill: HEADLESS_NOT_STOPPED", async () => {
+  it.skipIf(!SYSTEMD)("all switches off: a stop ends the helper's run (no holder after) on the id's account; a delete purges first, the mark goes only after; a failed hkill: HEADLESS_NOT_STOPPED", async () => {
     const hr = helperRig(tmp);
     const HP = `${PREFIX}h-headless-`;
-    const env = { ...STRONG_CHIEF, AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const env = { ...STRONG_CHIEF, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     const state = join(tmp, "hl", "state"), chiefState = join(tmp, "hl", "chief-state");
     const helperOn = (dir: string, unitPrefix = HP) => new HelperTransport({ exec: hr.exec, stateDir: dir, unitPrefix, onData: () => {} });
     const hostOn = (dir: string, unitPrefix = HP) =>
@@ -1668,7 +2001,7 @@ describe("no wiring on strong protection: the helper of the id's account", () =>
   it.skipIf(!SYSTEMD)("an old helper after a run (halive refused): with its scope gone, the left run of a lead ends here, so the lead can start in its terminal", async () => {
     const hr = helperRig(tmp);
     const HP = `${PREFIX}o-headless-`;
-    const env = { ...STRONG, AGENT_HEADLESS_DIR: join(tmp, "hl") };
+    const env = { ...STRONG, AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0", AGENT_HEADLESS_DIR: join(tmp, "hl") };
     const state = join(tmp, "hl", "state");
     const t = new HelperTransport({ exec: hr.exec, stateDir: state, unitPrefix: HP, onData: () => {} });
     const earlier = new HeadlessHost({ runDir: join(tmp, "hl", "run"), stateDir: state, unitPrefix: HP, transport: t });
@@ -1968,6 +2301,20 @@ describe.skipIf(!SYSTEMD)("a lead with no terminal", () => {
     await start(r.w, record("w1"), { FAKE_SIGNED_OUT: "1" });
     await until("the exit of the worker", () => r.exits.length > 1);
     expect(holds).toHaveLength(1);
+  });
+
+  it("the fleet master and the Coordinator: the same end read as a lead (the fake limit text → stop limit before the exit), and a quick end before the exit", async () => {
+    const ends: Array<[string, boolean, number]> = [];
+    const { r, holds, stops } = leadRig({ chief: true, quickEnd: async (id, quick) => { ends.push([id, quick, r.exits.length]); } });
+    await start(r.w, record("fleet-master", { kind: "fleet-master", status: "idle" }));
+    await r.w.first("fleet-master", "[fake limit] go on");
+    await until("the exit", () => r.exits.length > 0);
+    expect(stops).toEqual([["fleet-master", { why: "limit", text: "You've hit your limit · resets 5pm" }, 0]]);
+    expect(ends).toEqual([["fleet-master", true, 0]]);
+    await start(r.w, record("coordinator", { kind: "coordinator", status: "idle", account: "work" }), { FAKE_SIGNED_OUT: "1" });
+    await until("the exit of the Coordinator", () => r.exits.length > 1);
+    expect(holds).toEqual([["coordinator", "work", 1]]);
+    expect(ends).toEqual([["fleet-master", true, 0], ["coordinator", true, 1]]);
   });
 
   it("the fake limit text → stop limit (before its exit), no hold", async () => {

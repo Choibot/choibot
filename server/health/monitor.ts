@@ -4,6 +4,7 @@
 // fixed (`costMs` in the view is the mean time of one sample).
 import { DISPLAY_NAME } from "../brand.js";
 import type { HomesProblem } from "../chief/homeslayout.js";
+import { procNetFs, readExposure, type Accounts, type NetFs } from "./listeners.js";
 import { History, COARSE_STEP_MS, type Point } from "./history.js";
 import type { Places, PlacesView } from "./places.js";
 import { ProcScan, type Group } from "./procs.js";
@@ -43,6 +44,8 @@ export type HealthView = {
   warnings: Warning[];
   level: Level;
   costMs: number;
+  // The number of shared sites (sites/sharing.ts): the page's quiet line. Absent: none.
+  sitesShared?: number;
 };
 
 export function nameOf(g: Group, agents: Map<string, AgentName>): string {
@@ -66,7 +69,7 @@ export class HealthMonitor {
   private readonly facts: SysFacts;
   private timer: NodeJS.Timeout | null = null;
   private prevCpu: CpuTicks | null = null;
-  private last: { at: number; sys: SysSample; cpu: number | null; disks: Disk[]; uses: Use[]; homes: HomesProblem | null } | null = null;
+  private last: { at: number; sys: SysSample; cpu: number | null; disks: Disk[]; uses: Use[]; homes: HomesProblem | null; exposure: Warning[] } | null = null;
   private since = 0;
   private cost = { ms: 0, n: 0 };
   // The agents and their session names, read between two samples (the store reads files).
@@ -86,9 +89,15 @@ export class HealthMonitor {
     // The layout of the agents' homes folder (chief/homes.ts homesLayoutNow), read with each
     // sample. Absent: not checked.
     homes?: () => HomesProblem | null;
+    // The uids of strong protection (the workers' account and the second account), or null with no
+    // strong protection: the listeners are then found by the fd tables of the agents' processes.
+    accounts?: () => Accounts | null;
+    netFs?: NetFs;
     // Warnings of other parts of the console (agents/headless/wiring.ts: an old helper), read with
     // each view. Absent: none.
     extraWarnings?: () => Warning[];
+    // The number of shared sites (sites/sharing.ts sharedCount), read with each view.
+    sitesShared?: () => number;
   }) {
     this.scan = d.scan ?? new ProcScan({ procRoot: d.procRoot });
     this.facts = d.facts ?? readFacts();
@@ -116,13 +125,23 @@ export class HealthMonitor {
     const disks = readDisks(this.d.workDir, { procRoot: this.d.procRoot });
     let homes: HomesProblem | null = null;
     try { homes = this.d.homes?.() ?? null; } catch { /* a check that throws is no warning */ }
+    let exposure: Warning[] = [];
+    try {
+      const seen = this.scan.seen?.();
+      if (seen) {
+        exposure = readExposure({
+          fs: this.d.netFs ?? procNetFs(this.d.procRoot), accounts: this.d.accounts?.() ?? null, selfUid: process.getuid?.() ?? -1, seen,
+          label: (id) => this.agents.get(id)?.title ?? null,
+        });
+      }
+    } catch { /* a read that fails is no warning */ }
     if (!this.since) this.since = at;
     // The first sample has no interval to measure the processor over: it is not in the history.
     if (cpu !== null && sys.memory) {
       const m = sys.memory;
       this.history.add(at, cpu, (m.used / m.total) * 100, m.swapTotal > 0 ? (m.swapUsed / m.swapTotal) * 100 : 0);
     }
-    this.last = { at, sys, cpu, disks, uses, homes };
+    this.last = { at, sys, cpu, disks, uses, homes, exposure };
     this.cost.ms += performance.now() - t0;
     this.cost.n += 1;
   }
@@ -144,7 +163,7 @@ export class HealthMonitor {
 
   private warnings(): Warning[] {
     if (!this.last) return [];
-    const { uses, disks, sys, homes } = this.last;
+    const { uses, disks, sys, homes, exposure } = this.last;
     const first = (by: "cpu" | "mem"): Top => {
       const u = top(uses, by)[0];
       return u ? { name: u.name, amount: by === "cpu" ? percent(u.cpu) : size(u.mem) } : null;
@@ -165,7 +184,7 @@ export class HealthMonitor {
       held: { cpuMs: this.history.heldMs(1, CPU_WARN), memoryMs: this.history.heldMs(2, MEMORY_WARN), swapMs: this.history.heldMs(3, SWAP_WARN) },
       topCpu: first("cpu"), topMemory: first("mem"),
       topPlace: place ? { name: placeTitle(place), amount: size(place.bytes as number) } : null,
-    }), ...extra];
+    }), ...exposure, ...extra];
   }
 
   level(): Level {
@@ -184,7 +203,12 @@ export class HealthMonitor {
       agents: l.uses.filter((u) => u.kind === "agent" && u.agentId && this.agents.has(u.agentId)).sort((a, b) => b.cpu - a.cpu || b.mem - a.mem),
       places: this.d.places.view(), warnings, level: levelOf(warnings),
       costMs: this.cost.n ? Math.round((this.cost.ms / this.cost.n) * 100) / 100 : 0,
+      ...(this.d.sitesShared ? { sitesShared: this.sharedSites() } : {}),
     };
+  }
+
+  private sharedSites(): number {
+    try { return this.d.sitesShared?.() ?? 0; } catch { return 0; }
   }
 }
 

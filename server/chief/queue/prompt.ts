@@ -39,7 +39,7 @@ export const FILES_ITEM_RULE =
 
 export function queueAgentPrompt(cli: string): string {
   return (
-    `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind pr | choice | preview | question, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}; a PR: {"kind":"pr","title":"…","body":"…","pr":{"url":"https://github.com/<owner>/<repo>/pull/<n>"}}. ` +
+    `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind pr | choice | preview | question | site, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}; a PR: {"kind":"pr","title":"…","body":"…","pr":{"url":"https://github.com/<owner>/<repo>/pull/<n>"}}. ` +
     `After an \`add\` with \`"blocking": true\`, end your turn; the answer arrives as your next message, starting with \`[queue <id>]\`. ` +
     `Indented lines right under a \`[queue <id>]\` line are part of that answer. ` +
     `If the user answers in chat instead, run \`${cli} queue withdraw <id>\`. ` +
@@ -49,9 +49,16 @@ export function queueAgentPrompt(cli: string): string {
     `Add a \`preview\` item only for a look the user must see while there is no PR yet. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"],"url":"https://…"}}. ` +
     `${queueRichPrompt()} ` +
     `${FILES_ITEM_RULE} ` +
+    `${SITE_ITEM_RULE} ` +
     `Never use the AskUserQuestion tool.`
   );
 }
+
+// A site for the user (kind site) and the rule that an agent never makes a port or a site public itself.
+export const SITE_ITEM_RULE =
+  `Do not make a port or a site public yourself. To show a site to the user, add a site ticket: {"kind":"site","title":"…","body":"…","site":{"dir":"<folder with index.html>"}}; ` +
+  `a new version of a kept site: "site":{"dir":"…","replaces":"<site id>"}. ` +
+  `The console keeps a frozen copy: build the site with relative links (style.css, not /style.css).`;
 
 // The doc item form (kind doc, the queue's document ticket): its body is the summary.
 export const DOC_ITEM_RULE =
@@ -61,15 +68,17 @@ export const DOC_ITEM_RULE =
 // queue, with the doc item for a result and no word of code work.
 export function queueRolePrompt(cli: string): string {
   return (
-    `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind doc | choice | preview | question, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}. ` +
+    `Decisions for the user go through the queue, never through chat: run \`${cli} queue add\` (JSON on stdin) with kind doc | choice | preview | question | site, e.g. {"kind":"choice","title":"…","body":"…","options":[{"key":"A","label":"…"},{"key":"B","label":"…"}]}. ` +
     `${DOC_ITEM_RULE} The file is Markdown; the body says what the document finds, in a few lines. ` +
     `After an \`add\` with \`"blocking": true\`, end your turn; the answer arrives as your next message, starting with \`[queue <id>]\`. ` +
     `Indented lines right under a \`[queue <id>]\` line are part of that answer. ` +
     `If the user answers in chat instead, run \`${cli} queue withdraw <id>\`. ` +
-    `One ask is one item: never add a second item for the same document or the same question. ` +
+    `One ask is one item: never add a second item for a document or a question that is still open. ` +
+    "After `changes requested` that item is closed and keeps the old version: add a new `doc` item with the new version, in the same turn. " +
     `Add a \`preview\` item only for a look the user must see. Example: {"kind":"preview","title":"…","body":"…","preview":{"images":["${names().repoFolder}/previews/<topic>-1.png"]}}. ` +
     `${queueRichPrompt({ role: true })} ` +
     `${FILES_ITEM_RULE} ` +
+    `${SITE_ITEM_RULE} ` +
     `Never use the AskUserQuestion tool.`
   );
 }

@@ -5,13 +5,21 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
 import { isNotice, NOTICE_DONE } from "../../server/chief/queue/notice";
 
-export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "no" | "snooze" | "withdraw"; label: string; key?: string };
+export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "keep" | "replace" | "no" | "snooze" | "withdraw"; label: string; key?: string };
 
 // A pin ticket (an agent asks to keep one of its widgets as a page): only the person answers, with
 // Pin or No. It has no reply box and no accept.
 export const isPin = (i: Pick<QueueItem, "kind" | "pin">): boolean => i.kind === "question" && !!i.pin;
 export const PIN_LABEL = "Pin";
 export const NO_LABEL = "No";
+// A site ticket (an agent offers a frozen copy of a folder of web files, server/sites): only the
+// person answers it, here in the console, with Keep or No; with Replace or No when it is a new
+// version of a kept site. Keep and Replace have no letter key: only a press of the button.
+export const isSite = (i: Pick<QueueItem, "kind">): boolean => i.kind === "site";
+export const KEEP_LABEL = "Keep";
+export const REPLACE_LABEL = "Replace";
+// The answer of a site ticket that keeps the copy: "keep", or "replace" for a new version.
+export const siteMain = (i: Pick<QueueItem, "site">): "keep" | "replace" => (i.site?.replaces ? "replace" : "keep");
 
 // Decision 39: a persistent agent's item gets no accept and no "Master suggests" line.
 // A pin ticket has no accept: only the person's Pin or No answers it.
@@ -37,6 +45,9 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
   if (i.kind === "service") return i.service?.what === "failed" ? [{ id: "withdraw", label: "Withdraw" }] : [];
   if (isPin(i)) {
     out.push({ id: "pin", label: PIN_LABEL, key: "p" }, { id: "no", label: NO_LABEL, key: "n" });
+  } else if (isSite(i)) {
+    const main = siteMain(i);
+    out.push({ id: main, label: main === "replace" ? REPLACE_LABEL : KEEP_LABEL }, { id: "no", label: NO_LABEL, key: "n" });
   } else if (isReview(i)) {
     if (i.kind !== "pr") out.push({ id: "approve", label: "Looks good", key: "a" });
     out.push({ id: "changes", label: "Request changes", key: "c" });

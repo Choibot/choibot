@@ -20,6 +20,8 @@ export type SectionProps = {
   has: (id: string) => boolean;
   // Open an agent's thread (the Coordinator's "Open its thread"). Absent: no such button.
   openAgent?: (id: string) => void;
+  // Open the Server page (Sites: "See the Server page."). Absent: the words with no link.
+  openServer?: () => void;
 };
 
 // The page's side of the status line: the section list shows each section's last status.

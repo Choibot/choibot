@@ -245,8 +245,9 @@ export async function copyAgentFile(o: {
   }
 }
 
-// The agent's real cwd, with a trailing "/", when it sits in one of `roots` (insideRoots).
-async function agentRoot(cwd: string, roots: string[]): Promise<{ root: string } | { error: string }> {
+// The agent's real cwd, with a trailing "/", when it sits in one of `roots` (insideRoots). Also the
+// first step of the copy of a site (server/sites/copy.ts).
+export async function agentRoot(cwd: string, roots: string[]): Promise<{ root: string } | { error: string }> {
   let realCwd: string;
   try {
     realCwd = await realpath(cwd);

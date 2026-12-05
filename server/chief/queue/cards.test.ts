@@ -73,7 +73,7 @@ describe("queueCardText", () => {
   });
 
   it("uses the shared glyph table", () => {
-    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆" });
+    expect(QUEUE_GLYPH).toEqual({ choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆", site: "⌂" });
   });
 
   it("drops the rule text when it is unknown, and the star line without a recommendation", () => {
@@ -383,6 +383,25 @@ describe("a pin ticket on a card", () => {
     expect(answeredCardText(pin({ status: "answered", answer: { value: "pin", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ pinned · you · 14:02$/);
     expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ no · you · 14:02$/);
     expect(answeredCardText(pin({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).not.toContain(PIN_NOTE);
+  });
+});
+
+// A site ticket (server/sites): only the person's press in the console keeps a site. Telegram
+// shows the text only.
+describe("a site ticket on a card", () => {
+  const site = (over: Partial<QueueItem> = {}) => item({ kind: "site", choice: undefined, recommend: undefined, blocking: false,
+    site: { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 }, ...over });
+  it("has no answer button, only Snooze; its text sends the person to the console", () => {
+    expect(buttons(queueCardKeyboard(site(), "https://console.example")).map((b) => b.text)).toEqual(["Snooze 1h"]);
+    expect(queueCardText(site(), { now: NOW }).endsWith("\nAnswer in the console.")).toBe(true);
+  });
+  it("the answered card says kept, replaced or no", () => {
+    const at = NOW;
+    for (const [value, word] of [["keep", "kept"], ["replace", "replaced"], ["no", "no"]]) {
+      const text = answeredCardText(site({ status: "answered", answer: { value: value!, by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" });
+      expect(text).toMatch(new RegExp(`\\n✓ ${word} · you · 14:02$`));
+      expect(text).not.toContain(PIN_NOTE);
+    }
   });
 });
 

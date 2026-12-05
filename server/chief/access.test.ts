@@ -13,7 +13,7 @@ import { leadSystemPrompt } from "./leads/prompt.js";
 import { chiefCli } from "./paths.js";
 import { COORDINATOR_WRITES } from "../coordinator/gate.js";
 import {
-  ACCESS_ERR, CONSOLE_RULES, FORWARDED_HEADERS, LEAD_RULES, LEVEL_RULES, LOOPBACK_ROUTES, MASTER_RULES, NONE_ROUTES, WORKER_RULES,
+  ACCESS_ERR, CONSOLE_RULES, FORWARDED_HEADERS, LEAD_RULES, LEVEL_RULES, LOOPBACK_ROUTES, MASTER_RULES, NONE_ROUTES, OWN_TOKEN_ROUTES, WORKER_RULES,
   mayAccess, registerStrongAccess, USER_ALONE_ROUTES, type AccessDeps, type AccessRequest, type Rule,
 } from "./access.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, CONSOLE_HEADER, USER_HEADER, type Caller, type CallerLevel } from "./auth.js";
@@ -228,6 +228,31 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await mayAccess("user", callerOf("user"), req(key), PAGE_ROUTE, GOOD)).toBe(true);
     expect(Object.keys(LEVEL_RULES).sort()).toEqual(["agent", "console", "lead", "master"]);
   });
+
+  // The kept sites (server/sites/api.ts): no list names them, so no agent level reaches them. The
+  // Coordinator's reads pass here and stop at the route's own gate (gateUser, sites/api.test.ts).
+  it("the sites routes: refused for every agent level; the Coordinator has no write there", async () => {
+    const SITES = [
+      "GET /api/sites", "GET /api/sites/:id", "POST /api/sites/:id/remove", "POST /api/sites/:id/preview",
+      "POST /api/sites/sharing", "POST /api/sites/:id/share", "POST /api/sites/:id/stop", "POST /api/sites/stop-all",
+      "POST /api/sites/tunnel", "POST /api/sites/names", "POST /api/sites/names/:host/remove", "POST /api/sites/names/:host/check",
+    ];
+    for (const key of SITES) expect(ROUTES, key).toContain(key);
+    const listed = [...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(WORKER_RULES), ...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(CONSOLE_RULES), ...COORDINATOR_WRITES];
+    for (const key of SITES) {
+      expect(listed, key).not.toContain(key);
+      for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
+        expect(await mayAccess(level, callerOf(level), req(key), PAGE_ROUTE, GOOD), `${level} ${key}`).toBe(false);
+      }
+      expect(await mayAccess("user", callerOf("user"), req(key), PAGE_ROUTE, GOOD), key).toBe(true);
+    }
+    expect(await mayAccess("coordinator", callerOf("coordinator"), req("POST /api/sites/:id/remove"), PAGE_ROUTE, GOOD)).toBe(false);
+    for (const key of SITES.filter((k) => k.startsWith("POST ") && !k.endsWith("/remove") && !k.endsWith("/preview"))) {
+      expect(LOOPBACK_ROUTES.has(key as never), key).toBe(false);
+      expect(OWN_TOKEN_ROUTES.has(key as never), key).toBe(false);
+      expect(await mayAccess("coordinator", callerOf("coordinator"), req(key), PAGE_ROUTE, GOOD), key).toBe(false);
+    }
+  });
 });
 
 describe("the shell of the app (the catch-all), for a caller with no credential (the front proxy's one allow-list)", () => {
@@ -400,6 +425,12 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
       const r = await app.inject({ method: "GET", url: "/api/version", headers: { [h]: h === "forwarded" ? "for=203.0.113.7" : "203.0.113.7" } });
       expect([h, r.statusCode]).toEqual([h, 401]);
     }
+    // The tunnel of sharing (server/sites/tunnel.ts) marks each request that it brings.
+    expect(FORWARDED_HEADERS).toEqual(expect.arrayContaining(["cf-connecting-ip", "cf-ray", "cdn-loop"]));
+    for (const headers of [{ "cf-connecting-ip": "203.0.113.7" }, { "cf-ray": "8a1b2c3d4e5f-AMS" }, { "cdn-loop": "cloudflare" }]) {
+      const r = await app.inject({ method: "GET", url: "/api/version", headers });
+      expect([headers, r.statusCode, r.json()]).toEqual([headers, 401, { error: CHIEF_ERR.pairRequired }]);
+    }
     // Only this route: every other route stays closed to that caller.
     for (const url of ["/api/agents", "/api/agents/w1/thread", "/api/setup/steps", "/api/nothing"]) {
       expect([url, (await app.inject({ method: "GET", url })).statusCode]).toEqual([url, 401]);
@@ -443,6 +474,25 @@ describe("the hook on a Fastify app, from 127.0.0.1", () => {
     }
     expect((await app.inject({ method: "POST", url: "/api/queue/q1/recommend", headers: master, payload: {} })).statusCode).toBe(200);
     expect(USER_ALONE_ERR.merge).toMatch(/use the Merge button of the Queue/);
+  });
+
+  it("the sharing routes of the sites: 403 for an agent's token (each level), the paired device passes", async () => {
+    const SHARING = [
+      "POST /api/sites/sharing", "POST /api/sites/s00000001/share", "POST /api/sites/s00000001/stop", "POST /api/sites/stop-all",
+      "POST /api/sites/tunnel", "POST /api/sites/names", "POST /api/sites/names/sites.example.com/remove", "POST /api/sites/names/sites.example.com/check",
+    ];
+    const { app } = await build(HARD, [
+      "POST /api/sites/sharing", "POST /api/sites/:id/share", "POST /api/sites/:id/stop", "POST /api/sites/stop-all",
+      "POST /api/sites/tunnel", "POST /api/sites/names", "POST /api/sites/names/:host/remove", "POST /api/sites/names/:host/check",
+    ]);
+    for (const [method, url] of SHARING.map((k) => k.split(" ") as ["POST", string])) {
+      for (const h of [worker(), worker("lead-a"), worker("fleet-master"), worker("coordinator")]) {
+        expect((await app.inject({ method, url, headers: h, payload: { on: true } })).statusCode, `${h[AGENT_HEADER]} ${url}`).toBe(403);
+      }
+      expect((await app.inject({ method, url, headers: { [CONSOLE_HEADER]: CONSOLE }, payload: {} })).statusCode, `console ${url}`).toBe(403);
+      expect((await app.inject({ method, url, payload: {} })).statusCode, `none ${url}`).toBe(401);
+      expect((await app.inject({ method, url, headers: { [USER_HEADER]: DEVICE }, payload: {} })).statusCode, url).toBe(200);
+    }
   });
 
   it("the tour routes: a worker, a lead, the fleet master and the Coordinator cannot change the view; the paired device passes", async () => {

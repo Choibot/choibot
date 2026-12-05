@@ -20,8 +20,9 @@ import { ExternalIcon } from "../SideIcons";
 import { StateLine, type LineAct } from "../StateLine";
 import { cx as k } from "../settings/kit";
 import { Pending } from "./Fold";
-import { LOCAL_LINK, LocalRepo, offersLocalRepo } from "./LocalRepo";
+import { localLink, LocalRepo, offersLocalRepo } from "./LocalRepo";
 import c from "./Setup.module.css";
+import { computerWord } from "../../lib/edition";
 
 const POLL_MS = 3000;
 
@@ -203,7 +204,7 @@ export function GithubStep({ row, onDone, place = "setup", localRepo = false }: 
   // The second way: a repo on the server with no GitHub (LocalRepo), in place of this card.
   const offers = offersLocalRepo(row, localRepo, view);
   if (offers && local) return <LocalRepo gitTooOld={row.gitTooOld} onDone={onDone} onBack={() => setLocal(false)} />;
-  const more: LineAct[] = offers ? [{ label: LOCAL_LINK, onClick: () => setLocal(true) }] : [];
+  const more: LineAct[] = offers ? [{ label: localLink(), onClick: () => setLocal(true) }] : [];
   if (oneStep) {
     return <OneStepCard view={view} pressed={pressed} busy={busy} more={more} err={err} onPress={press} onFresh={() => void start(true)} />;
   }
@@ -231,7 +232,7 @@ export function GithubStep({ row, onDone, place = "setup", localRepo = false }: 
                   <p className={c.today}>{appReachLine(place)}</p>
                 </>
               )
-              : <p className={c.today}>You get a short code. You type it on github.com and approve. No password and no token passes through this page: GitHub gives your server its own key.</p>}
+              : <p className={c.today}>You get a short code. You type it on github.com and approve. No password and no token passes through this page: GitHub gives {computerWord()} its own key.</p>}
       {failed !== "env-token" && (
         <div className={c.acts}>
           <button type="button" className={`${k.btn} ${k.primary}`} disabled={busy || view.state === "starting"} onClick={() => void start(again)}>

@@ -9,12 +9,15 @@ import websocket from "@fastify/websocket";
 import { EventHub } from "./events.js";
 import { registerAuth } from "./auth.js";
 import { registerOriginGuard } from "./origin.js";
+import { listenHost, registerHostGuard } from "./hostguard.js";
+import { isLocal } from "./edition.js";
+import { atWork, watchWake } from "./wake.js";
 import { collectRoutes, readTestSeams, writeRouteDump } from "./testseams.js";
 import { behindChoiBotDoor, installProxyGate, listenProxy, localAddressIn, readProxySettings, registerDeviceGate, registerProxyHeaderStrip, devListenerRefusal, type ProxyListener } from "./frontproxy.js";
 import { registerApi } from "./api.js";
 import { registerFilesApi } from "./files/api.js";
 import { editorOff, startCodeServer, registerEditorProxy } from "./codeserver.js";
-import { SessionStore } from "./agents/store.js";
+import { SessionStore, isPersistentKind, stoppedOf } from "./agents/store.js";
 import {
   AGENT_DTACH_DIR_RESOLVED, agentSessionName, endConsoleChiefSessionsAtBoot, TerminalManager, helperAgentEnv, probedAgentExec, scrollbackDirFor, type AgentExec,
 } from "./agents/terminal.js";
@@ -29,10 +32,16 @@ import { resolveWidgetsDataDir, widgetDir } from "./widgets/paths.js";
 import { PinStore } from "./pages/store.js";
 import { pinAnswer, pinAskCheck } from "./pages/pin.js";
 import { registerPagesApi } from "./pages/api.js";
+import { registerSitesApi } from "./sites/api.js";
+import { previewFrameworkErrorsFor, registerSitePreview, registerSitePreviewGuards } from "./sites/previewRoutes.js";
+import { SiteStore, sitesDirProblem } from "./sites/store.js";
+import type { SitesListener } from "./sites/listener.js";
+import { createSharing, sharingStoppedWarning, stopOldTunnel, type Sharing } from "./sites/sharing.js";
+import { openSiteIds, watchSiteTickets } from "./sites/ticket.js";
 import { noTerminalLeadsOn, noTerminalOffer, reconcileAgents, resumeAgent, type RecoveryCtx } from "./agents/recovery.js";
 import { startDeadAgentSweep } from "./agents/sweep.js";
 import { startUploadSweep } from "./agents/uploadSweep.js";
-import { hostOf } from "./agents/host.js";
+import { dialogOf, hostOf, liveOn } from "./agents/host.js";
 import { agentExitHandler } from "./agents/exit.js";
 import { bootOneSignIn, reattachSignCheck, startHeldOne } from "./agents/onesignin-wiring.js";
 import { headless, headlessHoldWhy, hookPoster, setupHeadless, startHeadless } from "./agents/headless/wiring.js";
@@ -152,7 +161,7 @@ import { checkItemOfLead, linkOnCreate, startWorkWatch } from "./chief/work/watc
 import { WorkStore } from "./chief/work/store.js";
 import { oneLineTitle } from "./chief/messages/lines.js";
 import { openItemOf } from "./chief/leads/close.js";
-import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, leadMaking, LeadRuntimes, masterAccept, type LeadDeps } from "./chief/leads/lead.js";
+import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, leadMaking, LeadRuntimes, masterAccept, moveAtBoot, type LeadDeps } from "./chief/leads/lead.js";
 import { purgeRemovedLeads } from "./chief/leads/purge.js";
 import { registerChiefApi } from "./chief/api.js";
 import { BoxCodes, firstRunOn, newInstall, registerFirstRun } from "./chief/firstrun.js";
@@ -205,12 +214,27 @@ import { prMergeState } from "./chief/queue/prgate.js";
 import { CLI_NAME, DISPLAY_NAME } from "./brand.js";
 import { namesDecision } from "./names.mjs";
 import { resolveAppDataDir, resolveClaudeBin, resolveWorkspaceDir } from "./defaults.js";
-import { agentDataDir, pagesDataDir, servicesDataDir, settingsFile } from "./layout.js";
+import { agentDataDir, pagesDataDir, servicesDataDir, settingsFile, sitesDataDir } from "./layout.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 // The catch-all that hands every address with no route of its own to the page server.
 const PAGE_ROUTE = "/*";
 const dev = process.env.NODE_ENV !== "production";
+
+// The sharing of the kept sites and its listener (spec item 4d). listen() first stops the old
+// tunnel unit of this console, then the listener listens on its socket file
+// (<sites data>/tunnel/listener.sock). A listener that does not start: no sharing on this console
+// (one line); the sites themselves stay.
+async function startSiteSharing(sites: SiteStore, protectionOk: () => boolean): Promise<{ sharing: Sharing; listener: SitesListener } | undefined> {
+  try {
+    const sharing = createSharing({ store: sites, protectionOk });
+    const listener = await sharing.listen();
+    return { sharing, listener };
+  } catch (e) {
+    console.warn(`[sites] sharing is off on this console: ${e instanceof Error ? e.message : String(e)}`);
+    return undefined;
+  }
+}
 
 async function main() {
   // The test settings of the route walk (server/testseams.ts): a loud stop without CHIEF_TEST=1.
@@ -413,7 +437,13 @@ async function main() {
   await nextApp.prepare();
   const upgrade = nextApp.getUpgradeHandler(); // must be after prepare()
 
-  const app = Fastify();
+  // The saved names of the own domain (spec item 5): the console's port refuses a request for one.
+  // Sharing gives them once it runs (below).
+  let ownNames: () => Iterable<string> = () => [];
+  // An address that Fastify cannot decode: under /site-preview/ (and with no door session) the
+  // empty 404 of the preview (server/sites/previewRoutes.ts); else Fastify's own 400.
+  const frameworkErrors = previewFrameworkErrorsFor(() => ownNames());
+  const app = Fastify({ frameworkErrors });
 
   // Agents with no terminal (AGENT_HEADLESS=1: workers; AGENT_HEADLESS_LEADS=1: leads; off by
   // default): a new agent runs as `claude -p` with a stream, in its own scope. Strong protection:
@@ -423,6 +453,10 @@ async function main() {
     agentExec, chiefExec,
     // The Claude of the launch: below the floor of the stream path, new starts keep a terminal.
     claudeVersion: () => streamClaudeVersion(process.env),
+    // The three switches off (the way back): a run with no terminal that is left still gets the
+    // wiring, so it goes on until it moves (not stopped in its turn). Only a run that can still
+    // live ("idle", "running"): "done" and "error" are set when the program ended (agents/exit.ts).
+    left: async () => (await store.list()).some((r) => r.host === "headless" && r.closedAt === undefined && (r.status === "idle" || r.status === "running")),
     deps: {
       agentEnv: (id, extra) => terminals.agentEnvOf(id, extra),
       onExit: exitHandler,
@@ -437,6 +471,13 @@ async function main() {
         hub.emitEvent({ type: "agent-stop", agentId: id, why: stop.why });
       },
       holdLogin: (id, login) => loginHold.hold([id], login),
+      // The quick ends in a row of a persistent agent with no terminal (store.ts quickEnds): a
+      // quick error end adds one, a longer run drops them. A worker has none.
+      quickEnd: async (id, quick) => {
+        const rec = await store.load(id);
+        if (!rec || !isPersistentKind(rec.kind)) return;
+        await store.update(id, (f) => (quick ? { quickEnds: (f.quickEnds ?? 0) + 1 } : f.quickEnds !== undefined ? { quickEnds: undefined } : {}));
+      },
       // Only what it runs on: the pick (`model`) stays the model of the next start.
       runsOn: async (id, model) => {
         await store.patch(id, { runModel: model });
@@ -455,9 +496,19 @@ async function main() {
   // proxy's token header from every request.
   const proxy = readProxySettings(process.env);
   installProxyGate(app.server, proxy !== null && !("off" in proxy) ? proxy.tokenSha256 : null);
+  // A local edition (server/edition.ts) answers only a Host of localhost, 127.0.0.1 or [::1] with
+  // this port: a wall against a web page that points its own name at 127.0.0.1. It sits on the
+  // server's own events (after the gate above, so it runs first) and is the first hook, before
+  // every other hook, route and upgrade (server/hostguard.ts). With the Origin guard below, a
+  // write must pass both. The server edition installs nothing.
+  registerHostGuard(app, { port: PORT });
   // Behind the ChoiBot door (server/frontproxy.ts): the account address, read once from the
   // console's own settings. Only a paired device gets it ("Add a device").
   const door = behindChoiBotDoor(process.env);
+  // The first hooks of every listener (server/sites/previewRoutes.ts): a request with no door
+  // session reaches the files of a site preview only, and every answer under /site-preview/ has
+  // the headers of the preview.
+  registerSitePreviewGuards(app, () => ownNames());
   registerProxyHeaderStrip(app);
   // The version and the updater's word for the door, on the private listener's answers only
   // (server/release.ts). The service comes with the chief's routes, below.
@@ -470,6 +521,15 @@ async function main() {
   // Before auth and every route: a cross-origin write or WebSocket upgrade is
   // refused even from loopback (see server/origin.ts).
   registerOriginGuard(app);
+  // A local edition: the computer sleeps. At wake the agents that were at work get the mark
+  // "This computer slept" (server/wake.ts). The server edition starts nothing.
+  if (isLocal()) {
+    watchWake({
+      list: () => store.list(),
+      mark: async (id, at) => (await store.update(id, (f) => (atWork(f) ? { slept: at } : {})))?.slept === at,
+      emit: (e) => hub.emitEvent(e),
+    });
+  }
   // A new install with no paired device serves the pairing screen and nothing else
   // (chief/firstrun.ts). An install with the old names, or one that pairs through Telegram,
   // registers nothing here.
@@ -530,6 +590,42 @@ async function main() {
   const widgets = new WidgetStore(resolveWidgetsDataDir(), {
     agentExec, keep: (id) => pages.pinnedOf(id), ...(chief?.active ? { runPass: runPasses } : {}),
   });
+  // The copies of the sites that agents offer (server/sites, spec item 4b): private to the console
+  // account; a site is the answer of a ticket, so only with the chief. With strong protection a
+  // folder that the agents reach cannot hold them: then this console keeps no sites. Without it
+  // one account gives no wall in any case, so the place is only told.
+  const sitesDir = sitesDataDir(process.env, process.cwd());
+  const sitesProblem = sitesDirProblem(sitesDir, { widgets: resolveWidgetsDataDir(), agentRoots: agentRoots(resolveWorkspaceDir()) });
+  if (sitesProblem) console.warn(`[sites] ${sitesProblem}${agentExec !== undefined ? ": this console keeps no sites" : ""}`);
+  const sites = chief && !(sitesProblem && agentExec !== undefined) ? new SiteStore(sitesDir) : undefined;
+  // Sharing a kept site with a link (server/sites/sharing.ts, spec item 4d), the same on every
+  // console: only with strong protection on, the helper's check passed (the monitor's strong()) and
+  // no problem in the layout of the agents' homes folder. The share listener (a socket file in the
+  // sites data folder) starts only with the store; the tunnel goes to it. Sharing's own timer asks
+  // protectionOk() again every 30 s while a site is shared, a name shows a site or the own tunnel
+  // runs (PROTECTION_CHECK_MS, unref): false ends every share and name and stops the tunnel. The
+  // console's stop stops the tunnel unit and closes the listener.
+  const protectionOk = (): boolean => hardenedDeployment() && chief?.hardened() === true && homesLayoutNow() === null;
+  const siteSharing = sites ? await startSiteSharing(sites, protectionOk) : undefined;
+  // No store (chief off, or no sites on this console): the old tunnel unit of the sites data folder
+  // stops all the same, before the routes listen. A failure is one log line.
+  if (!sites) await stopOldTunnel(sitesDir);
+  const sharing = siteSharing?.sharing;
+  if (sharing) ownNames = () => sharing.ownHosts();
+  // The shares of the last run come back with a new address, or end (Sharing.start(): once per
+  // boot, a second call is a no-op). It runs right after the hardened monitor's first check
+  // (runChiefBoot afterMonitor): before it, protectionOk() is false and every share would end.
+  // With no chief boot (chiefBoot's first return) it runs there, so that old shares end.
+  const resumeSharing = (): void => {
+    if (!sharing) return;
+    sharing.start().catch((e: unknown) => console.warn(`[sites] the start of sharing failed: ${e instanceof Error ? e.message : String(e)}`));
+  };
+  if (siteSharing) {
+    app.addHook("onClose", async () => {
+      await siteSharing.sharing.shutdown().catch((e: unknown) => console.warn(`[sites] the stop of sharing: ${String(e)}`));
+      await siteSharing.listener.close().catch((e: unknown) => console.warn(`[sites] the stop of the share listener: ${String(e)}`));
+    });
+  }
   // Lead areas (spec §13): areas.json, on an active core only. Flag off and
   // misconfigured have none, so an item's area is its repo. Flag off: no lead
   // check runs at all (no chief deps: no area spawn limit, no merge gate).
@@ -602,6 +698,11 @@ async function main() {
   });
   // The pages of the sidebar: for the paired person only (with no gate, 403).
   registerPagesApi(app, { gate: chief?.gate, pages, agents: store, widgets });
+  // The kept sites (Settings > Sites): for the paired person only (with no gate, 403).
+  // Remove goes through sharing (a shared site's share stops first).
+  registerSitesApi(app, { gate: chief?.gate, ...(sites ? { sites } : {}), ...(sharing ? { sharing } : {}) });
+  // "Look at it": the person's press makes a key; the frame reads the files with it.
+  registerSitePreview(app, { gate: chief?.gate, ...(sites ? { sites } : {}) });
   // Assigned in the master block below; web input before that is ignored.
   let masterInbox: MasterInbox | undefined;
   // The leads' inboxes (spec §13): an active core only, assigned below.
@@ -708,7 +809,12 @@ async function main() {
       worktreeDir: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
       fixed: fixedPlaces({ env: process.env, checkout: process.cwd(), dataDirs: [resolveAppDataDir(), AGENT_DTACH_DIR_RESOLVED] }),
       homes: () => homesLayoutNow(),
-      extraWarnings: () => [headlessWarning, coreWarn?.warning() ?? null].filter((w) => w !== null),
+      // Strong protection: the warning of an open port goes by the uid of the socket.
+      accounts: () => (chief?.hardened() === true && execUid !== null ? { workers: execUid, chief: chiefExec && persistentAccount ? persistentAccount.uid : null } : null),
+      // Lost strong protection stopped the sharing (sites/sharing.ts): until it is on again.
+      extraWarnings: () => [headlessWarning, coreWarn?.warning() ?? null, sharing ? sharingStoppedWarning(sharing) : null].filter((w) => w !== null),
+      // The Server page's line of the shared sites.
+      ...(sharing ? { sitesShared: () => sharing.sharedCount() } : {}),
       pages: async () => (await pages.list()).map((p) => widgetDir(widgets.root, p.agentId, p.widgetId)),
     }),
   });
@@ -852,6 +958,8 @@ async function main() {
     ready: noTerminalReady({ env: process.env, agentExec, chiefExec, claudeVersion: () => streamClaudeVersion(process.env) }),
     restarter: settingsRestarter, bootAt,
     holdWhy: headlessHoldWhy,
+    // A save restarts the console when no lead, fleet master or Coordinator is in a turn.
+    busy: async () => (await store.list()).some((a) => isPersistentKind(a.kind) && a.status === "running" && a.closedAt === undefined),
   });
   const wrongModel = wrongModelLine();
   if (wrongModel) console.warn(wrongModel);
@@ -1057,7 +1165,7 @@ async function main() {
     await ensureCoordinator({
       store, recoveryCtx, dataDir: coordinatorDataDir,
       markStarting: () => feed.starting(),
-      isLive: async () => terminals.has(COORDINATOR_ID) || (await terminals.hasSession(COORDINATOR_ID)),
+      isLive: () => liveOn(terminals, COORDINATOR_ID),
     });
     feed.markKnown();
   };
@@ -1066,11 +1174,12 @@ async function main() {
     // A cold spawn: Claude's TUI is not in raw/bracketed-paste mode until its
     // SessionStart hook, so hold the inbox busy until then (3 min bound).
     // A surviving dtach session is a reattach to a running TUI: no hold.
-    if (!terminals.has(FLEET_MASTER_ID) && !(await terminals.hasSession(FLEET_MASTER_ID))) inbox.markStarting();
+    // With no terminal too: the host that owns it (agents/host.ts) answers.
+    if (!(await liveOn(terminals, FLEET_MASTER_ID))) inbox.markStarting();
     const id = await ensureFleetMaster({ store, recoveryCtx, masterDataDir });
     fleetKnown = true;
     // The Coordinator starts with the Master (and by itself when an event waits, feed.ts).
-    if (coordinatorFeed && !terminals.has(COORDINATOR_ID)) {
+    if (coordinatorFeed && !(hostOf(COORDINATOR_ID) ?? terminals).has(COORDINATOR_ID)) {
       void ensureCoord().catch((e) => console.warn("[coordinator] start failed:", e instanceof Error ? e.message : e));
     }
     return id;
@@ -1122,7 +1231,9 @@ async function main() {
   if (coordinatorOn) {
     coordinatorFeed = makeCoordinatorFeed({
       hub, events: fleetEvents, terminals, file: coordinatorPaths(coordinatorDataDir).feed, ensure: ensureCoord,
-      dialog: () => terminals.dialogOn(COORDINATOR_ID),
+      // Stopped two times: its automatic start waits for "Start again".
+      stoppedTwice: async () => stoppedOf(await store.load(COORDINATOR_ID))?.twice === true,
+      dialog: () => dialogOf(terminals, COORDINATOR_ID),
     });
   }
   // Kept for the chief relaunch's draft guard (masterHasDraft below).
@@ -1135,7 +1246,7 @@ async function main() {
     // composer send that landed after tick()'s check wins (agents/composer.ts).
     send: (text): Promise<boolean> => withTypingLock(FLEET_MASTER_ID, async (): Promise<boolean> =>
       (inbox.blockedBy() ? false : typeIntoAgent(terminals, FLEET_MASTER_ID, text))),
-    ready: () => fleetKnown || terminals.has(FLEET_MASTER_ID),
+    ready: () => fleetKnown || (hostOf(FLEET_MASTER_ID) ?? terminals).has(FLEET_MASTER_ID),
     // It waits for the second sign-in: nothing is sent, every message is kept (chief/chiefwait.ts).
     waits: () => waitsForLogin(FLEET_MASTER_ID),
     onQueued: (reason) => {
@@ -1157,11 +1268,12 @@ async function main() {
       // The Master tab folds the master's `(quiet)` turns only with the policy on.
       ...(presence ? { quiet: true } : {}),
     }),
+    record: () => store.load(FLEET_MASTER_ID),
   });
   if (masterCfg && issuesTg) {
     masterBridge = new MasterBridge({
       tg: issuesTg, cfg: masterCfg, inbox, hub,
-      isLive: async () => terminals.has(FLEET_MASTER_ID) || (await terminals.hasSession(FLEET_MASTER_ID)),
+      isLive: () => liveOn(terminals, FLEET_MASTER_ID),
       revive: async () => { await ensureFleet(); },
       waits: () => waitsForLogin(FLEET_MASTER_ID),
       savePhoto: makePhotoSaver(issuesTg, fleetInbox, fleetInboxWrite),
@@ -1213,7 +1325,7 @@ async function main() {
     // A pin ticket (server/pages/pin.ts): the agent's ask is checked here; the person's Pin keeps
     // the widget as a page before the answer is committed.
     const pinDeps = { agents: store, widgets, pages };
-    const addDeps = { ...queueAddDeps(chief, queueEnv), pinCheck: pinAskCheck(pinDeps) };
+    const addDeps = { ...queueAddDeps(chief, queueEnv), pinCheck: pinAskCheck(pinDeps), ...(sites ? { sites } : {}) };
     // One QueueActions for the queue routes and the Telegram item taps.
     const queueActions = new QueueActions({
       store: chief.queue, rules: chief.rules, decisions: chief.decisions, agents: store,
@@ -1221,7 +1333,29 @@ async function main() {
       mergeState: (item) => prMergeState(addDeps, item),
       onRuleAnswered: suggestNow,
       pin: pinAnswer(pinDeps),
+      // A site ticket (server/sites): the person's Keep or Replace acts on the copy first.
+      ...(sites ? {
+        site: {
+          keep: (id: string, device: string) => sites.keep(id, device),
+          // Through sharing when it runs: a copy with warnings stops the target's share first.
+          replace: (id: string, target: string, device: string) => (sharing ? sharing.replace(id, target, device) : sites.replace(id, target, device)),
+          done: (id: string, target?: string) => sites.done(id, target),
+        },
+      } : {}),
     });
+    if (sites) {
+      // Before the routes listen: an offered copy with no open ticket goes. Then each end of a site
+      // ticket with no Keep or Replace drops its copy.
+      try {
+        const gone = await sites.sweep(openSiteIds(await chief.queue.list()));
+        if (gone > 0) console.log(`[sites] ${gone} offered copies with no open ticket removed`);
+      } catch (e) {
+        console.warn(`[sites] the start sweep failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      hub.subscribe(watchSiteTickets(sites));
+      // The shares of the last run: resumeSharing(), after the hardened monitor's first check (in
+      // the boot after listen, so also after this sweep).
+    }
     // The chief's Telegram routes (spec §8): the brain routes below take its
     // card posters, and the issue poller gets this same instance. The card
     // index loads here, before listen: cards.json plus every queue item's
@@ -1328,8 +1462,8 @@ async function main() {
     registerCoordinatorApi(app, {
       gate: chief.gate, agents: store,
       lastActivityAt: () => coordinatorFeed?.lastActivityAt() ?? null, queuedEvents: () => fleetEvents.size(),
-      blocked: () => coordinatorFeed?.blocked() ?? null, live: () => terminals.has(COORDINATOR_ID),
-      dialogOn: () => terminals.dialogOn(COORDINATOR_ID),
+      blocked: () => coordinatorFeed?.blocked() ?? null, live: () => (hostOf(COORDINATOR_ID) ?? terminals).has(COORDINATOR_ID),
+      dialogOn: () => dialogOf(terminals, COORDINATOR_ID),
       // No timeout: the line waits for an idle Coordinator (it is started when a line waits).
       task: (line) => { void coordinatorFeed?.inbox.pushConsole(line, null).catch((e) => console.warn("[coordinator] task not delivered:", e)); },
       waitsSignIn: () => waitsForLogin(COORDINATOR_ID),
@@ -1571,7 +1705,7 @@ async function main() {
   if (fleetRec) fleetKnown = true;
   // A record without a surviving session is cold-spawned by the boot repair
   // below: start busy (markStarting semantics) until its SessionStart.
-  const fleetStarting = Boolean(fleetRec) && !(await terminals.hasSession(FLEET_MASTER_ID));
+  const fleetStarting = Boolean(fleetRec) && !(await (hostOf(FLEET_MASTER_ID) ?? terminals).hasSession(FLEET_MASTER_ID));
   inbox.start(fleetStarting || fleetRec?.status === "running" ? "busy" : "idle");
   // The Coordinator's inbox, by the same rule. Then the catch-up: a cron run or a lead report
   // that is newer than the feed's mark gets its digest line again (on the first start: the
@@ -1581,7 +1715,7 @@ async function main() {
     if (coordRec) coordinatorFeed.markKnown();
     // A session id comes only from the session's own SessionStart hook: it started one time.
     if (coordRec?.sessionId) coordinatorFeed.markHello();
-    const coordStarting = Boolean(coordRec) && !(await terminals.hasSession(COORDINATOR_ID));
+    const coordStarting = Boolean(coordRec) && !(await (hostOf(COORDINATOR_ID) ?? terminals).hasSession(COORDINATOR_ID));
     coordinatorFeed.inbox.start(coordStarting || coordRec?.status === "running" ? "busy" : "idle");
     // A failed read does not stop the catch-up: no area is then skipped.
     const removedAreas = new Set((await leadDeps?.areas.removed().catch(() => []) ?? []).map((r) => r.area));
@@ -1649,7 +1783,9 @@ async function main() {
 
   // Not started in a hardened deployment (editorOff, overview decision 45).
   startCodeServer();
-  const HOST = process.env.HOST ?? "0.0.0.0";
+  // A local edition listens on loopback only (server/hostguard.ts); the server edition as before.
+  const { host: HOST, note: hostNote } = listenHost();
+  if (hostNote) console.warn(hostNote);
   // Before the first add: the media folders of adds that crashed (no item file) go. A failure is
   // one line, and the console starts.
   if (chief) {
@@ -1803,6 +1939,14 @@ async function main() {
       if (coordinatorFeed && (master !== null || (await store.load(COORDINATOR_ID)))) {
         await ensureCoord().catch((e) => console.warn("[coordinator] boot start skipped:", e instanceof Error ? e.message : e));
       }
+      // Then each of them that lives, is idle and is not on its wanted host (AGENT_HEADLESS_CHIEF
+      // changed) moves now, as the leads at their boot step (lead.ts moveAtBoot); a running one
+      // moves at its next start. The move is a relaunch of the chief of staff: none, no move.
+      if (chiefRelaunch) {
+        for (const id of [FLEET_MASTER_ID, ...(coordinatorFeed ? [COORDINATOR_ID] : [])]) {
+          await moveAtBoot({ store, recoveryCtx }, id).catch((e) => console.warn(`[chief] ${id}: boot move skipped:`, e instanceof Error ? e.message : e));
+        }
+      }
       return master;
     },
     // Spec §13: each lead's runtime, then its boot repair whatever its status
@@ -1816,7 +1960,11 @@ async function main() {
     // the records reconcile found alive — before the sweep starts, which skips
     // the ids being relaunched. A misconfigured core runs only the monitor.
     chiefBoot: (r, leadIds) => {
-      if (!chief || !chiefRelaunch || !queueDeliverer) return undefined;
+      if (!chief || !chiefRelaunch || !queueDeliverer) {
+        // No monitor starts: the shares of the last run end here (protection is off).
+        resumeSharing();
+        return undefined;
+      }
       const { ctx, retry } = chiefRelaunch;
       const deliverer = queueDeliverer;
       return runChiefBoot(chief, {
@@ -1878,6 +2026,8 @@ async function main() {
           chief.monitor = monitor;
           stopHardened = monitor.start();
         },
+        // Right after `stopHardened = monitor.start();` (its first check is done): the shares.
+        afterMonitor: resumeSharing,
       // Spec §5.7, after reconcile and the chief steps: the result of a deploy that restarted
       // this console (the live commit, the agents alive), or the end of one that died; then
       // the first check and its timer. afterBoot never rejects.

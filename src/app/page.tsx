@@ -21,11 +21,13 @@ import { RecurringPage } from "../components/recurring/RecurringPage";
 import { useCronSpool } from "../components/recurring/Changes";
 import { MasterView } from "../components/MasterView";
 import { QueueView } from "../components/QueueView";
+import { WorkFile } from "../components/WorkFile";
 import { ServerPage } from "../components/server/ServerPage";
 import { AllPages } from "../components/AllPages";
 import { PageView } from "../components/PageView";
 import { allCount, MAX_PAGES, pageOf, shownOf, type PageSel } from "../lib/pages";
 import { usePages } from "../lib/usePages";
+import { useEdition } from "../lib/edition";
 import { useServerLevel } from "../lib/useServer";
 import { PairCard } from "../components/PairCard";
 import { holdPairLink } from "../lib/chief";
@@ -71,6 +73,7 @@ import { agentMemory, forgetAgent, useScrollMemory } from "../lib/viewCache";
 import { BrandMark } from "../components/BrandMark";
 import { DISPLAY_NAME } from "../../server/brand";
 import s from "./page.module.css";
+import { StoppedLine } from "../components/StoppedLine";
 import { WaitsForSignIn } from "../components/WaitsForSignIn";
 
 // The last record of each agent opened: an agent seen before shows its name and branch at once.
@@ -158,7 +161,9 @@ export default function Page() {
   const openInEditor = (folder: string, file?: string) => { setEditorFolder(folder); setEditorFile(file); setTab("editor"); };
   // Overview decision 45: a hardened deployment has no code-server, so the
   // FileExplorer's VS Code (/editor) button hides (GET /api/brain editorOff;
-  // flag off: shown as today).
+  // flag off: shown as today). A local edition has no editor either (server/codeserver.ts).
+  // The page reads its edition here too: the step count of the sidebar and the words follow it.
+  const localEdition = useEdition() !== "server";
   const [editorOff, setEditorOff] = useState(false);
   useEffect(() => {
     let live = true;
@@ -226,9 +231,11 @@ export default function Page() {
   // The Coordinator has no row: its thread opens from Settings (Leads) or from one of its
   // tickets, in this same pane (a persistent agent, as a lead).
   const leadPane = (onBack?: () => void) => leadSel && (
-    <div className={s.termStack}><div className={s.termFill}>
+    <div className={s.termStack}>
+    {leadSel.id !== COORDINATOR_ID && leadSel.stopped && !leadSel.waits && <StoppedLine key={leadSel.id} id={leadSel.id} stopped={leadSel.stopped} onSettings={openSettings} />}
+    <div className={s.termFill}>
       {leadSel.id === COORDINATOR_ID
-        ? <CoordinatorPane key={leadSel.id} queue={queue} onBack={onBack} />
+        ? <CoordinatorPane key={leadSel.id} queue={queue} onBack={onBack} onSettings={openSettings} />
         : leadSel.waits ? <WaitsForSignIn who="Your lead" login={leadSel.waitsLogin === true} onBack={onBack} />
         : <AgentPane key={leadSel.id} agentId={leadSel.id} label={`Lead · ${leadSel.area}`} status={leadSel.status} model={leadSel.model} account={leadSel.account} queue={queue} onBack={onBack} avatar={<LeadAvatar area={leadSel.area} size={36} />} work={{ area: leadSel.area, openAgent: openTicketAgent, openTicket: (id) => { queue.dispatch({ t: "focus", id }); openQueue(); } }}
                 headless={leadHeadless(leadSel)} leadHost={leadSel.noTerminal ? { noTerminal: leadSel.noTerminal } : {}}
@@ -251,7 +258,7 @@ export default function Page() {
   const [serviceToOpen, setServiceToOpen] = useState<string | null>(null);
   const serverPage = (onBack?: () => void) => (
     <ServerPage onBack={onBack} onOpenAgent={openFromServer} onOpenExplorer={openInEditor} onOpenTicket={openServiceTicket}
-      service={serviceToOpen} onServiceShown={() => setServiceToOpen(null)} />
+      service={serviceToOpen} onServiceShown={() => setServiceToOpen(null)} onOpenSettings={() => openSettings("sites")} />
   );
   // Hash routes (#pair=, #code=, #agent=&reconcile, #pr=, #recurring=, #service=, #page=, #setup=phone,
   // #settings=devices, #brain=diff): act, then clear the hash.
@@ -436,17 +443,22 @@ export default function Page() {
   // A workspace (no-repo) agent runs at the workspace root: no branch/base, and
   // its review surface spans every repo rather than one worktree.
   const workspaceAgent = !!selectedAgent && !selectedAgent.repo;
+  // A role lead's worker has no git: its review is one file of its work folder.
+  const workFolder = selectedAgent?.workFolder === true;
+  const closeFile = () => { setFocusFile(undefined); setReviewing(false); };
   // The selected agent's center: its review, or its pane (with the widget strip) and docs.
   // Docs hides the terminal instead of unmounting it, so the client-side buffer (fuller than the
   // server's scrollback ring) survives a docs detour. `pane`: the files button's target (the
   // desktop rail or the phone sheet) and, on the phone, the header's back arrow.
-  const agentWork = (pane: { filesOpen: boolean; onToggleFiles: () => void; onBack?: () => void }) => agentId && (reviewing
+  const agentWork = (pane: { filesOpen: boolean; onToggleFiles: () => void; onBack?: () => void }) => agentId && (reviewing && workFolder && selectedAgent && focusFile
+    ? <WorkFile root={selectedAgent.worktree} rel={focusFile} onClose={pane.onBack ? undefined : closeFile} />
+    : reviewing && !workFolder
     ? <ReconcilePanel key={agentId} agentId={agentId} focusFile={focusFile} workspace={workspaceAgent} onOpenEditor={() => selectedAgent?.worktree && openInEditor(selectedAgent.worktree)} onDone={() => selectAgent(null)} />
     : (
       <>
         <div className={s.termStack} style={{ display: docsOpen && selectedAgent?.worktree ? "none" : "flex" }}>
           <div className={s.termFill}>
-            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} headless={selectedAgent ? selectedAgent.host === "headless" : null} hostOff={selectedAgent?.hostOff === true} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
+            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} headless={selectedAgent ? selectedAgent.host === "headless" : null} hostOff={selectedAgent?.hostOff === true} workFolder={workFolder} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
           </div>
         </div>
         {docsOpen && selectedAgent?.worktree && <DocsPanel key={agentId} root={selectedAgent.worktree} />}
@@ -461,7 +473,7 @@ export default function Page() {
         <div className={s.editorHost}>
           <div className={s.editorModeBody}>
             <div style={{ height: "100%" }}>
-              <FileExplorer root={editorFolder} editorOff={editorOff} file={editorFile} />
+              <FileExplorer root={editorFolder} editorOff={editorOff || localEdition} file={editorFile} />
             </div>
           </div>
         </div>
@@ -540,7 +552,7 @@ export default function Page() {
           {tab === "cockpit" && <CockpitPanel focus={cockpitFocus} />}
           {tab === "recurring" && <RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} />}
           {tab === "server" && serverPage()}
-          {tab === "settings" && <SettingsPage section={settingsAt} onSection={setSettingsAt} chief={queue.view} onOpenAgent={openFromServer} />}
+          {tab === "settings" && <SettingsPage section={settingsAt} onSection={setSettingsAt} chief={queue.view} onOpenAgent={openFromServer} onOpenServer={() => setTab("server")} />}
           {shownPage?.kind === "all" && <AllPages list={pages.list} others={pages.others} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} />}
           {/* One element for a page and a widget: a widget pinned here keeps its frame as it turns into a page. */}
           {(shownPage?.kind === "page" || shownPage?.kind === "widget") && (
@@ -568,6 +580,7 @@ export default function Page() {
                     docs={docsOpen}
                     onToggleDocs={toggleDocs}
                     workspace={workspaceAgent}
+                    workFolder={workFolder}
                     usage={false}
                   />}
                 </>
@@ -576,7 +589,7 @@ export default function Page() {
               ) : center === "queue" ? (
                 <div className={s.agentCenter}>{queueView()}</div>
               ) : center === "master" ? (
-                <div className={s.agentCenter}><MasterView queue={queue} onSetup={() => { setTab("agents"); selectAgent(null); }} /></div>
+                <div className={s.agentCenter}><MasterView queue={queue} onSetup={() => { setTab("agents"); selectAgent(null); }} onSettings={openSettings} /></div>
               ) : setupHome ? (
                 <div className={s.agentCenter}><SetupPage setup={setup} nav={sideNav} /></div>
               ) : <div className={s.placeholder}>Select or start an agent.</div>}
@@ -597,7 +610,7 @@ export default function Page() {
   const screen = phoneScreen(tab, center);
   const agentTitle = selectedAgent?.label ?? "Agent";
   const filesBtn = (
-    <PhonePillButton onClick={() => setChangesOpen((v) => !v)} pressed={changesOpen} label="Changed files"><FileIcon /></PhonePillButton>
+    <PhonePillButton onClick={() => setChangesOpen((v) => !v)} pressed={changesOpen} label={workFolder ? "Files" : "Changed files"}><FileIcon /></PhonePillButton>
   );
   return (
     <NextStepContext.Provider value={nextValue}>
@@ -658,15 +671,15 @@ export default function Page() {
             <div className={s.screenBody}>{deprecatedTab}</div>
           </div>
         )}
-        {screen === "settings" && <div className={s.screen}><SettingsPage phone section={settingsAt} onSection={setSettingsAt} onBack={goHome} chief={queue.view} onOpenAgent={openFromServer} /></div>}
+        {screen === "settings" && <div className={s.screen}><SettingsPage phone section={settingsAt} onSection={setSettingsAt} onBack={goHome} chief={queue.view} onOpenAgent={openFromServer} onOpenServer={() => setTab("server")} /></div>}
         {screen === "queue" && <div className={s.screen}>{queueView(goHome)}</div>}
-        {screen === "master" && <div className={s.screen}><MasterView queue={queue} onBack={goHome} onSetup={goHome} /></div>}
+        {screen === "master" && <div className={s.screen}><MasterView queue={queue} onBack={goHome} onSetup={goHome} onSettings={openSettings} /></div>}
         {screen === "lead" && <div className={s.screen}>{leadPane(goHome)}</div>}
         {screen === "agent" && (
           <div className={s.screen}>
             {/* The review and the docs have no pane header: theirs goes back to the pane. */}
-            {reviewing ? (
-              <PhoneHeader onBack={() => { setFocusFile(undefined); setReviewing(false); }} title={agentTitle} sub="Review" right={filesBtn} />
+            {reviewing && (!workFolder || focusFile) ? (
+              <PhoneHeader onBack={closeFile} title={agentTitle} sub={workFolder ? "File" : "Review"} right={filesBtn} />
             ) : docsOpen && selectedAgent?.worktree ? (
               <PhoneHeader onBack={() => setDocsOpen(false)} title={agentTitle} sub="Docs" right={filesBtn} />
             ) : null}
@@ -680,8 +693,8 @@ export default function Page() {
       {changesOpen && agentId && screen === "agent" && (
         <>
           <div className={s.sheetBackdrop} onClick={() => setChangesOpen(false)} />
-          <div className={s.sheet} role="dialog" aria-label="Changes">
-            <button type="button" className={s.grabber} onClick={() => setChangesOpen(false)} aria-label="Close the changes" title="Close">
+          <div className={s.sheet} role="dialog" aria-label={workFolder ? "Files" : "Changes"}>
+            <button type="button" className={s.grabber} onClick={() => setChangesOpen(false)} aria-label={workFolder ? "Close the files" : "Close the changes"} title="Close">
               <span aria-hidden />
             </button>
             <div className={s.sheetBody}>
@@ -701,6 +714,7 @@ export default function Page() {
                 docs={docsOpen}
                 onToggleDocs={() => { toggleDocs(); setChangesOpen(false); }}
                 workspace={workspaceAgent}
+                workFolder={workFolder}
                 usage={false}
               />
             </div>

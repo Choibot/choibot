@@ -270,4 +270,29 @@ describe("the Coordinator's state for its Settings row", () => {
     expect((await a.inject({ method: "GET", url: "/api/coordinator" })).json().state).toBe("waiting");
     await a.close();
   });
+  it("GET /api/coordinator gives the host of its last start and its stop with no terminal (null: not stopped)", async () => {
+    const a = Fastify();
+    let r: AgentRecord | null = null;
+    const agents = { load: async (id: string) => (id === COORDINATOR_ID ? r : RECORDS[id] ?? null) };
+    registerCoordinatorApi(a, {
+      gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices: { verify: async () => null }, agents } }), agents,
+      lastActivityAt: () => null, queuedEvents: () => 0, task: () => {},
+    });
+    const view = async () => { const j = (await a.inject({ method: "GET", url: "/api/coordinator" })).json(); return [j.host, j.stopped]; };
+    const base = RECORDS[COORDINATOR_ID];
+    expect(await view()).toEqual(["terminal", null]);
+    r = { ...base, host: "headless" };
+    expect(await view()).toEqual(["headless", null]);
+    r = { ...base, host: "headless", status: "error" };
+    expect(await view()).toEqual(["headless", { twice: false }]);
+    r = { ...base, host: "headless", status: "error", quickEnds: 2 };
+    expect(await view()).toEqual(["headless", { twice: true }]);
+    // Its first start with no terminal threw: still in a terminal on the record, but stopped.
+    r = { ...base, status: "error", quickEnds: 1 };
+    expect(await view()).toEqual(["terminal", { twice: false }]);
+    // An error in a terminal: not this state (the terminal shows it).
+    r = { ...base, status: "error" };
+    expect(await view()).toEqual(["terminal", null]);
+    await a.close();
+  });
 });

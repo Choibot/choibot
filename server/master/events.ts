@@ -1,8 +1,8 @@
 // server/master/events.ts — turns hub events about console agents into a short
 // digest for the fleet master. In memory only; a restart loses it (spec non-goal).
 // The digest never carries agent-written text: only agent-<id8>, the repo dir
-// name, an event word and a validated GitHub PR URL (a lead's `pr-silent` line adds the
-// worker's title: its lead or the user gave it, one line of at most 40 characters, quoted).
+// name, an event word and a validated GitHub PR URL (a lead's `pr-silent` and `turn-silent` lines
+// add the worker's title: its lead or the user gave it, one line of at most 40 characters, quoted).
 import { basename } from "node:path";
 import type { ConsoleEvent, EventHub } from "../events.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../agents/store.js";
@@ -10,6 +10,7 @@ import { checkTitle } from "../agents/title.js";
 import type { Issue, IssueStore } from "../issues/store.js";
 import type { QueueKind } from "../chief/kinds.js";
 import { AREA_RE } from "../chief/leads/areas.js";
+import { workDirArea } from "../chief/leads/workdir.js";
 import { isAgentItem, type QueueItem } from "../chief/queue/types.js";
 import { NAME_RE as CRON_NAME_RE } from "../../bin/lib/cronspec.js";
 import { COORDINATOR_ID } from "../coordinator/paths.js";
@@ -27,8 +28,10 @@ export type LeadEventKind = "lead-report" | "lead-errored" | "lead-removed" | "l
 // model of it has no room; the model does not work). The agent did not end its work.
 // `pr-silent`: a lead's queue only (chief/leads/quiet.ts): a worker ended the turn in which it
 // opened a pull request, and sent its lead no message.
-export type FleetEventKind = "waiting" | "errored" | "finished" | "pr-opened" | "pr-silent" | "at-limit" | "model-error" | "login-out" | "service-crashed" | "cron-all-clear" | "cron-needs-you" | "cron-ok" | "cron-failed" | LeadEventKind;
-// `title`: pr-silent only, the worker's record label (digestLine checks it).
+// `turn-silent`: the same for a role lead's worker, which has no repo: it ended a turn with no open
+// queue item and no message to its lead.
+export type FleetEventKind = "waiting" | "errored" | "finished" | "pr-opened" | "pr-silent" | "turn-silent" | "at-limit" | "model-error" | "login-out" | "service-crashed" | "cron-all-clear" | "cron-needs-you" | "cron-ok" | "cron-failed" | LeadEventKind;
+// `title`: pr-silent and turn-silent only, the worker's record label (digestLine checks it).
 export type FleetEvent = { agentId: string; repo: string; kind: FleetEventKind; prUrl?: string; title?: string };
 export type QueueDigestEvent = { itemId: string; kind: QueueKind; repo: string };
 export const EVENT_CAP = 50;
@@ -40,7 +43,7 @@ const REPO_RE = /^[\w.-]+$/;
 const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
 // The kinds a digest line may carry. Never `deploy`: the console's own deploy ticket gives the
 // master no event to act on (chief spec §5.7). Checked at run time too, not only by the types.
-const DIGEST_KINDS: ReadonlySet<string> = new Set<QueueKind>(["pr", "choice", "preview", "question", "doc"]);
+const DIGEST_KINDS: ReadonlySet<string> = new Set<QueueKind>(["pr", "choice", "preview", "question", "doc", "site"]);
 
 // The running leads' queues, by lead id (spec §13): the master queue's addQueue
 // puts a copy of a lead's worker's item line in that lead's digest.
@@ -89,9 +92,10 @@ export function digestLine(e: FleetEvent): string {
   if (e.kind === "cron-failed") return `cron ${e.agentId} did-not-finish`;
   // A run that finished with no result line (a task from before the result line): read as before.
   if (e.kind === "cron-ok") return `cron ${e.agentId} ok`;
+  const t = e.title === undefined ? null : checkTitle(e.title);
+  const title = t && "title" in t ? ` ${JSON.stringify(t.title)}` : "";
+  if (e.kind === "turn-silent") return `agent-${e.agentId.slice(0, 8)} ${e.repo}${title} ended its turn with no open ticket and sent you no message: check it`;
   if (e.kind === "pr-silent" && e.prUrl && PR_URL_RE.test(e.prUrl)) {
-    const t = e.title === undefined ? null : checkTitle(e.title);
-    const title = t && "title" in t ? ` ${JSON.stringify(t.title)}` : "";
     const n = e.prUrl.slice(e.prUrl.lastIndexOf("/") + 1);
     return `agent-${e.agentId.slice(0, 8)} ${e.repo}${title} opened pull request #${n} (${e.prUrl}) and sent you no message: check it`;
   }
@@ -130,9 +134,11 @@ export function requeueDigest(items: QueueItem[], events: Pick<EventQueue, "addQ
 
 const STATUS_KIND: Partial<Record<string, FleetEventKind>> = { idle: "waiting", error: "errored", done: "finished" };
 // The failures that must not wait for a digest gap (a lead's inbox reads hasAlert()).
-const ALERT_KINDS: ReadonlySet<FleetEventKind> = new Set<FleetEventKind>(["errored", "at-limit", "model-error", "login-out", "service-crashed", "lead-errored", "pr-silent"]);
-// The status a held line waits in: any other status ends the wait. A held pr-silent line keeps
-// the status of the end of its turn (`ended`).
+const ALERT_KINDS: ReadonlySet<FleetEventKind> = new Set<FleetEventKind>(["errored", "at-limit", "model-error", "login-out", "service-crashed", "lead-errored", "pr-silent", "turn-silent"]);
+// The held lines that wait for no time.
+const AT_ONCE: ReadonlySet<FleetEventKind> = new Set<FleetEventKind>(["pr-silent", "turn-silent"]);
+// The status a held line waits in: any other status ends the wait. A held pr-silent or turn-silent
+// line keeps the status of the end of its turn (`ended`).
 type Held = { ev: FleetEvent; since: number; checked?: "pending" | "ok"; ended?: "done" | "idle" };
 const heldStatus = (h: Pick<Held, "ev" | "ended">): string => h.ended ?? (h.ev.kind === "finished" ? "done" : "idle");
 
@@ -192,7 +198,8 @@ export class EventQueue {
 
   async onEvent(e: ConsoleEvent): Promise<void> {
     if (e.type === "agent-status") {
-      if (this.lastStatus.get(e.agentId) === e.status) return;
+      const prev = this.lastStatus.get(e.agentId);
+      if (prev === e.status) return;
       this.lastStatus.set(e.agentId, e.status);
       // The agent runs again, ended or failed: its wait is over (a held `finished`: it runs again).
       const h = this.held.get(e.agentId);
@@ -200,7 +207,8 @@ export class EventQueue {
       // Ended on purpose by the console (a sign-out of its login): no "finished" line.
       if (e.quiet) return;
       const kind = STATUS_KIND[e.status];
-      if (kind) await this.addFor(e.agentId, kind);
+      // Idle after an end is a resume: no turn ended.
+      if (kind) await this.addFor(e.agentId, kind, undefined, false, prev === "done" || prev === "error");
     } else if (e.type === "agent-stop") {
       // The hook route saw that a limit cut the agent: an alert, at once, with the reason.
       await this.addFor(e.agentId, e.why === "limit" ? "at-limit" : e.why === "login" ? "login-out" : "model-error", undefined, true);
@@ -233,7 +241,7 @@ export class EventQueue {
     return this.addFor(agentId, "pr-opened", prUrl, true);
   }
 
-  private async addFor(agentId: string, kind: FleetEventKind, prUrl?: string, alert = false): Promise<void> {
+  private async addFor(agentId: string, kind: FleetEventKind, prUrl?: string, alert = false, resumed = false): Promise<void> {
     if (this.d.acted.recent(agentId)) return;
     const rec = await this.d.agents.load(agentId);
     if (!rec) return;
@@ -266,27 +274,38 @@ export class EventQueue {
     // alert) unless the worker sent it a message or holds an open or snoozed item (explained).
     // Explained: the line stays held as any other (the 15-minute rule). A failed check gives the
     // line, as in heldPasses.
+    // A role lead's worker opens no PR: the end of each turn gets the same check. Not while its
+    // background work runs: the 15-minute rule, which reads that work again. Also not for an idle
+    // with no turn behind it (a resume, a worker that waits for a login).
     const lead = this.d.quiet.lead;
     const pr = lead ? prOfTurn(rec) : null;
-    if (!lead || !pr || this.prTold.get(agentId) === pr) return;
+    const turned = !resumed && rec.turnAt !== undefined && !rec.waitsLogin;
+    const roleTurn = !pr && kind === "waiting" && turned && this.inWorkFolder(rec) && !bgWorks(rec);
+    if (!lead || (!roleTurn && (!pr || this.prTold.get(agentId) === pr))) return;
     const explained = await lead.explained(agentId).catch(() => false);
     if (this.held.get(agentId) !== h) return;
-    this.prTold.set(agentId, pr);
+    if (pr) this.prTold.set(agentId, pr);
     if (explained) return;
     h.ended = kind === "finished" ? "done" : "idle";
-    h.ev = { ...ev, kind: "pr-silent", prUrl: pr, ...(rec.label ? { title: rec.label } : {}) };
+    h.ev = { ...ev, ...(pr ? { kind: "pr-silent", prUrl: pr } : { kind: "turn-silent" }), ...(rec.label ? { title: rec.label } : {}) };
     h.checked = "ok";
+  }
+
+  // A lead's queue: a worker in the work folder of this lead's area (chief/leads/workdir.ts).
+  private inWorkFolder(rec: AgentRecord): boolean {
+    return !rec.repo && rec.cwd !== undefined && this.d.noRepoLabel !== undefined && workDirArea(rec.cwd) === this.d.noRepoLabel;
   }
 
   // Quiet policy: what a held waiting is now. `over`: the agent's last status
   // is not idle (its running event overtook the record load of its idle
   // event). `due`: blocked for BLOCKED_ALERT_MS, and the user did not type to
   // the agent within the presence window — an alert.
-  // A pr-silent line waits for no time: it is due at once, but also not while the user is present.
+  // A pr-silent or turn-silent line waits for no time: it is due at once, but also not while the
+  // user is present.
   private heldState(agentId: string, h: Held): "over" | "due" | "held" {
     const st = this.lastStatus.get(agentId);
     if (st !== undefined && st !== heldStatus(h)) return "over";
-    const blockedMs = h.ev.kind === "pr-silent" ? 0 : (this.d.quiet?.blockedMs ?? BLOCKED_ALERT_MS);
+    const blockedMs = AT_ONCE.has(h.ev.kind) ? 0 : (this.d.quiet?.blockedMs ?? BLOCKED_ALERT_MS);
     return this.now() - h.since >= blockedMs && !this.d.quiet?.userPresent(agentId) ? "due" : "held";
   }
 
@@ -331,8 +350,8 @@ export class EventQueue {
   // A failure line waits: a lead's inbox then sends at once, not after its digest gap.
   hasAlert(): boolean {
     for (const ev of this.items.values()) if (ALERT_KINDS.has(ev.kind)) return true;
-    // A due pr-silent line is still held: digest() releases it, so the gap must not wait.
-    for (const [agentId, h] of this.held) if (h.ev.kind === "pr-silent" && this.heldState(agentId, h) === "due") return true;
+    // A due line of these kinds is still held: digest() releases it, so the gap must not wait.
+    for (const [agentId, h] of this.held) if (AT_ONCE.has(h.ev.kind) && this.heldState(agentId, h) === "due") return true;
     return false;
   }
 

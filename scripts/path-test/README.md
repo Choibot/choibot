@@ -25,12 +25,13 @@ path), `--until <step>` (stop after that step), `--only a`, `--only b` or `--onl
 three installs), `--keep` (leave the installs running to look at them; the test then prints how
 to stop them), `--terminal` (installs from before: see below). `--headless-leads` has no effect:
 each lead of the run with no option has no terminal. With `--terminal`, `--headless-leads` makes
-the test exit with code 2.
+the test exit with code 2. `--edition local-mac` runs path L in place of A, B and C (see below);
+`--pictures <folder>` gives path L's pictures one more place.
 
 ## The run with no option: agents with no terminal
 
 Each install is as set-up makes it: its settings file has `CLAUDE_ONE_SIGN_IN=1`,
-`AGENT_HEADLESS=1` and `AGENT_HEADLESS_LEADS=1` (steps a1, b2 and c1 check the three lines). Each
+`AGENT_HEADLESS=1`, `AGENT_HEADLESS_LEADS=1` and `AGENT_HEADLESS_CHIEF=1` (steps a1, b2 and c1 check the four lines). Each
 lead and each helper runs as `claude -p` with a message stream. The fake agent is that session
 (`fakes/agent`, in stream mode).
 
@@ -93,10 +94,11 @@ in a terminal and Settings refuses the switches.
 CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path --terminal
 ```
 
-The state of an install from before. Set-up writes the three switches. The fake `systemctl`
-removes the three lines from the settings file before the first start of the console
-(`state/drop-env`, used once; for B, at the first start that succeeds, step b2). Steps a1, b2 and
-c1 check that the file then has none of them. Step a28 (a second run of the install line: the
+The state of an install from before. Set-up writes the four switches. Before the first start of
+the console (used once; for B, at the first start that succeeds, step b2), the fake `systemctl`
+removes the `CLAUDE_ONE_SIGN_IN` line (`state/drop-env`) and gives the three `AGENT_HEADLESS*`
+keys the value 0 (`state/zero-env`): with no value they would be on. Steps a1, b2 and
+c1 check that the file then has no sign-in line and the three keys = 0. Step a28 (a second run of the install line: the
 SHA-256 of the settings file stays) proves that a second set-up run keeps that state. Leads and
 helpers run in a terminal, as before. At the end, steps s1-s9 press the button of the row
 “No terminal” (Settings, section “Agents with no terminal”) on install A (as the paired device):
@@ -203,6 +205,45 @@ closes as "Branch merged" → the set-up is done → gh was called only to read 
 a push or a pull request. With `--shots <folder>` it also saves pictures of these screens
 (`nogh-<n>.png`) and one line for each in `nogh-captions.txt`.
 
+## The local edition: path L
+
+```
+CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> pnpm test:path:local [--pictures <folder>]
+```
+
+`--edition local-mac` (the same as `pnpm test:path:local`) makes ONE install, L, in place of A, B
+and C, then the end steps z1-z4. It is install C with the mark of the local edition: no Tailscale,
+no GitHub login, and `CHOIBOT_EDITION=local-mac` in the env of the console (`state/service-env`).
+The browser opens `http://localhost:<port>` with no map of names.
+
+- l1: the install line; the console runs with the mark, and `GET /api/version` says `local-mac`.
+- l2: requests with a set Host header (to 127.0.0.1): a foreign Host (`evil.example`, `127.0.0.2`,
+  another port, no port) gets 403 and the line “Open ChoiBot at http://localhost:<port>.” on a
+  page, an /api route, the event stream and a socket. `localhost`, `127.0.0.1` and `[::1]` with
+  the port get the answer of before.
+- l3: before the pairing, only the pairing screen; the routes of a paired device refuse.
+- l4: the first device pairs at localhost, the Claude login on the page; with the device's token
+  the three loopback Hosts open the event stream (200) and a socket (101).
+- l5: the Set-up page says “this Mac”, never “your server”, and has no step of the private
+  address or the phone.
+- l6: Settings › Devices › Add a device says “Only a browser on this Mac can open the
+  console.”, with no SSH tunnel and no Tailscale help.
+- l7: an agent (the fake agent, no pull request) ends a turn; the test writes `slept` into its
+  record as the store writes it. Its page shows “This computer slept.”; after “go on” (its next
+  UserPromptSubmit hook) the line goes and the record has no `slept`.
+
+Pictures (at 1280x900 and 390x844) go to the output folder and, with `--pictures <folder>`, to
+that folder: `setup-1280.png`, `setup-390.png`, `settings-1280.png`, `settings-390.png`,
+`agent-slept-1280.png`, `agent-slept-390.png`. A run with no failure removes the output folder.
+The pictures hold test data only: after the login, l4 takes the made-up e-mail address out of the
+test home's `.claude.json`, and a picture step fails if the page text has an e-mail address or
+the name of the machine.
+
+Path L does not prove: the console in a real Linux guest on a Mac (Lima) or a PC (WSL2), the
+port forward from the host, a browser on the host, a real sleep and wake (the test writes the
+mark; the wake check itself runs only in its unit test), a real page of another site that sends
+requests to localhost, and `local-windows` (“this PC”).
+
 ## What this test can NOT prove on one machine, and the check a person does
 
 Each line is a thing that a fake stands for. Do these checks on the first real server.
@@ -269,3 +310,32 @@ CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> node scripts/path-test/onesi
   `one-sign-in-4.png` (a lead that waits for the sign-in).
 - Exit code 0: each step passed. 1: a step failed (the output folder stays, with a `<step>.log`
   and the boot logs). 2: no browser, or a bad `FAKE_ARGV`. Run time: about 1 minute 30 seconds.
+
+## The no-terminal proofs (a separate command)
+
+`scripts/path-test/terminal-end.mjs` proves the fleet master, the Coordinator and the leads with
+no terminal on real console processes, the fake claude (`claude -p` in stream mode and the fake
+TUI), the fake helper and the fake Telegram. It is not part of `pnpm test:path`.
+
+```
+CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> node scripts/path-test/terminal-end.mjs [--only <1-4>] [--shots <folder>] [--keep] [--out <folder>]
+```
+
+- Instance N: strong protection with the one sign-in (as onesignin.mjs, made-up uids, the fake
+  helper). Scene 1 (a page message, a Telegram line, a line that waits for the end of a turn, a
+  ticket answer, an event digest of the Coordinator, a restart with `--resume`, the usage-limit
+  stop) and scene 4 (the master's claude ends with an error at once, two times; the stopped line).
+- Instance U: basic protection; the server runs in a transient user unit
+  (`choibot-scratch-<tag>.service`, the dev server), so that the Settings press can restart it.
+  Scene 2 (an update from the 0 lines of an older release: the agents move with the same
+  sessions, each waiting message arrives one time, a lead in a turn moves when its turn ends), the
+  Continue of the limit ticket (scene 1), and scene 3 ("Use terminals" waits for the end of a
+  turn; "Turn on" moves the agents back).
+- `--shots`: `<screen>-desktop.png` (1280x800) and `<screen>-phone.png` (390x844) for the screens
+  lead-menu, master, coordinator, settings-on, settings-off, stopped-once, stopped-twice and
+  terminal-still.
+- `--keep`: the two instances stay up at the end, and so does the output folder (the last lines
+  give their roots, ports and unit); stop them by their unit and `chief-instance.sh down`.
+- The fake claude posts no hook: the test posts the UserPromptSubmit and Stop hooks that Claude
+  posts, also for a line that the console writes (Telegram, a ticket answer).
+- Exit code 0: each step passed. 1: a step failed (the output folder stays). 2: no browser.

@@ -32,7 +32,7 @@ export const WRITABLE_KEYS = [
   "AGENT_MODEL",
   // The build method switch (server/settings/method.ts): "1" or "0".
   SPEC_FIRST_KEY,
-  // The three switches of the agents with no terminal (server/settings/noterminal.ts): "1" only.
+  // The switches of the agents with no terminal (server/settings/noterminal.ts): "0" or "1".
   ...NO_TERMINAL_KEYS,
 ] as const;
 export type WritableKey = (typeof WRITABLE_KEYS)[number];
@@ -47,11 +47,12 @@ const VALUE_RE_OF: Partial<Record<WritableKey, RegExp>> = {
   FILES_REFUSED_EXTRA: /^(?=.{1,4000}$)\/[A-Za-z0-9._\/-]*(:\/[A-Za-z0-9._\/-]*)*$/,
   // One absolute path: letters, digits, ".", "_", "-" and "/", no empty, "." or ".." part, max 500.
   SHARE_TOOL: SHARE_TOOL_RE,
-  // The switches of the agents with no terminal: the server only turns them on.
-  ...Object.fromEntries(NO_TERMINAL_KEYS.map((k) => [k, /^1$/])),
+  // The switches of the agents with no terminal: the three headless keys take "0" or "1"; the one
+  // sign-in takes "1" only.
+  ...Object.fromEntries(NO_TERMINAL_KEYS.map((k) => [k, k === "CLAUDE_ONE_SIGN_IN" ? /^1$/ : /^[01]$/])),
 };
 const validValue = (k: string, v: string): boolean => (VALUE_RE_OF[k as WritableKey] ?? VALUE_RE).test(v);
-// The server never removes a switch of the agents with no terminal (no turn-off in this version).
+// The server never removes a switch of the agents with no terminal (a turn-off writes "0").
 const NO_TERMINAL: ReadonlySet<string> = new Set(NO_TERMINAL_KEYS);
 
 export class EnvWriteError extends Error {}

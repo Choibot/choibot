@@ -8,7 +8,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { preferredAccountIfExists } from "../../agents/accounts.js";
 import { runGit } from "../../agents/git.js";
-import { moveLeadHost, refuseRoleAgent, resumeAgent, wantedHost, type RecoveryCtx } from "../../agents/recovery.js";
+import { MOVE_IDLE_ERR, moveLeadHost, refuseRoleAgent, resumeAgent, wantedHost, type RecoveryCtx } from "../../agents/recovery.js";
 import { hostOf } from "../../agents/host.js";
 import { WHY_TERMINAL, headless } from "../../agents/headless/wiring.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../../agents/store.js";
@@ -26,6 +26,7 @@ import { AREA_RE, LEAD_REMOVED_ERR, leadId, type AreaStore } from "./areas.js";
 import { leadLegacyHome } from "./prompt.js";
 import { ROLE_STRONG_ERR, roleById } from "./roles.js";
 import { hardenedDeployment } from "../hardened.js";
+import { OUTPUT_QUIET_MS } from "../relaunch.js";
 import { leadDigestGap, leadQuiet, type LeadQuietDeps } from "./quiet.js";
 
 export { leadId };
@@ -111,21 +112,91 @@ export async function ensureLeadsAtBoot(d: LeadDeps): Promise<string[]> {
   return out;
 }
 
-// A live idle lead whose host is not the wanted one (AGENT_HEADLESS_LEADS changed, or the user's
-// choice) moves now; a running one moves at its next start (resumeAgent decides its host). A live
-// lead with no terminal stays when only the boot's hold keeps new starts in a terminal (no systemd
-// user scope, a Claude below the floor of the stream path, or a helper that did not answer:
-// headless/wiring.ts hold): a hold never stops a live scope.
-async function moveAtBoot(d: LeadDeps, id: string): Promise<void> {
+// A live idle persistent agent whose host is not the wanted one (its switch changed, or the user's
+// choice for a lead) moves now. A live one with no terminal stays when only the boot's hold keeps
+// new starts in a terminal (no systemd user scope, a Claude below the floor of the stream path, or
+// a helper that did not answer: headless/wiring.ts hold): a hold never stops a live scope. The
+// leads here; the fleet master and the Coordinator from index.ts at boot.
+// One that cannot move now (in a turn, not idle for the move, or from a terminal with recent
+// output: a turn that started while the console was down prints on) gets one check each
+// MOVE_CHECK_MS in the background (the boot does not wait), for at most MOVE_WAIT_MS. A program
+// with no terminal never ends by itself: without these checks it would not move. One loop per id.
+export async function moveAtBoot(d: Pick<LeadDeps, "store" | "recoveryCtx">, id: string, o: MoveWaitOpts = {}): Promise<void> {
+  if (moving.has(id)) return;
+  const token = Symbol(id);
+  moving.set(id, token);
+  let loop = false;
+  try {
+    const rec = await d.store.load(id);
+    if (!rec) return;
+    const want = wantedHost(rec);
+    if ((await moveStep(d, id, want, o)) !== "wait") return;
+    loop = true;
+    void moveLoop(d, id, want, token, o);
+  } finally {
+    if (!loop && moving.get(id) === token) moving.delete(id);
+  }
+}
+
+// The checks of a boot move.
+export const MOVE_CHECK_MS = 5_000, MOVE_WAIT_MS = 24 * 60 * 60_000;
+export type MoveWaitOpts = { sleep?: (ms: number) => Promise<void>; now?: () => number; log?: (s: string) => void };
+// The id of each agent with a loop of checks, and the token of that loop.
+const moving = new Map<string, symbol>();
+// Ends each loop at its next check (the tests).
+export function endBootMoves(): void { moving.clear(); }
+
+const logOf = (o: MoveWaitOpts) => o.log ?? ((s: string) => console.warn(s));
+const where = (want: "terminal" | "headless") => (want === "headless" ? "no terminal" : "its terminal");
+
+// Output in the last OUTPUT_QUIET_MS (relaunch.ts) on the agent's terminal.
+function outputRecent(d: Pick<LeadDeps, "recoveryCtx">, id: string, o: MoveWaitOpts): boolean {
+  const at = d.recoveryCtx.terminals.lastOutputAt?.(id);
+  return at !== undefined && (o.now ?? Date.now)() - at < OUTPUT_QUIET_MS;
+}
+
+// One try, with the record and its host read again. "stop": on its wanted host, the wanted host
+// changed, no record, removed, a program that does not run ("done", "error": its next start takes
+// the wanted host), held, the move done, or an error (one line). "wait": try again later (also
+// while a failed stream check holds a move to no terminal).
+async function moveStep(d: Pick<LeadDeps, "store" | "recoveryCtx">, id: string, want: "terminal" | "headless", o: MoveWaitOpts): Promise<"stop" | "wait"> {
   const rec = await d.store.load(id);
-  if (!rec || rec.status !== "idle") return;
-  const want = wantedHost(rec);
-  if ((hostOf(id) ? "headless" : "terminal") === want) return;
+  if (!rec || rec.removedAt !== undefined) return "stop";
+  // A failed stream check (headless/wiring.ts) holds every new agent in a terminal until a later
+  // check passes: no terminal stays the wanted host, so wait.
+  const checkFailed = want === "headless" && headless()?.streamCheckFailed() === true;
+  if (!checkFailed && wantedHost(rec) !== want) return "stop";
+  if ((hostOf(id) ? "headless" : "terminal") === want) return "stop";
+  if (rec.status === "running") return "wait";
+  if (rec.status !== "idle") return "stop";
+  if (checkFailed) return "wait";
   const why = headless()?.whyTerminal(rec);
   const held = why === WHY_TERMINAL.noScope || why === WHY_TERMINAL.oldClaude || why === WHY_TERMINAL.noAnswer || why === WHY_TERMINAL.otherForm;
-  if (want === "terminal" && held) return;
+  if (want === "terminal" && held) return "stop";
+  if (want === "headless" && outputRecent(d, id, o)) return "wait";
   const r = await moveLeadHost(rec, want, d.recoveryCtx, { boot: true });
-  if (!r.ok) console.warn(`[chief] ${id}: not moved to ${want === "headless" ? "no terminal" : "its terminal"} at boot: ${r.why}`);
+  if (r.ok) return "stop";
+  if (r.why === MOVE_IDLE_ERR) return "wait";
+  logOf(o)(`[chief] ${id}: not moved to ${where(want)} at boot: ${r.why}`);
+  return "stop";
+}
+
+async function moveLoop(d: Pick<LeadDeps, "store" | "recoveryCtx">, id: string, want: "terminal" | "headless", token: symbol, o: MoveWaitOpts): Promise<void> {
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref?.(); }));
+  const until = now() + MOVE_WAIT_MS;
+  try {
+    while (now() < until) {
+      await sleep(MOVE_CHECK_MS);
+      if (moving.get(id) !== token) return;
+      if ((await moveStep(d, id, want, o)) === "stop") return;
+    }
+    logOf(o)(`[chief] ${id}: not moved to ${where(want)} in ${MOVE_WAIT_MS / 3_600_000} h after the boot; it moves at its next start`);
+  } catch (e) {
+    logOf(o)(`[chief] ${id}: boot move to ${where(want)} failed: ${errText(e)}`);
+  } finally {
+    if (moving.get(id) === token) moving.delete(id);
+  }
 }
 
 // One runtime per lead with a record, before anything can emit: a dead lead

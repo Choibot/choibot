@@ -28,6 +28,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { createServer as createTlsServer, type Server as TlsServer } from "node:tls";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { isSitePreviewRequest, SITE_PREVIEW_ROUTE } from "./sites/preview.js";
 
 export const PROXY_TOKEN_HEADER = "x-console-proxy-token";
 export const PROXY_ENV = {
@@ -247,12 +248,14 @@ const ICONS = new Set(["/favicon.ico", "/icon.svg", "/apple-icon.png"]);
 const isApiPath = (url: string): boolean => { const p = url.split("?")[0]; return p === "/api" || p.startsWith("/api/"); };
 
 // What a marked request may reach with NO device proof. `route` is the route pattern that matched
-// (the app shell is the page catch-all only). A path with dot segments, encoded slashes or dots,
-// or a backslash is never allowed.
+// (the app shell is the page catch-all only; a site preview's files are their route only). A path
+// with dot segments, encoded slashes or dots, or a backslash is never allowed.
 export function allowedWithoutDevice(method: string, url: string, route: string | undefined, pageRoute: string, upgrade: boolean): boolean {
   if (upgrade) return false;
   const path = url.split("?")[0];
   if (/\/\.\.?(\/|$)|%2e|%2f|%5c|\\/i.test(path)) return false;
+  // A file of a site preview: the key in the address is the check (server/sites/previewRoutes.ts).
+  if (route === SITE_PREVIEW_ROUTE && isSitePreviewRequest(method, url)) return true;
   if (PAIRING_ROUTES.includes(`${method} ${route ?? ""}`)) return true;
   if (method !== "GET" && method !== "HEAD") return false;
   if (route !== pageRoute) return false;

@@ -10,6 +10,7 @@
     "start": "NODE_ENV=production TSX_DISABLE_CACHE=1 tsx server/index.ts",
     "test": "vitest run",
     "test:path": "node scripts/path-test/run.mjs",
+    "test:path:local": "node scripts/path-test/run.mjs --edition local-mac",
     "typecheck": "tsc --noEmit",
     "choibot": "TSX_DISABLE_CACHE=1 tsx bin/choibot.ts",
     "choi": "TSX_DISABLE_CACHE=1 tsx bin/choibot.ts"

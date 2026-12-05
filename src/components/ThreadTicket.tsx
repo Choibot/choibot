@@ -10,11 +10,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isUndelivered } from "../../server/chief/queue/sections";
+import { siteChecksLine, siteFilesLine } from "../../server/sites/summary";
 import { linkParts } from "../lib/linkify";
 import { openLink, previewSrc } from "../lib/queue";
 import { undeliveredText } from "../lib/queueActions";
 import { measureCard, type CardPlace } from "../lib/queueGuard";
-import { detailActions, isPin, isReview, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isPin, isReview, isSite, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { useOnScreen, usePrCi } from "../lib/prCi";
 import { usePinAnswer, usePrChecking } from "../lib/useQueueRun";
@@ -135,7 +136,8 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
   const checking = usePrChecking(i.id);
   // A pin ticket's answer is not optimistic: its buttons wait, and a refusal shows at them.
   const pinAnswer = usePinAnswer(i.id);
-  const pinAsk = isPin(i);
+  // A site ticket the same (Keep, Replace or No).
+  const pinAsk = isPin(i) || isSite(i);
   const previewUrl = i.preview?.url;
 
   useLayoutEffect(() => {
@@ -195,6 +197,8 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
       {i.html && <div className={s.ro}>This ticket has a page: see it in the Queue.</div>}
       {i.doc && <div className={s.ro}>This ticket has a document: see it in the Queue.</div>}
       {i.files && i.files.length > 0 && <div className={s.ro}>This ticket has files: download them in the Queue.</div>}
+      {i.site && <div className={s.ro}>{siteFilesLine(i.site)}</div>}
+      {i.site && siteChecksLine(i.site) && <div className={s.ro}>{siteChecksLine(i.site)}</div>}
       {pr && (
         <div className={s.facts}>
           <span>Checks: <ChecksFact view={ci} pr={pr} onToggle={onToggle}>{pr.checks ?? "unknown"}</ChecksFact></span>
@@ -238,8 +242,8 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
             if (a.id === "approve" || a.id === "accept") {
               return <button key={a.id} type="button" className={`${s.b} ${s.pri}`} onClick={click({ t: a.id })}>{a.label}</button>;
             }
-            if (a.id === "pin" || a.id === "no") {
-              return <button key={a.id} type="button" className={a.id === "pin" ? `${s.b} ${s.pri}` : s.b} disabled={pinAnswer.busy} onClick={click({ t: a.id })}>{a.label}</button>;
+            if (a.id === "pin" || a.id === "keep" || a.id === "replace" || a.id === "no") {
+              return <button key={a.id} type="button" className={a.id !== "no" ? `${s.b} ${s.pri}` : s.b} disabled={pinAnswer.busy} onClick={click({ t: a.id })}>{a.label}</button>;
             }
             if (i.kind === "question") return null; // its reply box is open
             return <button key={a.id} type="button" className={s.b} aria-expanded={showReply} onClick={click({ t: a.id } as QueueAction)}>{a.label}</button>;

@@ -223,3 +223,17 @@ describe("formatAnswerLine: a pin ticket", () => {
     expect(() => formatAnswerLine(pin, ans({ value: "pin", by: "master", ruleIds: ["r_abc12"] }))).toThrow();
   });
 });
+
+// A site ticket (server/sites): its agent gets one word.
+describe("formatAnswerLine: a site ticket", () => {
+  const site = mk({ kind: "site", choice: undefined, site: { id: "s00000001", files: 1, bytes: 1, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 } });
+  it("kept, replaced or no", () => {
+    expect(formatAnswerLine(site, ans({ value: "keep" }))).toBe("[queue q7k2m9x1a] site: kept");
+    expect(formatAnswerLine(site, ans({ value: "replace" }))).toBe("[queue q7k2m9x1a] site: replaced");
+    expect(formatAnswerLine(site, ans({ value: "no" }))).toBe("[queue q7k2m9x1a] site: no");
+  });
+  it("any other value, or an answer that is not the person's, gives no line", () => {
+    expect(() => formatAnswerLine(site, ans({ value: "reply", text: "keep it" }))).toThrow();
+    expect(() => formatAnswerLine(site, ans({ value: "keep", by: "master", ruleIds: ["r_abc12"] }))).toThrow();
+  });
+});

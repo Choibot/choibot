@@ -22,6 +22,7 @@ import { ClaudeLogin } from "./ClaudeLogin";
 import { Block, cx as s, Empty, ErrorLine, Note, Row, StatusLine, type SectionProps } from "./kit";
 import b from "./Brain.module.css";
 import m from "../LoginLimitLine.module.css";
+import { computerWord } from "../../lib/edition";
 
 type Seen = { read: Read<AccountInfo>; preferred: string; oneSignIn?: OneSignInState | null };
 const seen = viewMemory<Seen>(1);
@@ -169,7 +170,7 @@ export function AccountsSettings(_: SectionProps) {
               {parts.signOut && signing !== a.id && (
                 <button type="button" className={`${s.btn} ${s.quiet} ${b.small}`} disabled={busy} data-part="sign-out"
                   onClick={() => { setSigning(a.id); setMoving(null); setOpen(null); setSaid(""); }}
-                  title="Your server forgets this login. The page says first what happens to its agents.">Sign out</button>
+                  title={`${computerWord({ start: true })} forgets this login. The page says first what happens to its agents.`}>Sign out</button>
               )}
             </span>
           </Row>
@@ -260,7 +261,7 @@ export function AccountsSettings(_: SectionProps) {
       {rows.some((a) => a.persistent) && (
         <Note>Your assistant (the fleet master), the leads and the helper that turns events into tickets have a sign-in of their own. Use the same Claude account and plan: this is a second sign-in, not a second plan. Then your agents cannot act as them.</Note>
       )}
-      {mode !== "active" && <Note>You log in on this page: the console shows the sign-in page of Claude and takes its code. New agents start on the default login. When that login is at its limit, a new agent starts on a login with room. When a login is signed out or at its limit, its row has a button that moves all its agents to another login. Sign out makes your server forget a login: the page says first what happens to its agents.</Note>}
+      {mode !== "active" && <Note>You log in on this page: the console shows the sign-in page of Claude and takes its code. New agents start on the default login. When that login is at its limit, a new agent starts on a login with room. When a login is signed out or at its limit, its row has a button that moves all its agents to another login. Sign out makes {computerWord()} forget a login: the page says first what happens to its agents.</Note>}
     </>
   );
 }

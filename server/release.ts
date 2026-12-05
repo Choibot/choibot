@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { listenerKind } from "./frontproxy.js";
+import { edition } from "./edition.js";
 
 export const RELEASE_FILE = "release.json";
 // Open also while a new install waits for its first device (chief/firstrun.ts): the updater's check
@@ -70,6 +71,9 @@ export type VersionInfo = {
   builtAt: string | null;
   // Set when the facts do not agree (a release.json that does not parse, or another build).
   problem?: string;
+  // A local edition only (server/edition.ts): the console runs on a person's own computer. The
+  // server edition's answer has no such field.
+  edition?: "local-mac" | "local-windows";
 };
 
 export function versionInfo(dir: string): VersionInfo {
@@ -92,7 +96,10 @@ export function versionInfo(dir: string): VersionInfo {
 // pairing (chief/firstrun.ts). Read once, at boot: the
 // build and the release of a running server do not change on disk while it runs.
 export function registerVersionApi(app: FastifyInstance, info: VersionInfo): void {
-  app.get(VERSION_ROUTE, async () => info);
+  app.get(VERSION_ROUTE, async () => {
+    const e = edition();
+    return e === "server" ? info : { ...info, edition: e };
+  });
 }
 
 // The version for the door (the front proxy, server/frontproxy.ts): on EVERY answer of the private

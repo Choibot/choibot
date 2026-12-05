@@ -341,6 +341,60 @@ describe("the pin ticket", () => {
   });
 });
 
+// A site ticket (server/sites): the agent offers a folder of web files; the console keeps a copy.
+describe("the site ticket", () => {
+  const siteQ = { kind: "site", title: "Landing page", body: "The new landing page, ready to look at." };
+  const siteItem: QueueItem = { ...item("site"), site: { id: "s12345678", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 } };
+  const newVersion: QueueItem = { ...siteItem, site: { ...siteItem.site!, replaces: "sabcdefgh", replacesTitle: "Landing page" } };
+  it("takes the folder and its file list, and a kept site to replace", () => {
+    expect(parseAddInput({ ...siteQ, site: { dir: "dist", files: ["index.html", "css/a.css"] } }, noPreview)).toEqual({
+      ok: true, value: { ...siteQ, site: { dir: "dist", files: ["index.html", "css/a.css"] } },
+    });
+    expect(parseAddInput({ ...siteQ, site: { dir: "dist", files: ["index.html"], replaces: "sabcdefgh" } }, noPreview)).toEqual({
+      ok: true, value: { ...siteQ, site: { dir: "dist", files: ["index.html"], replaces: "sabcdefgh" } },
+    });
+  });
+  it("site is required for a site item, and only for one", () => {
+    expect(err(parseAddInput(siteQ, noPreview))).toBe("site: is required for site items");
+    expect(err(parseAddInput({ kind: "question", title: "t", body: "b", site: { dir: "dist", files: ["index.html"] } }, noPreview)))
+      .toBe("site: is only for site items");
+    expect(err(parseAddInput({ kind: "doc", title: "t", body: "b", doc: { file: "a.md" }, site: { dir: "dist", files: ["index.html"] } }, noPreview)))
+      .toBe("site: is only for site items");
+  });
+  it("refuses a bad folder, a bad list, a bad replaces id and other keys", () => {
+    const bad: unknown[] = [
+      { files: ["index.html"] }, { dir: "", files: ["index.html"] }, { dir: "a\u0000b", files: ["index.html"] },
+      { dir: "dist" }, { dir: "dist", files: [] }, { dir: "dist", files: "index.html" }, { dir: "dist", files: [5] },
+      { dir: "dist", files: [""] }, { dir: "dist", files: ["x".repeat(513)] },
+      { dir: "dist", files: Array.from({ length: 1001 }, (_, i) => `f${i}.html`) },
+      { dir: "dist", files: ["index.html"], replaces: "q12345678" }, { dir: "dist", files: ["index.html"], replaces: "../s1234567" },
+      { dir: "dist", files: ["index.html"], extra: 1 }, "dist", null, ["dist"],
+    ];
+    for (const site of bad) expect(parseAddInput({ ...siteQ, site }, noPreview).ok, JSON.stringify(site)).toBe(false);
+    expect(err(parseAddInput({ ...siteQ, site: { dir: "dist", files: ["index.html"], replaces: "x" } }, noPreview)))
+      .toBe("site.replaces: must be a site id");
+  });
+  it("a site ticket has no page, no files and no pin of its own", () => {
+    const site = { dir: "dist", files: ["index.html"] };
+    expect(err(parseAddInput({ ...siteQ, site, html: { file: "a.html" } }, noPreview))).toBe("html: is not for site tickets");
+    expect(err(parseAddInput({ ...siteQ, site, files: [{ file: "a.zip" }] }, noPreview))).toBe("files: is not for site tickets");
+  });
+  it("the person answers keep or no; a new version: replace or no; no text, no image", () => {
+    expect(validateUserAnswer(siteItem, { value: "keep" })).toEqual({ ok: true, value: "keep" });
+    expect(validateUserAnswer(siteItem, { value: "no" })).toEqual({ ok: true, value: "no" });
+    expect(validateUserAnswer(siteItem, { value: "replace" })).toEqual({ ok: false, error: "value must be keep or no" });
+    expect(validateUserAnswer(newVersion, { value: "replace" })).toEqual({ ok: true, value: "replace" });
+    expect(validateUserAnswer(newVersion, { value: "no" })).toEqual({ ok: true, value: "no" });
+    expect(validateUserAnswer(newVersion, { value: "keep" })).toEqual({ ok: false, error: "value must be replace or no" });
+    for (const v of ["approve", "reply", "pin", "A", ""]) expect(validateUserAnswer(siteItem, { value: v }).ok, v).toBe(false);
+    expect(validateUserAnswer(siteItem, { value: "keep", images: ["d-0123456789abcdef.png"] }).ok).toBe(false);
+    expect(validateUserAnswer(siteItem, { value: "keep", text: "yes" })).toEqual({ ok: false, error: "a site answer takes no text" });
+  });
+  it("a site item takes no recommend", () => {
+    expect(err(parseRecommend(siteItem, { value: "keep", why: "w", ruleIds: ["r_abc12"] }))).toBe("a site item takes no recommend");
+  });
+});
+
 describe("parseAddInput files (files for the user to save)", () => {
   const q = { kind: "question", title: "The video", body: "The MP4 of the post." };
   const yes = { previewEnabled: true };

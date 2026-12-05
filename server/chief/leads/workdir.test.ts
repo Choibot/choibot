@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import Fastify from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAgentApi } from "../../agents/api.js";
 import { EventHub } from "../../events.js";
 import { SessionStore, type AgentRecord } from "../../agents/store.js";
@@ -14,7 +14,7 @@ import { registerFilesApi } from "../../files/api.js";
 import { listRepos as ghListRepos } from "../../gh/repos.js";
 import { ROLE_STRONG_ERR } from "./roles.js";
 import {
-  ROLE_WORKER_NO_ROLE_ERR, WORK_FOLDER, areaWorkDir, checkAreaWorkDir, ensureAreaWorkDir, workDirArea, workFolderArea, workerLaunchRole,
+  ROLE_WORKER_NO_ROLE_ERR, WORK_FOLDER, areaWorkDir, checkAreaWorkDir, ensureAreaWorkDir, workDirArea, workFiles, workFolderArea, workerLaunchRole,
 } from "./workdir.js";
 
 const run = promisify(execFile);
@@ -269,6 +269,38 @@ describe("the work folder is not a project", () => {
   });
 });
 
+describe("workFiles: the list of a work folder", () => {
+  it("the regular files of the folder and its sub-folders, by path; no link, no name with a dot in front", async () => {
+    const dir = await ensureAreaWorkDir(ws, "research");
+    await mkdir(join(dir, "sources", "old"), { recursive: true });
+    await mkdir(join(dir, ".choibot", "uploads"), { recursive: true });
+    await mkdir(join(ws, "app"));
+    for (const f of ["report.md", "a.csv", "sources/one.md", "sources/old/two.md", ".hidden", ".choibot/uploads/p.png"]) await writeFile(join(dir, f), "x");
+    await writeFile(join(ws, "app", "secret.txt"), "x");
+    await symlink(join(ws, "app"), join(dir, "app"));
+    await symlink(join(ws, "app", "secret.txt"), join(dir, "secret.txt"));
+    expect(await workFiles(dir)).toEqual(["a.csv", "report.md", "sources/old/two.md", "sources/one.md"]);
+  });
+  it("an empty or missing folder: no file", async () => {
+    expect(await workFiles(await ensureAreaWorkDir(ws, "research"))).toEqual([]);
+    expect(await workFiles(join(ws, "none"))).toEqual([]);
+  });
+  it("stops at its limit", async () => {
+    const dir = await ensureAreaWorkDir(ws, "research");
+    await Promise.all(Array.from({ length: 12 }, (_, i) => writeFile(join(dir, `f${i}`), "")));
+    expect(await workFiles(dir, 10)).toHaveLength(10);
+  });
+  it("the documents of a folder come before its other files at the limit", async () => {
+    const dir = await ensureAreaWorkDir(ws, "research");
+    await Promise.all(Array.from({ length: 40 }, (_, i) => writeFile(join(dir, `a${i}.html`), "")));
+    await writeFile(join(dir, "report.md"), "");
+    await writeFile(join(dir, "z.MD"), "");
+    const list = await workFiles(dir, 5);
+    expect(list).toHaveLength(5);
+    expect(list).toEqual(expect.arrayContaining(["report.md", "z.MD"]));
+  });
+});
+
 // An agent in a work folder (a role lead's worker) has no git: its Changes, diff and git state
 // are empty, and a discard never reverts a file of a project in the workspace.
 describe("the agent routes of a worker in the work folder", () => {
@@ -300,17 +332,39 @@ describe("the agent routes of a worker in the work folder", () => {
     return { app, id };
   }
 
-  it("a role worker: no change, an empty diff, no git state, and a discard is refused and keeps the file", async () => {
+  it("a role worker: the files of its work folder, an empty diff, no git state, and a discard is refused and keeps the file", async () => {
     const dir = await ensureAreaWorkDir(ws, "research");
     await writeFile(join(dir, "notes.md"), "# kept\n");
     const { app, id } = await withAgent(dir);
-    expect((await app.inject({ method: "GET", url: `/api/agents/${id}/changed` })).json()).toEqual({ files: [] });
+    expect((await app.inject({ method: "GET", url: `/api/agents/${id}/changed` })).json())
+      .toEqual({ files: [{ rel: "notes.md", path: join(dir, "notes.md"), status: "untracked", state: "untracked" }] });
     expect((await app.inject({ method: "GET", url: `/api/agents/${id}/diff` })).json()).toEqual({ diff: "" });
     expect((await app.inject({ method: "GET", url: `/api/agents/${id}/git` })).json().git.error).toBe(true);
     const d = await app.inject({ method: "POST", url: `/api/agents/${id}/discard-file`, payload: { rel: "app/a.txt" } });
     expect(d.statusCode).toBe(400);
     expect(await readFile(join(ws, "app", "a.txt"), "utf8")).toBe("two\n");
     expect(await readFile(join(dir, "notes.md"), "utf8")).toBe("# kept\n");
+  });
+
+  it("a role worker's record says that its folder is a work folder; no other record does", async () => {
+    const mark = async (cwd: string) => {
+      const { app, id } = await withAgent(cwd);
+      const one = (await app.inject({ method: "GET", url: `/api/agents/${id}` })).json();
+      const all = (await app.inject({ method: "GET", url: "/api/agents" })).json().sessions.find((r: { id: string }) => r.id === id);
+      expect(all.workFolder).toBe(one.workFolder);
+      return one.workFolder;
+    };
+    expect(await mark(await ensureAreaWorkDir(ws, "research"))).toBe(true);
+    for (const cwd of [ws, join(ws, "app")]) expect(await mark(cwd), cwd).toBeUndefined();
+  });
+
+  it("strong protection: no list of the work folder", async () => {
+    const dir = await ensureAreaWorkDir(ws, "research");
+    await writeFile(join(dir, "notes.md"), "# kept\n");
+    const { app, id } = await withAgent(dir);
+    for (const [k, v] of Object.entries({ CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001" })) vi.stubEnv(k, v);
+    try { expect((await app.inject({ method: "GET", url: `/api/agents/${id}/changed` })).json()).toEqual({ files: [] }); }
+    finally { vi.unstubAllEnvs(); }
   });
 
   // R3-D3: a record with no repo whose folder is not the workspace (by its resolved path) has no

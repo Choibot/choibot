@@ -24,6 +24,9 @@
 #   run.sh sh <root> '<shell text>'           a shell line in the root's environment
 #   run.sh set <root> <name> [value]          a mode of a fake (state/<name>); no value = remove
 #   run.sh down <root>                        stop every process of the root
+#   run.sh wsl <root>                         the WSL switch of install.sh, with a made-up /proc:
+#                                             accepted with all three conditions, refused with
+#                                             each one missing (it stops before any download)
 #   run.sh snapshot                           the real user's units and data dirs, to compare
 #                                             before and after a test (read only)
 #
@@ -177,6 +180,43 @@ cmd_down() {
   echo "[install-test] stopped $total process(es) of $ROOT"
 }
 
+# The WSL switch of check_system(): five runs of install.sh in the root, each with a made-up
+# /proc (<root>/proc, given as CHOIBOT_TEST_PROC). GitHub "cannot be reached" (state/net-down):
+# a run that passes the check of the system stops at the check of the network, before any
+# download. Prints one line per case and fails when a case gives the wrong answer.
+cmd_wsl() {
+  need_root_dir
+  local wsl2="Linux version 5.15.167-microsoft-standard-WSL2 (root@build) (gcc) #1 SMP"
+  local wsl1="Linux version 4.4.0-19041-Microsoft (someone@example.invalid) (gcc version 5.4.0) #1"
+  local fail=0 name want version comm bus local_var out got
+  mkdir -p "$ROOT/proc/1"
+  echo github.com >"$ROOT/state/net-down"
+  # name | want | /proc/version | /proc/1/comm | bus | CHOIBOT_LOCAL
+  while IFS='|' read -r name want version comm bus local_var; do
+    printf '%s\n' "$version" >"$ROOT/proc/version"
+    printf '%s\n' "$comm" >"$ROOT/proc/1/comm"
+    cmd_set bus "$bus"
+    local vars=(TTY=0 "CHOIBOT_TEST_PROC=$ROOT/proc")
+    [ -z "$local_var" ] || vars+=("CHOIBOT_LOCAL=$local_var")
+    out=$(cmd_install "${vars[@]}" 2>&1) || true
+    if [[ $out == *"This is Linux inside Windows (WSL)"* ]]; then
+      [[ $out == *"For Windows, use the Windows install line."* ]] && got=refused || got="refused, with no Windows line"
+    elif [[ $out == *"cannot reach GitHub"* ]]; then got=accepted
+    else got="no answer of the check"; fi
+    if [ "$got" = "$want" ]; then echo "[install-test] wsl: $name: $got"
+    else echo "[install-test] wsl: $name: FAIL: want $want, got $got" >&2; printf '%s\n' "$out" | tail -5 >&2; fail=1; fi
+  done <<EOF_CASES
+all three conditions|accepted|$wsl2|systemd|ok|wsl
+no CHOIBOT_LOCAL=wsl|refused|$wsl2|systemd|ok|
+a WSL1 kernel|refused|$wsl1|systemd|ok|wsl
+systemd is not process 1|refused|$wsl2|init|ok|wsl
+no user service manager|refused|$wsl2|systemd|down|wsl
+EOF_CASES
+  cmd_set bus
+  rm -f "$ROOT/state/net-down"
+  return "$fail"
+}
+
 # Read only. The lists a test must leave as they were.
 cmd_snapshot() {
   echo "== ~/.config/systemd/user"
@@ -191,11 +231,11 @@ cmd_snapshot() {
 
 case ${1:-} in
   snapshot) cmd_snapshot ;;
-  new | install | cli | sh | set | down)
+  new | install | cli | sh | set | down | wsl)
     [ $# -ge 2 ] || die "usage: run.sh $1 <root> …"
     c=$1
     set_root "$2"
     shift 2
     "cmd_$c" "$@" ;;
-  *) sed -n '2,24p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
+  *) sed -n '2,27p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
 esac

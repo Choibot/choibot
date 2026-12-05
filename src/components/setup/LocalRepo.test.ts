@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { SetupRow } from "../../lib/setup";
 import { StateLine } from "../StateLine";
 import { GithubStep } from "./GithubStep";
-import { BACK_LINK, LOCAL_LINK, LOCAL_TITLE, LocalRepo, offersLocalRepo } from "./LocalRepo";
+import { BACK_LINK, localLink, localTitle, LocalRepo, offersLocalRepo } from "./LocalRepo";
 import { StepAction } from "./SetupList";
 
 vi.mock("../../app/fonts", () => ({ geistSans: { style: { fontFamily: "a" }, variable: "" }, geistMono: { style: { fontFamily: "b" }, variable: "" } }));
@@ -28,8 +28,8 @@ const COMMIT_LINE = "Commits get the name ChoiBot.";
 
 describe("the words of the second way", () => {
   it("are fixed", () => {
-    expect(LOCAL_LINK).toBe("No GitHub? Keep the code on your server");
-    expect(LOCAL_TITLE).toBe("Keep the code on your server");
+    expect(localLink()).toBe("No GitHub? Keep the code on your server");
+    expect(localTitle()).toBe("Keep the code on your server");
     expect(BACK_LINK).toBe("Use GitHub");
   });
 });
@@ -46,7 +46,7 @@ describe("LocalRepo: the card of the second way", () => {
     expect(html).not.toContain("data-tone");
     expect(html).not.toContain("·");
     // The head of the card says the title (StepHead), not a line of the part.
-    expect(html).not.toContain(LOCAL_TITLE);
+    expect(html).not.toContain(localTitle());
   });
 
   it("a git too old for it: the server's line with the link back, no field and no button", () => {
@@ -62,7 +62,7 @@ describe("the GitHub card: one state line under the action with the quiet link",
   it("the one card of the ChoiBot app in Set-up: the link under the action, no warning", () => {
     const html = renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true, part: "github", commitName: true }), onDone: done, localRepo: true }));
     expect(html).toMatch(/data-part="state-line"[^]*<button[^>]*>No GitHub\? Keep the code on your server<\/button>/);
-    expect(html.indexOf("Asking GitHub for a code")).toBeLessThan(html.indexOf(LOCAL_LINK));
+    expect(html.indexOf("Asking GitHub for a code")).toBeLessThan(html.indexOf(localLink()));
     expect(html).not.toContain("data-tone");
     expect(html).not.toContain("Make the repo");
   });
@@ -70,23 +70,23 @@ describe("the GitHub card: one state line under the action with the quiet link",
   it("the plain gh card: the link also while it reads the login", () => {
     const html = renderToStaticMarkup(createElement(GithubStep, { row: row({ commitName: true }), onDone: done, localRepo: true }));
     expect(html).toContain("Reading the state of the login");
-    expect(html).toContain(LOCAL_LINK);
-    expect(html.indexOf("Reading the state of the login")).toBeLessThan(html.indexOf(LOCAL_LINK));
+    expect(html).toContain(localLink());
+    expect(html.indexOf("Reading the state of the login")).toBeLessThan(html.indexOf(localLink()));
     expect(html).not.toContain("Make the repo");
   });
 
   it("the set-up list's mount offers it (the same list in Settings → Set-up)", () => {
     const html = renderToStaticMarkup(createElement(StepAction, { row: row({ app: true, part: "github", commitName: true }), nav: { go: () => {} }, onDone: done }));
-    expect(html).toContain(LOCAL_LINK);
+    expect(html).toContain(localLink());
   });
 
   it("only where the mount offers it; not on a row with no fact, not in the confirm of the commit name", () => {
-    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true, commitName: true }), onDone: done }))).not.toContain(LOCAL_LINK);
-    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ commitName: true }), onDone: done }))).not.toContain(LOCAL_LINK);
-    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true, commitName: false }), onDone: done, place: "settings" }))).not.toContain(LOCAL_LINK);
-    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true }), onDone: done, localRepo: true }))).not.toContain(LOCAL_LINK);
+    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true, commitName: true }), onDone: done }))).not.toContain(localLink());
+    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ commitName: true }), onDone: done }))).not.toContain(localLink());
+    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true, commitName: false }), onDone: done, place: "settings" }))).not.toContain(localLink());
+    expect(renderToStaticMarkup(createElement(GithubStep, { row: row({ app: true }), onDone: done, localRepo: true }))).not.toContain(localLink());
     const named = row({ app: true, commitName: false, text: "GitHub is connected as ana. Your server has no name and e-mail for commits yet." });
-    expect(renderToStaticMarkup(createElement(GithubStep, { row: named, onDone: done, localRepo: true }))).not.toContain(LOCAL_LINK);
+    expect(renderToStaticMarkup(createElement(GithubStep, { row: named, onDone: done, localRepo: true }))).not.toContain(localLink());
   });
 
   it("the rule: the offer, the row with the fact, no commit-name confirm, the login not done, no repo made", () => {
@@ -109,7 +109,7 @@ describe("a done step with a repo on the server (opened again)", () => {
       const html = renderToStaticMarkup(createElement(StepAction, { row: r, nav: { go: () => {} }, onDone: done, stage: true }));
       expect(html).toMatch(/^<div><button type="button" class="[^"]*link[^"]*">Connect GitHub<\/button><\/div>$/);
       expect(html).not.toContain("Make the repo");
-      expect(html).not.toContain(LOCAL_LINK);
+      expect(html).not.toContain(localLink());
       expect(html).not.toContain("Asking GitHub");
     }
   });

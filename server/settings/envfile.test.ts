@@ -134,14 +134,16 @@ describe("writeEnvFile", () => {
     expect(await readFile(env, "utf8")).toBe(SAMPLE);
     expect((await readdir(dir)).sort()).toEqual([".env"]);
   });
-  it("the three switches of the agents with no terminal: writable, only with the value 1, never removed", () => {
+  it("the switches of the agents with no terminal: writable, 0 or 1 (the one sign-in only 1), never removed", () => {
     for (const k of NO_TERMINAL_KEYS) {
       expect(WRITABLE_KEYS as readonly string[], k).toContain(k);
       expect(patchEnvText("# x\n", { [k]: "1" })).toBe(`# x\n${k}=1\n`);
       expect(patchEnvText(`${k}=0\n`, { [k]: "1" })).toBe(`${k}=1\n`);
       expect(() => patchEnvText(`${k}=1\n`, { [k]: null }), k).toThrow(EnvWriteError);
       expect(() => patchEnvText(`${k}=1\n`, { [k]: null }), k).toThrow(k);
-      for (const v of ["0", "true", "yes", "11", " 1", "1 ", "x"]) expect(() => patchEnvText("", { [k]: v }), `${k}=${v}`).toThrow(EnvWriteError);
+      const bad = ["true", "yes", "11", " 1", "1 ", "x", ...(k === "CLAUDE_ONE_SIGN_IN" ? ["0"] : [])];
+      for (const v of bad) expect(() => patchEnvText("", { [k]: v }), `${k}=${v}`).toThrow(EnvWriteError);
+      if (k !== "CLAUDE_ONE_SIGN_IN") expect(patchEnvText(`${k}=1\n`, { [k]: "0" })).toBe(`${k}=0\n`);
     }
   });
   it("an error text never holds a value of the file", async () => {

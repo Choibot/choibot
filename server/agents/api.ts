@@ -49,7 +49,7 @@ import { checkTitle } from "./title.js";
 import { isAgentId } from "../widgets/paths.js";
 import { spawnAgent, makeSpawnDeps, resolveAccount, WORKSPACE_REPO } from "./spawn.js";
 import { LEAD_REMOVED_ERR, type AreaStore } from "../chief/leads/areas.js";
-import { ROLE_WORKER_REPO_ERR, ROLE_WORKER_RUNTIME_ERR, ROLE_WORKER_STRONG_ERR, WORK_FOLDER_NO_GIT, ensureAreaWorkDir } from "../chief/leads/workdir.js";
+import { ROLE_WORKER_REPO_ERR, ROLE_WORKER_RUNTIME_ERR, ROLE_WORKER_STRONG_ERR, WORK_FOLDER_NO_GIT, ensureAreaWorkDir, ownWorkFolder, workFiles, workFolderArea } from "../chief/leads/workdir.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { readThreadAfter, readThreadBefore, sessionFileFor } from "./threadfile.js";
 import { continueText, goOnText, readStopFile, type StopRead, type StopWhy } from "./stopwhy.js";
@@ -63,7 +63,7 @@ import { resolveWorkspaceDir } from "../defaults.js";
 import { hostOf, type SetModelResult } from "./host.js";
 import { isAgentModel, MODEL_REFUSAL, type AgentModel } from "./model.js";
 import { onChain } from "../chief/files.js";
-import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, headless, headlessLog, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
+import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, TURN_ENDED, headless, headlessLog, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
 import { promptKeySeq } from "./prompt.js";
 
 // Build a RecoveryCtx from the same deps registerAgentApi uses, so the boot
@@ -336,9 +336,14 @@ export function registerAgentApi(
   // the server (the page needs only "it waits" and the time); so does the kept first message.
   // `hostOff`: a headless worker that this console does not run (its flag is off here): the pane
   // has no Interrupt for it.
-  const forPage = <T extends { waitsLogin?: { until: number | null; prompt: string; signin?: true }; firstPrompt?: string; firstPromptAt?: number; host?: "headless" }>(r: T): T => {
+  // `workFolder`: a role lead's worker: its page shows the files of its folder, with no git words.
+  const forPage = <T extends Pick<AgentRecord, "repo" | "kind" | "cwd"> & { waitsLogin?: { until: number | null; prompt: string; signin?: true }; firstPrompt?: string; firstPromptAt?: number; host?: "headless" }>(r: T): T => {
     const { firstPrompt: _f, firstPromptAt: _fa, ...rest } = r;
-    const page = rest.host === "headless" && !headless() ? { ...rest, hostOff: true } : rest;
+    const page = {
+      ...rest,
+      ...(rest.host === "headless" && !headless() ? { hostOff: true } : {}),
+      ...(workFolderArea(r, workspaceDir) !== null ? { workFolder: true } : {}),
+    };
     const w = page.waitsLogin;
     return (w ? { ...page, waitsLogin: { until: w.until, ...(w.signin ? { signin: true } : {}), ...(one().active ? { one: true } : {}) } } : page) as unknown as T;
   };
@@ -1555,7 +1560,11 @@ export function registerAgentApi(
     const rec = await store.load((req.params as { id: string }).id);
     if (!rec) return reply.code(404).send({ error: "not found" });
     if (isMaster(rec)) return reply.code(400).send(MASTER_NA);
-    if (noGit(rec)) return { files: [] };
+    if (noGit(rec)) {
+      // A role lead's worker: the files of its area's work folder (basic protection).
+      const dir = hardenedDeployment() ? null : await ownWorkFolder(rec, workspaceDir);
+      return { files: dir === null ? [] : (await workFiles(dir)).map((rel) => ({ rel, path: join(dir, rel), status: "untracked", state: "untracked" })) };
+    }
     if (isWorkspace(rec)) return { files: await workspaceChangedFiles(workspaceDir) };
     if (isClone(rec)) {
       const x = agentClones();
@@ -1768,6 +1777,13 @@ export function registerAgentApi(
     if (!rec) return reply.code(404).send({ error: "not found" });
     if (token !== rec.hookToken) return reply.code(401).send({ error: "bad token" });
     const body = (req.body as HookPayload) ?? {};
+    // The console's own "turn ended" mark (headless/wiring.ts settle) that comes while the agent
+    // is in a turn again, or while a line waits for its program (sent, and no ack yet): it speaks
+    // of the turn before. Dropped: no status, no event.
+    if (body.hook_event_name === "Notification" && body.source === TURN_ENDED) {
+      const hw = headless();
+      if (hw && (hw.inTurn(id) || hw.hostFor(id).pending(id).length > 0)) return reply.code(200).send({});
+    }
     const { status, sessionId, transcriptPath } = pick(rec).hookToStatus(body);
     const patch: Partial<AgentRecord> = {};
     // Track the LIVE session id, not just the first one: /clear (or any relaunch
@@ -1824,6 +1840,11 @@ export function registerAgentApi(
     }
     // The start of the turn (a lead's quiet rule: a message in the log after it, chief/leads/quiet.ts).
     if (body.hook_event_name === "UserPromptSubmit") patch.turnAt = Date.now();
+    // A local edition: the computer slept during its last turn (wake.ts). A new turn: the mark goes,
+    // read in the write's chain below (a wake tick can set it after the read above).
+    let wokeUp = false;
+    // A turn that ended well: the quick ends in a row (store.ts quickEnds) are over.
+    if (body.hook_event_name === "Stop" && rec.quickEnds !== undefined) patch.quickEnds = undefined;
     // The background work (bghook.ts) is worked out on the fresh record inside the write's chain,
     // in the same write as the rest. Claude agents only.
     let bgFrom: BgTask[] | undefined;
@@ -1833,7 +1854,9 @@ export function registerAgentApi(
         bgNew = bgAfterHook(fresh, body, Date.now());
         bgFrom = fresh.bg;
       }
-      return bgNew ? { ...patch, bg: bgNew } : patch;
+      wokeUp = body.hook_event_name === "UserPromptSubmit" && fresh.slept !== undefined;
+      const fields: Partial<AgentRecord> = wokeUp ? { ...patch, slept: undefined } : patch;
+      return bgNew ? { ...fields, bg: bgNew } : fields;
     });
     // Not waited for: the status event must not wait for a file write. The list's own chain keeps
     // the order: a read of it (the route, the thread) waits for this write.
@@ -1853,6 +1876,7 @@ export function registerAgentApi(
     }
     if (reopen) hub.emitEvent({ type: "agent-reopened", agentId: id });
     if (patch.stop) hub.emitEvent({ type: "agent-stop", agentId: id, why: patch.stop.why });
+    if (wokeUp) hub.emitEvent({ type: "agent-slept", agentId: id, at: null });
     // Claude said that the login of this agent is signed out: the login gets its mark (it is not
     // picked for an agent until the user signs in again). The Coordinator has no pane where the
     // user would move it: the console moves it to a login that works, and it goes on by itself.
@@ -1869,6 +1893,7 @@ export function registerAgentApi(
       hub.emitEvent({
         type: "agent-hook", agentId: id, event: body.hook_event_name,
         ...(typeof body.source === "string" ? { source: body.source } : {}),
+        ...(typeof body.ended_at === "number" && Number.isFinite(body.ended_at) ? { endedAt: body.ended_at } : {}),
       });
     }
     return reply.code(200).send({});
@@ -1907,6 +1932,19 @@ export function registerAgentApi(
     // reads as "it goes on already".
     const hw = rec.host === "headless" ? headless() : null;
     if (hw?.wentOnLately(id)) return "running";
+    // A persistent agent with no terminal: its program ends at the limit (headless/wiring.ts
+    // leadEnded), so nothing takes a line. Continue starts it again on its session, with the go-on
+    // line as its first message (a lead under its area's lock, as the Resume route).
+    if (hw && isPersistentKind(rec.kind) && !(hostOf(id) ?? terminals).has(id)) {
+      const start = (cur: AgentRecord) => resumeAgent(cur, recoveryCtx, { prompt: continueText() });
+      const outcome = await (rec.kind === "lead" && rec.area !== undefined
+        ? withAreaLock(rec.area, async () => { const cur = await store.load(id); return cur ? start(cur) : null; })
+        : start(rec)).catch((e: unknown) => { console.warn(`[limit] ${id}: Continue did not start it:`, e instanceof Error ? e.message : e); return null; });
+      if (outcome !== "resumed" && outcome !== "cold") return "not-live";
+      hw.noteGoOn(id);
+      hub.emitEvent({ type: "agent-status", agentId: id, status: "idle" });
+      return "sent";
+    }
     const r = await typeIntoAgentWhy(terminals, id, continueText(), deps.sleep);
     if (hw && r === "sent") hw.noteGoOn(id);
     return r;

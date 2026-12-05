@@ -44,6 +44,25 @@ export function programName(comm: string, argv: string[]): string {
   return name.length > NAME_MAX ? `${name.slice(0, NAME_MAX - 1)}…` : name;
 }
 
+// Programs that can make a port public, by the program's name. A script runner counts by the
+// script's name without its extension (node .../lt.js). ssh counts only with -R (a remote
+// forward), tailscale only with the word funnel.
+const TUNNELS = new Set(["cloudflared", "ngrok", "frpc", "bore", "lt", "localtunnel", "zrok"]);
+
+export function tunnelName(argv: string[]): string | null {
+  if (!argv[0]) return null;
+  const prog = basename(argv[0].split(" ")[0]);
+  if (TUNNELS.has(prog)) return prog;
+  if (prog === "ssh") return argv.slice(1).some((a) => a.startsWith("-R")) ? "ssh" : null;
+  if (prog === "tailscale") return argv.slice(1).includes("funnel") ? "tailscale" : null;
+  if (RUNNERS.has(prog)) {
+    const script = argv.slice(1).find((a) => a && !a.startsWith("-"));
+    const name = script ? basename(script).replace(/\.[cm]?[jt]s$/, "") : "";
+    if (TUNNELS.has(name)) return name;
+  }
+  return null;
+}
+
 // A process that builds code (its own command, not what it builds).
 const BUILD = /(^|[/\s])(next(\.js)?\s+build|tsc|webpack|esbuild|vite\s+build|turbo|cargo|rustc|cc1(plus)?|make|gradle)(\s|$)/;
 export const isBuild = (argv: string[]): boolean => BUILD.test(argv.slice(0, 4).join(" "));
@@ -69,7 +88,7 @@ export type Group = {
 };
 
 // kernel: a thread of the kernel (no command line, a child of kthreadd): not a program of the user.
-type Info = { start: string; name: string; session: string | null; build: boolean; kernel: boolean };
+type Info = { start: string; name: string; session: string | null; build: boolean; kernel: boolean; tunnel: string | null };
 const KTHREADD = 2;
 
 export class ProcScan {
@@ -80,6 +99,7 @@ export class ProcScan {
   private readonly info = new Map<number, Info>();
   private prev = new Map<number, { start: string; ticks: number }>();
   private first = true;
+  private lastSeen: { agentPids: { pid: number; agentId: string }[]; tunnels: { pid: number; agentId: string | null; name: string }[] } = { agentPids: [], tunnels: [] };
 
   constructor(o: { procRoot?: string; cgroupRoot?: string; selfPid?: number; pageSize?: number } = {}) {
     this.procRoot = o.procRoot ?? "/proc";
@@ -88,13 +108,16 @@ export class ProcScan {
     this.pageSize = o.pageSize ?? pageSize(this.procRoot);
   }
 
+  /** The processes of the agents' groups, and the tunnel programs, of the last scan. */
+  seen(): ProcScan["lastSeen"] { return this.lastSeen; }
+
   private infoOf(p: ProcStat): Info {
     const known = this.info.get(p.pid);
     if (known && known.start === p.start) return known;
     let argv: string[] = [];
     try { argv = readFileSync(join(this.procRoot, String(p.pid), "cmdline"), "utf8").split("\0"); } catch { /* gone, or not ours to read */ }
     const kernel = !argv[0] && (p.pid === KTHREADD || p.ppid === KTHREADD);
-    const i: Info = { start: p.start, name: programName(p.comm, argv), session: sessionOf(argv), build: isBuild(argv), kernel };
+    const i: Info = { start: p.start, name: programName(p.comm, argv), session: sessionOf(argv), build: isBuild(argv), kernel, tunnel: tunnelName(argv) };
     this.info.set(p.pid, i);
     return i;
   }
@@ -173,6 +196,7 @@ export class ProcScan {
     };
 
     const groups = new Map<string, Group & { ticks: number }>();
+    const seen: ProcScan["lastSeen"] = { agentPids: [], tunnels: [] };
     const next = new Map<number, { start: string; ticks: number }>();
     for (const p of procs.values()) {
       next.set(p.pid, { start: p.start, ticks: p.ticks });
@@ -183,6 +207,9 @@ export class ProcScan {
       const agentId = findAgent(p.pid);
       const rest = agentId === null ? findRest(p.pid) : null;
       const name = this.infoOf(p).name;
+      if (agentId !== null) seen.agentPids.push({ pid: p.pid, agentId });
+      const tunnel = this.infoOf(p).tunnel;
+      if (tunnel !== null) seen.tunnels.push({ pid: p.pid, agentId, name: tunnel });
       const key = agentId !== null ? `agent\n${agentId}` : rest ?? `program\n${name}`;
       let g = groups.get(key);
       if (!g) {
@@ -195,6 +222,7 @@ export class ProcScan {
     }
     this.prev = next;
     this.first = false;
+    this.lastSeen = seen;
     return [...groups.values()].map(({ ticks, ...g }) => ({ ...g, cpu: totalTicks > 0 ? Math.min(100, (ticks / totalTicks) * 100) : 0 }));
   }
 }

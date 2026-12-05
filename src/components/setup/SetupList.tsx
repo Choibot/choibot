@@ -10,12 +10,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { DEFAULT_ACCOUNT, fetchAccountsState, PERSISTENT_LOGIN, type AccountInfo } from "../../lib/accounts";
 import {
-  CLAUDE_UNCHECKED, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY, SIGNIN_UNCHECKED,
+  CLAUDE_UNCHECKED, LEAD_NEEDS_CLAUDE, PERSISTENT_FIX_COMMAND, PERSISTENT_NOT_READY_TEXTS, SIGNIN_UNCHECKED,
 } from "../../../server/setup/steps";
 import { fetchTelegram, type TelegramView } from "../../lib/settings";
 import { usePhoneBack } from "../../lib/phoneBack";
 import { doneMarks, rowHead } from "../../lib/mission";
-import { ACCESS_TODAY, firstTurn, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
+import { accessToday, firstTurn, progress, setupRows, stateWord, type SetupRow } from "../../lib/setup";
 import type { SetupView } from "../../lib/useSetup";
 import { CheckIcon, ChevronIcon, RefreshIcon } from "../SideIcons";
 import { AddDevice } from "../settings/AddDevice";
@@ -38,6 +38,7 @@ import { Fold, More } from "./Fold";
 import { GithubStep } from "./GithubStep";
 import { RepoStep } from "./RepoStep";
 import c from "./Setup.module.css";
+import { computerWord } from "../../lib/edition";
 
 // Where an action of a step goes. A way that the place of the list does not have is left out,
 // and its button with it.
@@ -156,7 +157,7 @@ function MakeLead({ row, onDone }: { row: SetupRow; onDone: () => Promise<void> 
   return <MakeLeadView repo={repo} busy={busy} error={error} onMake={() => void make()} onRetry={next.refresh} />;
 }
 
-const PERSISTENT_FIX = `Run \`${PERSISTENT_FIX_COMMAND}\` on your server. It ends with "Strong protection is set up". Then press Check again.`;
+const persistentFix = (): string => `Run \`${PERSISTENT_FIX_COMMAND}\` on ${computerWord()}. It ends with "Strong protection is set up". Then press Check again.`;
 
 function Open({ onClick, children }: { onClick?: () => void; children: string }) {
   return onClick ? <button type="button" className={k.btn} onClick={onClick}>{children}</button> : null;
@@ -203,7 +204,7 @@ function TelegramStep({ nav, onDone, stage = false }: { nav: SetupNav; onDone: (
     const botLine = stage && botOk && !changeBot;
     return (
       <div className={c.embed}>
-        {!v.token && <Today>{stage ? "Send `/newbot` to @BotFather in Telegram. Paste its token here." : "In Telegram, open @BotFather and send `/newbot`. Give the bot a name. BotFather answers with a token. Paste the token here: it goes straight to your server and is never shown again."}</Today>}
+        {!v.token && <Today>{stage ? "Send `/newbot` to @BotFather in Telegram. Paste its token here." : `In Telegram, open @BotFather and send \`/newbot\`. Give the bot a name. BotFather answers with a token. Paste the token here: it goes straight to ${computerWord()} and is never shown again.`}</Today>}
         {v.token && v.bot && !v.bot.ok && <p className={c.error} role="alert">Telegram does not accept the bot token. Copy it again from @BotFather.</p>}
         {!botLine && (
           <TelegramSetupForm tokenOnly openAtStart={changeBot} botName={v.bot?.ok ? v.bot.username : undefined} setup={v.setup} bootAt={v.bootAt ?? null}
@@ -244,7 +245,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
   const settings = (id: string) => nav.go && (() => nav.go?.(id));
   switch (row.id) {
     case "install":
-      return <Today>{`Run \`${USER_CLI} setup\` on your server. It repairs what is missing and goes on where it stopped.`}</Today>;
+      return <Today>{`Run \`${USER_CLI} setup\` on ${computerWord()}. It repairs what is missing and goes on where it stopped.`}</Today>;
     case "claude":
       if (row.text === CLAUDE_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       // The whole login on the page: the sign-in link of Claude and its code. No terminal.
@@ -253,7 +254,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
           <>
             <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
             <More label="the logins">
-              <p className={c.quiet}>The code goes to your server one time and is not kept.</p>
+              <p className={c.quiet}>The code goes to {computerWord()} one time and is not kept.</p>
               <ClaudeLogins />
               <div className={c.acts}><Open onClick={settings("accounts")}>More logins</Open></div>
             </More>
@@ -272,7 +273,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
       // The second sign-in (only where the console has one): the fleet master, the leads and the
       // helper for tickets. The same Claude account and plan. A server that is not ready for it
       // gets the command, and no sign-in that would only fail.
-      if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
+      if (PERSISTENT_NOT_READY_TEXTS.includes(row.text)) return <Today>{persistentFix()}</Today>;
       if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       return (
         <>
@@ -281,7 +282,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
         </>
       );
     case "access":
-      return <Today>{ACCESS_TODAY}</Today>;
+      return <Today>{accessToday()}</Today>;
     case "pair":
       return (
         <>
@@ -322,7 +323,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
           </>
         );
       }
-      if (row.text === PERSISTENT_NOT_READY) return <Today>{PERSISTENT_FIX}</Today>;
+      if (PERSISTENT_NOT_READY_TEXTS.includes(row.text)) return <Today>{persistentFix()}</Today>;
       if (row.text === SIGNIN_UNCHECKED) return <Unchecked text={row.text} stage={stage} onDone={onDone} />;
       return <MakeLead row={row} onDone={onDone} />;
   }
@@ -333,7 +334,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
 export const STAYS: StepId[] = ["phone", "telegram"];
 
 // The protection of this console, when it is strong (Settings, Devices says it in full).
-export const STRONG_WORDS = "Protection: Strong. Your agents run under their own account on your server: they cannot read the keys of your devices or the settings of the console.";
+export const strongWords = (): string => `Protection: Strong. Your agents run under their own account on ${computerWord()}: they cannot read the keys of your devices or the settings of the console.`;
 
 // The body of an open step: its one line, then its action (`children`). `card`: the card of the
 // phone step is open. That card says the one line of the step, so the step does not say its own:
@@ -488,8 +489,8 @@ export function SetupList({ setup, phone = false, nav, counted = false, closed =
         <h3 className={c.groupTitle}>{allDone ? "Optional, when you want" : "After the first merge"}</h3>
         {list(extra)}
       </div>
-      {setup.answer?.protection === "strong" && <p className={c.foot} data-protection="strong">{STRONG_WORDS}</p>}
-      <p className={c.foot}>A step is done when its check passes on your server. Nothing else can mark a step done.</p>
+      {setup.answer?.protection === "strong" && <p className={c.foot} data-protection="strong">{strongWords()}</p>}
+      <p className={c.foot}>A step is done when its check passes on {computerWord()}. Nothing else can mark a step done.</p>
     </div>
   );
 }

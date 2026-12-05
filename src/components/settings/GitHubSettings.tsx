@@ -15,6 +15,7 @@ import { ExternalIcon, RefreshIcon } from "../SideIcons";
 import type { SetupRow } from "../../lib/setup";
 import { GithubStep } from "../setup/GithubStep";
 import { Block, cx as s, Dot, Empty, ErrorLine, Note, Row, StatusLine, type SectionProps } from "./kit";
+import { computerWord, thisWord } from "../../lib/edition";
 
 // The login part of the Connect GitHub step, for a console with no GitHub login (its text is
 // not about the name for commits, so the part shows the code login).
@@ -48,7 +49,7 @@ function AppLists({ connected, tick }: { connected: boolean; tick: number }) {
     <>
       {connected && (
         <Block title="Repos ChoiBot can reach">
-          {v.why === "refused" && <ErrorLine text="GitHub refused the key of your server. Connect again." />}
+          {v.why === "refused" && <ErrorLine text={`GitHub refused the key of ${computerWord()}. Connect again.`} />}
           {v.why === "no-answer" && <ErrorLine text="GitHub did not give the list. Press Re-check." />}
           {reach && reach.repos.length === 0 && <Empty>ChoiBot reaches no repo yet. Choose its repos on GitHub.</Empty>}
           {reach?.repos.map((r) => (
@@ -102,9 +103,9 @@ function Disconnect({ onDone }: { onDone: (github: string) => void }) {
   };
   return (
     <Row>
-      <span className={s.rowName}>This server</span>
+      <span className={s.rowName}>{thisWord({ start: true })}</span>
       <span className={s.rowMeta}>
-        {err || (ask ? "Your server then has no ChoiBot key. Your agents keep their own login." : "It holds the ChoiBot key")}
+        {err || (ask ? `${computerWord({ start: true })} then has no ChoiBot key. Your agents keep their own login.` : "It holds the ChoiBot key")}
       </span>
       {ask ? (
         <>
@@ -144,7 +145,7 @@ export function GitHubSettings(_: SectionProps) {
     return (
       <>
         <StatusLine status={githubStatusLine(read)} />
-        {revoke && !connected && <Note>ChoiBot is disconnected on your server. {revoke}</Note>}
+        {revoke && !connected && <Note>ChoiBot is disconnected on {computerWord()}. {revoke}</Note>}
         <Block title="Account" right={(
           <button type="button" className={s.btn} disabled={busy} onClick={recheck}>
             <RefreshIcon size={14} />{busy ? "Checking…" : "Re-check"}
@@ -171,7 +172,7 @@ export function GitHubSettings(_: SectionProps) {
           </Block>
         )}
         <AppLists connected={connected} tick={tick} />
-        <Note>The console uses the ChoiBot key for its own GitHub calls: pull requests, checks and merges. Your agents do not use it yet: they keep the GitHub login of your server, if it has one.</Note>
+        <Note>The console uses the ChoiBot key for its own GitHub calls: pull requests, checks and merges. Your agents do not use it yet: they keep the GitHub login of {computerWord()}, if it has one.</Note>
       </>
     );
   }
@@ -186,7 +187,7 @@ export function GitHubSettings(_: SectionProps) {
       )}>
         <Row>
           <span className={s.rowName}>Login</span>
-          <span className={s.rowMeta}>The GitHub login of your server</span>
+          <span className={s.rowMeta}>The GitHub login of {computerWord()}</span>
           <span className={`${s.tag} ${st?.login ? "" : s.tagOff}`}>{st ? st.login ?? "Not logged in" : "…"}</span>
         </Row>
         <Row>
@@ -216,7 +217,7 @@ export function GitHubSettings(_: SectionProps) {
           ))}
         </Block>
       )}
-      <Note>The console uses the GitHub login of your server for pull requests, checks and merges.</Note>
+      <Note>The console uses the GitHub login of {computerWord()} for pull requests, checks and merges.</Note>
     </>
   );
 }

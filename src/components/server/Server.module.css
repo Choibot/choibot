@@ -14,6 +14,8 @@
 
 /* What needs the user: before everything else. */
 .warns { display: grid; gap: 8px; margin: 0 0 20px; }
+/* The quiet line of the shared sites (SitesShared.tsx). */
+.shared { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; color: var(--ink-1); font-size: var(--text-sm); }
 .warn { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: var(--radius); }
 .warn > i { margin-top: 6px; }
 .warnTitle { font-weight: var(--weight-semibold); }

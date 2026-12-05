@@ -1,14 +1,19 @@
 // bin/lib/queue.ts — `pnpm choibot queue <sub>`: the decision queue over the console API.
 // JSON on stdout; errors on stderr with exit 1.
+import { lstatSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { consoleTokenOf, createConsoleClient, msg, CliError, defaultIo, readStdinJson, type CliEnv } from "./client.js";
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import { envKey, envRead } from "../../server/names.mjs";
 import { oneLine } from "../../server/text.js";
+import { SITE_MAX_FILES } from "../../server/sites/check.js";
 
 const HELP = `${CLI_NAME} queue — the decision queue
 
   add               add an item; JSON on stdin; prints {id}
+                    a site: {"kind": "site", "title", "body", "site": {"dir": "<folder>"}}: the
+                    files of the folder are listed here (no link); prints {id, site}
   show <id>         show one item
   list [--open] [--area a] [--mine]   list items (--open: open only; --mine: your own)
   withdraw <id>     withdraw one of your items
@@ -33,7 +38,52 @@ export type QueueDeps = {
   env: CliEnv;
   flags: Cli["flags"];
   readFile: (p: string) => string | null;
+  // The folder that a site's relative dir starts from (default: the current folder).
+  cwd?: () => string;
 };
+
+const code = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? "error";
+
+// A site ticket (server/sites): this CLI runs as the agent and lists the files of the site's
+// folder, as relative paths with forward slashes. No link is followed: a link is refused. The
+// console is the authority: it checks each name and reads each file itself.
+export function walkSite(cwd: string, dir: string): string[] {
+  const top = resolve(cwd, dir);
+  const shown = (rel: string) => (rel ? `${dir.replace(/\/+$/, "")}/${rel}` : dir);
+  const stat = (rel: string) => {
+    try {
+      return lstatSync(rel ? `${top}/${rel}` : top);
+    } catch (e) {
+      throw new CliError(code(e) === "ENOENT" ? `site: ${shown(rel)} is not found` : `site: ${shown(rel)}: ${code(e)}`);
+    }
+  };
+  const first = stat("");
+  if (first.isSymbolicLink()) throw new CliError(`site: ${dir} is a link`);
+  if (!first.isDirectory()) throw new CliError(`site: ${dir} is not a folder`);
+  const files: string[] = [];
+  const walk = (rel: string) => {
+    for (const name of readdirSync(rel ? `${top}/${rel}` : top).sort()) {
+      const sub = rel ? `${rel}/${name}` : name;
+      const st = stat(sub);
+      if (st.isSymbolicLink()) throw new CliError(`site: ${shown(sub)} is a link`);
+      if (st.isDirectory()) walk(sub);
+      else if (st.isFile()) files.push(sub);
+      else throw new CliError(`site: ${shown(sub)} is not a file or a folder`);
+      if (files.length > SITE_MAX_FILES) throw new CliError(`site: ${dir} has more than ${SITE_MAX_FILES} files. The limit is ${SITE_MAX_FILES}.`);
+    }
+  };
+  walk("");
+  return files.sort();
+}
+
+// The body of `queue add`: for a site, the walk's own file list (a list that the agent sent is
+// replaced). Any other kind goes unchanged.
+function withSiteFiles(body: any, cwd: string): any {
+  if (body?.kind !== "site" || body.site === null || typeof body.site !== "object" || Array.isArray(body.site)) return body;
+  const dir = body.site.dir;
+  if (typeof dir !== "string" || dir === "") throw new CliError('site: needs "dir", the folder of the site');
+  return { ...body, site: { ...body.site, files: walkSite(cwd, dir) } };
+}
 
 function defaultDeps(): QueueDeps {
   return defaultIo();
@@ -57,9 +107,9 @@ export async function runQueue(sub: string | undefined, rest: string[], override
   try {
     switch (sub) {
       case "add": {
-        const body = await stdinJson();
+        const body = withSiteFiles(await stdinJson(), (d.cwd ?? (() => process.cwd()))());
         const r = await createConsoleClient(d).call("POST", "/api/queue", body);
-        print({ id: r.id, ...(r.note ? { note: r.note } : {}) });
+        print({ id: r.id, ...(typeof r.site === "string" ? { site: r.site } : {}), ...(r.note ? { note: r.note } : {}) });
         return 0;
       }
       case "show": {

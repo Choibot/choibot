@@ -9,7 +9,7 @@ export const COORDINATOR_ID = "coordinator"; // = server/coordinator/paths.ts (a
 // droppedEvents: older events dropped while it waited, until its first digest (0 on an older server).
 export type CoordinatorState = "not-started" | "starting" | "asks" | "working" | "waiting" | "stopped" | "waits-sign-in";
 // waitsLogin: its wait is for a Claude login that was signed out in Settings (not the second sign-in).
-export type CoordinatorView = { id: string; state: CoordinatorState; lastActivityAt: number | null; queuedEvents: number; model: string; droppedEvents?: number; waitsLogin?: boolean };
+export type CoordinatorView = { id: string; state: CoordinatorState; lastActivityAt: number | null; queuedEvents: number; model: string; droppedEvents?: number; waitsLogin?: boolean; host?: "headless" | "terminal"; stopped?: { twice: boolean } | null };
 
 // null: this console has no Coordinator (the chief of staff is off, or an older server).
 export async function fetchCoordinator(): Promise<CoordinatorView | null> {

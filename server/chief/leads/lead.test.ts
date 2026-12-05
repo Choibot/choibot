@@ -18,14 +18,15 @@ import { AREA_RE, AreaStore, LEAD_LEFT_ERR, LEAD_REMOVED_ERR } from "./areas.js"
 import { removeLead, restoreLead, type RemoveDeps } from "./remove.js";
 import { ROLE_STRONG_ERR } from "./roles.js";
 import { withAreaLock } from "./arealock.js";
-import { bootLeads, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, leadMaking, LeadRuntimes, masterAccept } from "./lead.js";
+import { MOVE_CHECK_MS, MOVE_WAIT_MS, bootLeads, endBootMoves, ensureLead, ensureLeadRuntimes, ensureLeadsAtBoot, leadId, leadMaking, LeadRuntimes, masterAccept, moveAtBoot } from "./lead.js";
 import { addHost } from "../../agents/host.js";
-import { WHY_TERMINAL, endHeadless, initHeadless, setupHeadless } from "../../agents/headless/wiring.js";
+import { WHY_TERMINAL, endHeadless, headless, initHeadless, setupHeadless } from "../../agents/headless/wiring.js";
 import { LocalTransport } from "../../agents/headless/local.js";
 
 const tmps: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  endBootMoves();
   while (tmps.length) await rm(tmps.pop()!, { recursive: true, force: true });
 });
 async function tmp(prefix: string) { const d = await mkdtemp(join(tmpdir(), prefix)); tmps.push(d); return d; }
@@ -807,7 +808,7 @@ describe("bootLeads", () => {
         postHook: async () => {}, tellUser: () => {}, log: () => {},
         host, chiefStateDir: join(dir, "chief-state"),
         accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
-        workers: false, leads: true,
+        workers: false, leads: true, chief: false,
       });
       const moves: string[] = [];
       Object.assign(s.d.recoveryCtx, {
@@ -823,8 +824,157 @@ describe("bootLeads", () => {
         // The boot move does not set the user's choice (terminal) either way.
         expect((await s.store.load(LEAD))!.terminal).toBeUndefined();
         expect(s.log).toEqual([]);
-      } finally { endHeadless(); }
+      } finally { endHeadless(); endBootMoves(); }
     }
+  });
+
+  // An agent on the wrong host that cannot move at boot (in a turn, or from a terminal with output
+  // in the last 10 s) gets one loop of checks in the background: the boot does not wait for it.
+  describe("boot move that waits", () => {
+    // `leads`: the switch of the leads (on: the lead wants no terminal; off: its terminal).
+    async function moving(o: { leads?: boolean; status?: "idle" | "running" } = {}) {
+      const s = await setup();
+      await ensureLead(s.d, "app-shop"); // no wiring yet: it runs in a terminal
+      await s.store.patch(LEAD, { status: o.status ?? "idle" });
+      const dir = await tmp("lead-quiet-");
+      const host = { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-lq-" };
+      initHeadless({
+        agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
+        postHook: async () => {}, tellUser: () => {}, log: () => {},
+        host, chiefStateDir: join(dir, "chief-state"),
+        accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
+        workers: false, leads: o.leads ?? true, chief: false,
+      });
+      const c = { t: 1_000_000, outAt: 999_000 as number | undefined, checks: 0, moves: [] as string[], logs: [] as string[] };
+      Object.assign(s.d.recoveryCtx.terminals, { lastOutputAt: () => c.outAt });
+      Object.assign(s.d.recoveryCtx, {
+        relaunchLead: async (id: string, when: (cur: AgentRecord, busy: boolean) => Promise<boolean>) => {
+          const cur = (await s.store.load(id))!;
+          c.moves.push(`${id}:${await when(cur, false)}`);
+          return { outcome: "relaunched" };
+        },
+      });
+      const opts = (sleep: (ms: number) => Promise<void>) => ({ now: () => c.t, sleep, log: (l: string) => { c.logs.push(l); } });
+      return { s, c, opts };
+    }
+
+    it("from a terminal: no move now; a check each 5 s; the move once the screen is quiet", async () => {
+      const { s, c, opts } = await moving();
+      let open!: () => void;
+      const gate = new Promise<void>((r) => { open = r; });
+      // Output at each of the first 5 checks, then none.
+      const sleep = async (ms: number) => { await gate; expect(ms).toBe(MOVE_CHECK_MS); c.checks++; c.t += ms; if (c.checks <= 5) c.outAt = c.t; };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        expect(c.moves).toEqual([]);
+        open();
+        await vi.waitFor(() => expect(c.moves).toEqual([`${LEAD}:true`]));
+        // 5 checks with output, then 10 s with none.
+        expect(c.checks).toBe(7);
+        expect(c.logs).toEqual([]);
+        expect((await s.store.load(LEAD))!.terminal).toBeUndefined();
+      } finally { endHeadless(); }
+    });
+
+    it("a terminal agent in a turn at boot moves after it is idle and its screen is quiet", async () => {
+      const { s, c, opts } = await moving({ status: "running" });
+      // Idle at the 2nd check; output up to the 3rd.
+      const sleep = async (ms: number) => {
+        c.checks++; c.t += ms;
+        if (c.checks <= 3) c.outAt = c.t;
+        if (c.checks === 2) await s.store.patch(LEAD, { status: "idle" });
+      };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        await vi.waitFor(() => expect(c.moves).toEqual([`${LEAD}:true`]));
+        expect(c.checks).toBe(5);
+        expect(c.logs).toEqual([]);
+      } finally { endHeadless(); }
+    });
+
+    it("a lead with no terminal that is running at boot moves to its terminal after its record is idle", async () => {
+      const { s, c, opts } = await moving({ leads: false, status: "running" });
+      await s.store.patch(LEAD, { host: "headless" });
+      const off = addHost({
+        owns: (id) => id === LEAD, has: () => true, hasSession: async () => true, reattach: async () => true,
+        inputReady: () => true, kill: () => {}, send: async () => "sent",
+      });
+      const sleep = async (ms: number) => { c.checks++; c.t += ms; if (c.checks === 3) await s.store.patch(LEAD, { status: "idle" }); };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        await vi.waitFor(() => expect(c.moves).toEqual([`${LEAD}:true`]));
+        expect(c.checks).toBe(3);
+        expect(c.logs).toEqual([]);
+      } finally { off(); endHeadless(); }
+    });
+
+    // A failed stream check (wiring.ts) during the loop holds every new agent in a terminal: the
+    // loop waits, and moves once a check passes again (it does not stop for good).
+    it("a stream check that fails during the loop: no move while it is failed, the move after it passes again", async () => {
+      const { s, c, opts } = await moving({ status: "running" });
+      const failed = vi.spyOn(headless()!, "streamCheckFailed");
+      const sleep = async (ms: number) => {
+        c.checks++; c.t += ms; c.outAt = undefined;
+        if (c.checks === 1) { failed.mockReturnValue(true); await s.store.patch(LEAD, { status: "idle" }); }
+        if (c.checks === 3) failed.mockReturnValue(false);
+      };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        await vi.waitFor(() => expect(c.moves).toEqual([`${LEAD}:true`]));
+        expect(c.checks).toBe(3);
+        expect(c.logs).toEqual([]);
+      } finally { endHeadless(); }
+    });
+
+    it("a stream check that is failed when the program has ended (done): the loop stops", async () => {
+      const { s, c, opts } = await moving({ status: "running" });
+      const failed = vi.spyOn(headless()!, "streamCheckFailed");
+      const sleep = async () => {
+        c.checks++; c.t += 3_600_000; c.outAt = undefined;
+        if (c.checks === 1) { failed.mockReturnValue(true); await s.store.patch(LEAD, { status: "done" }); }
+      };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        await new Promise((r) => setTimeout(r, 50));
+        expect(c.checks).toBe(1);
+        expect(c.moves).toEqual([]);
+        expect(c.logs).toEqual([]);
+      } finally { endHeadless(); }
+    });
+
+    it("one loop per id: a second boot move while a loop runs starts no other", async () => {
+      const { s, c, opts } = await moving({ status: "running" });
+      let open!: () => void;
+      const gate = new Promise<void>((r) => { open = r; });
+      let sleeps = 0;
+      const sleep = async (ms: number) => { sleeps++; await gate; c.checks++; c.t += ms; c.outAt = undefined; await s.store.patch(LEAD, { status: "idle" }); };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        expect(sleeps).toBe(1);
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        expect(sleeps).toBe(1);
+        open();
+        await vi.waitFor(() => expect(c.moves).toEqual([`${LEAD}:true`]));
+        expect(sleeps).toBe(1);
+      } finally { endHeadless(); }
+    });
+
+    it("never quiet: no move, one line after 24 h", async () => {
+      const { s, c, opts } = await moving();
+      // Each check waits MOVE_CHECK_MS; the clock of the test jumps one hour per check, so the
+      // 24 h end comes after 24 checks (not 17280 reads of the record).
+      const HOUR = 3_600_000;
+      const waits = new Set<number>();
+      const sleep = async (ms: number) => { waits.add(ms); c.checks++; c.t += HOUR; c.outAt = c.t; };
+      try {
+        await moveAtBoot(s.d, LEAD, opts(sleep));
+        await vi.waitFor(() => expect(c.logs).toHaveLength(1));
+        expect(c.logs[0]).toBe(`[chief] ${LEAD}: not moved to no terminal in 24 h after the boot; it moves at its next start`);
+        expect(c.checks).toBe(MOVE_WAIT_MS / HOUR);
+        expect([...waits]).toEqual([MOVE_CHECK_MS]);
+        expect(c.moves).toEqual([]);
+      } finally { endHeadless(); }
+    });
   });
 
   // A boot that holds new starts (headless/wiring.ts hold): basic protection with no user scope

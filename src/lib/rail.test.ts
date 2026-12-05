@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { checksLine, fileSections, readRailOpen, RAIL_OPEN_KEY, RAIL_WIDE_PX } from "./rail";
+import { checksLine, filesButton, fileSections, readRailOpen, RAIL_OPEN_KEY, RAIL_WIDE_PX } from "./rail";
 import type { ChangedFile } from "./agents";
 import type { CheckRun, PrCi } from "./gh";
 
@@ -37,6 +37,18 @@ describe("fileSections", () => {
   it("leaves out an empty section", () => {
     expect(fileSections([f("a", "committed")]).map((x) => x.label)).toEqual(["Committed"]);
     expect(fileSections([])).toEqual([]);
+  });
+});
+
+describe("filesButton: the words of the header's files button", () => {
+  it("a code worker: changed files", () => {
+    expect(filesButton(null, false)).toEqual({ text: "Files", label: "Changed files", what: "the changed files", still: "Changed files in the worktree: see the Changes rail" });
+    expect(filesButton(1, false)).toMatchObject({ text: "1 file", label: "1 file changed" });
+    expect(filesButton(3, false)).toMatchObject({ text: "3 files", label: "3 files changed" });
+  });
+  it("a worker in a work folder: its files, with no word of a change or a worktree", () => {
+    expect(filesButton(null, true)).toEqual({ text: "Files", label: "Files", what: "the files", still: "The files of this worker" });
+    expect(filesButton(2, true)).toMatchObject({ text: "2 files", label: "2 files" });
   });
 });
 

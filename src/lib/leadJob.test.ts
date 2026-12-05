@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ABOUT_HOLDS_LINE, ABOUT_MAX, ABOUT_READING, ABOUT_SAVED, JOB_WORDS, LEAD_KINDS, ROLE_CHOICES, STRONG_LINE, aboutEditView, aboutTextError, jobFormView, jobStart,
-  jobSubmitError, leadRowView, readLeadAbout, saveLeadAbout, startJobLead, type JobForm,
+  jobSubmitError, leadRowView, missingRepoShown, readLeadAbout, saveLeadAbout, startJobLead, type JobForm,
 } from "./leadJob";
 import { ABOUT_MAX as SERVER_ABOUT_MAX, aboutError } from "../../server/chief/leads/charter";
 import { ROLES } from "../../server/chief/leads/roles";
@@ -104,6 +104,28 @@ describe("leadRowView: a lead's row", () => {
   it("a code lead: its repos and \"Edit repos\", as today", () => {
     expect(leadRowView({ area: "app", repos: ["app", "web"] })).toEqual({ meta: "app, web", action: "repos", actionLabel: "Edit repos" });
     expect(leadRowView({ area: "app", repos: [] })).toEqual({ meta: "no repos", action: "repos", actionLabel: "Edit repos" });
+  });
+});
+
+describe("missingRepoShown: the line \"Missing a repo?\" of the leads page", () => {
+  const code = { role: null }, job = { role: "research" };
+  it("with a lead for code in the list, or with no lead", () => {
+    expect(missingRepoShown([code, job], null)).toBe(true);
+    expect(missingRepoShown([], null)).toBe(true);
+  });
+  it("not when each lead has a job", () => {
+    expect(missingRepoShown([job], null)).toBe(false);
+  });
+  it("not while the leads are not read (null): each of them can have a job", () => {
+    expect(missingRepoShown(null, null)).toBe(false);
+  });
+  it("with the new lead form: only for code", () => {
+    expect(missingRepoShown([job], "code")).toBe(true);
+    expect(missingRepoShown([code], "job")).toBe(false);
+    expect(missingRepoShown([], "job")).toBe(false);
+  });
+  it("not with the \"About your work\" form of a job lead", () => {
+    expect(missingRepoShown([code, job], "about")).toBe(false);
   });
 });
 

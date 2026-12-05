@@ -22,9 +22,10 @@ import { cx as k } from "../settings/kit";
 import { ChoiScene } from "./ChoiScene";
 import { Fold } from "./Fold";
 import { StepHeadProvider, type StepHeadView } from "./StepHead";
-import { StepAction, STAYS, STRONG_WORDS, type SetupNav } from "./SetupList";
+import { StepAction, STAYS, strongWords, type SetupNav } from "./SetupList";
 import c from "./Setup.module.css";
 import s from "./Stage.module.css";
+import { computerWord } from "../../lib/edition";
 
 export const STAGE_MS = 280;
 const LEAVE: Keyframe[] = [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-30px) scale(.95)" }];
@@ -35,7 +36,7 @@ const ENTER_EASE = "cubic-bezier(.2, 0, 0, 1)";
 export const END_LINE = "Your agents now send each decision to the Queue.";
 // The end of the tour (design C7): every room opens at the merge.
 export const TOUR_END_LINE = "All rooms are open. Explore.";
-const FOOT = "A step is done when its check passes on your server. Nothing else can mark a step done.";
+const foot = (): string => `A step is done when its check passes on ${computerWord()}. Nothing else can mark a step done.`;
 
 const reduced = (): boolean =>
   typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -233,8 +234,8 @@ function AllSteps({ setup, rows, open, onToggle, onPick, onStage }: {
         <h3 className={s.groupHead}>Optional, after the end</h3>
         <ul className={s.rows}>{rows.filter((r) => r.optional).map(line)}</ul>
         <div className={c.acts}><CheckAgain setup={setup} /></div>
-        {setup.answer?.protection === "strong" && <p className={c.foot} data-protection="strong">{STRONG_WORDS}</p>}
-        <p className={c.foot}>{FOOT}</p>
+        {setup.answer?.protection === "strong" && <p className={c.foot} data-protection="strong">{strongWords()}</p>}
+        <p className={c.foot}>{foot()}</p>
       </Fold>
     </div>
   );

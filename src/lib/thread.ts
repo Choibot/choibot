@@ -523,12 +523,19 @@ export function stepsSummary(b: Extract<Block, { type: "steps" }>): string {
 // Which view the middle column shows. The user's choice is kept per browser;
 // with no readable session the terminal shows whatever the choice is. A headless worker
 // (terminal false) has no terminal: its thread, whatever the choice is (before its session file
-// is there too: the thread says it is loading). terminal null: the kind of the worker is not known
+// is there too: the thread says it is loading, or emptyLine "none" while it waits for its first message). terminal null: the kind of the worker is not known
 // yet (its record is not in): never the terminal, "loading" in its place.
 export type PaneMode = "thread" | "terminal";
 export const PANE_MODE_KEY = "choibot.agentPaneMode";
 export function readPaneMode(storage: Pick<Storage, "getItem"> | undefined): PaneMode {
   try { return storage?.getItem(PANE_MODE_KEY) === "terminal" ? "terminal" : "thread"; } catch { return "thread"; }
+}
+// The line of a thread with no rows to show. `read`: the page has a read of the session file.
+// `waitsFirst`: an agent with no terminal that waits for its first message: its read found no
+// session file (Claude writes it at the first message), so "loading" would stay for ever.
+export function emptyLine(o: { read: boolean; waitsFirst: boolean; shown: number; busy: boolean }): "loading" | "none" | null {
+  if (!o.read && !o.waitsFirst) return "loading";
+  return o.shown === 0 && !o.busy ? "none" : null;
 }
 export function shownMode(pref: PaneMode, available: boolean | null, terminal: boolean | null = true): PaneMode | "loading" {
   if (terminal === false) return available === null ? "loading" : "thread";

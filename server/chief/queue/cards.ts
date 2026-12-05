@@ -12,7 +12,7 @@ import { COORDINATOR_ID } from "../../coordinator/paths.js";
 import { isNotice, NOTICE_DONE, NOTICE_FROM, NOTICE_WORD } from "./notice.js";
 import { hasImages, type QueueItem } from "./types.js";
 
-export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆" };
+export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆", site: "⌂" };
 
 const flat = (s: string): string => s.replace(/[\r\n\u2028\u2029\u0085]+/g, " ");
 // A line of agent text that starts (after blanks or invisible format
@@ -59,10 +59,11 @@ function docNote(item: QueueItem, consoleUrl: string | undefined): string {
 }
 
 // A pin ticket (server/pages): the person sees the live widget before the pin, and only the console
-// shows it. The card has no answer button and says where to answer, while the ticket is open.
+// shows it. The card has no answer button and says where to answer, while the ticket is open. A
+// site ticket (server/sites) is the same: only the person's press in the console keeps a site.
 export const PIN_NOTE = "Answer in the console.";
 function pinNote(item: QueueItem): string {
-  return item.pin && (item.status === "open" || item.status === "snoozed") ? PIN_NOTE : "";
+  return (item.pin || item.kind === "site") && (item.status === "open" || item.status === "snoozed") ? PIN_NOTE : "";
 }
 
 // An open pr item has no Approve (overview decision 60): the card says what closes it.
@@ -143,6 +144,7 @@ function hhmm(at: number, tz?: string, zone = false): string {
 function valueWord(item: QueueItem, value: string): string {
   if (value === "reply") return "replied";
   if (item.pin) return value === "pin" ? "pinned" : value;
+  if (item.kind === "site") return value === "keep" ? "kept" : value === "replace" ? "replaced" : value;
   if (isNotice(item)) return value === NOTICE_DONE.value ? NOTICE_DONE.label.toLowerCase() : value;
   if (item.kind === "pr") return value === "approve" ? "approved" : value === "changes" ? "changes" : value;
   if (item.kind === "preview" || item.kind === "doc") return value === "approve" ? "looks good" : value === "changes" ? "changes" : value;

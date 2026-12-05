@@ -6,6 +6,7 @@
 #                              test knob of the console (the path test: its fake Telegram).
 #   <root>/state/drop-env      keys that the next start that succeeds removes from the settings
 #                              file (below).
+#   <root>/state/zero-env      keys that the same start sets to 0 in the settings file (below).
 . "$(dirname "$(readlink -f "$0")")/_lib.sh"
 [ "${1:-}" = --user ] || { echo "fake systemctl: only --user" >&2; exit 1; }
 shift
@@ -52,6 +53,22 @@ start() {
       rm -f "$envfile.drop"
     fi
     rm -f "$STATE/drop-env"
+  fi
+  # <root>/state/zero-env (key names, one per line; used once), at the same moment as drop-env:
+  # the KEY=… line of each key gets the value 0 in place, or a line KEY=0 is added.
+  if [ -f "$STATE/zero-env" ] && [ -n "$envfile" ] && [ -f "$envfile" ]; then
+    local zkey
+    while IFS= read -r zkey || [ -n "$zkey" ]; do
+      case $zkey in '' | [!A-Za-z_]* | *[!A-Za-z0-9_]*) continue ;; esac
+      if grep -qE "^$zkey=" "$envfile"; then
+        sed -E "s/^$zkey=.*/$zkey=0/" "$envfile" >"$envfile.zero"
+        cat "$envfile.zero" >"$envfile" # the same file: its mode and owner stay
+        rm -f "$envfile.zero"
+      else
+        { [ -z "$(tail -c1 "$envfile")" ] || echo; echo "$zkey=0"; } >>"$envfile"
+      fi
+    done <"$STATE/zero-env"
+    rm -f "$STATE/zero-env"
   fi
   local envs=()
   while IFS= read -r line; do envs+=("${line#Environment=}"); done < <(grep '^Environment=' "$f" | grep -v '^Environment=PATH=')

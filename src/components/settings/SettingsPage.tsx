@@ -14,6 +14,7 @@ import type { QueueViewKind } from "../../lib/useQueue";
 import { PhoneHeader } from "../PhoneHeader";
 import { ChevronIcon, GearIcon } from "../SideIcons";
 import { cx as s, Dot, StatusReport } from "./kit";
+import { useEdition } from "../../lib/edition";
 import { SETTINGS_SECTIONS, sectionById, type SettingsSection } from "./sections";
 
 const statusSeen = viewMemory<Record<string, SectionStatus>>(1);
@@ -36,11 +37,13 @@ function Groups({ render }: { render: (d: SettingsSection) => ReactNode }) {
 
 // `section`: the open section (null on the phone = the list). `onSection` opens one. `onBack`: the
 // phone's way back to the home list. `chief`: the queue's view kind, for the read-only line.
-// `onOpenAgent`: shows an agent's thread (the Coordinator's row in Leads).
-export function SettingsPage({ phone = false, section, onSection, onBack, chief, onOpenAgent }: {
+// `onOpenAgent`: shows an agent's thread (the Coordinator's row in Leads). `onOpenServer`: shows the
+// Server page (Sites).
+export function SettingsPage({ phone = false, section, onSection, onBack, chief, onOpenAgent, onOpenServer }: {
   phone?: boolean; section: string | null; onSection: (id: string | null) => void; onBack?: () => void; chief?: QueueViewKind;
-  onOpenAgent?: (id: string) => void;
+  onOpenAgent?: (id: string) => void; onOpenServer?: () => void;
 }) {
+  useEdition(); // the words of the sections change when a local edition is known
   const [statuses, setStatuses] = useRemembered(statusSeen, "all", NO_STATUS);
   // Each section's reporter, made once: StatusLine reports through it on every change.
   const reporters = useMemo(() => Object.fromEntries(SETTINGS_SECTIONS.map((d) => [d.id, (st: SectionStatus) => {
@@ -60,7 +63,7 @@ export function SettingsPage({ phone = false, section, onSection, onBack, chief,
     <div key={id} className={s.section} hidden={id !== open} aria-labelledby={`settings-${id}`}>
       <h2 className={s.title} id={`settings-${id}`}>{label}</h2>
       <StatusReport.Provider value={reporters[id]}>
-        <Body phone={phone} go={go} has={has} openAgent={onOpenAgent} />
+        <Body phone={phone} go={go} has={has} openAgent={onOpenAgent} openServer={onOpenServer} />
       </StatusReport.Provider>
     </div>
   ));

@@ -39,6 +39,8 @@ import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 import { ROLE_STRONG_ERR, roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, areaWorkDir, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 import { WHY_TERMINAL, endHeadless, initHeadless, setHeadlessOffHost, setupHeadless } from "./headless/wiring.js";
+import { endBootMoves, moveAtBoot } from "../chief/leads/lead.js";
+import { addHost } from "./host.js";
 import { HelperTransport } from "./headless/helper.js";
 import { LocalTransport } from "./headless/local.js";
 import { HeadlessHost } from "./headless/host.js";
@@ -1361,14 +1363,15 @@ describe("resumeAgent: the host of a lead", () => {
     dir = await mkdtemp(join(tmpdir(), "recovery-headless-"));
     return { runDir: join(dir, "run"), stateDir: join(dir, "state"), unitPrefix: "choibot-test-rl-" };
   }
-  async function wiring(o: { workers?: boolean; leads?: boolean; told?: Array<[string, string]> }) {
+  async function wiring(o: { workers?: boolean; leads?: boolean; chief?: boolean; told?: Array<[string, string]>; quick?: Array<[string, boolean]> }) {
     const host = await folders();
     const w = initHeadless({
       agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
       postHook: async () => {}, tellUser: (id, text) => { o.told?.push([id, text]); }, log: () => {},
       host, chiefStateDir: join(dir, "chief-state"),
       accounts: { agent: new LocalTransport({ runDir: host.runDir, unitPrefix: host.unitPrefix }) },
-      workers: o.workers ?? false, leads: o.leads ?? false,
+      workers: o.workers ?? false, leads: o.leads ?? false, chief: o.chief ?? false,
+      quickEnd: async (id, quick) => { o.quick?.push([id, quick]); },
     });
     const launch = vi.spyOn(w, "launch").mockResolvedValue("started");
     vi.spyOn(w, "first").mockResolvedValue();
@@ -1380,22 +1383,92 @@ describe("resumeAgent: the host of a lead", () => {
     return out;
   }
 
-  it("a lead with no terminal whose start fails goes to error, unless another console holds it or the console stops; a lead that was in its terminal keeps its status", async () => {
+  it("a lead with no terminal whose start fails goes to error with a quick end, also at its first start with no terminal, unless another console holds it or the console stops", async () => {
     vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
-    const { launch } = await wiring({ leads: true });
+    const quick: Array<[string, boolean]> = [];
+    const { launch } = await wiring({ leads: true, quick });
     for (const [over, why, error] of [
       [{ host: "headless" }, "the worker lead-a did not start: refused", true],
       [{ host: "headless" }, "another console holds the worker lead-a", false],
       [{ host: "headless" }, "the worker lead-a did not start: the console stops", false],
-      [{}, "the worker lead-a did not start: refused", false],
+      // Its first start with no terminal (the record says terminal): the same "error".
+      [{}, "the worker lead-a did not start: refused", true],
     ] as const) {
+      quick.length = 0;
       launch.mockRejectedValueOnce(new Error(why));
       const t = fakeCtx([lead(over)]);
       const patches = patchesOf(t.ctx);
       await expect(resumeAgent(lead(over), t.ctx)).rejects.toThrow(why);
       expect(patches.some((p) => p.status === "error")).toBe(error);
+      expect(quick).toEqual(error ? [["lead-a", true]] : []);
       expect(t.spawned).toEqual([]);
     }
+  });
+
+  // The fleet master and the Coordinator follow the rules of a lead, behind their own switch.
+  const chiefRec = (kind: "fleet-master" | "coordinator", over: Partial<AgentRecord> = {}) =>
+    rec({ id: kind === "fleet-master" ? "fleet-master" : "coordinator", kind, repo: "", worktree: "/d/m", cwd: "/d/m", sessionId: "SID", createdAt: 1, ...over });
+
+  it("the fleet master and the Coordinator: the chief switch on starts them with no terminal; off (or only the leads' switch) keeps the terminal", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    for (const kind of ["fleet-master", "coordinator"] as const) {
+      const { launch } = await wiring({ chief: true });
+      const t = fakeCtx([chiefRec(kind)]);
+      const patches = patchesOf(t.ctx);
+      expect(await resumeAgent(chiefRec(kind), t.ctx)).toBe("resumed");
+      expect(t.spawned).toEqual([]);
+      expect(launch.mock.calls[0][1].args).toEqual(expect.arrayContaining(["--resume=SID", ...LEAD_STREAM_FLAGS]));
+      expect(patches.some((p) => p.host === "headless")).toBe(true);
+      endHeadless();
+      const off = await wiring({ leads: true, workers: true });
+      const t2 = fakeCtx([chiefRec(kind)]);
+      expect(await resumeAgent(chiefRec(kind), t2.ctx)).toBe("resumed");
+      expect(off.launch).not.toHaveBeenCalled();
+      expect(t2.spawned.map((x) => x.args.includes("--resume=SID"))).toEqual([true]);
+      endHeadless();
+    }
+  });
+
+  it("the fleet master and the Coordinator: a first start with no terminal that throws gives \"error\" and a quick end", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    for (const kind of ["fleet-master", "coordinator"] as const) {
+      const quick: Array<[string, boolean]> = [];
+      const { launch } = await wiring({ chief: true, quick });
+      launch.mockRejectedValueOnce(new Error("refused"));
+      const t = fakeCtx([chiefRec(kind)]);
+      const patches = patchesOf(t.ctx);
+      await expect(resumeAgent(chiefRec(kind), t.ctx)).rejects.toThrow("refused");
+      expect(patches.some((p) => p.status === "error")).toBe(true);
+      expect(quick).toEqual([[chiefRec(kind).id, true]]);
+      expect(t.spawned).toEqual([]);
+      endHeadless();
+    }
+  });
+
+  it("the fleet master moves both ways with the same session: to no terminal with the chief switch, back to the terminal with it off", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { launch } = await wiring({ chief: true });
+    const t = fakeCtx([chiefRec("fleet-master")]);
+    patchesOf(t.ctx);
+    expect(await resumeAgent(chiefRec("fleet-master"), t.ctx)).toBe("resumed");
+    expect(launch.mock.calls[0][1].args).toEqual(expect.arrayContaining(["--resume=SID"]));
+    // moveLeadHost takes it (a master that does not live: the choice for its next start).
+    expect(await moveLeadHost(chiefRec("fleet-master"), "headless", t.ctx)).toEqual({ ok: true, next: true });
+    endHeadless();
+    const { host, launch: l2 } = await wiring({ workers: true, leads: true });
+    mkdirSync(join(host.runDir, "fleet-master"), { recursive: true });
+    const back = fakeCtx([chiefRec("fleet-master", { host: "headless" })]);
+    const patches = patchesOf(back.ctx);
+    expect(await resumeAgent(chiefRec("fleet-master", { host: "headless" }), back.ctx)).toBe("resumed");
+    expect(l2).not.toHaveBeenCalled();
+    expect(back.spawned.map((x) => [x.args.includes("--resume=SID"), x.args.includes(LEAD_STREAM_FLAGS[0])])).toEqual([[true, false]]);
+    expect(patches.some((p) => "host" in p && p.host === undefined)).toBe(true);
+    expect(existsSync(join(host.runDir, "fleet-master"))).toBe(false);
+    // The move to no terminal with the switch off says why, in the switch's words.
+    expect(await moveLeadHost(chiefRec("fleet-master"), "headless", back.ctx)).toEqual({ ok: false, why: WHY_TERMINAL.chiefOff });
+    // A worker never moves.
+    expect((await moveLeadHost(rec({ id: "w1" }), "headless", back.ctx)).ok).toBe(false);
   });
 
   it("a lead with LEADS=1 starts headless with --resume and LEAD_STREAM_FLAGS", async () => {
@@ -1497,6 +1570,64 @@ describe("resumeAgent: the host of a lead", () => {
     expect(existsSync(join(h2.runDir, "lead-a"))).toBe(false);
   });
 
+  // The way back (the three keys 0) with a run left: setupHeadless still makes the wiring. A live
+  // lead or fleet master in its turn goes on: no stop, "alive", and the boot move waits while it
+  // runs. A worker whose run ended starts in a terminal on its session, not headless again.
+  it("the three switches off with a run left: a live lead or fleet master in a turn is alive and not stopped, the boot move waits, an ended worker starts in a terminal", async () => {
+    vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const off = { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0" };
+    for (const [k, v] of Object.entries(off)) vi.stubEnv(k, v);
+    const host = await folders();
+    const deps = { agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {}, tellUser: () => {}, log: () => {}, host, chiefStateDir: join(dir, "chief-state") };
+    const { wiring: w } = await setupHeadless({ env: off, deps, scopeProbe: async () => ({ ok: true as const }), left: async () => true });
+    expect(w?.switchesOff).toBe(true);
+    const launch = vi.spyOn(w!, "launch");
+    const stop = vi.spyOn(HeadlessHost.prototype, "stopAsWriter");
+    const live = new Set(["lead-a", "fleet-master"]);
+    vi.spyOn(HeadlessHost.prototype, "has").mockImplementation((id: string) => live.has(id));
+    vi.spyOn(w!, "inTurn").mockReturnValue(true);
+    for (const r of [lead({ host: "headless", status: "running" }), chiefRec("fleet-master", { host: "headless", status: "running" })]) {
+      mkdirSync(join(host.runDir, r.id), { recursive: true });
+      const t = fakeCtx([r]);
+      const patches = patchesOf(t.ctx);
+      expect(await resumeAgent(r, t.ctx)).toBe("alive");
+      expect(t.spawned).toEqual([]);
+      expect(patches).toEqual([]);
+      // The boot move: not while the record says running. A record that says idle (the hook of
+      // its turn was lost) with a turn on the wiring: the relaunch's `when` says no.
+      let cur = r;
+      const whens: boolean[] = [];
+      const store = { ...t.ctx.store, load: async () => cur };
+      const relaunchLead = vi.fn(async (_id: string, when: (x: AgentRecord, busy: boolean) => Promise<boolean>) => {
+        whens.push(await when(cur, false));
+        return { outcome: "retry-on-idle" };
+      });
+      const d = { store, recoveryCtx: { ...t.ctx, store, relaunchLead } } as unknown as Parameters<typeof moveAtBoot>[0];
+      // Its loop of checks waits (a sleep that never ends); each part ends its loop.
+      const o = { sleep: () => new Promise<void>(() => {}) };
+      await moveAtBoot(d, r.id, o);
+      expect(relaunchLead).not.toHaveBeenCalled();
+      endBootMoves();
+      cur = { ...r, status: "idle" };
+      await moveAtBoot(d, r.id, o);
+      expect(whens).toEqual([false]);
+      endBootMoves();
+      expect(existsSync(join(host.runDir, r.id))).toBe(true);
+    }
+    expect(stop).not.toHaveBeenCalled();
+    // A headless worker whose run ended: its left scope is stopped, then a terminal on its session.
+    const worker = rec({ id: "w-ended", host: "headless", sessionId: "SID", repo: "", worktree: "/d/w", cwd: "/d/w" });
+    mkdirSync(join(host.runDir, worker.id), { recursive: true });
+    const t = fakeCtx([worker]);
+    const patches = patchesOf(t.ctx);
+    expect(await resumeAgent(worker, t.ctx)).toBe("resumed");
+    expect(launch).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(t.spawned.map((x) => x.args.includes("--resume=SID"))).toEqual([true]);
+    expect(patches.some((p) => "host" in p && p.host === undefined)).toBe(true);
+  });
+
   // A lead that ran with no terminal and stopped, with one message that its program did not take.
   function leftLead(host: { runDir: string; stateDir: string }, text = "hello lead") {
     mkdirSync(join(host.runDir, "lead-a"), { recursive: true });
@@ -1508,7 +1639,7 @@ describe("resumeAgent: the host of a lead", () => {
   it("a stopped headless lead with an open message starts in its terminal: the user gets the notResent words for it, once (no wiring, and a wiring)", async () => {
     vi.spyOn(claudeRuntime, "canResume").mockResolvedValue(true);
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    // No wiring (both switches off): the words go through the tellUser of setupHeadless.
+    // No wiring (all switches off): the words go through the tellUser of setupHeadless.
     const host = await folders();
     setHeadlessOffHost(host);
     const told: Array<[string, string]> = [];
@@ -1516,7 +1647,8 @@ describe("resumeAgent: the host of a lead", () => {
       agentEnv: () => ({}), onExit: () => {}, load: async () => null, postHook: async () => {},
       tellUser: (id: string, text: string) => { told.push([id, text]); }, log: () => {}, host, chiefStateDir: join(dir, "chief-state"),
     };
-    expect(await setupHeadless({ env: {}, deps })).toEqual({ wiring: null, warning: null });
+    const off = { AGENT_HEADLESS: "0", AGENT_HEADLESS_LEADS: "0", AGENT_HEADLESS_CHIEF: "0" };
+    expect(await setupHeadless({ env: off, deps })).toEqual({ wiring: null, warning: null });
     leftLead(host);
     const t = fakeCtx([lead({ host: "headless" })]);
     expect(await resumeAgent(lead({ host: "headless" }), t.ctx)).toBe("resumed");
@@ -1606,7 +1738,7 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
     return initHeadless({
       agentEnv: (_id, extra) => ({ ...(extra ?? {}) }), onExit: () => {}, load: async () => null,
       postHook: async () => {}, tellUser: () => {}, log: () => {}, host, chiefStateDir: join(dir, "chief-state"),
-      accounts: { agent, ...(second ? { chief: second } : {}) }, workers: false, leads,
+      accounts: { agent, ...(second ? { chief: second } : {}) }, workers: false, leads, chief: false,
     });
   }
   // The answer of the move itself, for the same record.
@@ -1616,7 +1748,7 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
   };
 
   it("the switch of the leads off: no item, with or without a wiring, whatever the lead's state", async () => {
-    vi.stubEnv("AGENT_HEADLESS_LEADS", "");
+    vi.stubEnv("AGENT_HEADLESS_LEADS", "0");
     for (const r of [lead(), lead({ status: "running" }), lead({ terminal: true })]) expect(noTerminalOffer(r)).toBeNull();
     expect(await moveWhy(lead())).toBe(WHY_TERMINAL.leadsOff);
     await wiring(false);
@@ -1698,6 +1830,36 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
     expect(killed).toEqual([]);
     now += 2_000;
     expect(await moveLeadHost(r, "headless", ctx)).toEqual({ ok: true });
+    expect(killed).toEqual(["lead-a"]);
+  });
+
+  // Another move (the user's) took the lock first and moved the lead: under the lock its host is
+  // not the one that this move read, so this move does not restart it a second time.
+  it("a move whose agent changed host while it waited for the lock: no second restart", async () => {
+    await wiring(true);
+    const r = lead();
+    const t = fakeCtx([r]);
+    const killed: string[] = [];
+    let other = false;
+    const ctx = {
+      ...t.ctx,
+      store: { list: async () => [r], load: async () => r, patch: async () => {} },
+      terminals: { has: () => true, reattach: async () => null, spawn: () => {}, kill: (id: string) => { killed.push(id); } },
+      relaunchLead: async (id: string, when: (x: AgentRecord, busy: boolean) => Promise<boolean>) => {
+        // The other move ends before this one gets the lock: the lead runs with no terminal now.
+        const off = other ? addHost({ owns: (x) => x === id, has: () => true, hasSession: async () => true, reattach: async () => true, inputReady: () => true, kill: () => {}, send: async () => "sent" }) : () => {};
+        try {
+          if (!(await when(r, false))) return { outcome: "retry-on-idle" };
+          killed.push(id);
+          return { outcome: "relaunched" };
+        } finally { off(); }
+      },
+    } as unknown as RecoveryCtx;
+    other = true;
+    expect(await moveLeadHost(r, "headless", ctx, { boot: true })).toEqual({ ok: false, why: MOVE_IDLE_ERR });
+    expect(killed).toEqual([]);
+    other = false;
+    expect(await moveLeadHost(r, "headless", ctx, { boot: true })).toEqual({ ok: true });
     expect(killed).toEqual(["lead-a"]);
   });
 

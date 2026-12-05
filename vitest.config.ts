@@ -5,6 +5,6 @@ export default defineConfig({
     globals: true,
     environment: "node",
     setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],
-    include: ["server/**/*.test.ts", "src/**/*.test.ts", "bin/**/*.test.ts", "scripts/release/**/*.test.ts"],
+    include: ["server/**/*.test.ts", "src/**/*.test.ts", "bin/**/*.test.ts", "scripts/release/**/*.test.ts", "scripts/local-test/*.test.ts"],
   },
 });
