@@ -1,0 +1,14 @@
+# deploy/local/choibot-local-update-check.timer — the check for a new release: 3 minutes after
+# each start of the guest, then each 6 hours of running time. choibot-local-update --set-up puts
+# it in /etc/systemd/system.
+[Unit]
+Description=ChoiBot: the times of the check for a new release
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+RandomizedDelaySec=5min
+Unit=choibot-local-update-check.service
+
+[Install]
+WantedBy=timers.target

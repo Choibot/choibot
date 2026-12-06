@@ -239,7 +239,7 @@ describe("guest-setup.sh --dry-run: a good release", () => {
       "would write /etc/choibot/first-start.json",
       "would check: the page answers on 127.0.0.1:3100, and only on 127.0.0.1",
     ]) expect(r.out).toContain(line);
-    expect(r.out).toMatch(/no updater yet/);
+    expect(r.out).toMatch(/would unpack app\/deploy\/local of the checked release .* run its choibot-local-update --set-up --engine lima --release-index https:\S+ --port 3100/);
     // A Mac guest writes no WSL settings.
     expect(r.out).not.toContain("would write /etc/wsl.conf");
   });

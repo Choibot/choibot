@@ -964,11 +964,27 @@ fi
 
 # ---- 14. The updater ------------------------------------------------------------------------------
 step "The updater"
-# The local updater is package A4 of the local app. The console's side of the contract is in place:
-# the console writes the ask file /run/choibot-update/ask and reads /var/lib/choibot-update/status.json;
-# root's updater will do the work (the same signature check as step 8).
+# Root's updater of the local app (deploy/local/choibot-local-update) comes from the checked release
+# of step 8, and it puts itself in place (--set-up): the program, the release rules (the parser PY of
+# this file), root's settings file /etc/choibot/local-update.conf with the address of the release
+# index, and its units. The console writes the ask file /run/choibot-update/ask and reads
+# /var/lib/choibot-update/status.json.
 updater_step() {
-  say "There is no updater yet (package A4): nothing changed. A new release comes with a new guest-setup.sh run."
+  set -- --set-up --engine "$ENGINE" --release-index "$INDEX_URL" --port "$PORT"
+  [ -z "$DISK" ] || set -- "$@" --data-disk "$DISK"
+  if [ "$DRY" = 1 ]; then
+    would "unpack app/deploy/local of the checked release $REL/$REL_FILE in $STATE/updater-new (root's), and run its choibot-local-update $*"
+    return 0
+  fi
+  rm -rf -- "$STATE/updater-new"
+  install -d -o root -g root -m 0700 "$STATE/updater-new" || stop "Could not make $STATE/updater-new."
+  tar -xzf "$REL/$REL_FILE" -C "$STATE/updater-new" --no-same-owner --no-same-permissions app/deploy/local 2>>"$LOG" \
+    && [ -f "$STATE/updater-new/app/deploy/local/choibot-local-update" ] \
+    || stop "The checked release $REL/$REL_FILE has no updater of the local app (app/deploy/local/choibot-local-update)."
+  say "choibot-local-update $*"
+  bash "$STATE/updater-new/app/deploy/local/choibot-local-update" "$@" </dev/null 2>&1 | tee -a "$LOG" | sed -u 's/^/    | /'
+  [ "${PIPESTATUS[0]}" = 0 ] || stop "The updater could not be set up. The lines above say why." "Run this again after the repair."
+  rm -rf -- "$STATE/updater-new"
 }
 updater_step
 

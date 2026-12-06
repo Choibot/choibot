@@ -1,0 +1,19 @@
+# deploy/local/choibot-local-update-boot.service — at each start of the guest, before the services
+# of the console's account: the folder of the ask file, and the repair of an update that was cut
+# (power off). choibot-local-update --set-up puts it in /etc/systemd/system. The console's user
+# manager wants it (as the unit of the data disk: on a Mac that disk comes after
+# multi-user.target). It never stops the start of the console. The word CONSOLE_NUM stands for
+# the number of the console's account: --set-up writes the number in its place.
+[Unit]
+Description=ChoiBot: the ask folder of the updater, and the repair of a cut update
+After=local-fs.target choibot-data-disk.service
+Before=user@CONSOLE_NUM.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/choibot-local-update --boot
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=user@CONSOLE_NUM.service

@@ -81,13 +81,11 @@ mkdir -p "$BIN" "$RELEASE_DIR" || stop "The folder $CB could not be made."
 # index needs good signatures of 2 of them. A newer file that an update put here stays.
 signers=$BIN/release-signers
 cat >"$CB/signers.new" <<'SIGNERS'
-# The signers of ChoiBot's releases, for the guest set-up of the local app (guest-setup.sh puts
-# this file at /etc/choibot/release-signers, owned by root). The same keys and the same rule as the
-# trust block of the signed release index: a release index needs the signatures of 2 of them.
-# seq=1
+# seq=2
 # min-signatures=2
 release@choibot namespaces="choibot-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK7a5LmRs9HDAd+JKHvgA9RomwRHy7nvXZOStqj0rIie
 owner@choibot namespaces="choibot-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICe4nfX9+X6Nyj2me1junBKiDrTOU0CgVpns3EPd0hoC
+release-b@choibot namespaces="choibot-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA05hpsK8sB5v7Qlimdqz0Ue8RC3Em0hMc6T6e0rSLS0
 SIGNERS
 seq_of() { sed -n 's/^# seq=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
 if [ -f "$signers" ] && [ "$(seq_of "$signers")" -gt "$(seq_of "$CB/signers.new")" ] 2>/dev/null; then

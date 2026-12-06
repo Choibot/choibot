@@ -1,0 +1,12 @@
+# deploy/local/choibot-local-update-check.service — is there a new release? It reads the release
+# index and its signatures, and writes the answer for the console. It installs nothing.
+# choibot-local-update --set-up puts it in /etc/systemd/system; its timer starts it.
+[Unit]
+Description=ChoiBot: the check for a new release
+After=network-online.target choibot-data-disk.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/choibot-local-update --check
+TimeoutStartSec=1200

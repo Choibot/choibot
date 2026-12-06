@@ -1,0 +1,19 @@
+# deploy/local/choibot-local-update.service — the update of the local app that a person asked for.
+# choibot-local-update --set-up puts it in /etc/systemd/system. The path unit of the same name
+# starts it when the console made the ask file. The ask file goes first, and nothing of it is
+# read: a file that stayed would start this unit again and again.
+[Unit]
+Description=ChoiBot: the update that a person asked for in the console
+After=network-online.target choibot-data-disk.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/rm -rf -- /run/choibot-update/ask
+ExecStart=/usr/local/sbin/choibot-local-update --ask
+# Each download has a time limit of its own, and the whole run stays below this one. A run that is
+# stopped all the same (this limit, a signal) gets its repair at once: the way back, the console
+# starts, the status says it.
+TimeoutStartSec=14400
+ExecStopPost=/usr/local/sbin/choibot-local-update --after
+TimeoutStopSec=1800

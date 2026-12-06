@@ -1,0 +1,1122 @@
+#!/bin/bash
+# choibot-local-update: root's updater of ChoiBot's local app (the spec of the local app, part 4.5).
+#
+# The guest of a Mac or of a Windows PC gets a new release with this program. The console's side is
+# the same as on a hosted server and holds no code of this program: the console makes the empty ask
+# file /run/choibot-update/ask (a person pressed "Update"), and it reads
+# /var/lib/choibot-update/status.json.
+#
+#   choibot-local-update --ask      a person asked for the update (the path unit starts it)
+#   choibot-local-update --check    is there a new release? (the timer starts it); it installs nothing
+#   choibot-local-update --boot     at each start of the guest: the ask folder, the repair of a cut run
+#   choibot-local-update --after    after each --ask run of the unit: the repair of a run that was stopped
+#   choibot-local-update --set-up --engine lima|wsl --release-index <https address> --port <n>
+#                                   [--data-disk <folder>]
+#                                   guest-setup.sh runs it (its updater step): it puts this program,
+#                                   the release rules and the units in place, from its own folder
+#   choibot-local-update --set-up --keep    the same, with the values of root's settings file
+#
+# What it trusts: root's signers file /etc/choibot/release-signers, root's settings file
+# /etc/choibot/local-update.conf (guest-setup.sh gave its values), and root's own folders. It reads
+# NOTHING of the ask file: it removes it. No file that the console's account or an agent's account
+# can write is read as code or as a setting. Its work files are in /var/lib/choibot-local (root's).
+#
+# The order of an update (--ask). Each step that fails ends the run with its word in status.json:
+#   1. the index and its signatures, by https only, each with a size cap;
+#   2. the signatures: `ssh-keygen -Y verify`, namespace choibot-release, at least 2 good ones of
+#      DIFFERENT signers of root's signers file (never fewer than 2);
+#   3. the index's own rules, with the text that guest-setup.sh uses at the install (one parser:
+#      --set-up cuts it out of guest-setup.sh): form 2, this guest's chip, the archive's name, size,
+#      SHA-256, the system, a hold, a withdrawal, the end time of the NEW index. The end time of the
+#      INSTALLED release is not looked at: a guest that was off for months still updates;
+#   4. the channel is the installed one; the release is NEWER than the installed one (no step back);
+#      it is not older than a release seen before; rootFloor and rootRevoked of every index seen hold;
+#   5. a trust block (a new signers file): a higher seq, never fewer signatures needed, signed by its
+#      own signers as its own number asks; then it takes the place of root's file;
+#   6. the archive, from the folder of the index's own release: a size cap, its size, its SHA-256,
+#      its entries;
+#   7. root's own copy of the root parts of the release, checked by the index's rootCopy;
+#   8. the release unpacked as the console's account next to the running one, and checked by the
+#      release's own `installable`;
+#   9. the console stops; app/, node/ and gh/ change places (the old ones stay in .prev);
+#  10. the root parts: the release's bin/lib/strong-root.ts from root's copy (the reviewed path of an
+#      update, "H4"): first its --write-list, and a copy of what it will write; then its run;
+#  11. the console starts; it must answer with the new version and commit;
+#  12. the record: the installed release, the kept archive, this program's own new files.
+# A failure from step 9 on goes back: root's files from their copies, the old app/, node/ and gh/,
+# the console starts again (failed-back). A run that was cut (power off) leaves a journal: the next
+# start of the guest (--boot, before the console's services) or the next run goes back, or ends the
+# record when the new release had passed its check. A run that systemd stopped (its time limit) gets
+# the same repair at once (--after). The data (homes, projects, agents) is not touched.
+#
+# Exit codes: 0 the run ended (status.json says how); 1 it could not run; 2 a wrong option.
+
+NAME=ChoiBot
+CONSOLE_USER=choibot CONSOLE_NUM=1950   # the console; its own group has the same number
+UNIT=choibot.service                    # the console's unit, in the services of its own account
+NAMESPACE=choibot-release               # the signature namespace of a release index
+MIN_SIGNATURES=2                        # never fewer than 2 signers
+PRESS_MAX=4                             # the runs of a person's press in one hour
+HEALTH_SECONDS=180                      # the time the console has to answer after its start
+ARCHIVE_SECONDS=3600                    # the time of one try of the archive's download
+UNIT_FILES="choibot-local-update.service choibot-local-update.path choibot-local-update-check.service choibot-local-update-check.timer choibot-local-update-boot.service"
+
+umask 022
+set -u
+
+MODE=${1:-}
+case $MODE in
+  --ask | --check | --boot | --after | --set-up) shift ;;
+  -h | --help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) printf '✖ choibot-local-update --ask | --check | --boot | --after | --set-up (see --help).\n' >&2; exit 2 ;;
+esac
+
+# ---- root, or a test ------------------------------------------------------------------------------
+# A real run is root's, with a fixed PATH. A test of another account works in a made-up root folder
+# (CHOIBOT_TEST_ROOT), with stand-in programs first on the PATH (CHOIBOT_TEST_BIN). Root never
+# reads them.
+TEST=0 T=''
+if [ "$(id -u)" = 0 ]; then
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  unset CHOIBOT_TEST_ROOT CHOIBOT_TEST_BIN CHOIBOT_TEST_CUT CHOIBOT_TEST_HEALTH_SECONDS
+elif [ -n "${CHOIBOT_TEST_ROOT:-}" ]; then
+  TEST=1
+  T=$CHOIBOT_TEST_ROOT
+  [ -z "${CHOIBOT_TEST_BIN:-}" ] || PATH=$CHOIBOT_TEST_BIN:$PATH
+  HEALTH_SECONDS=${CHOIBOT_TEST_HEALTH_SECONDS:-3}
+else
+  printf '✖ choibot-local-update runs as root in the guest.\n' >&2
+  exit 1
+fi
+export PATH LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+BASE=$T/opt/choibot                       # the install: app, node, gh (the console's account owns it)
+ETC=$T/etc/choibot
+SIGNERS=$ETC/release-signers              # root's: the keys that sign a release index
+CONF=$ETC/local-update.conf               # root's: the address of the index, the port, the engine
+STATE=$T/var/lib/choibot-local            # root's (guest-setup.sh)
+REL=$STATE/release                        # the checked release that is installed
+NEXT=$STATE/release-next                  # the checked release of a run
+UP=$STATE/update                          # root's, 0700: the lock, the journal, root's copy, the copies for the way back
+BACK=$UP/back
+JOURNAL=$UP/journal
+LIB=$T/usr/local/lib/choibot-local
+RULES=$LIB/release-rules.py               # the parser of guest-setup.sh (--set-up cuts it out)
+PROG=$T/usr/local/sbin/choibot-local-update
+UNIT_DIR=$T/etc/systemd/system
+ASK_DIR=$T/run/choibot-update
+ASK=$ASK_DIR/ask                          # the console's account makes it; this program reads nothing of it
+STATUS_DIR=$T/var/lib/choibot-update
+STATUS=$STATUS_DIR/status.json
+LOG=$T/var/log/choibot-local-update.log
+
+HERE=$(cd -- "$(dirname -- "$0")" && pwd -P) || { printf '✖ The folder of this program cannot be read.\n' >&2; exit 1; }
+WORK=''
+cleanup() { if [ -n "$WORK" ] && [ -d "$WORK" ]; then rm -rf -- "$WORK"; fi; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG" 2>/dev/null || true; }
+say() { printf '  %s\n' "$*"; log "$*"; }
+stop() { printf '✖ %s\n' "$1" >&2; log "stop: $1"; exit 1; }
+# The end of a test run at a named place, as a power cut ends it: no trap runs.
+cut_here() { if [ "$TEST" = 1 ] && [ "${CHOIBOT_TEST_CUT:-}" = "$1" ]; then kill -KILL $$; fi; }
+
+# A file of root that no other account can change: owner root (or, in a test, the test's own
+# account), not writable by the group or the others, not a link.
+TRUST_UID=0
+[ "$TEST" = 0 ] || TRUST_UID=$(id -u)
+root_owned() {
+  [ -e "$1" ] && [ ! -L "$1" ] || return 1
+  ro_u=$(stat -c %u -- "$1") ro_m=$(stat -c %a -- "$1")
+  [ "$ro_u" = 0 ] || [ "$ro_u" = "$TRUST_UID" ] || return 1
+  [ $((8#$ro_m & 8#022)) = 0 ]
+}
+# The owner of a file of root (a test has no root).
+own() { # <owner:group> <path…>
+  [ "$TEST" = 1 ] && return 0
+  chown "$@"
+}
+# A command as the console's account, with a clean environment of its own. The lock of this
+# program (9) is not open in it.
+as_console() {
+  if [ "$TEST" = 1 ]; then "$@" 9>&-; return; fi
+  runuser -u "$CONSOLE_USER" -- env -i HOME="/home/$CONSOLE_USER" USER="$CONSOLE_USER" LOGNAME="$CONSOLE_USER" \
+    SHELL=/bin/bash LANG=C.UTF-8 PATH="/home/$CONSOLE_USER/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    XDG_RUNTIME_DIR="/run/user/$CONSOLE_NUM" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CONSOLE_NUM/bus" "$@" 9>&-
+}
+# Writes a file of root when its text differs, by a rename. 0: changed.
+put() { # <source> <target> <mode>
+  if [ -f "$2" ] && [ ! -L "$2" ] && cmp -s -- "$1" "$2" && [ "$(stat -c %a -- "$2")" = "${3#0}" ]; then return 1; fi
+  rm -f -- "$2.new"
+  install -m "$3" -T -- "$1" "$2.new" && own root:root "$2.new" && mv -f -T -- "$2.new" "$2" || stop "Could not write $2."
+  return 0
+}
+# A download: https only (also after a redirect), TLS 1.2 or newer, a size cap, and a time limit:
+# each try ends after the seconds, a try that gets less than 1 kB in a second for one minute ends,
+# and no new try starts after half of the seconds (all tries: at most 1.5 times the seconds).
+fetch() { # <address> <file> <max bytes> <seconds>
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --retry-max-time "$(($4 / 2))" --connect-timeout 20 \
+    --max-time "$4" --speed-limit 1024 --speed-time 60 --max-filesize "$3" -o "$2" "$1" 2>>"$LOG"
+}
+# The parser of guest-setup.sh (the signers file, the signatures file, the index's rules).
+rules() { python3 -I "$RULES" "$@"; }
+
+# The rules and the files of an update only. Python in its own mode (-I): it reads data, it runs
+# nothing of a release. No single quote in this text.
+UPY='
+import datetime, hashlib, json, os, re, stat, sys, tarfile
+
+def die(msg):
+    print(msg)
+    sys.exit(1)
+
+def whole(v):
+    return type(v) is int and v >= 0
+
+HEX40 = r"[0-9a-f]{40}"
+HEX64 = r"[0-9a-f]{64}"
+ISO = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+TOPS = ("app", "node", "gh")
+# scripts/release/release.mjs COPY_LIST: the parts of a release that root keeps as its own copy.
+COPY_LIST = ("node/", "gh/", "app/bin/lib/strong-root.ts", "app/deploy/", "app/package.json")
+# bin/lib/strong-root.ts COPY_KINDS: what the plan of a root copy can write.
+KINDS = ("whole", "folder", "meta", "keys", "acl", "tree", "strays", "effect", "lines", "backup", "temp")
+
+def load(path, cap, what):
+    try:
+        with open(path, "rb") as f: raw = f.read(cap + 1)
+    except OSError: die("%s cannot be read." % what)
+    if len(raw) > cap: die("%s is too large." % what)
+    try: return json.loads(raw.decode("utf-8"))
+    except Exception: die("%s is not JSON." % what)
+
+def put(path, text, mode):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+# The fields of index v2 that only an update reads, strict (scripts/release/release.mjs checkIndexV2).
+def facts(path):
+    d = load(path, 1048576, "The release index")
+    if not isinstance(d, dict): die("The release index is not an object.")
+    v = d.get("version")
+    if not whole(v) or v < 1 or v > 1000000000: die("The release index has no release number.")
+    def text(k, rx):
+        x = d.get(k)
+        if not isinstance(x, str) or not re.fullmatch(rx, x): die("The release index has no valid %s." % k)
+        return x
+    o = {"version": v, "channel": text("channel", r"[a-z][a-z0-9-]{0,19}"), "commit": text("commit", HEX40),
+         "builtAt": text("builtAt", ISO), "rootCopy": text("rootCopy", HEX64)}
+    for k in ("node", "pnpm", "gh"): o[k] = text(k, r"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}")
+    if type(d.get("security")) is not bool: die("The release index has no valid security.")
+    o["security"] = d["security"]
+    notes = d.get("notes")
+    if not isinstance(notes, list) or len(notes) > 30 or any(not isinstance(n, str) or len(n) > 200 for n in notes):
+        die("The release index has no valid notes.")
+    o["notes"] = notes
+    fl = d.get("rootFloor")
+    if not whole(fl) or fl > v: die("The release index has no valid rootFloor.")
+    o["rootFloor"] = fl
+    rv = d.get("rootRevoked")
+    if not isinstance(rv, list) or len(rv) > 64: die("The release index has no valid rootRevoked.")
+    for k, n in enumerate(rv):
+        if not whole(n) or n < 1 or n >= v or (k > 0 and n <= rv[k - 1]): die("The release index has no valid rootRevoked.")
+    o["rootRevoked"] = rv
+    o["trust"] = None
+    if "trust" in d:
+        t = d["trust"]
+        if not isinstance(t, dict) or sorted(t) != ["minSignatures", "seq", "signers"]: die("The trust block of the release index has not exactly seq, minSignatures and signers.")
+        if not whole(t["seq"]) or not 1 <= t["seq"] <= 999999999: die("The trust block of the release index has no valid seq.")
+        if not whole(t["minSignatures"]) or not 1 <= t["minSignatures"] <= 8: die("The trust block of the release index has no valid minSignatures.")
+        if not isinstance(t["signers"], str) or len(t["signers"].encode("utf-8", "replace")) > 8192: die("The trust block of the release index has no valid signers text.")
+        o["trust"] = t
+    return o
+
+def memory(path):
+    m = {"seen": 0, "floor": 0, "revoked": []}
+    if os.path.exists(path):
+        d = load(path, 65536, "The record of the release rules")
+        if (not isinstance(d, dict) or not whole(d.get("seen")) or not whole(d.get("floor")) or not isinstance(d.get("revoked"), list)
+                or any(not whole(n) for n in d["revoked"])):
+            die("The record of the release rules is not valid.")
+        m = {"seen": d["seen"], "floor": d["floor"], "revoked": d["revoked"]}
+    return m
+
+cmd = sys.argv[1]
+if cmd == "conf":
+    # Root settings file: KEY=value lines, each key once, each value by its own strict form.
+    try: raw = open(sys.argv[2], "rb").read(8193)
+    except OSError: die("cannot be read")
+    if len(raw) > 8192: die("is too large")
+    try: lines = raw.decode("ascii").split("\n")
+    except UnicodeDecodeError: die("holds a character that is not ASCII")
+    forms = {
+        "INDEX": r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%+-]+)*/[A-Za-z0-9._-]+\.json",
+        "PORT": r"[0-9]{4,5}",
+        "ENGINE": r"lima|wsl",
+        "DISK": r"(/mnt(/[A-Za-z0-9_][A-Za-z0-9._-]*)+)?",
+    }
+    got = {}
+    for l in lines:
+        if l == "" or l.startswith("#"): continue
+        k, eq, val = l.partition("=")
+        if eq != "=" or k not in forms or k in got or not re.fullmatch(forms[k], val): die("has a line that is not a setting of the updater")
+        got[k] = val
+    if sorted(got) != sorted(forms): die("does not hold INDEX, PORT, ENGINE and DISK")
+    if not 1024 <= int(got["PORT"]) <= 65535: die("has a port that is not from 1024 to 65535")
+    print(got["INDEX"]); print(got["PORT"]); print(got["ENGINE"]); print(got["DISK"])
+elif cmd == "facts":
+    o = facts(sys.argv[2])
+    t = o["trust"]
+    print(o["version"], o["channel"], o["commit"], o["builtAt"], o["node"], o["pnpm"], o["gh"], o["rootCopy"],
+          t["seq"] if t else "-", t["minSignatures"] if t else "-")
+elif cmd == "trust-text":
+    t = facts(sys.argv[2])["trust"]
+    if not t: die("The release index has no trust block.")
+    put(sys.argv[3], t["signers"], 0o600)
+elif cmd == "available":
+    # What the console shows of a new release: data of the checked index.
+    o = facts(sys.argv[2])
+    put(sys.argv[3], json.dumps({k: o[k] for k in ("version", "commit", "builtAt", "security", "notes")}) + "\n", 0o600)
+elif cmd == "memory-check":
+    # The rules that hold from each index seen before: no release older than the newest one seen,
+    # none below the highest rootFloor, none of a rootRevoked list.
+    m, v = memory(sys.argv[2]), int(sys.argv[3])
+    if v < m["seen"]: print("replay %d" % m["seen"])
+    elif v < m["floor"] or v in m["revoked"]: print("root-parts %d" % m["floor"])
+    else: print("ok 0")
+elif cmd == "memory-merge":
+    m, o = memory(sys.argv[2]), facts(sys.argv[3])
+    rv = sorted(set(m["revoked"]) | set(o["rootRevoked"]))[-4096:]
+    put(sys.argv[2], json.dumps({"seen": max(m["seen"], o["version"]), "floor": max(m["floor"], o["rootFloor"]), "revoked": rv}) + "\n", 0o600)
+elif cmd == "entries":
+    # The entries of the archive (scripts/release/release.mjs checkTree): the three top folders,
+    # plain relative names, files (mode 644 or 755), folders (mode 755) and links only, no link
+    # out of its top folder.
+    def inside(name, link):
+        parts = name.split("/")[:-1]
+        for p in link.split("/"):
+            if p in ("", "."): continue
+            if p == "..":
+                if len(parts) <= 1: return False
+                parts.pop()
+            else: parts.append(p)
+        return True
+    n = 0
+    try:
+        with tarfile.open(sys.argv[2], "r:gz") as t:
+            for m in t:
+                n += 1
+                if n > 500000: die("The release archive has more than 500000 entries.")
+                name = m.name
+                parts = name.split("/")
+                if name.startswith("/") or any(p in ("", ".", "..") for p in parts) or re.search(r"[\x00-\x1f\x7f]", name) or parts[0] not in TOPS:
+                    die("The release archive has an entry with a name that is not plain: %s" % json.dumps(name))
+                if m.issym():
+                    if m.linkname.startswith("/") or not inside(name, m.linkname): die("The release archive has a link out of its folder: %s" % json.dumps(name))
+                    # The parts that root unpacks: ".." only at the start of a link (a link after
+                    # another link cannot go up and out).
+                    lp = m.linkname.split("/")
+                    while lp and lp[0] in ("..", ".", ""): lp.pop(0)
+                    if (parts[0] in ("node", "gh") or parts[:2] in (["app", "bin"], ["app", "deploy"], ["app", "package.json"])) and ".." in lp:
+                        die("The release archive has a link that goes up after a name: %s" % json.dumps(name))
+                elif m.islnk():
+                    lp = m.linkname.split("/")
+                    if m.linkname.startswith("/") or any(p in ("", ".", "..") for p in lp) or lp[0] not in TOPS: die("The release archive has a link out of its folder: %s" % json.dumps(name))
+                elif m.isdir():
+                    if m.mode & 0o7777 != 0o755: die("The release archive has a folder with a mode that is not 755: %s" % json.dumps(name))
+                elif m.isreg():
+                    if m.mode & 0o7777 not in (0o644, 0o755): die("The release archive has a file with a mode that is not 644 or 755: %s" % json.dumps(name))
+                else: die("The release archive has an entry that is not a file, a folder or a link: %s" % json.dumps(name))
+    except (tarfile.TarError, OSError, EOFError): die("The release archive cannot be read.")
+    if n == 0: die("The release archive is empty.")
+elif cmd == "manifest":
+    # rootCopy (scripts/release/release.mjs copyManifest): the SHA-256 of the sorted lines
+    # "<path> <mode> <sha256>" (a file) and "<path> link <sha256 of the link text>" (a link).
+    top = os.fsencode(os.path.abspath(sys.argv[2]))
+    out = []
+    def sha_file(p):
+        h = hashlib.sha256()
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+        return h.hexdigest()
+    def visit(rel):
+        try: name = rel.decode("utf-8")
+        except UnicodeDecodeError: die("A path in the copy is not UTF-8.")
+        if any(b < 0x20 or b == 0x7f for b in rel): die("A path in the copy holds a control character.")
+        p = os.path.join(top, rel)
+        st = os.lstat(p)
+        if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o7022: die("%s in the copy can be written by another account, or has a setuid, setgid or sticky bit." % name)
+        if stat.S_ISLNK(st.st_mode): out.append(("%s link %s\n" % (name, hashlib.sha256(os.readlink(p)).hexdigest())).encode("utf-8"))
+        elif stat.S_ISREG(st.st_mode): out.append(("%s %04o %s\n" % (name, st.st_mode & 0o7777, sha_file(p))).encode("utf-8"))
+        elif stat.S_ISDIR(st.st_mode):
+            for c in os.listdir(p): visit(rel + b"/" + c)
+        else: die("%s in the copy is not a file, a folder or a link." % name)
+    for entry in COPY_LIST:
+        folder = entry.endswith("/")
+        path = entry.rstrip("/")
+        parts = path.split("/")
+        for k in range(1, len(parts) + 1):
+            try: st = os.lstat(os.path.join(top, os.fsencode("/".join(parts[:k]))))
+            except OSError: die("The copy has no %s." % entry)
+            if (k < len(parts) or folder) and not stat.S_ISDIR(st.st_mode): die("%s of the copy: %s is not a folder." % (entry, "/".join(parts[:k])))
+            if k == len(parts) and not folder and not stat.S_ISREG(st.st_mode): die("%s of the copy is not a regular file." % entry)
+        visit(path.encode("utf-8"))
+    print(hashlib.sha256(b"".join(sorted(out))).hexdigest())
+elif cmd == "writes":
+    # The write list of the root parts (strong-root.ts --write-list): one JSON line. The rows with a
+    # path of the file system go out as "<kind> <account> <path>", one a line, in plan order.
+    d = load(sys.argv[2], 1048576, "The write list of the root parts")
+    if not isinstance(d, dict) or type(d.get("v")) is not int or d.get("v") != 1 or not isinstance(d.get("writes"), list) or len(d["writes"]) > 2000:
+        die("The write list of the root parts is not of form 1.")
+    for w in d["writes"]:
+        if not isinstance(w, dict): die("The write list of the root parts has a row that is not an object.")
+        p, k, a = w.get("path"), w.get("kind"), w.get("as")
+        if k not in KINDS: die("The write list of the root parts has a kind that an update does not know: %s" % json.dumps(k))
+        if not isinstance(a, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", a): die("The write list of the root parts has a row with no account.")
+        if not isinstance(p, str) or len(p) > 4096: die("The write list of the root parts has a row with no path.")
+        if re.fullmatch(r"(unit|user|group|package):[A-Za-z0-9@._:-]{1,128}", p): continue
+        if not p.startswith("/") or re.search(r"[\x00-\x20\x7f]", p) or any(s in ("", ".", "..") for s in p[1:].split("/")):
+            die("The write list of the root parts has a path that is not plain: %s" % json.dumps(p))
+        print(k, a, p)
+elif cmd == "health":
+    # The answer of /api/version: the new release runs when the version and the commit are its own.
+    d = load(sys.argv[2], 65536, "The answer of the console")
+    if not isinstance(d, dict) or d.get("version") != int(sys.argv[3]) or d.get("commit") != sys.argv[4]: sys.exit(1)
+elif cmd == "running":
+    # Does status.json say that a run is in progress?
+    d = load(sys.argv[2], 65536, "The status file")
+    if not isinstance(d, dict) or d.get("result") != "running": sys.exit(1)
+elif cmd == "status":
+    # status.json, format 1 (server/update/status.ts reads it).
+    path, mode, result, step, iv, ic, tv, tc, avail, checked = sys.argv[2:12]
+    def rel(v, c):
+        if v == "-": return None
+        return {"version": int(v), "commit": c if re.fullmatch(HEX40, c) else None}
+    av = None
+    if os.path.exists(avail):
+        a = load(avail, 65536, "The record of the new release")
+        if (isinstance(a, dict) and whole(a.get("version")) and a["version"] > int(iv) and isinstance(a.get("commit"), str)
+                and re.fullmatch(HEX40, a["commit"]) and isinstance(a.get("builtAt"), str) and re.fullmatch(ISO, a["builtAt"])
+                and type(a.get("security")) is bool and isinstance(a.get("notes"), list) and all(isinstance(n, str) for n in a["notes"])):
+            av = {k: a[k] for k in ("version", "commit", "builtAt", "security", "notes")}
+    d = {
+        "v": 1, "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": mode,
+        "checkedAt": checked if re.fullmatch(ISO, checked) else None, "result": result,
+        "step": step if re.fullmatch(r"[A-Za-z][A-Za-z-]{0,23}", step) else None,
+        "installed": rel(iv, ic), "tried": rel(tv, tc), "available": av, "attention": None,
+    }
+    put(path, json.dumps(d) + "\n", 0o644)
+else:
+    die("unknown command")
+'
+upy() { python3 -I -c "$UPY" "$@"; }
+
+# ---- the ask folder -------------------------------------------------------------------------------
+# /run/choibot-update: root's, mode 0730 with the console's group: the console's account can make the
+# ask file and cannot list the folder. It is a small file system of its own: what that account puts
+# there fills this folder only, not /run.
+ask_folder() {
+  if [ "$TEST" = 1 ]; then mkdir -p "$ASK_DIR"; return 0; fi
+  if mountpoint -q "$ASK_DIR"; then return 0; fi
+  rm -rf -- "$ASK_DIR"
+  install -d -o root -g "$CONSOLE_NUM" -m 0730 "$ASK_DIR" || return 1
+  mount -t tmpfs -o "size=64k,nr_inodes=64,mode=0730,uid=0,gid=$CONSOLE_NUM,nosuid,nodev,noexec" choibot-update "$ASK_DIR" >>"$LOG" 2>&1 \
+    || log "The ask folder is not a file system of its own (mount failed): it is a folder of /run."
+}
+
+# ---- --set-up -------------------------------------------------------------------------------------
+set_up() {
+  su_engine='' su_index='' su_port='' su_disk='' su_keep=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --engine | --release-index | --port | --data-disk)
+        [ $# -ge 2 ] || { printf '✖ %s needs a value.\n' "$1" >&2; exit 2; }
+        case $1 in
+          --engine) su_engine=$2 ;;
+          --release-index) su_index=$2 ;;
+          --port) su_port=$2 ;;
+          --data-disk) su_disk=$2 ;;
+        esac
+        shift 2 ;;
+      --keep) su_keep=1; shift ;;
+      *) printf '✖ Unknown option: %s\n' "$1" >&2; exit 2 ;;
+    esac
+  done
+  # This program and its companions: root's own files. guest-setup.sh unpacks them from the checked
+  # release into a folder of root; an update takes them from root's copy of the new release.
+  for f in choibot-local-update guest-setup.sh $UNIT_FILES; do
+    [ -f "$HERE/$f" ] || stop "$HERE/$f is missing: the release has no updater of the local app."
+    root_owned "$HERE/$f" || stop "$HERE/$f can be changed by an account other than root."
+  done
+  [ -d "$ETC" ] && root_owned "$ETC" || stop "$ETC is not a folder of root: guest-setup.sh makes it."
+  [ -d "$STATE" ] && root_owned "$STATE" || stop "$STATE is not a folder of root: guest-setup.sh makes it."
+  install -d -m 0755 "$LIB" && own root:root "$LIB" || stop "Could not make $LIB."
+  install -d -m 0700 "$UP" && own root:root "$UP" || stop "Could not make $UP."
+  if [ ! -d "$STATUS_DIR" ]; then install -d -m 0755 "$STATUS_DIR" && own root:root "$STATUS_DIR" || stop "Could not make $STATUS_DIR."; fi
+  # One run at a time. With --keep the run that started this one holds the lock.
+  if [ "$su_keep" = 0 ]; then
+    exec 9>"$UP/lock"
+    flock -w 900 9 || stop "Another run of the updater did not end in 15 minutes."
+  fi
+  rm -rf -- "$UP/set-up"
+  install -d -m 0700 "$UP/set-up" || stop "Could not make $UP/set-up."
+  WORK=$UP/set-up
+
+  # The settings: the values of guest-setup.sh, in the strict form that each run reads again.
+  if [ "$su_keep" = 1 ]; then
+    [ -f "$CONF" ] && root_owned "$CONF" || stop "$CONF is not there: --keep is for a guest that has the updater."
+    cp -- "$CONF" "$WORK/conf" || stop "Could not read $CONF."
+  else
+    printf 'INDEX=%s\nPORT=%s\nENGINE=%s\nDISK=%s\n' "$su_index" "$su_port" "$su_engine" "$su_disk" >"$WORK/conf"
+  fi
+  su_out=$(upy conf "$WORK/conf") || stop "The settings of the updater are not valid: the file $su_out."
+  [ "$su_engine" = lima ] || [ -z "$su_disk" ] || stop "--data-disk is for --engine lima."
+
+  # The release rules: the parser of guest-setup.sh, cut out of the file next to this program (the
+  # text between the line PY=' and the next line that is one quote). The install and the update
+  # read a release with the same text.
+  awk -v q="'" '$0 == "PY=" q { on = 1; next } on && $0 == q { done = 1; exit } on { print } END { exit done ? 0 : 1 }' \
+    "$HERE/guest-setup.sh" >"$WORK/release-rules.py" || stop "$HERE/guest-setup.sh has no parser of the release files."
+  [ -f "$SIGNERS" ] && root_owned "$SIGNERS" || stop "$SIGNERS is not a file of root: guest-setup.sh writes it."
+  su_s=$(python3 -I "$WORK/release-rules.py" signers "$SIGNERS") || stop "The release rules of $HERE/guest-setup.sh do not read $SIGNERS: $su_s."
+
+  su_changed=0
+  put "$WORK/release-rules.py" "$RULES" 0644 && { say "wrote $RULES"; su_changed=1; }
+  put "$HERE/choibot-local-update" "$PROG" 0755 && { say "wrote $PROG"; su_changed=1; }
+  put "$WORK/conf" "$CONF" 0644 && { say "wrote $CONF"; su_changed=1; }
+  read_conf || stop "$CONF is not the settings file of the updater."
+  su_units=0
+  for f in $UNIT_FILES; do
+    # The start unit names the user manager of the console's account with the word CONSOLE_NUM.
+    sed "s/user@CONSOLE_NUM\\.service/user@$CONSOLE_NUM.service/g" "$HERE/$f" >"$WORK/$f" || stop "Could not read $HERE/$f."
+    put "$WORK/$f" "$UNIT_DIR/$f" 0644 && { say "wrote $UNIT_DIR/$f"; su_units=1; }
+  done
+  ask_folder || stop "Could not make $ASK_DIR."
+  if [ "$su_units" = 1 ]; then systemctl daemon-reload >>"$LOG" 2>&1 || stop "systemctl daemon-reload failed. The log: $LOG"; fi
+  # shellcheck disable=SC2086 # the names of the units
+  systemctl enable choibot-local-update-boot.service choibot-local-update.path choibot-local-update-check.timer >>"$LOG" 2>&1 \
+    || stop "The units of the updater could not be turned on. The log: $LOG"
+  if [ "$su_units" = 1 ]; then su_verb=restart; else su_verb=start; fi
+  systemctl "$su_verb" choibot-local-update.path choibot-local-update-check.timer >>"$LOG" 2>&1 \
+    || stop "The units of the updater could not be started. The log: $LOG"
+  # The first status file: the console sees that this guest has an updater.
+  if [ ! -e "$STATUS" ] && status_ready; then
+    installed_facts && { S_MODE=check; status none -; say "wrote $STATUS"; }
+  fi
+  [ "$su_changed" = 1 ] || [ "$su_units" = 1 ] || say "The updater is in place."
+  say "The updater: a check 3 minutes after each start of the guest and each 6 hours; an update when a person asks in the console."
+  exit 0
+}
+
+# ---- the state of a run ---------------------------------------------------------------------------
+INDEX_URL='' PORT='' ENGINE='' DISK=''
+INST_V=0 INST_FILE='' INST_COMMIT=- INST_CHANNEL=''
+NEW_V=- NEW_COMMIT=- NEW_FILE=''
+S_MODE=check
+
+read_conf() {
+  [ -f "$CONF" ] && root_owned "$CONF" || return 1
+  rc_out=$(upy conf "$CONF") || { log "$CONF $rc_out"; return 1; }
+  # The last line (DISK) can be empty: the shell cuts it from the text, and the read then finds no line.
+  DISK=''
+  { read -r INDEX_URL; read -r PORT; read -r ENGINE; read -r DISK || true; } <<EOF
+$rc_out
+EOF
+  [ -n "$INDEX_URL" ] && [ -n "$PORT" ] && [ -n "$ENGINE" ]
+}
+# The status file is in a folder of root. On a Mac with a data disk the folder is on that disk: a
+# run before the disk is bound writes no status.
+status_ready() {
+  [ -d "$STATUS_DIR" ] && root_owned "$STATUS_DIR" || return 1
+  if [ "$TEST" = 0 ] && [ -n "$DISK" ] && ! mountpoint -q "$STATUS_DIR"; then return 1; fi
+  return 0
+}
+status() { # <result> <step, or ->
+  status_ready || { log "no status file: $STATUS_DIR is not ready ($1 $2)"; return 0; }
+  st_v=$NEW_V
+  [ "$S_MODE" != check ] || st_v=-
+  upy status "$STATUS" "$S_MODE" "$1" "$2" "$INST_V" "$INST_COMMIT" "$st_v" "$NEW_COMMIT" "$UP/available.json" \
+    "$(cat "$UP/checked-at" 2>/dev/null || true)" >>"$LOG" 2>&1 || log "status.json could not be written ($1 $2)"
+  own root:root "$STATUS" 2>/dev/null || true
+}
+# The end of a run: the word in status.json, the reason in the log.
+end() { # <result> <step, or -> <why>
+  status "$1" "$2"
+  log "end ($S_MODE): $1 $2: ${3:-}"
+  exit 0
+}
+# The installed release: root's record of guest-setup.sh (or of the last update), and the index
+# that root kept with it. Its end time is not looked at.
+installed_facts() {
+  [ -f "$STATE/install-done" ] && root_owned "$STATE/install-done" || return 1
+  read -r INST_V INST_FILE <"$STATE/install-done" || return 1
+  [[ $INST_V =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+  if_kept=$(find "$REL" -maxdepth 1 -type f -name '*.json' 2>/dev/null | head -n 2)
+  [ -n "$if_kept" ] && [ "$(printf '%s\n' "$if_kept" | wc -l)" = 1 ] || return 1
+  if_out=$(upy facts "$if_kept") || return 1
+  # shellcheck disable=SC2086 # the words of the facts hold no space
+  set -- $if_out
+  [ "$1" = "$INST_V" ] || return 1
+  INST_CHANNEL=$2 INST_COMMIT=$3
+}
+
+# ---- the console ----------------------------------------------------------------------------------
+# Only the console's unit stops: the agents run in scopes of their own and keep their sessions.
+console_stop() {
+  as_console timeout 120 systemctl --user stop "$UNIT" >>"$LOG" 2>&1
+  ! as_console timeout 20 systemctl --user is-active --quiet "$UNIT" 2>>"$LOG"
+}
+console_start() {
+  if [ "$TEST" = 0 ]; then
+    systemctl start "user@$CONSOLE_NUM.service" >>"$LOG" 2>&1
+    cs_n=0
+    until [ -S "/run/user/$CONSOLE_NUM/bus" ] || [ "$cs_n" -ge 60 ]; do sleep 1; cs_n=$((cs_n + 1)); done
+  fi
+  as_console timeout 120 systemctl --user start "$UNIT" >>"$LOG" 2>&1
+}
+# Each program that listens for 127.0.0.1 on the console's port is a process of the console's
+# account: the answer below is not the answer of another account's program.
+listener_ok() {
+  [ "$TEST" = 0 ] || return 0
+  lo_pids=$(ss -H -ltnp "sport = :$PORT" 2>/dev/null | awk -v p=":$PORT" '$4 == "127.0.0.1" p || $4 == "0.0.0.0" p || $4 == "*" p' \
+    | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+  [ -n "$lo_pids" ] || return 1
+  for lo_p in $lo_pids; do
+    [ "$(awk '$1 == "Uid:" { print $2 }' "/proc/$lo_p/status" 2>/dev/null)" = "$CONSOLE_NUM" ] || return 1
+  done
+}
+# The console answers on the loopback with this version and commit.
+health() { # <version> <commit>
+  h_other=0 h_end=$((SECONDS + HEALTH_SECONDS))
+  while [ "$SECONDS" -lt "$h_end" ]; do
+    if curl --proto '=http' -fsS --max-time 5 --max-filesize 65536 -o "$UP/health.json" "http://127.0.0.1:$PORT/api/version" 2>/dev/null \
+      && upy health "$UP/health.json" "$1" "$2" >/dev/null 2>&1; then
+      if listener_ok; then rm -f -- "$UP/health.json"; return 0; fi
+      h_other=1
+    fi
+    sleep 1
+  done
+  rm -f -- "$UP/health.json"
+  [ "$h_other" = 0 ] || log "health: the port $PORT answers, but not from a process of $CONSOLE_USER only"
+  return 1
+}
+
+# ---- the three folders of the release ---------------------------------------------------------------
+# They are the console's account's: that account renames them. Fixed text, fixed arguments.
+# shellcheck disable=SC2016 # the inner shell expands them
+SWAP_SH='cd "$1" || exit 1
+for p in app node gh; do [ -d "$p" ] && [ ! -L "$p" ] && [ -d ".release-new/$p" ] && [ ! -L ".release-new/$p" ] || exit 1; done
+rm -rf .prev && mkdir .prev || exit 1
+for p in app node gh; do mv "$p" ".prev/$p" && mv ".release-new/$p" "$p" || exit 1; done
+rmdir .release-new'
+# The way back: each folder that went to .prev comes back. It can run again after a cut.
+# shellcheck disable=SC2016
+PREV_SH='cd "$1" || exit 1
+if [ -d .prev ]; then
+  rm -rf .release-failed && mkdir .release-failed || exit 1
+  for p in app node gh; do
+    [ -d ".prev/$p" ] || continue
+    if [ -e "$p" ]; then mv "$p" ".release-failed/$p" || exit 1; fi
+    mv ".prev/$p" "$p" || exit 1
+  done
+fi
+rm -rf .prev .release-failed .release-new'
+prev_back() { as_console timeout 600 sh -c "$PREV_SH" sh "$BASE" >>"$LOG" 2>&1; }
+
+# ---- the root parts -------------------------------------------------------------------------------
+# strong-root.ts of root's copy, as its own header says: root, exactly this environment, the copy's
+# Node, the working folder in the copy. The facts come from the code that the console runs.
+root_copy() { # <copy> <option…>
+  rc_copy=$1
+  shift
+  (cd "$rc_copy" && timeout 900 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$rc_copy/node/bin/node" \
+    "$rc_copy/app/bin/lib/strong-root.ts" --user "$CONSOLE_USER" --app "$BASE/app" "$@") 9>&-
+}
+# A copy of what the root parts will write (the rows of the write list), for the way back.
+#   root's rows: a file written in full, with keys or with added lines; a tree put in place by a
+#   rename; an owner and a mode; a folder or a file that was not there.
+#   the console's account's rows: a file written in full or with keys, read and put back as that account.
+# Not covered (the log names each one): access lists, moved entries, the effect of a command.
+root_backup() { # <rows file>
+  rm -rf -- "$BACK"
+  install -d -m 0700 "$BACK" || return 1
+  cp -- "$1" "$BACK/rows" || return 1
+  rb_n=0
+  while read -r rb_kind rb_as rb_path; do
+    rb_n=$((rb_n + 1))
+    rb_p=$T$rb_path
+    if [ "$rb_as" = root ]; then
+      case $rb_kind in
+        meta)
+          if [ -e "$rb_p" ] && [ ! -L "$rb_p" ]; then stat -c '%u %g %a' -- "$rb_p" >"$BACK/$rb_n.meta" || return 1; fi ;;
+        whole | keys | lines)
+          if [ -L "$rb_p" ] || { [ -e "$rb_p" ] && [ ! -f "$rb_p" ]; }; then log "way back: not covered ($rb_kind $rb_path: not a regular file)"
+          elif [ -f "$rb_p" ]; then cp -p -- "$rb_p" "$BACK/$rb_n.file" || return 1
+          else : >"$BACK/$rb_n.absent"; fi ;;
+        tree)
+          if [ -e "$rb_p" ] || [ -L "$rb_p" ]; then cp -a -- "$rb_p" "$BACK/$rb_n.tree" || return 1
+          else : >"$BACK/$rb_n.absent"; fi ;;
+        folder)
+          [ -e "$rb_p" ] || [ -L "$rb_p" ] || : >"$BACK/$rb_n.absent" ;;
+        *) log "way back: not covered ($rb_kind $rb_path)" ;;
+      esac
+    elif [ "$rb_as" = "$CONSOLE_USER" ]; then
+      case $rb_kind in
+        whole | keys)
+          # shellcheck disable=SC2016 # the inner shell expands them
+          if as_console timeout 20 sh -c '[ -f "$1" ] && [ ! -L "$1" ] && head -c 1048577 -- "$1"' sh "$rb_p" >"$BACK/$rb_n.user" 2>>"$LOG" \
+            && [ "$(stat -c %s -- "$BACK/$rb_n.user")" -le 1048576 ]; then :
+          else rm -f -- "$BACK/$rb_n.user"; log "way back: not covered ($rb_kind $rb_path of $rb_as: no file of at most 1 MiB)"; fi ;;
+        *) log "way back: not covered ($rb_kind $rb_path of $rb_as)" ;;
+      esac
+    else
+      log "way back: not covered ($rb_kind $rb_path of $rb_as)"
+    fi
+  done <"$BACK/rows"
+  : >"$BACK/complete"
+}
+# The way back of the root parts: the rows in the opposite order. It can run again after a cut.
+root_restore() {
+  [ -f "$BACK/complete" ] || return 0
+  rr_rc=0
+  rr_total=$(wc -l <"$BACK/rows")
+  rr_n=$rr_total
+  while [ "$rr_n" -ge 1 ]; do
+    rr_line=$(sed -n "${rr_n}p" "$BACK/rows")
+    rr_kind=${rr_line%% *}
+    rr_path=${rr_line#* }
+    rr_path=$T${rr_path#* }
+    if [ -f "$BACK/$rr_n.meta" ] && [ -e "$rr_path" ] && [ ! -L "$rr_path" ]; then
+      read -r rr_u rr_g rr_m <"$BACK/$rr_n.meta"
+      own "$rr_u:$rr_g" "$rr_path" && chmod "$rr_m" "$rr_path" || rr_rc=1
+    elif [ -f "$BACK/$rr_n.file" ]; then
+      cmp -s -- "$BACK/$rr_n.file" "$rr_path" 2>/dev/null \
+        || { cp -p -- "$BACK/$rr_n.file" "$rr_path.choibot-back" && mv -f -T -- "$rr_path.choibot-back" "$rr_path"; } || rr_rc=1
+    elif [ -e "$BACK/$rr_n.tree" ] || [ -L "$BACK/$rr_n.tree" ]; then
+      rm -rf -- "$rr_path.choibot-back" "$rr_path.choibot-gone"
+      cp -a -- "$BACK/$rr_n.tree" "$rr_path.choibot-back" || rr_rc=1
+      if [ -e "$rr_path" ] || [ -L "$rr_path" ]; then mv -T -- "$rr_path" "$rr_path.choibot-gone" || rr_rc=1; fi
+      mv -T -- "$rr_path.choibot-back" "$rr_path" || rr_rc=1
+      rm -rf -- "$rr_path.choibot-gone"
+    elif [ -f "$BACK/$rr_n.absent" ]; then
+      case $rr_kind in
+        whole | keys | lines) rm -f -- "$rr_path" || rr_rc=1 ;;
+        tree) rm -rf -- "$rr_path" || rr_rc=1 ;;
+        folder) rmdir -- "$rr_path" 2>/dev/null || true ;;
+      esac
+    elif [ -f "$BACK/$rr_n.user" ]; then
+      # shellcheck disable=SC2016 # the inner shell expands them
+      as_console timeout 20 sh -c 'umask 077; [ -f "$1" ] && [ ! -L "$1" ] && cat >"$1.choibot-back" && mv -f -- "$1.choibot-back" "$1"' sh "$rr_path" \
+        <"$BACK/$rr_n.user" >>"$LOG" 2>&1 || { log "way back: $rr_path could not be put back as $CONSOLE_USER"; rr_rc=1; }
+    fi
+    rr_n=$((rr_n - 1))
+  done
+  [ "$rr_rc" = 0 ] || log "way back: a root part could not be put back"
+  return "$rr_rc"
+}
+
+# ---- the journal ----------------------------------------------------------------------------------
+# One line of root: "<version> <archive name> <commit> <phase>". Phases: prepare (nothing of the
+# running release changed), swap, root, start (the way back is due), record (the new release passed
+# its check: the record ends).
+journal() { # <phase>
+  printf '%s %s %s %s\n' "$NEW_V" "$NEW_FILE" "$NEW_COMMIT" "$1" >"$JOURNAL.new" && sync "$JOURNAL.new" \
+    && mv -f -T -- "$JOURNAL.new" "$JOURNAL" && sync "$UP" || { log "the journal could not be written"; return 1; }
+}
+# What a run made and did not put in place.
+clean_new() {
+  as_console timeout 600 rm -rf -- "$BASE/.release-new" >>"$LOG" 2>&1 || true
+  rm -rf -- "$NEXT" "$BACK" "$UP"/copy-*
+}
+# The record of a new release that runs. Each line can run again after a cut.
+record() {
+  printf '%s %s\n' "$NEW_V" "$NEW_FILE" >"$STATE/install-done.new" && mv -f -T -- "$STATE/install-done.new" "$STATE/install-done" || return 1
+  if [ -d "$NEXT" ]; then
+    rm -rf -- "$REL.old"
+    if [ -d "$REL" ]; then mv -T -- "$REL" "$REL.old" || return 1; fi
+    mv -T -- "$NEXT" "$REL" || return 1
+  fi
+  rm -rf -- "$REL.old"
+  # This program's own new files and the release rules: the --set-up of the new program, from
+  # root's copy of the new release (checked by rootCopy). The old ones stay when it fails.
+  r_src=$UP/copy-$NEW_V/app/deploy/local
+  if [ -f "$r_src/choibot-local-update" ]; then
+    bash "$r_src/choibot-local-update" --set-up --keep >>"$LOG" 2>&1 || log "the new updater could not be put in place: the old one stays"
+  fi
+  rm -rf -- "$UP"/copy-*
+  as_console timeout 600 rm -rf -- "$BASE/.prev" "$BASE/.release-new" "$BASE/.release-failed" >>"$LOG" 2>&1 || true
+  rm -rf -- "$BACK"
+  rm -f -- "$UP/available.json" "$JOURNAL"
+  return 0
+}
+# The journal of a cut run: go back, or end the record. Sets R_RESULT and R_STEP. At the start of
+# the guest the console does not run yet; in a later run it stops before the way back.
+repair() { # <boot | run>
+  read -r NEW_V NEW_FILE NEW_COMMIT r_phase <"$JOURNAL" || r_phase=''
+  if ! [[ $NEW_V =~ ^[1-9][0-9]{0,8}$ && $NEW_FILE =~ ^choibot-[0-9]+-[0-9a-f]{12}-linux-(x64|arm64)\.tar\.gz$ && $NEW_COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+    NEW_V=- NEW_FILE='' NEW_COMMIT=- r_phase=broken
+  fi
+  log "repair: a run for release $NEW_V was cut in the phase $r_phase"
+  rm -rf -- "$UP/work"
+  R_RESULT=repaired R_STEP=stage
+  case $r_phase in
+    record)
+      if record; then R_RESULT=updated R_STEP=-; else R_RESULT=failed-stuck R_STEP=record; fi ;;
+    swap | root | start)
+      R_STEP=$r_phase
+      if [ "$1" = run ]; then console_stop || log "repair: the console's unit did not stop"; fi
+      root_restore || R_RESULT=failed-stuck
+      prev_back || R_RESULT=failed-stuck
+      [ "$R_RESULT" != repaired ] || { clean_new; rm -f -- "$JOURNAL"; } ;;
+    *)
+      # prepare, or a line that is not a journal: nothing of the running release changed.
+      clean_new
+      rm -f -- "$JOURNAL" ;;
+  esac
+  log "repair: $R_RESULT $R_STEP"
+}
+
+# ---- --boot ---------------------------------------------------------------------------------------
+# At each start of the guest, before the services of the console's account. It never stops the start.
+boot() {
+  ask_folder || log "boot: the ask folder could not be made"
+  [ -d "$UP" ] || exit 0
+  exec 9>"$UP/lock"
+  flock -n 9 || exit 0
+  if [ -f "$JOURNAL" ]; then
+    read_conf || true
+    repair boot
+    # The status folder can be on the data disk, which is not bound yet: the next run writes it.
+    printf '%s %s %s %s\n' "$R_RESULT" "$R_STEP" "$NEW_V" "$NEW_COMMIT" >"$UP/note"
+  fi
+  exit 0
+}
+
+# ---- --after --------------------------------------------------------------------------------------
+# After each --ask run of the unit (its ExecStopPost), also when systemd stopped the run at its time
+# limit. A run that ended wrote its word: nothing to do. A run that was stopped left the word
+# "running": the repair of a cut run, the console starts, and the status says it.
+after() {
+  [ -d "$UP" ] && root_owned "$UP" || exit 0
+  exec 9>"$UP/lock"
+  flock -w 120 9 || exit 0
+  read_conf || exit 0
+  status_ready || exit 0
+  upy running "$STATUS" >/dev/null 2>&1 || exit 0
+  log "after: the run of a person's ask was stopped before its end"
+  S_MODE=repair
+  if [ -f "$JOURNAL" ]; then
+    repair run
+  else
+    # Before the journal: nothing of the running release changed.
+    rm -rf -- "$UP/work"
+    clean_new
+    R_RESULT=repaired R_STEP=stage
+  fi
+  console_start || log "after: the console's unit did not start"
+  installed_facts || INST_V=0 INST_COMMIT=-
+  end "$R_RESULT" "$R_STEP" "the repair of a run that was stopped"
+}
+
+# ---- --ask and --check ----------------------------------------------------------------------------
+# The good signatures of the index: each with ssh-keygen -Y verify against a signers file; a signer
+# counts once.
+good_sigs() { # <signers file>: sets GOOD and N_GOOD
+  GOOD='' N_GOOD=0
+  while read -r sg_i sg_p; do
+    [ -n "$sg_p" ] || continue
+    case " $GOOD " in *" $sg_p "*) continue ;; esac
+    if ssh-keygen -Y verify -f "$1" -I "$sg_p" -n "$NAMESPACE" -s "$WORK/sigs/$sg_i.sig" <"$WORK/$IDX_NAME" >/dev/null 2>&1; then
+      GOOD="${GOOD:+$GOOD }$sg_p"
+      N_GOOD=$((N_GOOD + 1))
+    fi
+  done <<EOF
+$SG_OUT
+EOF
+}
+# A trust block: a signers file with a higher seq takes the place of root's file. Never a lower
+# seq, never fewer signatures needed, and its own signers sign the index as its own number asks
+# (scripts/release/release.mjs joinSigs).
+trust_block() { # <seq of the block> <minSignatures of the block>
+  upy trust-text "$WORK/$IDX_NAME" "$WORK/trust-signers" >>"$LOG" 2>&1 || end refused trust "the trust block cannot be read"
+  tb_line=$(rules signers "$WORK/trust-signers") || end refused trust "the signers text of the trust block is not valid: $tb_line"
+  # shellcheck disable=SC2086 # three numbers
+  set -- $tb_line "$1" "$2"
+  [ "$1" = "$4" ] && [ "$2" = "$5" ] || end refused trust "the signers text of the trust block has another seq or min-signatures than the block"
+  if [ "$1" -lt "$CUR_SEQ" ]; then log "trust: the block has the seq $1, below the seq $CUR_SEQ of $SIGNERS: not used"; return 0; fi
+  if [ "$1" = "$CUR_SEQ" ]; then
+    cmp -s -- "$WORK/trust-signers" "$SIGNERS" || end refused trust "the trust block has the seq $CUR_SEQ of $SIGNERS, with another text"
+    return 0
+  fi
+  [ "$2" -ge "$NEED" ] && [ "$2" -ge "$MIN_SIGNATURES" ] || end refused trust "the trust block asks for fewer signatures ($2) than $SIGNERS ($NEED)"
+  good_sigs "$WORK/trust-signers"
+  [ "$N_GOOD" -ge "$2" ] || end refused trust "the signers of the trust block need $2 signatures, and $N_GOOD verify"
+  install -m 0644 -T -- "$WORK/trust-signers" "$SIGNERS.new" && own root:root "$SIGNERS.new" && mv -f -T -- "$SIGNERS.new" "$SIGNERS" \
+    || end refused trust "the new signers file could not be written"
+  log "trust: $SIGNERS has the seq $1 now ($2 signatures needed)"
+}
+
+# The way back of an update after the console stopped. The release is marked: a check does not
+# offer it again. No mark (GB_MARK=0) when the fault is this guest's and not the release's (the
+# journal or the three folders could not be written).
+go_back() { # <step> <why>
+  log "go back ($1): $2"
+  if [ "${GB_MARK:-1}" = 1 ]; then grep -q -x -- "$NEW_V" "$UP/bad" 2>/dev/null || printf '%s\n' "$NEW_V" >>"$UP/bad"; fi
+  status running root-back
+  console_stop || log "go back: the console's unit did not stop"
+  gb_ok=1
+  root_restore || gb_ok=0
+  prev_back || gb_ok=0
+  console_start || gb_ok=0
+  if [ "$gb_ok" = 1 ] && health "$INST_V" "$INST_COMMIT"; then
+    clean_new
+    rm -f -- "$JOURNAL"
+    end failed-back "$1" "$2"
+  fi
+  # The journal stays: the next start of the guest or the next run tries the way back again.
+  end failed-stuck "$1" "$2: the old release does not answer"
+}
+
+# The end of a run before the console stopped: what the run made goes away, the running release
+# is as it was.
+refuse() { clean_new; rm -f -- "$JOURNAL"; end "$@"; }
+
+run() {
+  S_MODE=$1
+  # The ask goes first. Nothing of it is read: not its text, not its name, not its type.
+  [ "$S_MODE" != ask ] || rm -rf -- "$ASK"
+  [ -d "$UP" ] && root_owned "$UP" && [ -f "$RULES" ] && root_owned "$RULES" && [ -f "$SIGNERS" ] && root_owned "$SIGNERS" \
+    || stop "The updater is not set up (guest-setup.sh sets it up)."
+  exec 9>"$UP/lock"
+  if [ "$S_MODE" = ask ]; then
+    flock -w 900 9 || stop "Another run of the updater did not end in 15 minutes."
+  else
+    flock -n 9 || exit 0
+  fi
+  read_conf || stop "$CONF is not the settings file of the updater."
+  if ! status_ready; then log "$STATUS_DIR is not ready (the data disk is not bound): no run"; exit 0; fi
+
+  # A run that was cut: go back or end its record, say it, and end. The person asks again.
+  if [ -f "$JOURNAL" ]; then
+    repair run
+    console_start || log "repair: the console's unit did not start"
+    installed_facts || INST_V=0 INST_COMMIT=-
+    S_MODE=repair
+    end "$R_RESULT" "$R_STEP" "the repair of a cut run"
+  fi
+  if ! installed_facts; then
+    INST_V=0 INST_COMMIT=-
+    end refused record "root's record of the installed release cannot be read ($STATE/install-done, $REL)"
+  fi
+  # What the repair at the start of the guest did.
+  if [ -f "$UP/note" ]; then
+    read -r n_result n_step NEW_V NEW_COMMIT <"$UP/note" || true
+    rm -f -- "$UP/note"
+    if [[ $n_result =~ ^(repaired|updated|failed-stuck)$ ]]; then
+      n_mode=$S_MODE
+      S_MODE=repair
+      status "$n_result" "$n_step"
+      log "the repair at the start of the guest: $n_result $n_step"
+      [ "$n_mode" = ask ] || exit 0
+      S_MODE=ask
+    fi
+    NEW_V=- NEW_COMMIT=-
+  fi
+
+  if [ "$S_MODE" = ask ]; then
+    now=$(date +%s)
+    touch "$UP/asks"
+    awk -v from=$((now - 3600)) '$1 ~ /^[0-9]+$/ && $1 > from' "$UP/asks" >"$UP/asks.new" && mv -f -T -- "$UP/asks.new" "$UP/asks"
+    [ "$(wc -l <"$UP/asks")" -lt "$PRESS_MAX" ] || end refused limit "more than $PRESS_MAX runs in one hour"
+    printf '%s\n' "$now" >>"$UP/asks"
+    status running download
+  fi
+
+  rm -rf -- "$UP/work"
+  install -d -m 0700 "$UP/work" || stop "Could not make $UP/work."
+  WORK=$UP/work
+  MACHINE=$(uname -m)
+  IDX_NAME=${INDEX_URL##*/}
+
+  # 1. The index and its signatures: new at each run.
+  fetch "$INDEX_URL" "$WORK/$IDX_NAME" 1048576 60 || end unreachable download "the release index could not be downloaded ($INDEX_URL)"
+  v_out=$(rules version "$WORK/$IDX_NAME") || end refused index "$v_out"
+  [[ $v_out =~ ^[1-9][0-9]{0,8}$ ]] || end refused index "the release index has no release number"
+  # A GitHub address of the newest release ("releases/latest/download") names no fixed folder: the
+  # signatures and the archive come from the folder of the index's own release.
+  if [[ $INDEX_URL =~ ^(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases)/latest/download/[^/]+$ ]]; then
+    REL_URL=${BASH_REMATCH[1]}/download/v$v_out
+  else
+    REL_URL=${INDEX_URL%/*}
+  fi
+  fetch "$REL_URL/$IDX_NAME.sigs" "$WORK/$IDX_NAME.sigs" 65536 60 || end unreachable download "the signatures of the release index could not be downloaded ($REL_URL/$IDX_NAME.sigs)"
+
+  # 2. The signatures.
+  s_line=$(rules signers "$SIGNERS") || end refused signature "$SIGNERS is not valid: $s_line"
+  # shellcheck disable=SC2086 # three numbers
+  set -- $s_line
+  CUR_SEQ=$1 NEED=$2
+  [ "$NEED" -ge "$MIN_SIGNATURES" ] || end refused signature "$SIGNERS asks for fewer than $MIN_SIGNATURES signatures ($NEED)"
+  mkdir -p "$WORK/sigs"
+  SG_OUT=$(rules sigs "$WORK/$IDX_NAME.sigs" "$WORK/sigs") || end refused signature "$SG_OUT"
+  good_sigs "$SIGNERS"
+  [ "$N_GOOD" -ge "$NEED" ] || end refused signature "$N_GOOD good signatures of $NEED needed"
+  log "$N_GOOD good signatures ($GOOD), $NEED needed"
+
+  # 3. The index's own rules (the text of guest-setup.sh).
+  ix=$(rules index "$WORK/$IDX_NAME" "$MACHINE" "$(date +%s)")
+  ix_rc=$?
+  f_out=$(upy facts "$WORK/$IDX_NAME") || end refused index "$f_out"
+  # shellcheck disable=SC2086 # the words of the facts hold no space
+  set -- $f_out
+  NEW_V=$1 F_CHANNEL=$2 NEW_COMMIT=$3 F_NODE=$5 F_PNPM=$6 F_GH=$7 F_COPY=$8 F_TSEQ=$9 F_TMIN=${10}
+  if [ "$ix_rc" != 0 ]; then
+    case $ix in
+      *"expired on"*) end unreachable expired "$ix" ;;
+      *"another chip"*) end refused arch "$ix" ;;
+      *"is held"* | *"is withdrawn"*)
+        [ "$NEW_V" -gt "$INST_V" ] || end current - "$ix"
+        if [ "$S_MODE" = check ]; then end current hold "$ix"; else end refused hold "$ix"; fi ;;
+      *) end refused index "$ix" ;;
+    esac
+  fi
+  # shellcheck disable=SC2086 # the words of the index hold no space
+  set -- $ix
+  [ "$1" = "$NEW_V" ] || end refused index "the release number of the index is read in two ways"
+  NEW_FILE=$2 NEW_SIZE=$3 NEW_SHA=$4
+
+  # 4. The channel; no step back; the rules of each index seen before.
+  [ "$F_CHANNEL" = "$INST_CHANNEL" ] || end refused channel "the index is of the channel $F_CHANNEL, the installed release of $INST_CHANNEL"
+  [ "$NEW_V" -ge "$INST_V" ] || end refused version "release $NEW_V is older than the installed release $INST_V"
+  m_out=$(upy memory-check "$UP/release-memory.json" "$NEW_V") || end refused record "$m_out"
+  case ${m_out%% *} in
+    replay) end refused replay "release $NEW_V is older than a release that this guest saw before (${m_out#* })" ;;
+    root-parts) end refused root-parts "release $NEW_V is below the rootFloor or in the rootRevoked list of a newer index" ;;
+  esac
+  # 5. A trust block.
+  [ "$F_TSEQ" = - ] || trust_block "$F_TSEQ" "$F_TMIN"
+  upy memory-merge "$UP/release-memory.json" "$WORK/$IDX_NAME" >>"$LOG" 2>&1 || end refused record "the record of the release rules could not be written"
+  date -u +%Y-%m-%dT%H:%M:%SZ >"$UP/checked-at"
+  if [ "$NEW_V" = "$INST_V" ]; then
+    [ "$NEW_COMMIT" = "$INST_COMMIT" ] || end refused version "the index has the number of the installed release and another commit"
+    rm -f -- "$UP/available.json"
+    NEW_V=- NEW_COMMIT=-
+    end current - "release $INST_V is the newest one"
+  fi
+  if grep -q -x -- "$NEW_V" "$UP/bad" 2>/dev/null; then
+    if [ "$S_MODE" = check ]; then end current bad "release $NEW_V failed on this guest before"; else end refused bad "release $NEW_V failed on this guest before"; fi
+  fi
+  upy available "$WORK/$IDX_NAME" "$UP/available.json" >>"$LOG" 2>&1 || end refused index "the facts of the new release could not be kept"
+  [ "$S_MODE" = ask ] || end available - "release $NEW_V is there"
+
+  # ---- from here: a person asked -------------------------------------------------------------------
+  # The layout of a release install: the settings are outside the code folder.
+  # shellcheck disable=SC2016 # the inner shell expands them
+  as_console timeout 20 sh -c '[ -f "$1/console.env" ] && [ ! -e "$1/app/.env" ] && [ -d "$1/app" ] && [ -d "$1/node" ] && [ -d "$1/gh" ]' sh "$BASE" \
+    || end refused layout "$BASE is not a release install with its settings in console.env"
+  for d in "$STATE" "$BASE"; do
+    free_kb=$(df -Pk -- "$d" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [[ $free_kb =~ ^[0-9]+$ ]] && [ "$free_kb" -ge $((NEW_SIZE / 1024 * 8 + 262144)) ] \
+      || end failed-back disk "not enough free space in $d for release $NEW_V (8 times its archive and 256 MiB)"
+  done
+
+  # 6. The archive, from the folder of the index's own release, with the index's size as the cap.
+  journal prepare || end failed-back stage "the journal could not be written"
+  cut_here prepare
+  TARF=$WORK/$NEW_FILE
+  fetch "$REL_URL/$NEW_FILE" "$TARF" "$NEW_SIZE" "$ARCHIVE_SECONDS" || refuse unreachable download "the release archive could not be downloaded ($REL_URL/$NEW_FILE)"
+  [ "$(stat -c %s -- "$TARF")" = "$NEW_SIZE" ] || refuse refused size "the release archive has not the size of the index"
+  [ "$(sha256sum -- "$TARF" | cut -d' ' -f1)" = "$NEW_SHA" ] || refuse refused hash "the release archive has not the SHA-256 of the index"
+  e_out=$(upy entries "$TARF") || refuse refused entries "$e_out"
+  mkdir -p "$WORK/x"
+  tar -xzf "$TARF" -C "$WORK/x" --no-same-owner --no-same-permissions app/install.sh 2>>"$LOG" && [ -f "$WORK/x/app/install.sh" ] \
+    || refuse refused entries "the release archive has no app/install.sh"
+  # The checked release, kept as guest-setup.sh keeps it: root's, readable by the console's account.
+  rm -rf -- "$NEXT"
+  install -d -m 0750 "$NEXT" && own "root:$CONSOLE_NUM" "$NEXT" \
+    && mv -- "$TARF" "$WORK/$IDX_NAME" "$WORK/$IDX_NAME.sigs" "$WORK/x/app/install.sh" "$NEXT/" \
+    && own "root:$CONSOLE_NUM" "$NEXT"/* && chmod 0640 "$NEXT"/* || refuse failed-back stage "the checked release could not be kept in $NEXT"
+  TARF=$NEXT/$NEW_FILE
+
+  # 7. Root's own copy of the root parts, checked by the index's rootCopy.
+  status running stage
+  COPY=$UP/copy-$NEW_V
+  rm -rf -- "$COPY" "$COPY.new"
+  install -d -m 0755 "$COPY.new" || refuse failed-back stage "could not make $COPY.new"
+  tar -xzf "$TARF" -C "$COPY.new" --no-same-owner -p node gh app/bin/lib/strong-root.ts app/deploy app/package.json >>"$LOG" 2>&1 \
+    || refuse refused copy "the root parts of the release could not be unpacked"
+  c_out=$(upy manifest "$COPY.new") || refuse refused copy "$c_out"
+  [ "$c_out" = "$F_COPY" ] || refuse refused copy "root's copy of the release has not the rootCopy of the index"
+  mv -T -- "$COPY.new" "$COPY" || refuse failed-back stage "could not make $COPY"
+
+  # 8. The release next to the running one, unpacked by the console's account (it owns the install),
+  # and checked by the release's own code, as the installer does.
+  NEW=$BASE/.release-new
+  # shellcheck disable=SC2016 # the inner shell expands them
+  as_console timeout 900 sh -c 'umask 022; rm -rf -- "$1" "$3/.prev" "$3/.release-failed" && mkdir -- "$1" && tar -xzf "$2" -C "$1" --no-same-owner --no-same-permissions' sh "$NEW" "$TARF" "$BASE" >>"$LOG" 2>&1 \
+    || refuse failed-back stage "the release could not be unpacked in $NEW"
+  b_out=$(as_console timeout 300 "$NEW/node/bin/node" "$NEW/app/scripts/release/release.mjs" installable "$NEW" "$F_NODE" "$F_PNPM" "$F_GH" 2>>"$LOG") \
+    || refuse refused build "the release's own check (installable) refused it"
+  [ "$b_out" = "$NEW_V $NEW_COMMIT $F_CHANNEL" ] || refuse refused build "the unpacked release is not release $NEW_V of the index"
+  [ "$(as_console timeout 60 "$NEW/node/bin/node" -v 2>>"$LOG")" = "v$F_NODE" ] || refuse refused build "the Node of the release is not Node $F_NODE"
+  [ "$(as_console timeout 60 env PATH="$NEW/node/bin:/usr/bin:/bin" pnpm --version 2>>"$LOG")" = "$F_PNPM" ] || refuse refused build "the pnpm of the release is not pnpm $F_PNPM"
+  as_console timeout 60 "$NEW/gh/bin/gh" --version >/dev/null 2>>"$LOG" || refuse refused build "the GitHub tool of the release does not run in this guest"
+
+  # 9. The console stops; the three folders change places.
+  status running stop
+  if ! console_stop; then
+    console_start || true
+    refuse failed-back stop "the console's unit did not stop"
+  fi
+  cut_here stop
+  journal swap || { console_start || true; refuse failed-back stop "the journal could not be written"; }
+  status running swap
+  cut_here swap-begin
+  as_console timeout 600 sh -c "$SWAP_SH" sh "$BASE" >>"$LOG" 2>&1 || GB_MARK=0 go_back swap "the folders of the release could not change places"
+  cut_here swap
+
+  # 10. The root parts: their write list (the facts are the new code's), a copy of each path for
+  # the way back, then the run.
+  journal root || GB_MARK=0 go_back root "the journal could not be written"
+  status running root
+  root_copy "$COPY" --write-list >"$WORK/writes.json" 2>>"$LOG" && upy writes "$WORK/writes.json" >"$WORK/rows" 2>>"$LOG" \
+    || go_back root-check "the root parts of the release gave no write list"
+  root_backup "$WORK/rows" || go_back root "the copies for the way back could not be made"
+  cut_here root-begin
+  root_copy "$COPY" >>"$LOG" 2>&1 || go_back root "the root parts of the release stopped"
+  cut_here root
+
+  # 11. The console starts, and answers as the new release.
+  journal start || GB_MARK=0 go_back start "the journal could not be written"
+  status running start
+  console_start || go_back start "the console's unit did not start"
+  status running health
+  health "$NEW_V" "$NEW_COMMIT" || go_back health "the console did not answer as release $NEW_V in $HEALTH_SECONDS s"
+
+  # 12. The record.
+  journal record || GB_MARK=0 go_back record "the journal could not be written"
+  cut_here record
+  record || end failed-stuck record "the record of release $NEW_V could not be written"
+  installed_facts || true
+  NEW_V=$INST_V NEW_COMMIT=$INST_COMMIT
+  end updated - "release $INST_V runs"
+}
+
+case $MODE in
+  --set-up) set_up "$@" ;;
+  --boot) [ $# = 0 ] || exit 2; boot ;;
+  --after) [ $# = 0 ] || exit 2; after ;;
+  --ask) [ $# = 0 ] || exit 2; run ask ;;
+  --check) [ $# = 0 ] || exit 2; run check ;;
+esac

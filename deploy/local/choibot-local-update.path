@@ -1,0 +1,12 @@
+# deploy/local/choibot-local-update.path — starts choibot-local-update.service when the console
+# made the ask file (a person pressed "Update"). choibot-local-update --set-up puts it in
+# /etc/systemd/system. The folder /run/choibot-update is root's (choibot-local-update --boot).
+[Unit]
+Description=ChoiBot: watch for the ask of an update
+
+[Path]
+PathExists=/run/choibot-update/ask
+Unit=choibot-local-update.service
+
+[Install]
+WantedBy=multi-user.target
