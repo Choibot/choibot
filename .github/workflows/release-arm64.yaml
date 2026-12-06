@@ -1,0 +1,151 @@
+# The release of the second chip (aarch64, 64-bit ARM) of ONE commit: scripts/release/build.sh
+# builds it on a GitHub-hosted Ubuntu 24.04 ARM machine, and the same machine proves it (the
+# build's own checks, the chip of its programs, the install test of a release, the start and
+# health test). It starts by hand only. It has no secret, no key and no login: it signs nothing,
+# publishes nothing and pushes nothing. The three files (the archive, index-arm64.json and the
+# UNSIGNED index-v2-arm64.json) and their SHA-256 are the artifact of the run. The signers then
+# check and sign by hand: deploy/RUNBOOK.md, "The release of 64-bit ARM".
+#
+# Inputs (all reach the steps as environment values, never as script text):
+#   commit        the commit to build: 40 hex characters. For a published release, a commit of main.
+#   notes_of      empty: a proof build (build.sh --unmerged; no end time). For a published release:
+#                 the text of the index-v2.json of the x86_64 release of the same commit. Its notes,
+#                 rootFloor, rootRevoked, security and trust block (when it has one: the same signers
+#                 text) become those of this one (build.sh --notes-of, --root-floor, --revoke,
+#                 --security, --trust), and the build gets an end time.
+#   expires_days  a published release ends this many days after its build: 1 to 400 (default 90).
+name: release-arm64
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "The commit to build (40 hex characters)"
+        required: true
+        type: string
+      notes_of:
+        description: "Empty for a proof build. A published release: the text of the x86_64 index-v2.json of the same commit"
+        required: false
+        type: string
+        default: ""
+      expires_days:
+        description: "A published release ends this many days after its build"
+        required: false
+        type: string
+        default: "90"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ inputs.commit }}
+      NOTES_OF: ${{ inputs.notes_of }}
+      EXPIRES_DAYS: ${{ inputs.expires_days || '90' }}
+    steps:
+      - name: The inputs
+        run: |
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not 40 hex characters (a full commit id)"; exit 1; }
+          [[ $EXPIRES_DAYS =~ ^[1-9][0-9]{0,2}$ ]] && [ "$EXPIRES_DAYS" -le 400 ] || { echo "::error::expires_days is not a whole number from 1 to 400"; exit 1; }
+          if [ -n "$NOTES_OF" ]; then
+            echo "A published release of $COMMIT: the notes of the x86_64 index, an end $EXPIRES_DAYS days after the build."
+          else
+            echo "A proof build of $COMMIT: no end time."
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The machine and its tools
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::the checkout is not at $COMMIT"; exit 1; }
+          [ "$(uname -m)" = aarch64 ] || { echo "::error::this machine is $(uname -m), not aarch64"; exit 1; }
+          os=$(. /etc/os-release && echo "$ID-$VERSION_ID")
+          [ "$os" = ubuntu-24.04 ] || { echo "::error::this machine is $os, not ubuntu-24.04"; exit 1; }
+          echo "$os on $(uname -m): $(nproc) cores, $(free -g | awk '/^Mem/ {print $2}') GB"
+          sudo apt-get update -qq && sudo apt-get install -y -qq dtach >/dev/null
+          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || git fetch -q origin main:refs/remotes/origin/main
+          echo "origin/main: $(git rev-parse refs/remotes/origin/main)"
+          # The user manager of this account: set-up and the console run agents in its scopes.
+          sudo loginctl enable-linger "$USER"
+          for i in $(seq 1 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
+
+      - name: The build (scripts/release/build.sh)
+        run: |
+          flags=(--unmerged)
+          if [ -n "$NOTES_OF" ]; then
+            # The notes, rootFloor, rootRevoked, security and trust block of the x86_64 release of
+            # the commit: the two chips of one release say the same. build.sh checks each value again.
+            t=$RUNNER_TEMP/x86_64-index-v2.json
+            printf '%s' "$NOTES_OF" >"$t"
+            floor=$(jq -er '.rootFloor' "$t") || floor=
+            revoked=$(jq -er '.rootRevoked | map(tostring) | join(",")' "$t") || revoked=x
+            security=$(jq -r '.security' "$t") || security=
+            [[ $floor =~ ^[0-9]{1,9}$ ]] || { echo "::error::the x86_64 index has no rootFloor of digits"; exit 1; }
+            [[ $revoked =~ ^([0-9]{1,9}(,[0-9]{1,9})*)?$ ]] || { echo "::error::the x86_64 index has no rootRevoked of numbers"; exit 1; }
+            case $security in true | false) ;; *) echo "::error::the x86_64 index has no security true or false"; exit 1 ;; esac
+            flags=(--expires-days "$EXPIRES_DAYS" --notes-of "$t" --root-floor "$floor")
+            [ -z "$revoked" ] || flags+=(--revoke "$revoked")
+            [ "$security" != true ] || flags+=(--security)
+            trust=no
+            if [ "$(jq -r 'has("trust")' "$t")" = true ]; then
+              # The signers text of the block, byte for byte (-j: no newline added).
+              jq -je '.trust.signers | strings' "$t" >"$RUNNER_TEMP/trust-signers" \
+                || { echo "::error::the trust block of the x86_64 index has no signers text"; exit 1; }
+              flags+=(--trust "$RUNNER_TEMP/trust-signers")
+              trust=yes
+            fi
+            echo "From the x86_64 index: rootFloor $floor, rootRevoked [${revoked}], security $security, a trust block: $trust."
+          fi
+          s=$SECONDS
+          bash scripts/release/build.sh --ref "$COMMIT" --out "$RUNNER_TEMP/rel" "${flags[@]}" 2>&1 | tee "$RUNNER_TEMP/build.txt"
+          echo "build seconds: $((SECONDS - s))"
+
+      - name: The SHA-256 of the three files
+        run: |
+          cd "$RUNNER_TEMP/rel"
+          ls -l
+          sha256sum -- * | tee "$RUNNER_TEMP/SHA256SUMS"
+          [ "$(wc -l <"$RUNNER_TEMP/SHA256SUMS")" = 3 ] || { echo "::error::the output is not three files"; exit 1; }
+
+      - name: The index and the programs of the archive are of this chip
+        run: |
+          grep -E '^  "(channel|version|commit|file|size|sha256|arch|os|expires)"' "$RUNNER_TEMP/rel/index-arm64.json"
+          grep -q '"arch": "aarch64"' "$RUNNER_TEMP/rel/index-arm64.json" || { echo "::error::index-arm64.json is not of aarch64"; exit 1; }
+          mkdir "$RUNNER_TEMP/x"
+          tar -xzf "$RUNNER_TEMP"/rel/choibot-*-linux-arm64.tar.gz -C "$RUNNER_TEMP/x" node/bin/node gh/bin/gh
+          for f in node/bin/node gh/bin/gh; do
+            head=$(od -An -tx1 -N6 "$RUNNER_TEMP/x/$f" | tr -d ' \n')
+            chip=$(od -An -tx1 -j18 -N2 "$RUNNER_TEMP/x/$f" | tr -d ' \n')
+            [ "$head" = 7f454c460201 ] && [ "$chip" = b700 ] || { echo "::error::$f is not a 64-bit ARM program ($head $chip)"; exit 1; }
+            echo "$f: ELF, 64-bit, aarch64"
+          done
+
+      - name: The install test of a release (scripts/install-test/release-layout.sh)
+        run: bash scripts/install-test/release-layout.sh "$RUNNER_TEMP/rel" arm
+
+      - name: The start and health test (scripts/release/try.sh)
+        run: bash scripts/release/try.sh "$RUNNER_TEMP/rel"
+
+      - name: The start and health test with strong protection's access layer (try.sh --strong)
+        run: bash scripts/release/try.sh "$RUNNER_TEMP/rel" --strong
+
+      - name: The three files did not change in the tests
+        run: |
+          cd "$RUNNER_TEMP/rel" && sha256sum -c "$RUNNER_TEMP/SHA256SUMS"
+          mkdir "$RUNNER_TEMP/artifact"
+          cp -l -- "$RUNNER_TEMP"/rel/* "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/artifact/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-arm64-${{ env.COMMIT }}
+          path: ${{ runner.temp }}/artifact
+          if-no-files-found: error
+          retention-days: 7

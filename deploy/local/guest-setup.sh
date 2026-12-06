@@ -433,7 +433,8 @@ fi
 
 # ---- 2. Packages ----------------------------------------------------------------------------------
 step "Packages"
-PACKAGES="dtach git curl acl sudo openssh-client chrony ca-certificates python3 iproute2"
+# build-essential: the set-up of the release (choibot setup) asks for make and g++.
+PACKAGES="dtach git curl acl sudo openssh-client chrony ca-certificates python3 iproute2 build-essential"
 missing=''
 for p in $PACKAGES; do
   if [ -z "$TROOT" ] && dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then continue; fi
@@ -500,9 +501,11 @@ $DISK_DIRS
 EOF
   } >"$dd_tmp"
   dd_unit=$(mktemp) && dd_drop=$(mktemp) || stop "No temporary file."
+  # Lima mounts the data disk in its boot script, in cloud-init's last stage, after
+  # multi-user.target: so the console's user manager wants this unit, not multi-user.target.
   printf '%s\n' '[Unit]' "Description=$NAME: the folders of the data disk" 'After=local-fs.target' "Before=user@$CONSOLE_NUM.service" \
     '' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' 'TimeoutStartSec=180' 'ExecStart=/usr/local/sbin/choibot-data-disk' \
-    '' '[Install]' 'WantedBy=multi-user.target' >"$dd_unit"
+    '' '[Install]' "WantedBy=user@$CONSOLE_NUM.service" >"$dd_unit"
   printf '%s\n' '[Unit]' 'Requires=choibot-data-disk.service' 'After=choibot-data-disk.service' >"$dd_drop"
   dd_changed=0
   if [ "$DRY" = 0 ]; then install -d -o root -g root -m 0755 "/etc/systemd/system/user@$CONSOLE_NUM.service.d"; fi
@@ -511,7 +514,7 @@ EOF
   put_file "$dd_drop" "/etc/systemd/system/user@$CONSOLE_NUM.service.d/choibot-data-disk.conf" 0644 && dd_changed=1
   rm -f -- "$dd_tmp" "$dd_unit" "$dd_drop"
   if [ "$dd_changed" = 1 ]; then
-    act "reload systemd and bind the folders of the data disk" sh -c 'systemctl daemon-reload && systemctl enable choibot-data-disk.service && systemctl restart choibot-data-disk.service'
+    act "reload systemd and bind the folders of the data disk" sh -c 'systemctl daemon-reload && systemctl reenable choibot-data-disk.service && systemctl restart choibot-data-disk.service'
   elif [ "$DRY" = 0 ] && ! systemctl is-active --quiet choibot-data-disk.service; then
     act "bind the folders of the data disk" systemctl start choibot-data-disk.service
   else

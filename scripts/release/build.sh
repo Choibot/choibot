@@ -6,15 +6,18 @@
 #                            [--repo <choibot checkout>] [--notes-from <commit>]
 #                            [--unmerged] [--keep]
 #                            [--expires-days <n> --notes-file <file> --scan <export tool>]
+#                            [--expires-days <n> --notes-of <the x86_64 index-v2.json>]   (aarch64)
 #                            [--updater-from <checkout> --updater-commit <40 hex>]
 #                            [--root-floor <n>] [--revoke <n[,n...]>] [--trust <signers file>]
 #                            [--security]
 #   scripts/release/build.sh --ref <commit> --print-version [--repo <checkout>] [--unmerged]
 #
-# It writes three files into --out: choibot-<version>-<commit12>-linux-x64.tar.gz, index.json (v1)
-# and index-v2.json (the signed-index format with the root copy list; release.mjs index-v2). They
-# are made in the work folder and go into --out together at the end; a build that fails leaves
-# none of them there.
+# It writes three files into --out, with the names of the machine's chip (release.mjs ARCHES):
+#   x86_64:  choibot-<version>-<commit12>-linux-x64.tar.gz, index.json (v1), index-v2.json
+#   aarch64: choibot-<version>-<commit12>-linux-arm64.tar.gz, index-arm64.json, index-v2-arm64.json
+# (index v2 is the signed-index format with the root copy list; release.mjs index-v2). They are
+# made in the work folder and go into --out together at the end; a build that fails leaves none
+# of them there.
 #   --ref         the commit to build. It must be on the first-parent line of origin/main (fetch
 #                 first), and hold server/buildid.mjs (the build then records the commit).
 #   --repo        the checkout that holds the commit (default: the one of this script).
@@ -32,12 +35,18 @@
 #   --scan        the public export's tool of the private repo (its scan-text): the notes get the
 #                 hard checks of the public tree, with the private words of this machine. So a
 #                 published release is cut on the machine that holds those words.
+#   --notes-of    (aarch64 only, instead of --notes-file and --scan) the index-v2.json of the x86_64
+#                 release of the same commit: its notes, which passed the scan in that build, are the
+#                 notes of this one. Its version, commit and channel must be this build's, its arch
+#                 x86_64, and it must have an end time. So an aarch64 machine with no private words
+#                 can cut the second chip of a published release.
 #   --updater-from, --updater-commit  (both or neither) the updater file of a hosted server,
 #                 image/update/choibot-update of a second checkout, read at that exact commit and put
 #                 into the tar at app/deploy/choibot-update (mode 0755). The commit id is pinned in
 #                 index-v2.json. It must be a commit (not a tag) on origin/main of that checkout
-#                 (fetch first; --unmerged skips this one check). A real release always gives both;
-#                 without them the file is not in the tar and index-v2.json has no updater field.
+#                 (fetch first; --unmerged skips this one check). A real x86_64 release always gives
+#                 both; without them the file is not in the tar and index-v2.json has no updater
+#                 field. Refused on aarch64: that updater runs on x86_64 only.
 #   --root-floor  index-v2.json rootFloor: a whole number, 0 or more (default 0).
 #   --revoke      index-v2.json rootRevoked: release numbers, 1 or more, strictly rising, no
 #                 duplicate (default none).
@@ -53,13 +62,15 @@
 # number from that file. The builder then refuses a commit whose first parent holds the same file
 # (not an export) and a number that is not greater than the first parent's.
 #
-# Where: on Ubuntu 24.04 x86_64 only (the native packages build here for the servers). The steps
+# Where: on Ubuntu 24.04, x86_64 or aarch64 (`uname -m`): the native packages build here for the
+# servers of that chip, so the release is of the chip of the machine that builds it. The steps
 # need the network (nodejs.org, github.com, the npm registry); the release then needs none. On a
 # machine that runs other work, give it a scope of its own; its memory peak is then the scope's:
 #   systemd-run --user --scope -p MemoryMax=6G -p CPUWeight=20 nice -n 10 bash -c \
 #     'scripts/release/build.sh --ref <c> --out <d>; cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak'
 #
-# The pins (Node, its SHA-256, pnpm, gh, its SHA-256) are the ones of install.sh OF THE COMMIT:
+# The pins (Node, its SHA-256, pnpm, gh, its SHA-256) are the ones of install.sh OF THE COMMIT, for
+# the chip (NODE_SHA256_x64 and GH_SHA256_amd64, or NODE_SHA256_arm64 and GH_SHA256_arm64):
 # a release runs the Node that its own install line would get. Downloads are cached in
 # ~/.cache/choibot-release and checked against the pin each time.
 set -euo pipefail
@@ -71,7 +82,7 @@ START=$SECONDS
 step() { printf '\n→ %s (%ss)\n' "$*" "$((SECONDS - START))"; }
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REF= OUT= REPO= NOTES_FROM= UNMERGED=0 KEEP=0 PRINT=0 EXPIRES_DAYS= NOTES_FILE= SCAN=
+REF= OUT= REPO= NOTES_FROM= UNMERGED=0 KEEP=0 PRINT=0 EXPIRES_DAYS= NOTES_FILE= SCAN= NOTES_OF=
 UPDATER_FROM= UPDATER_COMMIT= ROOT_FLOOR=0 REVOKE= REVOKE_GIVEN=0 TRUST= SECURITY=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -85,6 +96,7 @@ while [ $# -gt 0 ]; do
     --expires-days) EXPIRES_DAYS=${2:?--expires-days <n>}; shift 2 ;;
     --notes-file) NOTES_FILE=${2:?--notes-file <file>}; shift 2 ;;
     --scan) SCAN=${2:?--scan <export tool>}; shift 2 ;;
+    --notes-of) NOTES_OF=${2:?--notes-of <the x86_64 index-v2.json>}; shift 2 ;;
     --updater-from) UPDATER_FROM=${2:?--updater-from <checkout>}; shift 2 ;;
     --updater-commit) UPDATER_COMMIT=${2:?--updater-commit <40 hex>}; shift 2 ;;
     --root-floor) ROOT_FLOOR=${2:?--root-floor <n>}; shift 2 ;;
@@ -101,11 +113,25 @@ REPO=${REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}
 exec 3>&1
 [ "$PRINT" = 0 ] || exec 1>&2
 
+# The chip of this machine, and its names and pins (release.mjs ARCHES has the same names). No
+# other chip: the release would hold native packages of a chip that no install takes.
+MACHINE=$(uname -m)
+case $MACHINE in
+  x86_64) TAR_ARCH=x64 NODE_PIN=NODE_SHA256_x64 GH_ARCH=amd64 GH_PIN=GH_SHA256_amd64 INDEX=index.json INDEX_V2=index-v2.json ;;
+  aarch64) TAR_ARCH=arm64 NODE_PIN=NODE_SHA256_arm64 GH_ARCH=arm64 GH_PIN=GH_SHA256_arm64 INDEX=index-arm64.json INDEX_V2=index-v2-arm64.json ;;
+  *) [ "$PRINT" = 1 ] || die "a release is built on x86_64 or aarch64 (this machine: $MACHINE)" ;;
+esac
+
 # A published release, checked before anything is built: its end, its notes for a person, and
-# their scan with the private words (a published release never carries raw commit subjects).
+# their scan with the private words (a published release never carries raw commit subjects). On
+# aarch64 the notes can be the ones of the x86_64 release of the commit (--notes-of): they passed
+# that scan.
+[ -z "$NOTES_OF" ] || [ -z "$NOTES_FILE$SCAN$NOTES_FROM" ] || die "give --notes-of, or --notes-file with --scan: not both (and no --notes-from)"
+[ -z "$NOTES_OF" ] || [ "$MACHINE" = aarch64 ] || [ "$PRINT" = 1 ] || die "--notes-of is for an aarch64 release (the notes of the x86_64 release of its commit): on $MACHINE give --notes-file and --scan"
+[ -z "$NOTES_OF" ] || [ -n "$EXPIRES_DAYS" ] || die "--notes-of is for a published release: give --expires-days too"
 if [ -n "$EXPIRES_DAYS" ]; then
-  [ -n "$NOTES_FILE" ] || die "a published release (--expires-days) needs --notes-file: it never carries raw commit subjects"
-  [ -n "$SCAN" ] || die "a published release (--expires-days) needs --scan <the export tool>: its notes must pass the public tree's checks"
+  [ -n "$NOTES_FILE" ] || [ -n "$NOTES_OF" ] || die "a published release (--expires-days) needs --notes-file: it never carries raw commit subjects"
+  [ -n "$SCAN" ] || [ -n "$NOTES_OF" ] || die "a published release (--expires-days) needs --scan <the export tool>: its notes must pass the public tree's checks"
   [ "$UNMERGED" = 0 ] || die "a published release is a commit of main: not with --unmerged"
   [[ $EXPIRES_DAYS =~ ^[0-9]{1,3}$ ]] && [ "$EXPIRES_DAYS" -ge 1 ] && [ "$EXPIRES_DAYS" -le 400 ] || die "--expires-days is not a whole number from 1 to 400"
 fi
@@ -123,12 +149,14 @@ if [ -n "$NOTES_FILE" ] && [ "$PRINT" = 0 ]; then
 fi
 
 # The index v2 flags, checked before anything is downloaded or built.
+[ -z "$UPDATER_FROM$UPDATER_COMMIT" ] || [ "$MACHINE" = x86_64 ] || [ "$PRINT" = 1 ] \
+  || die "--updater-from is for an x86_64 release: the updater of a hosted server runs on x86_64 only (an $MACHINE release has no updater field)"
 [ -z "$UPDATER_FROM" ] || [ -n "$UPDATER_COMMIT" ] || die "--updater-from needs --updater-commit <40 hex>"
 [ -z "$UPDATER_COMMIT" ] || [ -n "$UPDATER_FROM" ] || die "--updater-commit needs --updater-from <checkout>"
 # A published release with no updater field is permitted (no self-update), but it is named: here,
 # and again as the last line of the build, so the person who cuts the release sees it.
 UPDATER_WARNING=
-if [ -n "$EXPIRES_DAYS" ] && [ -z "$UPDATER_FROM" ] && [ "$PRINT" = 0 ]; then
+if [ -n "$EXPIRES_DAYS" ] && [ -z "$UPDATER_FROM" ] && [ "$PRINT" = 0 ] && [ "$MACHINE" = x86_64 ]; then
   UPDATER_WARNING="warning: a published release without --updater-from: index-v2.json has no updater field, so no server updates its updater"
   printf '%s\n' "$UPDATER_WARNING" >&2
 fi
@@ -232,7 +260,6 @@ else
   VERSION=$(git -C "$REPO" rev-list --count --first-parent "$COMMIT")
 fi
 COMMIT_TIME=$(git -C "$REPO" log -1 --format=%ct "$COMMIT")
-NAME=choibot-$VERSION-${COMMIT:0:12}-linux-x64.tar.gz
 say "  version $VERSION, commit $COMMIT"
 if [ "$PRINT" = 0 ]; then
   # The bounds of checkIndexV2 (release.mjs), refused here before anything is downloaded.
@@ -243,9 +270,19 @@ if [ "$PRINT" = 0 ]; then
   fi
 fi
 if [ "$PRINT" = 1 ]; then printf '%s %s\n' "$VERSION" "$COMMIT" >&3; exit 0; fi
+NAME=choibot-$VERSION-${COMMIT:0:12}-linux-$TAR_ARCH.tar.gz
+
+if [ -n "$NOTES_OF" ]; then
+  step "the notes of the x86_64 release ($NOTES_OF)"
+  [ -f "$NOTES_OF" ] || die "--notes-of $NOTES_OF is not a file"
+  command -v node > /dev/null || die "node is needed to read the x86_64 index"
+  NOTES_LINES=$(node "$HERE/release.mjs" notes-of "$NOTES_OF" "$VERSION" "$COMMIT" "$CHANNEL") \
+    || die "the x86_64 index is refused as the source of the notes (the line above says why)"
+  say "  $(printf '%s\n' "$NOTES_LINES" | grep -c .) lines, the notes of the x86_64 release of ${COMMIT:0:12}"
+fi
 
 step "the machine"
-[ "$(uname -m)" = x86_64 ] || die "a release is built on x86_64 (this machine: $(uname -m))"
+say "  the chip $MACHINE: $NAME, $INDEX, $INDEX_V2"
 # /etc/os-release is read in a subshell: it sets NAME and VERSION, which are the tar's name and the
 # release's number here (in the script's own shell it replaced both: "24.04.4 LTS …", "Ubuntu").
 OS=$(. /etc/os-release && printf '%s %s' "${ID:-}" "${VERSION_ID:-}")
@@ -258,10 +295,10 @@ for t in git curl tar gzip sha256sum find g++ make python3; do command -v "$t" >
 
 INSTALL=$(git -C "$REPO" show "$COMMIT:install.sh")
 pin() { sed -n "/^$1=/{s/^$1=//p;q}" <<< "$INSTALL"; }
-NODE_VERSION=$(pin NODE_VERSION) NODE_SHA=$(pin NODE_SHA256_x64) PNPM_VERSION=$(pin PNPM_VERSION) GH_VERSION=$(pin GH_VERSION) GH_SHA=$(pin GH_SHA256_amd64)
+NODE_VERSION=$(pin NODE_VERSION) NODE_SHA=$(pin "$NODE_PIN") PNPM_VERSION=$(pin PNPM_VERSION) GH_VERSION=$(pin GH_VERSION) GH_SHA=$(pin "$GH_PIN")
 for v in "$NODE_VERSION" "$PNPM_VERSION" "$GH_VERSION"; do [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "a version pin of install.sh is not a plain version: '$v'"; done
 for h in "$NODE_SHA" "$GH_SHA"; do [[ $h =~ ^[0-9a-f]{64}$ ]] || die "a SHA-256 pin of install.sh is not 64 hex characters"; done
-say "  pins of its install.sh: Node $NODE_VERSION, pnpm $PNPM_VERSION, gh $GH_VERSION"
+say "  pins of its install.sh: Node $NODE_VERSION, pnpm $PNPM_VERSION, gh $GH_VERSION ($NODE_PIN, $GH_PIN)"
 
 if [ -e "$OUT" ] && [ -n "$(ls -A "$OUT")" ]; then die "$OUT is not empty"; fi
 mkdir -p "$OUT"
@@ -272,7 +309,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/choibot-release-XXXXXXXX")
 if [ "$KEEP" = 1 ]; then say "  work folder (kept): $WORK"; else trap 'rm -rf -- "$WORK"' EXIT; fi
 ! git -C "$WORK" rev-parse --is-inside-work-tree > /dev/null 2>&1 || die "the work folder $WORK is inside a git work tree"
 STAGE=$WORK/stage
-# The tar, index.json and index-v2.json are made here; they go into --out together at the end.
+# The tar and the two index files are made here; they go into --out together at the end.
 REL=$WORK/release
 mkdir -p "$STAGE/app" "$STAGE/node" "$STAGE/gh" "$WORK/home" "$WORK/tmp" "$REL"
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/choibot-release
@@ -304,16 +341,16 @@ B=(env -i "HOME=$WORK/home" "PATH=$STAGE/node/bin:/usr/bin:/bin" LANG=C.UTF-8 "T
 # ------------------------------------------------------------------ the parts
 
 step "Node $NODE_VERSION and pnpm $PNPM_VERSION"
-fetch "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.gz" "node-v$NODE_VERSION-linux-x64.tar.gz" "$NODE_SHA"
-tar -xzf "$CACHE/node-v$NODE_VERSION-linux-x64.tar.gz" -C "$STAGE/node" --strip-components=1 --no-same-owner
+fetch "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$TAR_ARCH.tar.gz" "node-v$NODE_VERSION-linux-$TAR_ARCH.tar.gz" "$NODE_SHA"
+tar -xzf "$CACHE/node-v$NODE_VERSION-linux-$TAR_ARCH.tar.gz" -C "$STAGE/node" --strip-components=1 --no-same-owner
 [ "$("$STAGE/node/bin/node" -v)" = "v$NODE_VERSION" ] || die "node/bin/node is not Node $NODE_VERSION"
 "${B[@]}" npm install --global --prefix "$STAGE/node" "pnpm@$PNPM_VERSION" > "$WORK/pnpm-install.log" 2>&1 \
   || { tail -20 "$WORK/pnpm-install.log"; die "pnpm $PNPM_VERSION could not be put into node/"; }
 [ "$("${B[@]}" pnpm --version)" = "$PNPM_VERSION" ] || die "node/bin/pnpm is not pnpm $PNPM_VERSION"
 
 step "gh $GH_VERSION"
-fetch "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_amd64.tar.gz" "gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA"
-tar -xzf "$CACHE/gh_${GH_VERSION}_linux_amd64.tar.gz" -C "$STAGE/gh" --strip-components=1 --no-same-owner
+fetch "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_$GH_ARCH.tar.gz" "gh_${GH_VERSION}_linux_$GH_ARCH.tar.gz" "$GH_SHA"
+tar -xzf "$CACHE/gh_${GH_VERSION}_linux_$GH_ARCH.tar.gz" -C "$STAGE/gh" --strip-components=1 --no-same-owner
 [[ $("$STAGE/gh/bin/gh" --version) == "gh version $GH_VERSION "* ]] || die "gh/bin/gh is not gh $GH_VERSION"
 
 step "the console at ${COMMIT:0:12} (git archive)"
@@ -358,7 +395,7 @@ SUDOERS=$WORK/sudoers.txt
 (cd "$STAGE/app" && "${B[@]}" node_modules/.bin/tsx -e \
   'import { STRONG_DEFAULTS, sudoersText } from "./bin/lib/strong.ts"; process.stdout.write(sudoersText("choibot", STRONG_DEFAULTS));' > "$SUDOERS") \
   || die "the sudoers text of strong-setup could not be rendered"
-if [ -n "$NOTES_FILE" ]; then
+if [ -n "$NOTES_FILE" ] || [ -n "$NOTES_OF" ]; then
   printf '%s\n' "$NOTES_LINES" > "$WORK/notes.txt"
 elif [ -n "$NOTES_FROM" ]; then
   FROM=$(git -C "$REPO" rev-parse --verify --quiet "$NOTES_FROM^{commit}") || die "--notes-from $NOTES_FROM is not a commit"
@@ -373,10 +410,10 @@ FACTS=$WORK/facts.json
 "$STAGE/node/bin/node" -e '
   const [facts, notes, sudoers, ...v] = process.argv.slice(1);
   const fs = require("node:fs");
-  const [version, commit, channel, builtAt, node, pnpm, gh, file, expires] = v;
-  fs.writeFileSync(facts, JSON.stringify({ version: Number(version), commit, channel, builtAt, node, pnpm, gh, file, expires: expires || null,
+  const [version, commit, channel, builtAt, node, pnpm, gh, arch, file, expires] = v;
+  fs.writeFileSync(facts, JSON.stringify({ version: Number(version), commit, channel, builtAt, node, pnpm, gh, arch, file, expires: expires || null,
     notes: fs.readFileSync(notes, "utf8").split("\n").filter((l) => l.trim() !== ""), sudoers: fs.readFileSync(sudoers, "utf8") }));
-' "$FACTS" "$WORK/notes.txt" "$SUDOERS" "$VERSION" "$COMMIT" "$CHANNEL" "$BUILT_AT" "$NODE_VERSION" "$PNPM_VERSION" "$GH_VERSION" "$NAME" "$EXPIRES"
+' "$FACTS" "$WORK/notes.txt" "$SUDOERS" "$VERSION" "$COMMIT" "$CHANNEL" "$BUILT_AT" "$NODE_VERSION" "$PNPM_VERSION" "$GH_VERSION" "$MACHINE" "$NAME" "$EXPIRES"
 "$STAGE/node/bin/node" "$HERE/release.mjs" release-json "$STAGE" "$FACTS"
 # Modes: folders 0755, files 0644 or 0755, no setuid, setgid or sticky bit.
 chmod -R u+rwX,go+rX,go-w,ug-s,-t "$STAGE"
@@ -418,10 +455,10 @@ EXTRACTED=$(awk '{ s += $3 } END { printf "%d", s }' "$WORK/list.txt")
 [ "$EXTRACTED" -le 4294967296 ] || die "the tar holds $EXTRACTED bytes (the cap: 4 GiB)"
 for f in app/server/release-commit.txt node/bin/node gh/bin/gh; do grep -qx "$f" "$WORK/names.txt" || die "the tar has no $f"; done
 
-step "index.json"
+step "$INDEX"
 "$STAGE/node/bin/node" "$HERE/release.mjs" index "$REL" "$FACTS" "$STAGE"
 
-step "index-v2.json"
+step "$INDEX_V2"
 V2=(--root-floor "$ROOT_FLOOR")
 [ -z "$REVOKE" ] || V2+=(--revoke "$REVOKE")
 [ -z "$UPDATER_COMMIT" ] || V2+=(--updater-commit "$UPDATER_COMMIT")
@@ -434,17 +471,17 @@ V2=(--root-floor "$ROOT_FLOOR")
 # rename of each. On a failure, what came into the output folder goes again.
 publish_release() {  # <from folder> <output folder> <tar name>
   local f made=() moved=()
-  for f in "$3" index.json index-v2.json; do
+  for f in "$3" "$INDEX" "$INDEX_V2"; do
     [ -f "$1/$f" ] || die "the release has no $f: --out gets none of the three"
   done
-  for f in "$3" index.json index-v2.json; do
+  for f in "$3" "$INDEX" "$INDEX_V2"; do
     if mv -T -- "$1/$f" "$2/.$f.part"; then made+=("$2/.$f.part"); else
       # Also its own temp file, when the failed move left one (a copy that stopped half way).
       rm -f -- "${made[@]}"; [ -d "$2/.$f.part" ] || rm -f -- "$2/.$f.part"
       die "the release could not be moved into $2: --out gets none of the three"
     fi
   done
-  for f in "$3" index.json index-v2.json; do
+  for f in "$3" "$INDEX" "$INDEX_V2"; do
     if mv -T -- "$2/.$f.part" "$2/$f"; then moved+=("$2/$f"); else
       rm -f -- "${made[@]}" "${moved[@]}"
       die "the release could not be moved into $2: --out gets none of the three"
@@ -459,6 +496,6 @@ say ""
 say "✔ The release is ready: $OUT"
 say "  $NAME: $SIZE bytes ($((SIZE / 1048576)) MiB), sha256 $(sha256sum "$OUT/$NAME" | cut -d' ' -f1)"
 say "  $ENTRIES entries, $EXTRACTED bytes ($((EXTRACTED / 1048576)) MiB) extracted"
-say "  version $VERSION, commit $COMMIT, channel $CHANNEL; $((SECONDS - START)) s"
+say "  version $VERSION, commit $COMMIT, channel $CHANNEL, chip $MACHINE; $((SECONDS - START)) s"
 if [ -n "$EXPIRES" ]; then say "  a release to publish: it ends $EXPIRES"; else say "  a local release: no end time (the updater does not download it)"; fi
 [ -z "$UPDATER_WARNING" ] || printf '%s\n' "$UPDATER_WARNING" >&2

@@ -16,7 +16,9 @@
 #                of the checks: what it ran and where it connected (no npm, no download).
 #   --stay       leave the console running; it prints the port and how to stop it.
 #
-# Like the updater: the size and the SHA-256 of the tar against index.json, then the tar
+# The index of this machine's chip: index.json on x86_64, index-arm64.json on aarch64 (its arch
+# must be this machine's).
+# Like the updater: the size and the SHA-256 of the tar against the index, then the tar
 # extracted with no owner, then `node/bin/pnpm start` in app/, as the console's unit does. Before
 # the start: no file of the tar names the build's work folder, and no .bin shim sets NODE_PATH.
 set -euo pipefail
@@ -37,15 +39,22 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -n "$REL" ] && [ -f "$REL/index.json" ] || die "give the release folder (with index.json)"
+MACHINE=$(uname -m)
+case $MACHINE in
+  x86_64) IDX=index.json ;;
+  aarch64) IDX=index-arm64.json ;;
+  *) die "a release is of x86_64 or aarch64 (this machine: $MACHINE)" ;;
+esac
+[ -n "$REL" ] && [ -f "$REL/$IDX" ] || die "give the release folder (with $IDX)"
 REL=$(cd "$REL" && pwd)
 command -v python3 > /dev/null || die "python3 is missing"
 DTACH_BIN=$(command -v dtach || true)
 [ -n "$DTACH_BIN" ] || [ ! -x "$HOME/.local/bin/dtach" ] || DTACH_BIN=$HOME/.local/bin/dtach
 [ -n "$DTACH_BIN" ] || die "dtach is missing"
 
-field() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$REL/index.json" "$1"; }
+field() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$REL/$IDX" "$1"; }
 FILE=$(field file) SIZE=$(field size) SHA=$(field sha256) COMMIT=$(field commit) VERSION=$(field version)
+[ "$(field arch)" = "$MACHINE" ] || die "$IDX is of the chip $(field arch), not of this machine ($MACHINE)"
 [ -f "$REL/$FILE" ] || die "$FILE is not in $REL"
 [ "$(stat -c %s "$REL/$FILE")" = "$SIZE" ] || die "the tar's size is not the index's"
 [ "$(sha256sum "$REL/$FILE" | cut -d' ' -f1)" = "$SHA" ] || die "the tar's SHA-256 is not the index's"

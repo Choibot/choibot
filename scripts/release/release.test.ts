@@ -6,8 +6,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, WORK_PREFIX, buildPathProblems, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, cleanStage, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName, workNameIn } from "./release.mjs";
+import { ARCHES, COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, WORK_PREFIX, buildPathProblems, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, cleanStage, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, notesOf, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName, workNameIn } from "./release.mjs";
 
 const COMMIT = "33c531a" + "1".repeat(33);
 const facts = { version: 840, commit: COMMIT, channel: "test", builtAt: "2026-11-26T19:00:00Z", node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0" };
@@ -622,6 +623,52 @@ const V1_KEYS = ["v", "channel", "version", "commit", "builtAt", "file", "size",
 const UPDATER_COMMIT = "5f5ccab" + "2".repeat(33);
 const trustText = (seq: number, min: number) => text("# the release signers", keyLine("release", 1), keyLine("key-2", 2), `# seq=${seq}`, `# min-signatures=${min}`);
 
+describe("two chips: the names and the checks", () => {
+  it("one table of two chips; the x86_64 names are the names of before", () => {
+    expect(Object.keys(ARCHES)).toEqual(["x86_64", "aarch64"]);
+    expect(ARCHES.x86_64).toEqual({ tar: "x64", index: "index.json", indexV2: "index-v2.json" });
+    expect(ARCHES.aarch64).toEqual({ tar: "arm64", index: "index-arm64.json", indexV2: "index-v2-arm64.json" });
+    expect(tarName(840, COMMIT)).toBe(`choibot-840-${COMMIT.slice(0, 12)}-linux-x64.tar.gz`);
+    expect(tarName(840, COMMIT, "x86_64")).toBe(tarName(840, COMMIT));
+    expect(tarName(840, COMMIT, "aarch64")).toBe(`choibot-840-${COMMIT.slice(0, 12)}-linux-arm64.tar.gz`);
+  });
+  it("a third value is refused: the tar's name, the facts, the index", () => {
+    for (const bad of ["riscv64", "arm64", "amd64", "x64", "", "AARCH64", null, 1]) {
+      expect(() => tarName(840, COMMIT, bad as string)).toThrow(`arch is not one of x86_64, aarch64: ${JSON.stringify(bad)}`);
+      expect(() => checkFacts({ ...facts, arch: bad })).toThrow(`arch is not one of x86_64, aarch64: ${JSON.stringify(bad)}`);
+      expect(() => checkIndexV2(v2({ arch: bad }))).toThrow("v, arch or os is wrong");
+    }
+    expect(() => tarName(840, COMMIT, "toString")).toThrow("arch is not one of");
+    expect(() => checkIndexV2(v2({ arch: "__proto__" }))).toThrow("v, arch or os is wrong");
+    expect(checkFacts({ ...facts, arch: "aarch64" }).arch).toBe("aarch64");
+  });
+  it("notes-of: the notes of the x86_64 release of the same commit, published; nothing else", () => {
+    const pub = (extra: Record<string, unknown> = {}) => Buffer.from(`${JSON.stringify(v2({ expires: "2027-01-25T19:00:00Z", notes: ["Line one.", "Line two."], ...extra }), null, 2)}\n`);
+    expect(notesOf(pub(), "840", COMMIT, "test")).toEqual(["Line one.", "Line two."]);
+    expect(notesOf(pub(), 840, COMMIT, "test")).toEqual(["Line one.", "Line two."]);
+    expect(() => notesOf(pub({ arch: "aarch64", file: tarName(840, COMMIT, "aarch64") }), "840", COMMIT, "test")).toThrow('the index is of the chip "aarch64": give the x86_64 index-v2.json');
+    expect(() => notesOf(pub(), "841", COMMIT, "test")).toThrow(`not of version 841 at ${COMMIT}`);
+    expect(() => notesOf(pub(), "840", "1".repeat(40), "test")).toThrow("not of version 840");
+    expect(() => notesOf(pub(), "840", COMMIT, "stable")).toThrow("the x86_64 index is of the channel test, not stable");
+    expect(() => notesOf(pub({ expires: null }), "840", COMMIT, "test")).toThrow("the x86_64 index has no end time");
+    expect(() => notesOf(pub({ notes: ["feat(x): a subject"] }), "840", COMMIT, "test")).toThrow("is a commit subject");
+    expect(() => notesOf(pub({ arch: "riscv64" }), "840", COMMIT, "test")).toThrow("v, arch or os is wrong");
+    expect(() => notesOf(Buffer.from("{"), "840", COMMIT, "test")).toThrow("the x86_64 index is not JSON");
+    expect(() => notesOf(Buffer.alloc(64 * 1024 + 1, 32), "840", COMMIT, "test")).toThrow("the x86_64 index is larger than");
+    const dir = mkdtempSync(join(tmpdir(), "release-notes-of-"));
+    try {
+      const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+      const run = (...args: string[]) => spawnSync(process.execPath, [tool, "notes-of", ...args], { encoding: "utf8", timeout: 60_000 });
+      writeFileSync(join(dir, "index-v2.json"), pub());
+      expect(run(join(dir, "index-v2.json"), "840", COMMIT, "test")).toMatchObject({ status: 0, stdout: "Line one.\nLine two.\n" });
+      expect(run(join(dir, "index-v2.json"), "840", COMMIT)).toMatchObject({ status: 1, stderr: expect.stringContaining("usage: release.mjs notes-of") });
+      expect(run(dir, "840", COMMIT, "test")).toMatchObject({ status: 1, stderr: expect.stringContaining("is not a file of at most") });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("index v2: built from the stage, and checked", () => {
   let stage: string;
   let out: string;
@@ -1134,5 +1181,185 @@ describe("the join of several signatures", () => {
       rmSync(stage, { recursive: true, force: true });
       rmSync(out, { recursive: true, force: true });
     }
+  });
+
+  // The second chip (aarch64): its own tar name and index names; the files of x86_64 keep theirs.
+  describe("two chips: the commands", () => {
+    const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+    const run = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { encoding: "utf8", timeout: 60_000 });
+    const sudoers = "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n";
+    let stage: string, out: string;
+    const put = (p: string, b: string, mode = 0o644) => { mkdirSync(join(stage, p, ".."), { recursive: true }); writeFileSync(join(stage, p), b); chmodSync(join(stage, p), mode); };
+    beforeEach(() => {
+      stage = mkdtempSync(join(tmpdir(), "release-chip-stage-"));
+      out = mkdtempSync(join(tmpdir(), "release-chip-out-"));
+      for (const { from } of ROOT_PARTS) if (from) put(from, `text of ${from}`);
+      put("node/bin/node", "elf", 0o755);
+      put("gh/bin/gh", "elf", 0o755);
+      put("app/bin/lib/strong-root.ts", "// strong root");
+      put("app/package.json", '{"type":"module"}');
+    });
+    afterEach(() => {
+      rmSync(stage, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    });
+
+    it("aarch64: index-arm64.json, index-v2-arm64.json and index-v2-arm64.json.sigs, signed as today (same namespace, same signers file)", () => {
+      const name = tarName(840, COMMIT, "aarch64");
+      expect(name).toBe(`choibot-840-${COMMIT.slice(0, 12)}-linux-arm64.tar.gz`);
+      writeFileSync(join(out, name), "the tar's bytes");
+      writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, arch: "aarch64", file: name, sudoers }));
+      expect(run("index", out, join(out, "facts.json"), stage)).toMatchObject({ status: 0 });
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--root-floor", "3")).toMatchObject({ status: 0 });
+      expect(readdirSync(out).sort()).toEqual(["facts.json", "index-arm64.json", "index-v2-arm64.json", name].sort());
+      const v1 = JSON.parse(readFileSync(join(out, "index-arm64.json"), "utf8"));
+      const raw = readFileSync(join(out, "index-v2-arm64.json"));
+      const i = JSON.parse(raw.toString("utf8"));
+      expect([v1.arch, v1.file, i.arch, i.file, i.os]).toEqual(["aarch64", name, "aarch64", name, "ubuntu-24.04"]);
+      expect(Object.keys(i)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked"]);
+
+      const now = join(keys, "now-chip");
+      writeFileSync(now, signers(["k1", "k2"], 0, 2));
+      writeFileSync(join(keys, "c1"), sign("k1", raw));
+      writeFileSync(join(keys, "c2"), sign("k2", raw));
+      const pairs = [`key-1@choibot=${join(keys, "c1")}`, `key-2@choibot=${join(keys, "c2")}`];
+      // The x86_64 names (the default) are not there: nothing is written.
+      expect(run("join-sigs", out, "--signers", now, ...pairs)).toMatchObject({ status: 1, stderr: expect.stringContaining("index-v2.json") });
+      expect(run("join-sigs", out, "--arch", "riscv64", "--signers", now, ...pairs)).toMatchObject({ status: 1, stderr: expect.stringContaining('arch is not one of x86_64, aarch64: "riscv64"') });
+      // The minimum count holds as for x86_64: one signature of two is refused.
+      expect(run("join-sigs", out, "--arch", "aarch64", "--signers", now, pairs[0])).toMatchObject({ status: 1, stderr: expect.stringContaining(`the signers of ${now} need 2 signatures, and 1 verify`) });
+      expect(readdirSync(out)).not.toContain("index-v2-arm64.json.sigs");
+      expect(run("join-sigs", out, "--arch", "aarch64", "--signers", now, ...pairs)).toMatchObject({ status: 0 });
+      expect(readdirSync(out).sort()).toEqual(["facts.json", "index-arm64.json", "index-v2-arm64.json", "index-v2-arm64.json.sigs", name].sort());
+      // The signatures verify with the namespace of today, and the signed bytes hold the chip.
+      const sigs = JSON.parse(readFileSync(join(out, "index-v2-arm64.json.sigs"), "utf8"));
+      expect(sigs.sigs.map((x: { principal: string }) => x.principal)).toEqual(["key-1@choibot", "key-2@choibot"]);
+      const signersFile = join(keys, "now-chip-verify");
+      writeFileSync(signersFile, signers(["k1", "k2"], 0, 2));
+      writeFileSync(join(keys, "c1.sig"), sigs.sigs[0].sig);
+      expect(spawnSync("ssh-keygen", ["-Y", "verify", "-f", signersFile, "-I", "key-1@choibot", "-n", "choibot-release", "-s", join(keys, "c1.sig")], { input: raw, timeout: 30_000 }).status).toBe(0);
+      expect(raw.toString("utf8")).toContain('  "arch": "aarch64",\n');
+    });
+
+    it("aarch64 with the trust block of the x86_64 index: the same block, byte for byte; joined as today", () => {
+      const trust = join(keys, "trust-chip");
+      writeFileSync(trust, signers(["k1", "k2"], 1, 2));
+      const x = tarName(840, COMMIT);
+      writeFileSync(join(out, x), "the x86_64 tar's bytes");
+      writeFileSync(join(out, "facts-x.json"), JSON.stringify({ ...facts, file: x, sudoers }));
+      expect(run("index-v2", out, join(out, "facts-x.json"), stage, "--root-floor", "3", "--trust", trust)).toMatchObject({ status: 0 });
+      const xi = JSON.parse(readFileSync(join(out, "index-v2.json"), "utf8"));
+      // The workflow writes .trust.signers of the x86_64 index as it is (jq -j) and gives it to --trust.
+      const again = join(keys, "trust-chip-again");
+      writeFileSync(again, xi.trust.signers);
+      const a = tarName(840, COMMIT, "aarch64");
+      writeFileSync(join(out, a), "the tar's bytes");
+      writeFileSync(join(out, "facts-a.json"), JSON.stringify({ ...facts, arch: "aarch64", file: a, sudoers }));
+      expect(run("index-v2", out, join(out, "facts-a.json"), stage, "--root-floor", "3", "--trust", again)).toMatchObject({ status: 0 });
+      const raw = readFileSync(join(out, "index-v2-arm64.json"));
+      const ai = JSON.parse(raw.toString("utf8"));
+      expect(ai.trust).toEqual(xi.trust);
+      expect(ai.trust.signers).toBe(readFileSync(trust, "utf8"));
+      expect(Object.keys(ai)).toEqual([...V1_KEYS, "rootCopy", "rootFloor", "rootRevoked", "trust"]);
+      const now = join(keys, "now-chip-trust");
+      writeFileSync(now, signers(["k1", "k2"], 0, 2));
+      writeFileSync(join(keys, "t1"), sign("k1", raw));
+      writeFileSync(join(keys, "t2"), sign("k2", raw));
+      const pairs = [`key-1@choibot=${join(keys, "t1")}`, `key-2@choibot=${join(keys, "t2")}`];
+      expect(run("join-sigs", out, "--arch", "aarch64", "--signers", now, pairs[0])).toMatchObject({ status: 1 });
+      expect(run("join-sigs", out, "--arch", "aarch64", "--signers", now, ...pairs)).toMatchObject({ status: 0 });
+    });
+
+    it("an index of one chip never passes as the other: renamed, its arch or its file changed, it is refused", () => {
+      const name = tarName(840, COMMIT, "aarch64");
+      writeFileSync(join(out, name), "the tar's bytes");
+      writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, arch: "aarch64", file: name, sudoers }));
+      expect(run("index-v2", out, join(out, "facts.json"), stage)).toMatchObject({ status: 0 });
+      const raw = readFileSync(join(out, "index-v2-arm64.json"));
+      const i = JSON.parse(raw.toString("utf8"));
+      const now = join(keys, "now-cross");
+      writeFileSync(now, signers(["k1", "k2"], 0, 2));
+      // The aarch64 index under the x86_64 name: join-sigs reads its chip and stops.
+      writeFileSync(join(out, "index-v2.json"), raw);
+      writeFileSync(join(keys, "x1"), sign("k1", raw));
+      writeFileSync(join(keys, "x2"), sign("k2", raw));
+      expect(run("join-sigs", out, "--arch", "x86_64", "--signers", now, `key-1@choibot=${join(keys, "x1")}`, `key-2@choibot=${join(keys, "x2")}`)).toMatchObject({ status: 1, stderr: expect.stringContaining('index-v2.json is of the chip "aarch64", not x86_64') });
+      expect(existsSync(join(out, "index-v2.json.sigs"))).toBe(false);
+      // Its arch or its file changed: the check of every reader of index v2 refuses it.
+      expect(() => checkIndexV2({ ...i, arch: "x86_64" })).toThrow(`file is not ${tarName(840, COMMIT)}`);
+      expect(() => checkIndexV2({ ...i, file: tarName(840, COMMIT) })).toThrow(`file is not ${name}`);
+      expect(() => checkIndexV2({ ...i, arch: "riscv64" })).toThrow("v, arch or os is wrong");
+      expect(() => checkIndexV2({ ...i, arch: "arm64" })).toThrow("v, arch or os is wrong");
+      // An x86_64 index with the chip of the other: refused the same way.
+      expect(() => checkIndexV2(v2({ arch: "aarch64" }))).toThrow(`file is not ${name}`);
+      expect(() => checkIndexV2(v2({ arch: "aarch64", file: name }))).not.toThrow();
+    });
+
+    it("aarch64 never has the updater of a hosted server; a third chip is refused by each command", () => {
+      const name = tarName(840, COMMIT, "aarch64");
+      writeFileSync(join(out, name), "the tar's bytes");
+      writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, arch: "aarch64", file: name, sudoers }));
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--updater-commit", UPDATER_COMMIT)).toMatchObject({ status: 1, stderr: expect.stringContaining("an updater commit is given, and the stage has no app/deploy/choibot-update") });
+      put("app/deploy/choibot-update", "#!/usr/bin/python3\n", 0o755);
+      expect(run("index-v2", out, join(out, "facts.json"), stage, "--updater-commit", UPDATER_COMMIT)).toMatchObject({ status: 1, stderr: expect.stringContaining("an aarch64 release has no app/deploy/choibot-update (the updater runs on x86_64 only)") });
+      expect(() => checkIndexV2(v2({ arch: "aarch64", file: name, updater: { sha256: "d".repeat(64), size: 19, commit: UPDATER_COMMIT } }))).toThrow("an aarch64 index has no updater (the updater runs on x86_64 only)");
+      for (const bad of ["riscv64", "arm64", "amd64", "x64", "", "X86_64"]) {
+        writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, arch: bad, file: name, sudoers }));
+        expect(run("index", out, join(out, "facts.json"), stage)).toMatchObject({ status: 1, stderr: expect.stringContaining(`arch is not one of x86_64, aarch64: ${JSON.stringify(bad)}`) });
+        expect(run("index-v2", out, join(out, "facts.json"), stage)).toMatchObject({ status: 1, stderr: expect.stringContaining(`arch is not one of x86_64, aarch64: ${JSON.stringify(bad)}`) });
+      }
+      expect(readdirSync(out).sort()).toEqual(["facts.json", name].sort());
+    });
+
+    // Fixed point 1: the files of x86_64 do not change. main 5c010b2e's release.mjs and this one, on
+    // the same facts, tar and stage, write the same bytes (the facts with or without "arch"). The
+    // public tree has no such commit: there the case is skipped.
+    const BASE = "5c010b2e";
+    const hasBase = spawnSync("git", ["-C", process.cwd(), "cat-file", "-e", `${BASE}^{commit}`]).status === 0;
+    it.skipIf(!hasBase)("x86_64: index.json, index-v2.json, index-v2.json.sigs and the tar's name are byte for byte those of main 5c010b2e", async () => {
+      const old = join(mkdtempSync(join(tmpdir(), "release-main-")), "release.mjs");
+      writeFileSync(old, execFileSync("git", ["-C", process.cwd(), "show", `${BASE}:scripts/release/release.mjs`]));
+      try {
+        const oldMod = await import(pathToFileURL(old).href);
+        expect(oldMod.tarName(840, COMMIT)).toBe(tarName(840, COMMIT));
+        expect(oldMod.tarName(840, COMMIT)).toBe(tarName(840, COMMIT, "x86_64"));
+        put("app/deploy/choibot-update", "#!/usr/bin/python3\n", 0o755);
+        const name = tarName(840, COMMIT);
+        const trust = join(keys, "trust-p1");
+        writeFileSync(trust, signers(["k1", "k2"], 1, 2));
+        const now = join(keys, "now-p1");
+        writeFileSync(now, signers(["k1", "k2"], 0, 2));
+        const made = (mjs: string, f: Record<string, unknown>) => {
+          const dir = mkdtempSync(join(tmpdir(), "release-p1-out-"));
+          writeFileSync(join(dir, name), "the tar's bytes");
+          writeFileSync(join(dir, "facts.json"), JSON.stringify({ ...f, file: name, sudoers, notes: ["One line.", "Two."], expires: "2027-02-24T19:00:00Z" }));
+          const r = (...a: string[]) => spawnSync(process.execPath, [mjs, ...a], { encoding: "utf8", timeout: 60_000 });
+          expect(r("index", dir, join(dir, "facts.json"), stage)).toMatchObject({ status: 0 });
+          expect(r("index-v2", dir, join(dir, "facts.json"), stage, "--root-floor", "3", "--revoke", "5,7", "--updater-commit", UPDATER_COMMIT, "--trust", trust, "--security")).toMatchObject({ status: 0 });
+          const raw = readFileSync(join(dir, "index-v2.json"));
+          writeFileSync(join(keys, "p1"), sign("k1", raw));
+          writeFileSync(join(keys, "p2"), sign("k2", raw));
+          expect(r("join-sigs", dir, "--signers", now, `key-1@choibot=${join(keys, "p1")}`, `key-2@choibot=${join(keys, "p2")}`)).toMatchObject({ status: 0 });
+          return dir;
+        };
+        const was = made(old, facts);
+        const dirs = [made(tool, facts), made(tool, { ...facts, arch: "x86_64" })];
+        try {
+          for (const now2 of dirs) {
+            expect(readdirSync(now2).sort()).toEqual(readdirSync(was).sort());
+            expect(readdirSync(now2).sort()).toEqual(["facts.json", "index-v2.json", "index-v2.json.sigs", "index.json", name].sort());
+            for (const f of ["index.json", "index-v2.json"]) expect(readFileSync(join(now2, f)).equals(readFileSync(join(was, f))), f).toBe(true);
+            // The signatures differ each time (ssh-keygen); the .sigs file's form and principals do not.
+            const sig = (d: string) => JSON.parse(readFileSync(join(d, "index-v2.json.sigs"), "utf8")).sigs.map((x: { principal: string }) => x.principal);
+            expect(sig(now2)).toEqual(sig(was));
+          }
+          expect(JSON.parse(readFileSync(join(was, "index-v2.json"), "utf8"))).toMatchObject({ arch: "x86_64", file: name, security: true, updater: { commit: UPDATER_COMMIT } });
+        } finally {
+          for (const d of [was, ...dirs]) rmSync(d, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(dirname(old), { recursive: true, force: true });
+      }
+    });
   });
 });

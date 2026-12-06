@@ -256,8 +256,8 @@ What you can give to the script:
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `CHOIBOT_SOURCE` | A git address, or a `.tar.gz` file on the server. | None until the public release. |
-| `CHOIBOT_RELEASE` | A release file that we built (`scripts/release/build.sh`): the full path of its `.tar.gz` on the server. It holds the code, its packages, its build, its Node and gh, so the server downloads and builds nothing. Ubuntu 24.04 on x86-64, into a new folder only. Not with `CHOIBOT_SOURCE`. | None. |
-| `CHOIBOT_RELEASE_INDEX` | The release's `index.json`: the file's name, size and SHA-256 are checked against it before anything is unpacked. | None. |
+| `CHOIBOT_RELEASE` | A release file that we built (`scripts/release/build.sh`): the full path of its `.tar.gz` on the server. It holds the code, its packages, its build, its Node and gh, so the server downloads and builds nothing. Ubuntu 24.04 on x86-64 or 64-bit ARM (the release of the server's chip), into a new folder only. Not with `CHOIBOT_SOURCE`. | None. |
+| `CHOIBOT_RELEASE_INDEX` | The release's index (`index.json`, or `index-arm64.json` on 64-bit ARM): the file's name, size, SHA-256 and chip are checked against it before anything is unpacked. | None. |
 | `CHOIBOT_HOME` | ChoiBot's own folder. | `~/choibot` |
 | `CHOIBOT_PORT` | Where the search for a free port starts. | `3100` |
 

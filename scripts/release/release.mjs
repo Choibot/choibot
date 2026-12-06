@@ -7,16 +7,21 @@
 //   node release.mjs clean <stage>                         remove the build's leftovers, write Next's paths as "."
 //   node release.mjs no-build-path <folder> [<work>]       no file names a work folder, no .bin shim sets NODE_PATH
 //   node release.mjs release-json <stage> <facts.json>     write <stage>/app/release.json
-//   node release.mjs index <out> <facts.json> <stage>      write <out>/index.json (and check it)
+//   node release.mjs index <out> <facts.json> <stage>      write <out>/index.json (and check it); index-arm64.json
+//                                                          for an aarch64 release (facts.json "arch", see ARCHES)
 //   node release.mjs source <file> [<first parent's file>]  a public tree's version: "<version> <source commit>"
 //   node release.mjs installable <stage> <node> <pnpm> <gh>   install.sh's check of an extracted release:
 //                                                          "<version> <commit> <channel>"
 //   node release.mjs notes <file>                          the notes of a published release, checked
+//   node release.mjs notes-of <x86_64 index-v2.json> <version> <commit> <channel>
+//                                                          its notes, for the aarch64 release of that commit
 //   node release.mjs expires <builtAt> <days>              the end time of a published release
 //   node release.mjs index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security]
-//                                                          write <out>/index-v2.json (and check it)
-//   node release.mjs join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>...
-//                                                          write <out>/index-v2.json.sigs from the signatures;
+//                                                          write <out>/index-v2.json (and check it); index-v2-arm64.json
+//                                                          for an aarch64 release
+//   node release.mjs join-sigs <out> [--arch x86_64|aarch64] --signers FILE [--signers FILE]... <principal>=<sig file>...
+//                                                          write <out>/index-v2.json.sigs from the signatures (the
+//                                                          chip's names: index-v2-arm64.json.sigs for aarch64);
 //                                                          --signers once for each generation a server can hold
 //   node release.mjs signers FILE                          the strict form of a signers file: "<seq> <min> <keys>"
 //   node release.mjs root-copy <a tar.gz or a folder> [--index <index-v2.json>]
@@ -24,11 +29,11 @@
 //                                                          folder (a signer's check); with --index, exit 1 when the
 //                                                          index names another one
 //
-// facts.json: {version, commit, channel, builtAt, node, pnpm, gh, file?, notes?, sudoers?, expires?}, made by
-// build.sh. Every value is checked here again: a wrong one stops the build.
+// facts.json: {version, commit, channel, builtAt, node, pnpm, gh, arch?, file?, notes?, sudoers?, expires?},
+// made by build.sh. Every value is checked here again: a wrong one stops the build.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,7 +98,17 @@ export function sourceVersion(text, parent) {
 }
 
 // The tar's file name (format section 1).
-export const tarName = (version, commit) => `choibot-${version}-${commit.slice(0, 12)}-linux-x64.tar.gz`;
+// The two chips of a release (the machine's `uname -m`): the part of the tar's name and the names of
+// the index files. The files of x86_64 keep the names of before the second chip. No other value.
+export const ARCHES = Object.freeze({
+  x86_64: Object.freeze({ tar: "x64", index: "index.json", indexV2: "index-v2.json" }),
+  aarch64: Object.freeze({ tar: "arm64", index: "index-arm64.json", indexV2: "index-v2-arm64.json" }),
+});
+export function archOf(arch = "x86_64") {
+  if (typeof arch !== "string" || !Object.hasOwn(ARCHES, arch)) fail(`arch is not one of ${Object.keys(ARCHES).join(", ")}: ${JSON.stringify(arch)}`);
+  return ARCHES[arch];
+}
+export const tarName = (version, commit, arch = "x86_64") => `choibot-${version}-${commit.slice(0, 12)}-linux-${archOf(arch).tar}.tar.gz`;
 
 // The entry rules (format section 3) on the stage folder, before the tar is made. Returns the
 // problems (at most 20), [] when the tree is good. Symbolic links are checked by their text: each
@@ -275,7 +290,8 @@ export function checkFacts(f, need = []) {
   if (!CHANNELS.includes(f.channel)) fail(`channel is not one of ${CHANNELS.join(", ")}`);
   if (typeof f.builtAt !== "string" || !TIME.test(f.builtAt)) fail("builtAt is not a UTC time in seconds");
   for (const k of ["node", "pnpm", "gh"]) if (typeof f[k] !== "string" || !PLAIN.test(f[k])) fail(`${k} is not a plain version`);
-  if (need.includes("file") && f.file !== tarName(f.version, f.commit)) fail(`file is not ${tarName(f.version, f.commit)}`);
+  if (f.arch !== undefined) archOf(f.arch);
+  if (need.includes("file") && f.file !== tarName(f.version, f.commit, f.arch)) fail(`file is not ${tarName(f.version, f.commit, f.arch)}`);
   if (need.includes("sudoers") && (typeof f.sudoers !== "string" || !f.sudoers.includes("choibot-agent-exec"))) fail("sudoers is not the text of the sudoers file");
   const notes = f.notes ?? [];
   if (!Array.isArray(notes) || notes.some((n) => typeof n !== "string")) fail("notes is not a list of texts");
@@ -350,7 +366,7 @@ export function indexJson(f, tar, stage) {
   }));
   return {
     v: 1, channel: f.channel, version: f.version, commit: f.commit, builtAt: f.builtAt, file: f.file,
-    size: bytes.length, sha256: sha256(bytes), arch: "x86_64", os: "ubuntu-24.04",
+    size: bytes.length, sha256: sha256(bytes), arch: f.arch ?? "x86_64", os: "ubuntu-24.04",
     node: f.node, pnpm: f.pnpm, gh: f.gh, minFrom: 0, security: false, expires: f.expires ?? null, claude: null,
     rootParts, revoke: [], hold: false, notes: (f.notes ?? []).map(cleanNote).filter((n) => n !== "").slice(0, NOTES_MAX),
   };
@@ -368,8 +384,10 @@ export function checkIndex(i) {
 
 // The checks of the v1 fields, for an index of format `v`.
 function checkV1Fields(i, v) {
+  // arch is one of ARCHES, and the tar's name holds that chip (checkFacts: file is tarName of it).
+  if (typeof i.arch !== "string" || !Object.hasOwn(ARCHES, i.arch)) fail("v, arch or os is wrong");
   checkFacts(i, ["file"]);
-  if (i.v !== v || i.arch !== "x86_64" || i.os !== "ubuntu-24.04") fail("v, arch or os is wrong");
+  if (i.v !== v || i.os !== "ubuntu-24.04") fail("v, arch or os is wrong");
   if (!Number.isInteger(i.size) || i.size < 1 || !HEX64.test(i.sha256)) fail("size or sha256 is wrong");
   if (i.minFrom !== 0 || (v === 1 && i.security !== false) || i.claude !== null || i.hold !== false || i.revoke.length !== 0) fail("a field of a later phase is set");
   if (typeof i.security !== "boolean") fail("security is not true or false");
@@ -565,6 +583,8 @@ export function indexV2(f, tar, stage, o) {
   if (st === null) {
     if (o.updaterCommit !== undefined) fail(`an updater commit is given, and the stage has no ${UPDATER_FILE}`);
   } else {
+    // The updater of a hosted server runs on x86_64 only: an aarch64 release never carries it.
+    if (i.arch !== "x86_64") fail(`an ${i.arch} release has no ${UPDATER_FILE} (the updater runs on x86_64 only)`);
     if (!st.isFile()) fail(`${UPDATER_FILE} is not a regular file`);
     if (o.updaterCommit === undefined) fail(`the stage has ${UPDATER_FILE}, and no updater commit is given`);
     if (typeof o.updaterCommit !== "string" || !SHA.test(o.updaterCommit)) fail("the updater commit is not a full commit id (40 hex)");
@@ -601,6 +621,7 @@ export function checkIndexV2(i) {
     if (k > 0 && n <= r[k - 1]) fail("rootRevoked is not in strictly ascending order");
   });
   if (Object.hasOwn(i, "updater")) {
+    if (i.arch !== "x86_64") fail(`an ${i.arch} index has no updater (the updater runs on x86_64 only)`);
     const u = i.updater;
     if (!isRecord(u) || Object.keys(u).join(",") !== "sha256,size,commit") fail("updater has not exactly the fields sha256, size, commit");
     if (typeof u.sha256 !== "string" || !HEX64.test(u.sha256) || !Number.isInteger(u.size) || u.size < 1 || typeof u.commit !== "string" || !SHA.test(u.commit)) fail("updater: sha256, size or commit is wrong");
@@ -726,6 +747,24 @@ export function joinSigs(index, present, entries, verify = sshVerify) {
   return out;
 }
 
+// The notes of the aarch64 release of a commit, taken from the x86_64 release of that commit
+// (build.sh --notes-of): those notes passed the scan with the private words in the x86_64 build,
+// so a machine with no private words can cut the second chip. `bytes`: the x86_64 index-v2.json,
+// at most INDEX_MAX bytes and valid (checkIndexV2); its arch must be x86_64, its version, commit and
+// channel those of this build, and it must have an end time (a published release). The lines.
+export function notesOf(bytes, version, commit, channel) {
+  if (!Buffer.isBuffer(bytes)) fail("the x86_64 index is not bytes");
+  if (bytes.length > INDEX_MAX) fail(`the x86_64 index is larger than ${INDEX_MAX} bytes`);
+  let i;
+  try { i = JSON.parse(bytes.toString("utf8")); } catch { fail("the x86_64 index is not JSON"); }
+  checkIndexV2(i);
+  if (i.arch !== "x86_64") fail(`the index is of the chip ${JSON.stringify(i.arch)}: give the x86_64 index-v2.json`);
+  if (String(i.version) !== String(version) || i.commit !== commit) fail(`the x86_64 index is of version ${i.version} at ${i.commit}, not of version ${version} at ${commit}`);
+  if (i.channel !== channel) fail(`the x86_64 index is of the channel ${i.channel}, not ${channel}`);
+  if (i.expires === null) fail("the x86_64 index has no end time: its notes are not those of a published release");
+  return checkNotes(i.notes.join("\n"));
+}
+
 // install.sh's check of an extracted release (its release mode, CHOIBOT_RELEASE): the entry rules
 // of the tree (checkTree, the same code as the builder's), app/release.json of format 1, the build
 // of that commit, the parts that must be there, and the versions of install.sh's own pins.
@@ -819,12 +858,20 @@ function main(argv) {
     process.stdout.write(`${expiresAt(a, b)}\n`);
     return;
   }
+  if (cmd === "notes-of") {
+    const [, , , , d] = argv;
+    if (d === undefined) fail("usage: release.mjs notes-of <the x86_64 index-v2.json> <version> <commit> <channel>");
+    const st = statSync(a);
+    if (!st.isFile() || st.size > INDEX_MAX) fail(`${a} is not a file of at most ${INDEX_MAX} bytes`);
+    process.stdout.write(`${notesOf(readFileSync(a), b, c, d).join("\n")}\n`);
+    return;
+  }
   if (cmd === "release-json") return writeJson(join(resolve(a), "app", "release.json"), releaseJson(facts()));
   if (cmd === "index") {
     const f = facts();
     const out = resolve(a);
     const i = checkIndex(indexJson(f, join(out, f.file), resolve(c ?? fail("give the stage folder"))));
-    return writeJson(join(out, "index.json"), i, INDEX_MAX);
+    return writeJson(join(out, archOf(i.arch).index), i, INDEX_MAX);
   }
   if (cmd === "index-v2") {
     const { o, rest } = options(cmd, argv.slice(1), ["--root-floor", "--revoke", "--updater-commit", "--trust"], [], ["--security"]);
@@ -843,12 +890,16 @@ function main(argv) {
       trust: o["--trust"] === undefined ? undefined : readFileSync(o["--trust"], "utf8"),
       security: o["--security"] === true,
     }));
-    return writeJson(join(out, "index-v2.json"), i, INDEX_MAX);
+    return writeJson(join(out, archOf(i.arch).indexV2), i, INDEX_MAX);
   }
   if (cmd === "join-sigs") {
-    const { o, rest } = options(cmd, argv.slice(1), ["--signers"], ["--signers"]);
+    const { o, rest } = options(cmd, argv.slice(1), ["--signers", "--arch"], ["--signers"]);
     const [outDir, ...pairs] = rest;
-    if (outDir === undefined || o["--signers"] === undefined) fail("usage: release.mjs join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>...");
+    if (outDir === undefined || o["--signers"] === undefined) fail("usage: release.mjs join-sigs <out> [--arch x86_64|aarch64] --signers FILE [--signers FILE]... <principal>=<sig file>...");
+    // The chip names the index (the bytes that the signatures cover) and the .sigs file; the index
+    // must hold that same chip.
+    const arch = o["--arch"] ?? "x86_64";
+    const names = archOf(arch);
     const entries = pairs.map((p) => {
       const at = p.indexOf("=");
       if (at < 1) fail(`${p} is not <principal>=<signature file>`);
@@ -856,8 +907,12 @@ function main(argv) {
     });
     const out = resolve(outDir);
     const files = o["--signers"].map((f) => ({ name: f, text: readFileSync(f, "utf8") }));
-    const sigs = joinSigs(readFileSync(join(out, "index-v2.json")), files, entries);
-    return writeText(join(out, "index-v2.json.sigs"), `${JSON.stringify(sigs)}\n`, SIGS_MAX);
+    const index = readFileSync(join(out, names.indexV2));
+    let named;
+    try { named = JSON.parse(index.toString("utf8")).arch; } catch { /* joinSigs names it */ }
+    if (named !== undefined && named !== arch) fail(`${names.indexV2} is of the chip ${JSON.stringify(named)}, not ${arch}`);
+    const sigs = joinSigs(index, files, entries);
+    return writeText(join(out, `${names.indexV2}.sigs`), `${JSON.stringify(sigs)}\n`, SIGS_MAX);
   }
   if (cmd === "signers") {
     const s = parseSigners(readFileSync(a ?? fail("give the signers file"), "utf8"));
@@ -883,7 +938,7 @@ function main(argv) {
     if (hex !== named) fail(`the root copy of the ${kind} is ${hex}, the index names ${named}`);
     return;
   }
-  fail("usage: release.mjs check <stage> | clean <stage> | no-build-path <folder> [<work>] | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security] | join-sigs <out> --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | expires <builtAt> <days>");
+  fail("usage: release.mjs check <stage> | clean <stage> | no-build-path <folder> [<work>] | release-json <stage> <facts.json> | index <out> <facts.json> <stage> | index-v2 <out> <facts.json> <stage> [--root-floor N] [--revoke N,N] [--updater-commit HEX] [--trust FILE] [--security] | join-sigs <out> [--arch x86_64|aarch64] --signers FILE [--signers FILE]... <principal>=<sig file>... | signers FILE | root-copy <a tar.gz or a folder> [--index <index-v2.json>] | source <file> [<parent file>] | installable <stage> <node> <pnpm> <gh> | notes <file> | notes-of <the x86_64 index-v2.json> <version> <commit> <channel> | expires <builtAt> <days>");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

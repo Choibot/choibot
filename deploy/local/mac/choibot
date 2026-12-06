@@ -1,0 +1,830 @@
+#!/bin/bash
+# choibot: the host command of ChoiBot on a Mac.
+#
+# ChoiBot runs in a Linux system of its own on this Mac: a virtual machine of the engine Lima, with
+# Apple's own driver (vz). This command makes the Linux system, starts it, sets it up, and opens the
+# page of ChoiBot in the browser. install-mac.sh (the pasted line) puts it in ~/.choibot/bin.
+#
+#   choibot start            start the Linux system and open ChoiBot (the first start sets it up)
+#   choibot stop             stop ChoiBot and its Linux system
+#   choibot status           show the state and the settings
+#   choibot open             open the page of ChoiBot
+#   choibot update           get the newest version of this command and of its engine
+#   choibot set cpus <n> | memory <GiB> | ports <n,n,...>|all|off | awake on|power|off
+#   choibot free-disk        give the free space of the Linux system back to this Mac
+#   choibot repair           start the Linux system again and run its set-up again
+#   choibot logs [setup|engine]   the last lines of the console's log (or of the set-up, the engine)
+#   choibot shell            a shell in the Linux system, as the console's account
+#   choibot remove           remove ChoiBot from this Mac (it asks: "Keep your data?")
+#   choibot <other>          the console's own command in the Linux system (choibot pair, ...)
+#
+# The places on this Mac: ~/.choibot (this command, the engine, the Linux system, the settings in
+# ~/.choibot/state.json), ~/Applications/ChoiBot.app (the launcher) and
+# ~/Library/LaunchAgents/com.choibot.vm.plist (the start at log-in). Nothing else.
+# No sudo and no password on this Mac. Each download is https only and pinned by its SHA-256 or
+# checked by the signatures of the release. Nothing is sent to a server of ChoiBot.
+#
+# Written for the Mac's own bash (3.2): no feature of bash 4.
+
+set -u
+umask 077
+export LC_ALL=C
+
+NAME=ChoiBot
+VM=choibot                     # the name of the Linux system in the engine
+DISK=choibot-data              # the data disk: homes, projects, agents
+CB=$HOME/.choibot
+BIN=$CB/bin
+STATE_FILE=$CB/state.json
+CLAIM_FILE=$CB/claim           # the claim value of the first start, until a browser is paired
+RELEASE_DIR=$CB/release        # the checked release archive
+CACHE=$CB/cache                # the checked Ubuntu image, until the Linux system is made
+LOCK=$BIN/engine.lock
+SIGNERS=$BIN/release-signers
+LAUNCHER=$HOME/Applications/ChoiBot.app
+LAUNCHER_NEW=$HOME/Applications/.ChoiBot.app.new  # the app while make-launcher.sh makes it
+LAUNCHER_ID=com.choibot.launcher                  # the CFBundleIdentifier of the launcher
+LOGIN_ITEM=$HOME/Library/LaunchAgents/com.choibot.vm.plist
+LOGIN_LABEL=com.choibot.vm
+GUEST_SETUP=/usr/local/lib/choibot-setup     # the set-up files in the Linux system (root's)
+GUEST_STATE=/var/lib/choibot-local           # guest-setup.sh's own folder (root's)
+GUEST_DATA=/mnt/lima-$DISK
+SETUP_FILES="guest-setup.sh wsl.conf chrony-local.conf release-signers"
+TOOL_FILES="choibot choibot.yaml engine.lock make-launcher.sh com.choibot.vm.plist"
+NAMESPACE=choibot-release
+MIN_SIGNATURES=2
+
+# The engine works only in its own folder: no setting of a Lima of this Mac's user comes in.
+export LIMA_HOME=$CB/lima
+unset LIMA_INSTANCE LIMA_SHELL LIMA_WORKDIR LIMA_TEMPLATES_PATH LIMA_SSH_PORT_FORWARDER
+
+# ---- output -------------------------------------------------------------------------------------
+# The first start (install-mac.sh) shows the steps of the install as 3/5, 4/5 and 5/5.
+STEPS=0
+step() { # <number of the install step> <title>
+  if [ "$STEPS" = 5 ]; then printf '\n%s/5 %s\n' "$1" "$2"; else printf '\n%s\n' "$2"; fi
+}
+say() { printf '  %s\n' "$*"; }
+stop() { # <line> [<line> ...]: one clear line (the first), then the end
+  printf '✖ %s\n' "$1" >&2
+  shift
+  for l in "$@"; do printf '  %s\n' "$l" >&2; done
+  exit 1
+}
+bad() { printf '✖ %s\n' "$1" >&2; printf '  "%s help" shows the commands.\n' "$ME" >&2; exit 2; }
+usage() { sed -n 's/^#\(   choibot .*\)$/\1/p' "$0"; }
+
+# How a person types this command: "choibot" when it is on the PATH, else its full place.
+ME=choibot
+[ "$(command -v choibot 2>/dev/null)" = "$BIN/choibot" ] || ME="~/.choibot/bin/choibot"
+
+# The test switch: the set-up files and the files of this command from a folder of a test, in
+# place of app/deploy/local of the checked release archive. It is for the tests of this command
+# only, and it says so at each run.
+TEST_DIR=${CHOIBOT_TEST_SETUP_DIR:-}
+if [ -n "$TEST_DIR" ]; then
+  printf '! TEST SWITCH: the set-up files come from %s, not from the checked release archive.\n' "$TEST_DIR" >&2
+fi
+
+# ---- small helpers ------------------------------------------------------------------------------
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+size_of() { wc -c <"$1" | tr -d ' '; }
+sha_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+lock_get() { sed -n "s/^$1=//p" "$LOCK" | head -n 1; }
+is_num() { case $1 in '' | *[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
+
+# The chip of this Mac: arm64 (an Apple chip) or x86_64 (an Intel chip). uname can say x86_64 on
+# an Apple chip when the terminal runs under Rosetta; this key cannot.
+mac_chip() { if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo arm64; else echo x86_64; fi; }
+guest_arch() { if [ "$(mac_chip)" = arm64 ]; then echo aarch64; else echo x86_64; fi; }
+
+# A download: https only (also each redirect), at most <max> bytes, to a new file.
+fetch() { # <address> <file> <max bytes>
+  case $1 in https://*) ;; *) return 1 ;; esac
+  rm -f -- "$2.part"
+  if [ "$3" -gt 10000000 ] && [ -t 2 ]; then show=--progress-bar; else show=-sS; fi
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL --retry 3 --connect-timeout 20 \
+    --speed-limit 1024 --speed-time 120 --max-filesize "$3" $show -o "$2.part" "$1" && mv -f -- "$2.part" "$2"
+}
+# A download with its pin: the file is kept only when its SHA-256 is the pinned one.
+fetch_pinned() { # <address> <file> <sha256> <max bytes>
+  if [ -f "$2" ] && [ "$(sha_of "$2")" = "$3" ]; then return 0; fi
+  fetch "$1" "$2" "$4" || return 1
+  if [ "$(sha_of "$2")" != "$3" ]; then rm -f -- "$2"; return 1; fi
+}
+
+# A value of a JSON file, read by the Mac's own JavaScript (osascript): "s:<text>", "n:<number>",
+# "b:true|false", "a:<JSON list>", "null", "o" (an object) or "none" (no such key).
+JSON_JS='function run(argv) {
+  var v = JSON.parse(argv[0]);
+  var keys = argv[1].split(".");
+  for (var i = 0; i < keys.length; i++) {
+    if (v === null || typeof v !== "object" || !Object.prototype.hasOwnProperty.call(v, keys[i])) return "none";
+    v = v[keys[i]];
+  }
+  if (v === null) return "null";
+  if (typeof v === "string") return "s:" + v;
+  if (typeof v === "number") return "n:" + String(v);
+  if (typeof v === "boolean") return "b:" + String(v);
+  if (Array.isArray(v)) return "a:" + JSON.stringify(v);
+  return "o";
+}'
+jget() { osascript -l JavaScript -e "$JSON_JS" "$(cat "$1")" "$2" 2>/dev/null; }
+
+# Text of the Linux system for this terminal: no control character (ESC, CR, BEL and the others,
+# also the C1 ones in UTF-8). Tab, new line and the other UTF-8 text stay.
+C1=$(printf '\302[\200-\237]')
+clean() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed "s/$C1//g"; }
+
+# ---- the settings (state.json, written only by this command, one key per line) -----------------
+S_PORT='' S_ENGINE='' S_CPUS='' S_MEMORY='' S_AWAKE='' S_PORTS='' S_INDEX='' S_IMAGE='' S_IMAGE_SHA='' S_SETUP=''
+# A value of state.json: a text in quotes (a list of ports holds commas) or a number.
+st_val() {
+  sed -n -e "s/^  \"$1\": \"\([^\"]*\)\",\{0,1\}\$/\1/p" -e "s/^  \"$1\": \([0-9][0-9]*\),\{0,1\}\$/\1/p" \
+    "$STATE_FILE" 2>/dev/null | head -n 1
+}
+# The one form of the ports value: off, all, or port numbers of 4 or 5 digits with commas.
+PORTS_FORM='^(off|all|[1-9][0-9]{3,4}(,[1-9][0-9]{3,4})*)$'
+
+st_load() {
+  [ -f "$STATE_FILE" ] || return 1
+  S_PORT=$(st_val port) S_ENGINE=$(st_val engine) S_CPUS=$(st_val cpus) S_MEMORY=$(st_val memory)
+  S_AWAKE=$(st_val awake) S_PORTS=$(st_val ports) S_INDEX=$(st_val index) S_IMAGE=$(st_val image)
+  S_IMAGE_SHA=$(st_val image_sha256) S_SETUP=$(st_val setup)
+  is_num "$S_PORT" && is_num "$S_CPUS" && is_num "$S_MEMORY" || stop "$STATE_FILE is not valid." "Run: $ME repair"
+  case $S_AWAKE in on | power | off) ;; *) S_AWAKE=on ;; esac
+  [[ $S_PORTS =~ $PORTS_FORM ]] || S_PORTS=off
+}
+st_save() {
+  mkdir -p "$CB"
+  printf '{\n  "port": %s,\n  "engine": "%s",\n  "cpus": %s,\n  "memory": %s,\n  "awake": "%s",\n  "ports": "%s",\n  "index": "%s",\n  "image": "%s",\n  "image_sha256": "%s",\n  "setup": "%s"\n}\n' \
+    "$S_PORT" "$S_ENGINE" "$S_CPUS" "$S_MEMORY" "$S_AWAKE" "$S_PORTS" "$S_INDEX" "$S_IMAGE" "$S_IMAGE_SHA" "$S_SETUP" >"$STATE_FILE.new" \
+    && mv -f -- "$STATE_FILE.new" "$STATE_FILE"
+}
+# A port of this Mac that a program holds: lsof sees the programs of this user; a connect to
+# 127.0.0.1 and to ::1 also finds one of another user (curl's code 7: nothing listens).
+port_used() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1/"; [ $? = 7 ] || return 0
+  curl -s -o /dev/null --max-time 2 -g "http://[::1]:$1/"; [ $? = 7 ] || return 0
+  return 1
+}
+# The first settings: CPUs = the smaller of 4 and the cores; memory = half of this Mac's memory, at
+# least 4 GiB, at most 8 GiB; the console's port = the first free one from 3100.
+st_new() {
+  n=$(sysctl -n hw.ncpu 2>/dev/null); is_num "$n" || n=4
+  [ "$n" -le 4 ] || n=4
+  m=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 / 2 ))
+  [ "$m" -ge 4 ] || m=4
+  [ "$m" -le 8 ] || m=8
+  p=${CHOIBOT_PORT:-}
+  if [ -z "$p" ]; then
+    p=3100
+    while port_used "$p" && [ "$p" -lt 3199 ]; do p=$((p + 1)); done
+  fi
+  is_num "$p" && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] || stop "CHOIBOT_PORT is a number from 1024 to 65535."
+  idx=${CHOIBOT_RELEASE_INDEX:-$(lock_get "index_url_$(mac_chip)")}
+  S_PORT=$p S_ENGINE=$(lock_get engine_version) S_CPUS=$n S_MEMORY=$m S_AWAKE=on S_PORTS=off
+  S_INDEX=$idx S_IMAGE='' S_IMAGE_SHA='' S_SETUP=''
+  st_save
+}
+
+# ---- the engine ---------------------------------------------------------------------------------
+limactl_path() { echo "$CB/engine/$S_ENGINE/bin/limactl"; }
+lima() { "$(limactl_path)" "$@"; }
+# The state of the Linux system: Running, Stopped, Broken, or nothing (not made yet).
+vm_status() { [ -x "$(limactl_path)" ] && lima list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$VM" '$1 == n { print $2 }'; }
+gsh() { lima shell --workdir / "$VM" "$@"; }
+# The console's own command in the Linux system, as the console's account.
+G_USER=choibot G_HOME=/home/$G_USER
+gconsole() {
+  gsh sudo runuser -u "$G_USER" -- env -i HOME="$G_HOME" USER="$G_USER" LOGNAME="$G_USER" SHELL=/bin/bash \
+    LANG=C.UTF-8 PATH="$G_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" XDG_RUNTIME_DIR=/run/user/1950 \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1950/bus /opt/choibot/bin/choibot "$@"
+}
+# The engine's sockets live in its folder; macOS refuses a socket path of more than 104 characters.
+sock_check() {
+  s="$LIMA_HOME/$VM/ssh.sock.1234567890123456"
+  [ "${#s}" -lt 104 ] || stop "The path of this Mac's home folder is too long for the engine ($HOME)."
+}
+# The engine of engine.lock, in ~/.choibot/engine/<version>, checked by its SHA-256.
+engine_get() { # <version>
+  chip=$(mac_chip)
+  url=$(lock_get "engine_url_$chip") sha=$(lock_get "engine_sha256_$chip")
+  [ -n "$url" ] && [ -n "$sha" ] || stop "engine.lock has no engine for this chip ($chip)."
+  [ -x "$CB/engine/$1/bin/limactl" ] && return 0
+  mkdir -p "$CACHE" "$CB/engine"
+  say "The engine: Lima $1 ($chip)."
+  fetch_pinned "$url" "$CACHE/lima-$1.tar.gz" "$sha" 200000000 \
+    || stop "The engine could not be downloaded, or it is not the pinned file ($url)."
+  rm -rf -- "$CB/engine/$1.new"
+  mkdir -p "$CB/engine/$1.new"
+  tar -xzf "$CACHE/lima-$1.tar.gz" -C "$CB/engine/$1.new" || stop "The engine's archive could not be unpacked."
+  [ -x "$CB/engine/$1.new/bin/limactl" ] || stop "The engine's archive has no bin/limactl."
+  rm -rf -- "${CB:?}/engine/${1:?}"
+  mv -- "$CB/engine/$1.new" "$CB/engine/$1" && rm -f -- "$CACHE/lima-$1.tar.gz"
+  say "The engine has the pinned SHA-256."
+}
+# The Ubuntu 24.04 image of engine.lock, checked by its SHA-256 (Lima checks it again).
+image_get() {
+  chip=$(mac_chip)
+  S_IMAGE=$(lock_get "image_url_$chip") S_IMAGE_SHA=$(lock_get "image_sha256_$chip")
+  [ -n "$S_IMAGE" ] && [ -n "$S_IMAGE_SHA" ] || stop "engine.lock has no Ubuntu image for this chip ($chip)."
+  mkdir -p "$CACHE"
+  say "The Ubuntu 24.04 image (about 600 MB)."
+  fetch_pinned "$S_IMAGE" "$CACHE/${S_IMAGE##*/}" "$S_IMAGE_SHA" 3000000000 \
+    || stop "The Ubuntu image could not be downloaded, or it is not the pinned file ($S_IMAGE)."
+  say "The image has the pinned SHA-256."
+}
+
+# ---- the template -------------------------------------------------------------------------------
+# The rules of `choibot set ports`: the ports of dev servers that come to this Mac's 127.0.0.1.
+dev_rules() {
+  case $S_PORTS in
+    off) ;;
+    all) printf -- '- guestPortRange: [1024, 65535]\n  hostPortRange: [1024, 65535]\n  hostIP: "127.0.0.1"\n' ;;
+    *)
+      # st_load and set checked the form: only digits and commas.
+      for p in ${S_PORTS//,/ }; do
+        printf -- '- guestPort: %s\n  hostPort: %s\n  hostIP: "127.0.0.1"\n' "$p" "$p"
+      done ;;
+  esac
+}
+# The VM's file: choibot.yaml with the values of this Mac. The image path starts with "~": the file
+# holds no user name.
+render() { # <out file>
+  rules=$CB/dev-ports.yaml
+  dev_rules >"$rules"
+  sed -e "s|@ARCH@|$(guest_arch)|g" -e "s|@IMAGE@|~/.choibot/cache/${S_IMAGE##*/}|g" -e "s|@IMAGE_SHA256@|$S_IMAGE_SHA|g" \
+    -e "s|@CPUS@|$S_CPUS|g" -e "s|@MEMORY@|$S_MEMORY|g" -e "s|@PORT@|$S_PORT|g" "$BIN/choibot.yaml" \
+    | awk -v f="$rules" '/^# @DEV_PORTS@$/ { while ((getline l < f) > 0) print l; next } { print }' >"$1"
+  rm -f -- "$rules"
+}
+# A stopped Linux system gets the settings of state.json at its next start.
+apply_settings() {
+  render "$CB/choibot.new.yaml"
+  if ! cmp -s "$CB/choibot.new.yaml" "$LIMA_HOME/$VM/lima.yaml"; then
+    lima validate "$CB/choibot.new.yaml" >/dev/null 2>&1 || stop "The engine refuses the new settings." "Run: $ME set ... with other values."
+    cp -- "$CB/choibot.new.yaml" "$LIMA_HOME/$VM/lima.yaml" || stop "The settings could not be written."
+    say "The new settings are in force."
+  fi
+  rm -f -- "$CB/choibot.new.yaml"
+}
+
+# ---- the release --------------------------------------------------------------------------------
+# The signed release index: at least <min-signatures> (never fewer than 2) good signatures of the
+# signers file, each checked with ssh-keygen -Y verify; then its own checks; then the archive, by
+# its size and SHA-256. Sets R_VERSION, R_FILE and R_TAR.
+R_VERSION='' R_FILE='' R_TAR=''
+release_check() {
+  url=$S_INDEX
+  [[ $url =~ ^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~%+-]+)*/[A-Za-z0-9._-]+\.json$ ]] || stop "The address of the release index is not valid ($url)."
+  w=$RELEASE_DIR/check
+  rm -rf -- "$w"
+  mkdir -p "$w"
+  name=${url##*/}
+  fetch "$url" "$w/$name" 1048576 || stop "The release index could not be downloaded ($url)."
+  v=$(jget "$w/$name" version)
+  case $v in n:[1-9]*) R_VERSION=${v#n:} ;; *) stop "The release index has no release number." ;; esac
+  is_num "$R_VERSION" || stop "The release index has no release number."
+  # A GitHub address of the newest release names no fixed folder: the signatures and the archive
+  # come from the folder of the index's own release.
+  if [[ $url =~ ^(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases)/latest/download/[^/]+$ ]]; then
+    rel_url=${BASH_REMATCH[1]}/download/v$R_VERSION
+  else
+    rel_url=${url%/*}
+  fi
+  fetch "$rel_url/$name.sigs" "$w/$name.sigs" 65536 || stop "The signatures of the release index could not be downloaded."
+
+  # The signatures.
+  seq=$(sed -n 's/^# seq=\([0-9][0-9]*\)$/\1/p' "$SIGNERS" | head -n 1)
+  need=$(sed -n 's/^# min-signatures=\([0-9][0-9]*\)$/\1/p' "$SIGNERS" | head -n 1)
+  is_num "$seq" && is_num "$need" || stop "The signers file $SIGNERS is not valid."
+  [ "$need" -ge "$MIN_SIGNATURES" ] || stop "The signers file asks for fewer than $MIN_SIGNATURES signatures."
+  [ "$(jget "$w/$name.sigs" v)" = n:1 ] || stop "The signatures file of the release index is not of form 1."
+  count=$(jget "$w/$name.sigs" sigs.length)
+  case $count in n:[1-8]) count=${count#n:} ;; *) stop "The signatures file of the release index has no list of 1 to 8 signatures." ;; esac
+  good=' '
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    p=$(jget "$w/$name.sigs" "sigs.$i.principal")
+    p=${p#s:}
+    re='^[a-z0-9-]{1,32}@choibot$'
+    if [[ $p =~ $re ]]; then
+      sig=$(jget "$w/$name.sigs" "sigs.$i.sig")
+      printf '%s\n' "${sig#s:}" >"$w/$i.sig"
+      case $good in *" $p "*) ;; *)
+        if ssh-keygen -Y verify -f "$SIGNERS" -I "$p" -n "$NAMESPACE" -s "$w/$i.sig" <"$w/$name" >/dev/null 2>&1; then
+          good="$good$p "
+        fi ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  n_good=$(printf '%s' "$good" | wc -w | tr -d ' ')
+  [ "$n_good" -ge "$need" ] || stop "The release index is not signed as the rule needs: $n_good good of $need needed. Nothing of the release was used."
+  say "The release index of release $R_VERSION: $n_good good signatures, $need needed."
+
+  # The index's own checks: form 2, the archive, the chip, the system, the end date, a hold, a withdrawal.
+  [ "$(jget "$w/$name" v)" = n:2 ] || stop "The release index is not of form 2."
+  arch=$(guest_arch)
+  if [ "$arch" = x86_64 ]; then suffix=x64; else suffix=arm64; fi
+  f=$(jget "$w/$name" file); f=${f#s:}
+  re="^choibot-$R_VERSION-[0-9a-f]{12}-linux-$suffix\\.tar\\.gz\$"
+  [[ $f =~ $re ]] || stop "The release index names no archive of release $R_VERSION for this chip ($arch)."
+  [ "$(jget "$w/$name" arch)" = "s:$arch" ] || stop "The release is for another chip; this Mac's Linux system is $arch."
+  [ "$(jget "$w/$name" os)" = "s:ubuntu-24.04" ] || stop "The release is not for Ubuntu 24.04."
+  size=$(jget "$w/$name" size); size=${size#n:}
+  case $size in '' | *[!0-9]*) stop "The release index has no size of its archive." ;; esac
+  sha=$(jget "$w/$name" sha256); sha=${sha#s:}
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || stop "The release index has no SHA-256 of its archive."
+  e=$(jget "$w/$name" expires); e=${e#s:}
+  [[ $e =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || stop "The release index has no end date."
+  [[ "$(now_utc)" < "$e" ]] || stop "The release index expired on $e. A new release comes with a new index."
+  [ "$(jget "$w/$name" hold)" != b:true ] || stop "The release is held: its publisher stopped it for now. Try again later."
+  rv=$(jget "$w/$name" revoke)
+  case $rv in none) rv='a:[]' ;; a:*) ;; *) stop "The release index has no valid list of withdrawn releases." ;; esac
+  list=$(printf '%s' "${rv#a:}" | tr -d '[] ')
+  case ",$list," in *",$R_VERSION,"*) stop "The release $R_VERSION is withdrawn by its index." ;; esac
+
+  # The archive: the one kept here when it is still the index's, else a new download.
+  R_FILE=$f R_TAR=$RELEASE_DIR/$f
+  if [ -f "$R_TAR" ] && [ "$(size_of "$R_TAR")" = "$size" ] && [ "$(sha_of "$R_TAR")" = "$sha" ]; then
+    say "The release archive is here already."
+  else
+    say "The release archive ($((size / 1048576)) MB)."
+    fetch "$rel_url/$f" "$R_TAR" "$size" || stop "The release archive could not be downloaded ($rel_url/$f). Nothing of the release was used."
+  fi
+  [ "$(size_of "$R_TAR")" = "$size" ] || { rm -f -- "$R_TAR"; stop "The release archive is not the one of the index (size). Nothing of the release was used."; }
+  [ "$(sha_of "$R_TAR")" = "$sha" ] || { rm -f -- "$R_TAR"; stop "The release archive is not the one of the index (SHA-256). Nothing of the release was used."; }
+  say "The archive has the size and SHA-256 as the index says."
+  # Only this archive stays.
+  for old in "$RELEASE_DIR"/choibot-*.tar.gz; do [ "$old" = "$R_TAR" ] || rm -f -- "$old"; done
+  rm -rf -- "$w"
+}
+# app/deploy/local of the checked archive (or the test folder) in ~/.choibot/release/local.
+release_files() {
+  out=$RELEASE_DIR/local
+  rm -rf -- "$out" "$RELEASE_DIR/x"
+  if [ -n "$TEST_DIR" ]; then
+    cp -R -- "$TEST_DIR" "$out" || stop "The test folder $TEST_DIR could not be read."
+    return 0
+  fi
+  mkdir -p "$RELEASE_DIR/x"
+  tar -xzf "$R_TAR" -C "$RELEASE_DIR/x" app/deploy/local 2>/dev/null && [ -f "$RELEASE_DIR/x/app/deploy/local/guest-setup.sh" ] \
+    || stop "Release $R_VERSION has no set-up of the local app (app/deploy/local)." "The local app needs a newer release."
+  mv -- "$RELEASE_DIR/x/app/deploy/local" "$out" && rm -rf -- "$RELEASE_DIR/x"
+}
+
+# ---- the set-up in the Linux system -------------------------------------------------------------
+# The set-up files as guest-setup.sh's own checks want them: root's files in folders of root. Each
+# file is compared by its SHA-256 after the copy.
+setup_copy() {
+  src=$RELEASE_DIR/local
+  gsh sudo sh -c 'rm -rf "$1.new" && install -d -o root -g root -m 0755 "$1.new"' sh "$GUEST_SETUP" || stop "The set-up folder could not be made in the Linux system."
+  for f in $SETUP_FILES; do
+    [ -f "$src/$f" ] || stop "The set-up file $f is missing in the release."
+    gsh sudo sh -c 'umask 022 && cat >"$1"' sh "$GUEST_SETUP.new/$f" <"$src/$f" || stop "The set-up file $f could not be copied."
+  done
+  gsh sudo chmod 0755 "$GUEST_SETUP.new/guest-setup.sh" || stop "The set-up file guest-setup.sh could not be made a program."
+  sums=$(gsh sudo sh -c 'cd "$1" && sha256sum -- *' sh "$GUEST_SETUP.new") || stop "The set-up files could not be checked."
+  for f in $SETUP_FILES; do
+    case "$sums" in *"$(sha_of "$src/$f")  $f"*) ;; *) stop "The set-up file $f in the Linux system is not the checked one." ;; esac
+  done
+  gsh sudo sh -c 'rm -rf "$1" && mv "$1.new" "$1"' sh "$GUEST_SETUP" || stop "The set-up files could not be put in place."
+}
+# The checked archive goes where guest-setup.sh keeps a release of a cut run: it checks it again
+# and does not download it a second time. Only before the first install.
+setup_archive() {
+  gsh sudo test -f "$GUEST_STATE/install-done" && return 0
+  gsh sudo sh -c 'install -d -o root -g root -m 0755 "$1" && install -d -o root -g root -m 0700 "$1/release" && cat >"$1/release/$2.part" && mv "$1/release/$2.part" "$1/release/$2"' \
+    sh "$GUEST_STATE" "$R_FILE" <"$R_TAR" || stop "The release archive could not be copied into the Linux system."
+}
+# The claim value of the first start: 32 random bytes; the Linux system gets only its SHA-256.
+# It stays in ~/.choibot/claim (only this Mac's user can read it) until a browser is paired.
+claim_hash() {
+  if [ ! -s "$CLAIM_FILE" ]; then
+    v=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+    [ "${#v}" = 43 ] || stop "A random claim value could not be made."
+    (umask 077 && printf '%s' "$v" >"$CLAIM_FILE")
+  fi
+  printf '%s' "$(cat "$CLAIM_FILE")" | shasum -a 256 | cut -d' ' -f1
+}
+# Runs guest-setup.sh to its end. 0: done. Exit 3 (a restart of the Linux system) is handled here.
+# A claim goes in at the first set-up, while a claim of this Mac waits, or when `repair` finds no
+# device and no open link (a new link). Never on a console with a paired device.
+SETUP_LINE='' NEW_CLAIM=0
+# The first state, with a wait of up to 120 s: the console starts with the Linux system.
+first_wait() {
+  fw_n=0
+  while :; do
+    fw_s=$(first_state)
+    if [ "$fw_s" != none ] || [ "$fw_n" -ge 60 ]; then echo "$fw_s"; return; fi
+    fw_n=$((fw_n + 1)); sleep 2
+  done
+}
+setup_run() {
+  hash=''
+  if [ "$S_SETUP" = refused ] && [ "$(first_wait)" = open ]; then
+    # The first start was refused, and a device is paired now (a pairing code): no claim.
+    rm -f -- "$CLAIM_FILE"
+  elif [ "$S_SETUP" != done ] || [ -s "$CLAIM_FILE" ] || [ "$NEW_CLAIM" = 1 ]; then hash=$(claim_hash); fi
+  tries=0
+  while :; do
+    set -- --engine lima --release-index "$S_INDEX" --port "$S_PORT" --data-disk "$GUEST_DATA"
+    [ -z "$hash" ] || set -- "$@" --claim-hash "$hash"
+    SETUP_LINE=''
+    # The person sees the steps and the stop and warning lines; the whole output goes to setup.log
+    # (the installer inside prints the lines of a server, which are not for this Mac).
+    (umask 077 && : >"$CB/setup.log")
+    gsh sudo "$GUEST_SETUP/guest-setup.sh" "$@" 2>&1 | while IFS= read -r l; do
+      printf '%s\n' "$l" >>"$CB/setup.log"
+      case $l in
+        '['[0-9]*'/'[0-9]*'] '*) printf '    %s\n' "$l" | clean ;;
+        '✖ '* | '! '*) printf '    %s\n' "$l" | clean; printf '%s\n' "$l" >"$CB/setup-line" ;;
+      esac
+    done
+    rc=${PIPESTATUS[0]}
+    [ ! -f "$CB/setup-line" ] || SETUP_LINE=$(clean <"$CB/setup-line"); rm -f -- "$CB/setup-line"
+    [ "$rc" = 3 ] || return "$rc"
+    tries=$((tries + 1))
+    [ "$tries" -le 2 ] || return 3
+    say "The Linux system starts again, and the set-up goes on."
+    lima stop "$VM" >>"$CB/engine.log" 2>&1 && lima start --tty=false "$VM" >>"$CB/engine.log" 2>&1 || return 1
+  done
+}
+setup_guest() {
+  release_check
+  release_files
+  setup_copy
+  setup_archive
+  say "The set-up runs in the Linux system. It takes some minutes."
+  setup_run
+  rc=$?
+  case $rc in
+    0) S_SETUP=done; st_save; say "ChoiBot is set up." ;;
+    4) S_SETUP=refused; st_save
+       l=${SETUP_LINE#! }
+       stop "${l:-The set-up is done, but the first start was refused.}" "The page is not opened. Run \"$ME repair\" to try again. Or pair with a code (\"$ME pair\"), then run \"$ME start\" one time." ;;
+    # A refused first start stays "refused" after a failed run: its next run sends no claim to a paired console.
+    2) [ "$S_SETUP" = refused ] || S_SETUP=''; st_save; stop "The set-up got a wrong option (a fault of this command)." ;;
+    *) [ "$S_SETUP" = refused ] || S_SETUP=''; st_save
+       say "The last lines of the set-up:"
+       tail -n 12 "$CB/setup.log" 2>/dev/null | clean | sed 's/^/    /'
+       l=${SETUP_LINE#✖ }; l=${l#! }
+       stop "${l:-The set-up of ChoiBot stopped.}" "The set-up stopped (code $rc). The page is not opened. Its log: $ME logs setup" ;;
+  esac
+}
+
+# ---- awake --------------------------------------------------------------------------------------
+# caffeinate stops this Mac's idle sleep while the engine runs: -i (always) and -s (on power), or
+# -s only. A closed lid still makes the Mac sleep; the agents then wait.
+awake_stop() {
+  p=$(cat "$CB/awake.pid" 2>/dev/null)
+  if is_num "$p" && [ "$(ps -p "$p" -o comm= 2>/dev/null | sed 's|.*/||')" = caffeinate ]; then kill "$p" 2>/dev/null; fi
+  rm -f -- "$CB/awake.pid"
+}
+awake_start() {
+  awake_stop
+  case $S_AWAKE in on) flags='-i -s' ;; power) flags=-s ;; *) return 0 ;; esac
+  ha=$(cat "$LIMA_HOME/$VM/ha.pid" 2>/dev/null)
+  is_num "$ha" || return 0
+  nohup caffeinate $flags -w "$ha" >/dev/null 2>&1 &
+  echo $! >"$CB/awake.pid"
+}
+awake_line() {
+  case $S_AWAKE in
+    on) say "ChoiBot keeps this Mac awake while its lid is open. To turn this off: $ME set awake off" ;;
+    power) say "ChoiBot keeps this Mac awake while its lid is open and it is on power. To turn this off: $ME set awake off" ;;
+    *) say "This Mac can sleep by itself (ChoiBot does not keep it awake). To change this: $ME set awake on" ;;
+  esac
+}
+
+# ---- the page -----------------------------------------------------------------------------------
+page() { echo "http://localhost:$S_PORT"; }
+# The state of the console's first start: locked (no device yet), open (a device is paired) or
+# none (no answer).
+first_state() {
+  a=$(curl -s --max-time 5 "http://127.0.0.1:$S_PORT/api/chief/pair/first" 2>/dev/null)
+  case $a in *'"locked":false'*) echo open ;; *'"locked":true'*'"link":"open"'*) echo link ;; *'"locked":true'*) echo locked ;; *) echo none ;; esac
+}
+# Each program that listens on the console's port of this Mac must be the engine: else a browser
+# can reach another program at localhost. The engine listens on 127.0.0.1 only, and a browser
+# tries ::1 first: a program on ::1 gets the page's address (and the claim link) in its place.
+port_check() {
+  ha=$(cat "$LIMA_HOME/$VM/ha.pid" 2>/dev/null)
+  other=$(lsof -nP -iTCP:"$S_PORT" -sTCP:LISTEN -Fpc 2>/dev/null | awk -v ha="$ha" '/^p/ { p = substr($0, 2) } /^c/ && p != ha { print substr($0, 2) " (process " p ")"; exit }')
+  if [ -z "$other" ]; then
+    curl -s -o /dev/null --max-time 2 -g "http://[::1]:$S_PORT/"
+    [ $? = 7 ] || other="a program on [::1]:$S_PORT"
+  fi
+  [ -z "$other" ] || stop "Another program listens on port $S_PORT of this Mac: $other." \
+    "Your browser could open that program in place of ChoiBot. Stop it, then run: $ME open"
+}
+page_wait() {
+  n=0
+  until [ "$(first_state)" != none ]; do
+    n=$((n + 1))
+    [ "$n" -le 60 ] || stop "The page of ChoiBot does not answer on $(page)." "Run: $ME repair"
+    sleep 2
+  done
+}
+browser() { # <address>: the default browser of this Mac
+  open "$1" 2>/dev/null && return 0
+  say "The browser did not open. Open this address in your browser:"
+  say "$1"
+}
+open_page() {
+  port_check
+  page_wait
+  st=$(first_state)
+  if [ "$st" = link ] && [ -s "$CLAIM_FILE" ]; then
+    # Once more just before the claim link: a program can start on the port during the wait.
+    port_check
+    browser "$(page)/first-run#k=$(cat "$CLAIM_FILE")"
+    say "Your browser opens the page of ChoiBot. On it, press \"This is my console\"."
+    say "This browser becomes the first device of ChoiBot. This step waits for your press (at most 15 minutes)."
+    n=0
+    while [ "$(first_state)" != open ]; do
+      n=$((n + 1))
+      if [ "$n" -gt 450 ]; then
+        say "No press yet. When you pressed it, ChoiBot is ready; to open the page again: $ME open"
+        return 0
+      fi
+      sleep 2
+    done
+    rm -f -- "$CLAIM_FILE"
+    say "This browser is paired: it is the first device of ChoiBot."
+  elif [ "$st" = locked ] || [ "$st" = link ]; then
+    browser "$(page)/"
+    say "No device is paired yet. For a pairing code, run: $ME pair"
+  else
+    [ "$st" != open ] || rm -f -- "$CLAIM_FILE"
+    browser "$(page)/"
+    say "ChoiBot is open: $(page)"
+  fi
+}
+
+# ---- the verbs ----------------------------------------------------------------------------------
+need_state() { st_load || stop "ChoiBot is not installed on this Mac." "Paste the install line again."; }
+
+cmd_start() {
+  install=0 at_login=0
+  for a in "$@"; do
+    case $a in --install) install=1 ;; --at-login) at_login=1 ;; *) bad "Unknown option of start: $a" ;; esac
+  done
+  [ "$install" = 0 ] || STEPS=5
+  st_load || st_new
+  # At log-in: only a Linux system whose set-up is done starts, with no browser.
+  if [ "$at_login" = 1 ] && [ "$S_SETUP" != done ]; then exit 0; fi
+  sock_check
+  # A new engine of engine.lock (after `choibot update`) is used when the Linux system is stopped.
+  want=$(lock_get engine_version)
+  st=$(vm_status)
+  if [ "$want" != "$S_ENGINE" ] && [ "$st" != Running ]; then
+    engine_get "$want"; S_ENGINE=$want; st_save; st=$(vm_status)
+  fi
+  engine_get "$S_ENGINE"
+  if [ -z "$st" ]; then
+    image_get
+    st_save
+    if [ ! -d "$LIMA_HOME/_disks/$DISK" ]; then
+      lima disk create "$DISK" --size 100GiB --format raw >>"$CB/engine.log" 2>&1 || stop "The engine could not make the data disk." "Its log: $ME logs engine"
+    fi
+    render "$CB/choibot.new.yaml"
+    lima validate "$CB/choibot.new.yaml" >>"$CB/engine.log" 2>&1 || stop "The engine refuses the template of ChoiBot." "Its log: $ME logs engine"
+    lima create --tty=false --name="$VM" "$CB/choibot.new.yaml" >>"$CB/engine.log" 2>&1 || stop "The engine could not make the Linux system." "Its log: $ME logs engine"
+    rm -f -- "$CB/choibot.new.yaml"
+    st=Stopped
+  fi
+  case $st in
+    Running) [ "$at_login" = 1 ] || { step 3 "Start Linux"; say "The Linux system runs already."; } ;;
+    Stopped)
+      step 3 "Start Linux"
+      apply_settings
+      ! port_used "$S_PORT" || stop "Another program listens on port $S_PORT of this Mac: ChoiBot needs it." "Stop that program, then run: $ME start"
+      say "The Linux system starts ($S_CPUS CPUs, $S_MEMORY GiB of memory, no folder of this Mac shared)."
+      lima start --tty=false "$VM" >>"$CB/engine.log" 2>&1 || stop "The Linux system did not start." "Its log: $ME logs engine"
+      # The image is in the engine's disk of the Linux system now; the copy here goes.
+      rm -f -- "$CACHE"/*.img
+      ;;
+    *) stop "The Linux system of ChoiBot is in the state \"$st\"." "Run: $ME repair" ;;
+  esac
+  awake_start
+  [ "$at_login" = 1 ] || awake_line
+  if [ "$S_SETUP" != done ]; then
+    step 4 "Install ChoiBot"
+    setup_guest
+  fi
+  [ "$at_login" = 0 ] || exit 0
+  step 5 "Open ChoiBot"
+  open_page
+  say "They work while this computer is awake."
+  say "Close the lid and they wait. Open it and they go on."
+}
+
+cmd_stop() {
+  need_state
+  st=$(vm_status)
+  awake_stop
+  if [ "$st" != Running ]; then say "ChoiBot is stopped."; return 0; fi
+  say "ChoiBot and its Linux system stop. The agents stop; their work on the disk stays."
+  lima stop "$VM" >>"$CB/engine.log" 2>&1 || stop "The Linux system did not stop." "Its log: $ME logs engine"
+  say "ChoiBot is stopped. To start it: $ME start"
+}
+
+cmd_status() {
+  need_state
+  st=$(vm_status)
+  case $st in
+    Running) say "ChoiBot runs: $(page)" ;;
+    Stopped) say "ChoiBot is stopped. To start it: $ME start" ;;
+    '') say "The Linux system of ChoiBot is not made yet. To make it: $ME start" ;;
+    *) say "The Linux system of ChoiBot is in the state \"$st\". Run: $ME repair" ;;
+  esac
+  case $S_SETUP in
+    done) ;;
+    refused) say "The set-up is done, but the first start was refused. Run: $ME repair" ;;
+    *) say "The set-up of the Linux system is not done." ;;
+  esac
+  case $S_PORTS in off) ports="the console's port only" ;; all) ports="all ports from 1024" ;; *) ports="the console's port and $S_PORTS" ;; esac
+  say "CPUs: $S_CPUS. Memory: $S_MEMORY GiB. Ports on this Mac: $ports. Keep awake: $S_AWAKE."
+  say "Engine: Lima $S_ENGINE."
+}
+
+cmd_open() {
+  need_state
+  [ "$(vm_status)" = Running ] || stop "ChoiBot is stopped." "To start it: $ME start"
+  [ "$S_SETUP" = done ] || stop "The set-up of ChoiBot is not done." "Run: $ME repair"
+  open_page
+}
+
+cmd_set() {
+  need_state
+  [ $# = 2 ] || bad "set needs a name and a value."
+  case $1 in
+    cpus) is_num "$2" && [ "$2" -ge 1 ] && [ "$2" -le "$(sysctl -n hw.ncpu)" ] || bad "cpus is a number from 1 to $(sysctl -n hw.ncpu)."
+          S_CPUS=$2 ;;
+    memory) is_num "$2" && [ "$2" -ge 2 ] && [ "$2" -le $(( $(sysctl -n hw.memsize) / 1073741824 - 2 )) ] || bad "memory is a number of GiB, from 2 to this Mac's memory less 2."
+          S_MEMORY=$2 ;;
+    ports)
+      # The whole value first (one form, so the loop sees only digits), then each port.
+      [[ $2 =~ $PORTS_FORM ]] || bad "ports is off, all, or a list of port numbers from 1024 to 65535 (such as 3000,5173)."
+      case $2 in
+        off | all) ;;
+        *) for p in ${2//,/ }; do
+             [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] && [ "$p" != "$S_PORT" ] \
+               || bad "ports is off, all, or a list of port numbers from 1024 to 65535 (such as 3000,5173)."
+           done ;;
+      esac
+      S_PORTS=$2 ;;
+    awake) case $2 in on | power | off) S_AWAKE=$2 ;; *) bad "awake is on, power or off." ;; esac ;;
+    *) bad "set knows cpus, memory, ports and awake." ;;
+  esac
+  st_save
+  if [ "$1" = awake ]; then
+    [ "$(vm_status)" != Running ] || awake_start
+    awake_line
+    return 0
+  fi
+  if [ "$(vm_status)" = Stopped ]; then apply_settings; else say "The change takes effect at the next start ($ME stop, then $ME start)."; fi
+}
+
+cmd_update() {
+  need_state
+  say "The newest release: its index and its archive are checked first."
+  release_check
+  release_files
+  src=$RELEASE_DIR/local
+  [ -f "$src/mac/choibot" ] || stop "Release $R_VERSION has no Mac command. Nothing changed."
+  # The signers file of the release takes the place of ours only when it is not older.
+  new_seq=$(sed -n 's/^# seq=\([0-9][0-9]*\)$/\1/p' "$src/release-signers" | head -n 1)
+  old_seq=$(sed -n 's/^# seq=\([0-9][0-9]*\)$/\1/p' "$SIGNERS" | head -n 1)
+  if is_num "$new_seq" && [ "$new_seq" -ge "$old_seq" ]; then cp -- "$src/release-signers" "$SIGNERS.new" && mv -f -- "$SIGNERS.new" "$SIGNERS"; fi
+  for f in $TOOL_FILES; do
+    [ -f "$src/mac/$f" ] || continue
+    cp -- "$src/mac/$f" "$BIN/$f.new" && mv -f -- "$BIN/$f.new" "$BIN/$f" || stop "$BIN/$f could not be written."
+  done
+  chmod 0755 "$BIN/choibot" "$BIN/make-launcher.sh" 2>/dev/null
+  if [ -z "$TEST_DIR" ] && tar -xzf "$R_TAR" -C "$RELEASE_DIR" app/src/app/apple-icon.png 2>/dev/null; then
+    mv -f -- "$RELEASE_DIR/app/src/app/apple-icon.png" "$BIN/choibot-icon.png"
+  fi
+  rm -rf -- "$RELEASE_DIR/app"
+  bash "$BIN/make-launcher.sh" >/dev/null 2>&1 || say "The launcher ChoiBot.app could not be made again."
+  want=$(lock_get engine_version)
+  if [ "$want" != "$S_ENGINE" ]; then
+    engine_get "$want"
+    say "The new engine (Lima $want) is used at the next start."
+  fi
+  say "This command is at release $R_VERSION. ChoiBot itself updates on its own page (Update)."
+}
+
+cmd_free_disk() {
+  need_state
+  [ "$(vm_status)" = Running ] || stop "ChoiBot is stopped." "To start it: $ME start"
+  used() { du -sk "$LIMA_HOME/$VM" "$LIMA_HOME/_disks" 2>/dev/null | awk '{ s += $1 } END { printf "%.1f", s / 1048576 }'; }
+  before=$(used)
+  say "The Linux system gives its free blocks back to this Mac."
+  gsh sudo fstrim -a >/dev/null 2>&1 || stop "The free blocks could not be given back (fstrim)."
+  say "ChoiBot takes $(used) GB of this Mac's disk (before: $before GB)."
+}
+
+cmd_repair() {
+  need_state
+  st=$(vm_status)
+  case $st in
+    '') stop "The Linux system of ChoiBot is not made yet." "Run: $ME start" ;;
+    Running) ;;
+    *) say "The Linux system starts again."
+       lima stop -f "$VM" >>"$CB/engine.log" 2>&1
+       apply_settings
+       lima start --tty=false "$VM" >>"$CB/engine.log" 2>&1 || stop "The Linux system did not start." "Its log: $ME logs engine" ;;
+  esac
+  awake_start
+  # No device and no open link: a new claim link.
+  case $S_SETUP in done | refused) [ "$(first_state)" != locked ] || { rm -f -- "$CLAIM_FILE"; NEW_CLAIM=1; } ;; esac
+  say "The set-up runs again: it changes only what is not as it must be."
+  setup_guest
+  open_page
+}
+
+cmd_logs() {
+  need_state
+  case ${1:-console} in
+    engine) tail -n 100 "$LIMA_HOME/$VM/ha.stderr.log" "$CB/engine.log" 2>/dev/null | clean ;;
+    setup) gsh sudo tail -n 100 /var/log/choibot-guest-setup.log | clean ;;
+    console) gsh sudo journalctl --no-pager -n 100 _SYSTEMD_USER_UNIT=choibot.service | clean ;;
+    *) bad "logs knows console, setup and engine." ;;
+  esac
+}
+
+cmd_shell() {
+  need_state
+  [ "$(vm_status)" = Running ] || stop "ChoiBot is stopped." "To start it: $ME start"
+  gsh sudo -iu choibot
+}
+
+cmd_remove() {
+  [ -d "$CB" ] || [ -d "$LAUNCHER" ] || [ -d "$LAUNCHER_NEW" ] || [ -f "$LOGIN_ITEM" ] || { say "ChoiBot is not on this Mac."; return 0; }
+  st_load >/dev/null 2>&1 || S_ENGINE=$(lock_get engine_version 2>/dev/null)
+  if [ ! -x "$(limactl_path)" ]; then
+    for l in "$CB"/engine/*/bin/limactl; do [ -x "$l" ] && S_ENGINE=$(basename "$(dirname "$(dirname "$l")")") && break; done
+  fi
+  if [ -n "$(ls -A "$CB/data" 2>/dev/null)" ]; then
+    say "~/.choibot/data holds data kept by an earlier remove. With the answer n, it goes too."
+  fi
+  printf 'Keep your data? Your projects, the agents and their work stay in a disk file on this Mac. [y/n] '
+  IFS= read -r keep || keep=''
+  case $keep in y | Y | yes | Yes) keep=1 ;; n | N | no | No) keep=0 ;; *) stop "Answer y or n. Nothing was removed." ;; esac
+  awake_stop
+  launchctl bootout "gui/$(id -u)/$LOGIN_LABEL" >/dev/null 2>&1
+  rm -f -- "$LOGIN_ITEM"
+  # The same match as make-launcher.sh: an app of another maker with this name stays.
+  if [ -f "$LAUNCHER/Contents/Info.plist" ] && grep -q "<string>$LAUNCHER_ID</string>" "$LAUNCHER/Contents/Info.plist"; then rm -rf -- "$LAUNCHER"; fi
+  rm -rf -- "$LAUNCHER_NEW"
+  if [ -x "$(limactl_path)" ] && [ -n "$(vm_status)" ]; then
+    lima stop -f "$VM" >/dev/null 2>&1
+    lima delete -f "$VM" >/dev/null 2>&1 || stop "The engine could not delete the Linux system." "Run: $ME remove again."
+  fi
+  data=$LIMA_HOME/_disks/$DISK
+  if [ "$keep" = 1 ]; then
+    # The data disk goes to ~/.choibot/data (with the date in its name); all else of ~/.choibot goes.
+    mkdir -p "$CB/data" || stop "The folder ~/.choibot/data could not be made. Nothing more was removed."
+    if [ -d "$data" ]; then
+      kept=$CB/data/$DISK-$(date +%Y%m%d-%H%M%S)
+      mv -- "$data" "$kept" || stop "The data disk could not be kept apart. Nothing more was removed."
+    fi
+    for x in "$CB"/* "$CB"/.[!.]*; do
+      [ -e "$x" ] && [ "$x" != "$CB/data" ] && rm -rf -- "$x"
+    done
+    say "Removed: the Linux system of ChoiBot, its engine, ChoiBot.app and the start at log-in."
+    say "Kept: your data in ~/.choibot/data ($(du -sh "$CB/data" 2>/dev/null | cut -f1))."
+  else
+    say "Removed: ChoiBot, its Linux system with all its data, its engine, ChoiBot.app and the start at log-in."
+    rm -rf -- "$CB"
+  fi
+}
+
+# ---- the command --------------------------------------------------------------------------------
+[ "$(id -u)" != 0 ] || stop "Run choibot as your own user, not with sudo."
+[ "$(uname -s)" = Darwin ] || stop "This command is for a Mac."
+verb=${1:-help}
+[ $# = 0 ] || shift
+case $verb in
+  start) cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  open) cmd_open ;;
+  update) cmd_update ;;
+  set) cmd_set "$@" ;;
+  free-disk) cmd_free_disk ;;
+  repair) cmd_repair ;;
+  logs) cmd_logs "$@" ;;
+  shell) cmd_shell ;;
+  remove) cmd_remove ;;
+  help | -h | --help) usage ;;
+  *)
+    need_state
+    [ "$(vm_status)" = Running ] || stop "ChoiBot is stopped." "To start it: $ME start"
+    gconsole "$verb" "$@" ;;
+esac

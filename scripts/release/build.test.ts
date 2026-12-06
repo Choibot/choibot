@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { WORK_PREFIX } from "./release.mjs";
+import { ARCHES, ROOT_PARTS, WORK_PREFIX, tarName } from "./release.mjs";
 
 const BUILD = join(process.cwd(), "scripts", "release", "build.sh");
 const SRC_A = "a".repeat(40), SRC_B = "b".repeat(40), SRC_C = "c".repeat(40);
@@ -400,14 +400,14 @@ describe("build.sh: index v2 flags, checked before the build", () => {
     expect(build("--security", "true").err).toContain("unknown argument: true");
     // No test here reaches the end of a build: the lines of its step run with a stand-in for release.mjs.
     const text = readFileSync(BUILD, "utf8");
-    const from = text.indexOf('step "index.json"');
+    const from = text.indexOf('step "$INDEX"');
     const to = text.indexOf("# No half release:");
     expect(from).toBeGreaterThan(0);
     expect(to).toBeGreaterThan(from);
     const stage = join(dir, "stage");
     mkdirSync(join(stage, "node", "bin"), { recursive: true });
     writeFileSync(join(stage, "node", "bin", "node"), '#!/bin/sh\nshift\necho "$@"\n', { mode: 0o755 });
-    const calls = (security: string) => execFileSync("bash", ["-c", `set -euo pipefail; step() { :; }; HERE=h REL=r FACTS=f STAGE=$1 ROOT_FLOOR=4 REVOKE=3 UPDATER_COMMIT= TRUST= ${security}\n${text.slice(from, to)}`, "x", stage], { encoding: "utf8", env }).trim().split("\n");
+    const calls = (security: string) => execFileSync("bash", ["-c", `set -euo pipefail; step() { :; }; HERE=h REL=r FACTS=f STAGE=$1 INDEX=index.json INDEX_V2=index-v2.json ROOT_FLOOR=4 REVOKE=3 UPDATER_COMMIT= TRUST= ${security}\n${text.slice(from, to)}`, "x", stage], { encoding: "utf8", env }).trim().split("\n");
     expect(text).toMatch(/^UPDATER_FROM=.* SECURITY=0$/m);
     expect(calls("SECURITY=0")).toEqual([`index r f ${stage}`, `index-v2 r f ${stage} --root-floor 4 --revoke 3`]);
     expect(calls("SECURITY=1")).toEqual([`index r f ${stage}`, `index-v2 r f ${stage} --root-floor 4 --revoke 3 --security`]);
@@ -542,6 +542,7 @@ describe("build.sh: the three files of a release go into --out together, or none
   const text = readFileSync(BUILD, "utf8");
   const NAME = "choibot-840-33c531a11111-linux-x64.tar.gz";
   const THREE = [NAME, "index.json", "index-v2.json"];
+  const ARM = ["choibot-840-33c531a11111-linux-arm64.tar.gz", "index-arm64.json", "index-v2-arm64.json"];
   let dir: string, from: string, out: string;
   const env = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
   const fn = () => {
@@ -549,9 +550,9 @@ describe("build.sh: the three files of a release go into --out together, or none
     expect(a).toBeGreaterThan(0);
     return text.slice(a, text.indexOf("\n}\n", a) + 3);
   };
-  const publish = (path = env.PATH) => {
-    const script = `set -euo pipefail\ndie() { printf '✖ %s\\n' "$*" >&2; exit 1; }\n${fn()}publish_release "$1" "$2" "$3"\n`;
-    const r = spawnSync("bash", ["-c", script, "bash", from, out, NAME], { encoding: "utf8", env: { ...env, PATH: path } });
+  const publish = (path = env.PATH, three = THREE) => {
+    const script = `set -euo pipefail\ndie() { printf '✖ %s\\n' "$*" >&2; exit 1; }\nINDEX=$4 INDEX_V2=$5\n${fn()}publish_release "$1" "$2" "$3"\n`;
+    const r = spawnSync("bash", ["-c", script, "bash", from, out, ...three], { encoding: "utf8", env: { ...env, PATH: path } });
     return { code: r.status, err: r.stderr.trim().split("\n").at(-1) ?? "" };
   };
   const ls = (d: string) => readdirSync(d).sort();
@@ -570,6 +571,17 @@ describe("build.sh: the three files of a release go into --out together, or none
     expect(ls(out)).toEqual([...THREE].sort());
     for (const f of THREE) expect(readFileSync(join(out, f), "utf8")).toBe(`bytes of ${f}`);
     expect(ls(from)).toEqual([]);
+  });
+
+  it("the three of aarch64 move with their own names; one missing: --out gets none", () => {
+    for (const f of ARM) writeFileSync(join(from, f), `bytes of ${f}`);
+    rmSync(join(from, "index-v2-arm64.json"));
+    expect(publish(env.PATH, ARM)).toEqual({ code: 1, err: "✖ the release has no index-v2-arm64.json: --out gets none of the three" });
+    expect(ls(out)).toEqual([]);
+    writeFileSync(join(from, "index-v2-arm64.json"), "bytes of index-v2-arm64.json");
+    expect(publish(env.PATH, ARM)).toEqual({ code: 0, err: "" });
+    expect(ls(out)).toEqual([...ARM].sort());
+    for (const f of ARM) expect(readFileSync(join(out, f), "utf8")).toBe(`bytes of ${f}`);
   });
 
   it("one is missing (index-v2.json failed): --out gets none", () => {
@@ -612,5 +624,150 @@ describe("build.sh: the three files of a release go into --out together, or none
     // From the work folder to the move: no write into --out.
     expect(text.slice(work, call)).not.toMatch(/\$OUT\b/);
     expect(text.split("\n").filter((l) => /^publish_release /.test(l))).toEqual(['publish_release "$REL" "$OUT" "$NAME"']);
+  });
+});
+
+// The chip of the machine (`uname -m`; here a stand-in first in PATH): its names, its pins and its
+// rules. A third chip is refused before anything is looked at.
+describe("build.sh: the chip of the machine", () => {
+  let dir: string, repo: string, out: string;
+  const env = (machine: string) => ({ PATH: `${join(dir, "bin")}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: tmpdir(), LANG: "C.UTF-8", FAKE_MACHINE: machine });
+  const build = (machine: string, ...args: string[]) => {
+    const r = spawnSync("bash", [BUILD, "--ref", "no-such-commit-here", "--out", join(dir, "out"), ...args], { encoding: "utf8", env: env(machine) });
+    return { code: r.status, err: r.stderr.trim().split("\n").at(-1) ?? "", all: r.stderr, out: r.stdout };
+  };
+  const inRepo = (machine: string, ...args: string[]) => {
+    const r = spawnSync("bash", [BUILD, "--repo", repo, "--ref", "HEAD", "--out", out, ...args], { encoding: "utf8", env: env(machine) });
+    return { code: r.status, err: r.stderr.trim().split("\n").at(-1) ?? "", all: r.stderr, out: r.stdout };
+  };
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  const HEX = (c: string) => c.repeat(64);
+  const pins = (o: Record<string, string> = {}) => Object.entries({
+    NODE_VERSION: "24.22.3", NODE_SHA256_x64: HEX("1"), NODE_SHA256_arm64: HEX("2"), PNPM_VERSION: "10.34.9",
+    GH_VERSION: "2.105.0", GH_SHA256_amd64: HEX("3"), GH_SHA256_arm64: HEX("4"), ...o,
+  }).map(([k, v]) => `${k}=${v}`).join("\n");
+  // One commit of main with this install.sh; returns its id.
+  const commit = (install: string) => {
+    writeFileSync(join(repo, "install.sh"), `#!/bin/sh\n${install}\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "c");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    return git("rev-parse", "HEAD");
+  };
+  const PAST = /no-such-commit-here is not a commit/;
+  const FULL = /is not empty$/;
+  const file = (name: string, text: string) => { writeFileSync(join(dir, name), text); return join(dir, name); };
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "release-chip-"));
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "uname"), '#!/bin/sh\nif [ "$*" = -m ]; then printf \'%s\\n\' "$FAKE_MACHINE"; exit 0; fi\nexec /usr/bin/uname "$@"\n', { mode: 0o755 });
+    repo = join(dir, "repo");
+    mkdirSync(join(repo, "server"), { recursive: true });
+    writeFileSync(join(repo, "server", "buildid.mjs"), "// stand-in\n");
+    writeFileSync(join(repo, "package.json"), "{}\n");
+    git("init", "-q");
+    // A full --out: the build stops just after the pins, before any download.
+    out = join(dir, "full");
+    mkdirSync(out);
+    writeFileSync(join(out, "x"), "x");
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it("a third chip is refused before anything else; --print-version does not look at the chip", () => {
+    for (const m of ["riscv64", "armv7l", "i686", "arm64", "amd64", ""]) {
+      expect(build(m).err).toBe(`✖ a release is built on x86_64 or aarch64 (this machine: ${m})`);
+    }
+    expect(build("x86_64").err).toMatch(PAST);
+    expect(build("aarch64").err).toMatch(PAST);
+    expect(build("riscv64", "--print-version").err).toMatch(PAST);
+  });
+
+  it("the case table of build.sh holds the names of release.mjs ARCHES, and no other chip", () => {
+    const text = readFileSync(BUILD, "utf8");
+    const rows = text.split("\n").filter((l) => /^  [a-z0-9_]+\) TAR_ARCH=/.test(l));
+    expect(rows.map((l) => l.trim().split(")")[0])).toEqual(Object.keys(ARCHES));
+    for (const l of rows) {
+      const arch = l.trim().split(")")[0] as keyof typeof ARCHES;
+      expect(l).toContain(` TAR_ARCH=${ARCHES[arch].tar} `);
+      expect(l).toContain(` INDEX=${ARCHES[arch].index} `);
+      expect(l).toContain(` INDEX_V2=${ARCHES[arch].indexV2} ;;`);
+    }
+  });
+
+  it("the names and the pins of the chip: aarch64 reads the arm64 pins, x86_64 the x64 pins of before", () => {
+    const head = commit(pins());
+    const c12 = head.slice(0, 12);
+    const arm = inRepo("aarch64");
+    expect(arm.err).toMatch(FULL);
+    expect(arm.out).toContain(`the chip aarch64: choibot-1-${c12}-linux-arm64.tar.gz, index-arm64.json, index-v2-arm64.json`);
+    expect(arm.out).toContain("(NODE_SHA256_arm64, GH_SHA256_arm64)");
+    const x = inRepo("x86_64");
+    expect(x.err).toMatch(FULL);
+    expect(x.out).toContain(`the chip x86_64: choibot-1-${c12}-linux-x64.tar.gz, index.json, index-v2.json`);
+    expect(x.out).toContain("(NODE_SHA256_x64, GH_SHA256_amd64)");
+    // A bad arm64 pin stops aarch64 only; a bad x64 pin stops x86_64 only.
+    for (const bad of ["NODE_SHA256_arm64", "GH_SHA256_arm64"]) {
+      commit(pins({ [bad]: "not-hex" }));
+      expect(inRepo("aarch64").err).toBe("✖ a SHA-256 pin of install.sh is not 64 hex characters");
+      expect(inRepo("x86_64").err).toMatch(FULL);
+    }
+    for (const bad of ["NODE_SHA256_x64", "GH_SHA256_amd64"]) {
+      commit(pins({ [bad]: "not-hex" }));
+      expect(inRepo("x86_64").err).toBe("✖ a SHA-256 pin of install.sh is not 64 hex characters");
+      expect(inRepo("aarch64").err).toMatch(FULL);
+    }
+  });
+
+  it("--notes-of: aarch64 only, for a published release, not with --notes-file, --scan or --notes-from", () => {
+    const of = file("x86.json", "{}\n");
+    const notes = file("notes.txt", "One line.\n");
+    const scan = file("scan.mjs", "process.exit(0);\n");
+    expect(build("x86_64", "--expires-days", "90", "--notes-of", of).err).toBe("✖ --notes-of is for an aarch64 release (the notes of the x86_64 release of its commit): on x86_64 give --notes-file and --scan");
+    expect(build("aarch64", "--notes-of", of).err).toBe("✖ --notes-of is for a published release: give --expires-days too");
+    for (const more of [["--notes-file", notes], ["--scan", scan], ["--notes-from", "HEAD"]]) {
+      expect(build("aarch64", "--expires-days", "90", "--notes-of", of, ...more).err).toBe("✖ give --notes-of, or --notes-file with --scan: not both (and no --notes-from)");
+    }
+    expect(build("aarch64", "--expires-days", "90").err).toBe("✖ a published release (--expires-days) needs --notes-file: it never carries raw commit subjects");
+    expect(build("aarch64", "--expires-days", "90", "--notes-of", of, "--unmerged").err).toBe("✖ a published release is a commit of main: not with --unmerged");
+    // Good flags go on (here: the commit is looked at next); no updater warning on aarch64.
+    const r = build("aarch64", "--expires-days", "90", "--notes-of", of);
+    expect(r.err).toMatch(PAST);
+    expect(r.all.split("\n").filter((l) => l.startsWith("warning:"))).toEqual([]);
+  });
+
+  it("--trust with --notes-of on aarch64 (the signers text of the x86_64 trust block): checked early as on x86_64", () => {
+    const of = file("x86.json", "{}\n");
+    const blob = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 7)]).toString("base64");
+    const good = file("trust.txt", `# seq=1\n# min-signatures=1\nk1@choibot namespaces="choibot-release" ssh-ed25519 ${blob}\n`);
+    expect(build("aarch64", "--expires-days", "90", "--notes-of", of, "--trust", good).err).toMatch(PAST);
+    const bad = build("aarch64", "--expires-days", "90", "--notes-of", of, "--trust", file("bad.txt", "# seq=1\n"));
+    expect(bad.err).toBe("✖ the signers file is refused (the line above says why)");
+    expect(bad.all).toContain('the signers file has no "# min-signatures=<M>" line');
+  });
+
+  it("--notes-of reads the x86_64 index of the same commit and version; another one is refused", () => {
+    const head = commit(pins());
+    const v2 = (o: Record<string, unknown> = {}) => `${JSON.stringify({
+      v: 2, channel: "test", version: 1, commit: head, builtAt: "2026-11-26T19:00:00Z", file: tarName(1, head), size: 1, sha256: HEX("a"), arch: "x86_64", os: "ubuntu-24.04",
+      node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0", minFrom: 0, security: false, expires: "2027-01-25T19:00:00Z", claude: null,
+      rootParts: ROOT_PARTS.map((p: { path: string; from: string | null }) => ({ path: p.path, sha256: HEX("b"), from: p.from })), revoke: [], hold: false,
+      notes: ["The first line.", "The second line."], rootCopy: HEX("c"), rootFloor: 0, rootRevoked: [], ...o,
+    }, null, 2)}\n`;
+    const good = inRepo("aarch64", "--expires-days", "60", "--notes-of", file("good.json", v2()));
+    expect(good.err).toMatch(FULL);
+    expect(good.out).toContain(`2 lines, the notes of the x86_64 release of ${head.slice(0, 12)}`);
+    for (const o of [{ version: 2 }, { channel: "stable" }, { expires: null }, { arch: "aarch64", file: tarName(1, head, "aarch64") }]) {
+      const r = inRepo("aarch64", "--expires-days", "60", "--notes-of", file("bad.json", v2(o)));
+      expect(r.err).toBe("✖ the x86_64 index is refused as the source of the notes (the line above says why)");
+    }
+    expect(inRepo("aarch64", "--expires-days", "60", "--notes-of", join(dir, "none.json")).err).toBe(`✖ --notes-of ${join(dir, "none.json")} is not a file`);
+  });
+
+  it("the updater is refused on aarch64: it runs on x86_64 only", () => {
+    const msg = "✖ --updater-from is for an x86_64 release: the updater of a hosted server runs on x86_64 only (an aarch64 release has no updater field)";
+    expect(build("aarch64", "--updater-from", dir, "--updater-commit", "1".repeat(40)).err).toBe(msg);
+    expect(build("aarch64", "--updater-commit", "1".repeat(40)).err).toBe(msg);
+    expect(build("aarch64", "--updater-from", dir).err).toBe(msg);
+    expect(build("x86_64", "--updater-from", dir).err).toBe("✖ --updater-from needs --updater-commit <40 hex>");
   });
 });

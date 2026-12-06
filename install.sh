@@ -26,12 +26,14 @@
 #                   the code, its packages, its build, its Node and gh): the full path of the file
 #                   on this server. Then there is no download of Node, pnpm or gh, no package
 #                   install and no build. Not with CHOIBOT_SOURCE. Into a new folder only, on
-#                   Ubuntu 24.04 x86-64 only (the system that a release is built for). No root and
-#                   no signature here: a hosted server's root checks the signature first.
+#                   Ubuntu 24.04, x86-64 or 64-bit ARM: the release of the server's own chip (a
+#                   release is built for one chip). No root and no signature here: a hosted
+#                   server's root checks the signature first.
 #                   A fresh release install has the release layout: its settings file is
 #                   <folder>/console.env and its data are outside the code folder.
-#   CHOIBOT_RELEASE_INDEX  the release's index.json: then the file's name, size and SHA-256 are
-#                   checked against it before anything is unpacked.
+#   CHOIBOT_RELEASE_INDEX  the release's index (index.json, or index-arm64.json on 64-bit ARM):
+#                   then the file's name, size and SHA-256, and its chip, are checked against it
+#                   before anything is unpacked.
 #   CHOIBOT_HOME    ChoiBot's own folder. Default: ~/choibot.
 #   CHOIBOT_PORT    where the search for a free port starts. Default: 3100.
 #
@@ -120,11 +122,18 @@ check_release() {
   [ -z "$SOURCE" ] || stop "Give CHOIBOT_RELEASE or CHOIBOT_SOURCE, not both."
   case $RELEASE in /*) ;; *) stop "CHOIBOT_RELEASE must be the full path of the release file (it starts with /)." ;; esac
   [ -f "$RELEASE" ] || stop "The release file $RELEASE is not on this server." "Copy it to this server first, and give its full path."
-  # The system a release is built for (release-format.md: arch x86_64, os ubuntu-24.04): its Node
-  # packages are built there. Read in a subshell: the file sets NAME and VERSION.
+  # The system a release is built for (release-format.md: arch x86_64 or aarch64, os
+  # ubuntu-24.04): its Node packages are built there, for one chip. Read in a subshell: the file
+  # sets NAME and VERSION.
   cr_os=$(. /etc/os-release 2>/dev/null && printf '%s-%s' "${ID:-}" "${VERSION_ID:-}") || true
-  if [ "$(uname -m)" != x86_64 ] || [ "$cr_os" != ubuntu-24.04 ]; then
-    stop "A release of $NAME is built for Ubuntu 24.04 on x86-64. This server is ${cr_os:-another system} on $(uname -m)." \
+  cr_machine=$(uname -m)
+  case $cr_machine in
+    x86_64) cr_tail=-linux-x64.tar.gz ;;
+    aarch64) cr_tail=-linux-arm64.tar.gz ;;
+    *) cr_tail= ;;
+  esac
+  if [ -z "$cr_tail" ] || [ "$cr_os" != ubuntu-24.04 ]; then
+    stop "A release of $NAME is built for Ubuntu 24.04 on x86-64 or 64-bit ARM. This server is ${cr_os:-another system} on $cr_machine." \
       "On this server, install from the code: CHOIBOT_SOURCE=<git address or archive file> sh install.sh"
   fi
   if [ -n "$RELEASE_INDEX" ]; then
@@ -134,7 +143,10 @@ check_release() {
     cr_arch=$(index_field arch) cr_ios=$(index_field os)
     if [ -z "$cr_file" ] || [ -z "$cr_size" ] || [ -z "$cr_sha" ]; then stop "The index $RELEASE_INDEX is not the index of a release of $NAME."; fi
     [ "$cr_file" = "$(basename "$RELEASE")" ] || stop "The index is of $cr_file, not of $(basename "$RELEASE")."
-    [ "$cr_arch" = x86_64 ] && [ "$cr_ios" = ubuntu-24.04 ] || stop "The index is of a release for $cr_ios on $cr_arch, not for this server."
+    # The chip of the index is this server's chip, and its file has that chip's name: an index of
+    # the other chip is refused here, before anything of its release is unpacked.
+    [ "$cr_arch" = "$cr_machine" ] && [ "$cr_ios" = ubuntu-24.04 ] || stop "The index is of a release for $cr_ios on $cr_arch, not for this server ($cr_machine)." "Give the release and the index of this server's chip."
+    case $cr_file in *"$cr_tail") ;; *) stop "The index is of $cr_file: that is not the name of a release for $cr_machine." ;; esac
     [ "$(wc -c <"$RELEASE" | tr -d ' ')" = "$cr_size" ] || stop "The release file is not the size that its index says. It is cut or another file." "Download it again."
     [ "$(sha256sum "$RELEASE" | cut -d' ' -f1)" = "$cr_sha" ] || stop "The release file is not the file of its index: its SHA-256 differs." "Download it again. Nothing of it ran."
     ok "The release file matches its index (name, size and SHA-256)"
@@ -413,8 +425,30 @@ get_code() {
   fi
 }
 
+# The chip of a program file (ELF, 64-bit, little-endian), read with od, without running it:
+# x86_64, aarch64, or nothing.
+elf_machine() {
+  [ "$(od -An -tx1 -N6 "$1" 2>/dev/null | tr -d ' \n')" = 7f454c460201 ] || return 0
+  case $(od -An -tx1 -j18 -N2 "$1" 2>/dev/null | tr -d ' \n') in
+    3e00) echo x86_64 ;;
+    b700) echo aarch64 ;;
+  esac
+}
+
+# The Node and the gh of a release in folder $1 are of this server's chip, before they run (a
+# release with no index has no other check of its chip).
+release_chip() {
+  rc_chip=$(elf_machine "$1/node/bin/node")
+  [ "$(elf_machine "$1/gh/bin/gh")" = "$rc_chip" ] || rc_chip=
+  if [ "$rc_chip" != "$(uname -m)" ]; then
+    rm -rf "$BASE/.release-new"
+    stop "The release is for ${rc_chip:-another chip}, and this server is $(uname -m). Nothing of it ran." "Give the release of this server's chip."
+  fi
+}
+
 # The Node, pnpm and gh of a release in folder $1 run here, and are the versions of the pins.
 release_parts_run() {
+  release_chip "$1"
   [ "$("$1/node/bin/node" -v 2>/dev/null)" = "v$NODE_VERSION" ] || { rm -rf "$BASE/.release-new"; stop "The Node of the release is not Node $NODE_VERSION."; }
   [ "$(PATH="$1/node/bin:$PATH" "$1/node/bin/pnpm" --version 2>/dev/null)" = "$PNPM_VERSION" ] || { rm -rf "$BASE/.release-new"; stop "The pnpm of the release is not pnpm $PNPM_VERSION."; }
   "$1/gh/bin/gh" --version >/dev/null 2>&1 || { rm -rf "$BASE/.release-new"; stop "The GitHub tool of the release does not run on this server."; }
@@ -474,6 +508,7 @@ get_release() {
     rm -rf "$gr_new"
     stop "This file is not a release of $NAME (it has no node/bin/node or app/scripts/release/release.mjs)."
   fi
+  release_chip "$gr_new"
   if ! gr_out=$("$gr_new/node/bin/node" "$gr_new/app/scripts/release/release.mjs" installable "$gr_new" "$NODE_VERSION" "$PNPM_VERSION" "$GH_VERSION" 2>>"$LOG"); then
     log_tail
     rm -rf "$gr_new"

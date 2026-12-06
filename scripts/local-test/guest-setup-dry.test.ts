@@ -201,6 +201,17 @@ describe("guest-setup.sh --dry-run: a good release", () => {
     expect(tree(join(T, "setup"))).toEqual(before.setup);
     // The work folder of the check is gone.
     expect(readdirSync(join(T, "tmp"))).toEqual([]);
+    // The set-up of the release asks for make and g++: the package step installs them.
+    expect(r.out).toMatch(/install from Ubuntu's store: .*\bbuild-essential\b/);
+  });
+
+  // Lima mounts the data disk in cloud-init's last stage, after multi-user.target: a unit that
+  // multi-user.target waits for would wait for that mount in vain at each start of the guest.
+  it("the unit of the data disk is wanted by the console's user manager, not by multi-user.target", () => {
+    const text = readFileSync(join(LOCAL, "guest-setup.sh"), "utf8");
+    expect(text).toContain(`'[Install]' "WantedBy=user@$CONSOLE_NUM.service" >"$dd_unit"`);
+    expect(text).toContain("systemctl reenable choibot-data-disk.service");
+    expect(text).not.toContain("WantedBy=multi-user.target");
   });
 
   it("fetches the index, its signatures and the archive over https, in that order", () => {

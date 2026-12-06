@@ -1,0 +1,82 @@
+# choibot.yaml: the Lima template of the Linux system of ChoiBot on a Mac.
+# The host command (choibot) writes the VM's file from it: it puts the values of this Mac in the
+# places of the @NAME@ marks (the chip, the checked image, CPUs, memory, the console's port and the
+# ports of `choibot set ports`). Nothing else changes. The Linux system gets its set-up from the
+# host command (guest-setup.sh, after the release check on this Mac), not from this file.
+
+vmType: "vz"
+arch: "@ARCH@"
+
+# The Ubuntu 24.04 image: the file on this Mac that the host command downloaded and checked
+# (its SHA-256 is in engine.lock). Lima checks the same digest again.
+images:
+- location: "@IMAGE@"
+  arch: "@ARCH@"
+  digest: "sha256:@IMAGE_SHA256@"
+
+cpus: @CPUS@
+memory: "@MEMORY@GiB"
+# The system disk. The data (homes, projects, agents) is on the data disk below.
+disk: "20GiB"
+
+# No folder of this Mac is shared with the Linux system.
+mounts: []
+
+# The data disk: a disk of its own, kept when the system is made again. Lima mounts it at
+# /mnt/lima-choibot-data; guest-setup.sh binds the data folders to it.
+additionalDisks:
+- name: "choibot-data"
+  format: true
+  fsType: "ext4"
+
+# The engine's own SSH key only: no key of ~/.ssh goes into the Linux system, and no SSH agent.
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+
+# Lima's own image runtime stays off.
+containerd:
+  system: false
+  user: false
+
+# The Linux account of the engine has a fixed name: the user name of this Mac does not go in.
+user:
+  name: "lima"
+  comment: "ChoiBot engine"
+
+# Only the console's port comes to this Mac, on 127.0.0.1 only, with the same number.
+# The rules are read in order; the first rule that matches a port is used.
+portForwards:
+- guestPort: @PORT@
+  hostPort: @PORT@
+  hostIP: "127.0.0.1"
+# @DEV_PORTS@
+# No other port of the Linux system comes to this Mac: these two rules match each port that
+# is left, so Lima's own last rule (each loopback port) is never used.
+- guestPortRange: [1, 65535]
+  proto: "any"
+  ignore: true
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: "any"
+  ignore: true
+
+# The Linux system cannot reach the services on this Mac's own loopback address.
+networkOpts:
+  hostLoopback: false
+
+# The proxy settings of the shell that starts the engine do not go into the Linux system.
+propagateProxyEnv: false
+
+# No screen, no sound, no Rosetta.
+video:
+  display: "none"
+audio:
+  device: "none"
+vmOpts:
+  vz:
+    rosetta:
+      enabled: false
+      binfmt: false

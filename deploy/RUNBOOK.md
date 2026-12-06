@@ -662,3 +662,119 @@ device (`user-devices.json`), an agent record (`.agent-data`: hook tokens), a Cl
 either account (`.credentials.json`, `.claude-accounts`), a GitHub login (`~/.config/gh/hosts.yml`),
 the CLI user token, a Telegram token, the SSH host keys, the machine id, cloud-init's instance
 data, shell histories and logs.
+
+## The release of 64-bit ARM (`release-arm64`)
+
+A release has one archive per chip, each with its own two index files:
+
+| chip | archive | index (v1) | signed index (v2) |
+| --- | --- | --- | --- |
+| x86_64 | `choibot-<version>-<commit12>-linux-x64.tar.gz` | `index.json` | `index-v2.json` |
+| aarch64 | `choibot-<version>-<commit12>-linux-arm64.tar.gz` | `index-arm64.json` | `index-v2-arm64.json` |
+
+A server reads the index of its own chip (`uname -m`). `install.sh` and `guest-setup.sh` stop on
+an index whose `arch` is another chip, or whose file has the name of another chip, before anything
+of the archive runs. The signatures cover `arch`, `file` and `sha256`: an index of one chip cannot
+pass as the index of the other. The hosted updater runs on x86_64 only: the ARM release has no
+updater file, and its v1 index gets no signature (the v1 signature is for that updater only).
+
+`build.sh` builds the release of the machine's chip. The ARM release is built on a GitHub-hosted
+Ubuntu 24.04 ARM machine by the workflow `.github/workflows/release-arm64.yaml`. The workflow starts
+by hand only. It has no secret and no key: it signs, publishes and pushes nothing. The same machine
+runs the build's own checks, the install test of a release (`release-layout.sh`) and the start and
+health test (`try.sh`, also `--strong`). The three files and their SHA-256 are the run's artifact
+(kept 7 days).
+
+1. Cut the x86_64 release of the commit first, as before: built, proved and signed, NOT published.
+2. Start the workflow on main (`--ref main`), never on another branch:
+
+   ```sh
+   gh workflow run release-arm64.yaml --repo Choibot/choibot --ref main \
+     -f commit=<the 40-hex commit of the x86_64 release> \
+     -F notes_of=@<the x86_64 output folder>/index-v2.json -f expires_days=90
+   gh run list --repo Choibot/choibot --workflow release-arm64.yaml --limit 1
+   gh run watch <run id> --repo Choibot/choibot --exit-status
+   ```
+
+   With `notes_of`, the ARM index takes the notes, `rootFloor`, `rootRevoked`, `security` and the
+   `trust` block (when the x86_64 index has one: the same signers text, given to `build.sh --trust`)
+   of the x86_64 index, and an end time. Give the same `expires_days` as the x86_64 build. The
+   commit must be on main. Without `notes_of` it is a proof build (`--unmerged`, no end time): never
+   publish it.
+3. Get the artifact into a new empty folder:
+
+   ```sh
+   gh run download <run id> --repo Choibot/choibot --name release-arm64-<commit> --dir <folder>
+   ```
+
+4. Check, before anyone signs:
+   - the run is of the workflow file of main. The run is the only proof of the ARM archive: a
+     changed workflow file on another branch can build other bytes, print their SHA-256 and pass
+     every other check of this step.
+
+     ```sh
+     gh api repos/Choibot/choibot/actions/runs/<run id> \
+       --jq '.path, .event, .head_branch, .head_sha, .conclusion'
+     git -C <a clone of Choibot/choibot> fetch -q origin main
+     git -C <a clone of Choibot/choibot> merge-base --is-ancestor <head_sha> origin/main && echo "on main"
+     ```
+
+     The lines are `.github/workflows/release-arm64.yaml`, `workflow_dispatch`, `main`, a commit
+     id and `success`, and the last command prints `on main`. `head_sha` is the head of main when
+     the run started: its workflow file ran. The commit that was built is the one in the log of
+     step "The inputs" and in the index (`.commit` below);
+   - the SHA-256 of each file is the line of the run's log (step "The SHA-256 of the three files"):
+     `gh run view <run id> --repo Choibot/choibot --log | grep -F 'The SHA-256'`, then
+     `sha256sum <folder>/choibot-*-linux-arm64.tar.gz <folder>/index-arm64.json <folder>/index-v2-arm64.json`;
+   - the index is of this release, and says what the x86_64 index says:
+
+     ```bash
+     jq -r '.arch, .version, .commit, .channel' <folder>/index-v2-arm64.json
+     same='{version, commit, channel, notes, rootFloor, rootRevoked, security, trust, rootParts, node, pnpm, gh, os, claude}'
+     diff <(jq -S "$same" <x86_64 folder>/index-v2.json) <(jq -S "$same" <folder>/index-v2-arm64.json)
+     v1='{file, size, sha256, version, commit, arch}'
+     diff <(jq -S "$v1" <folder>/index-arm64.json) <(jq -S "$v1" <folder>/index-v2-arm64.json)
+     jq -r '.expires' <x86_64 folder>/index-v2.json <folder>/index-v2-arm64.json
+     ```
+
+     The first line is `aarch64`. The first `diff` gives no output (the same root parts, with the
+     same SHA-256, the same pins and the same `trust` block). The second `diff` gives no output (the
+     two ARM index files name the same archive). The ARM end time is some days after its own
+     build, so it is not the x86_64 end time: it is not `null`, and it is at most 7 days after the
+     x86_64 end (the first of the two lines). A later one: run the workflow again, with the same
+     `expires_days` as the x86_64 build.
+5. Sign as for x86_64: the same signers file, the same number of signatures, the same namespace.
+   The person who started the run sends the SHA-256 of `index-v2-arm64.json` from the run's log
+   over a second channel. Each signer:
+
+   ```sh
+   ssh-keygen -Y sign -f <the signer's own key> -n choibot-release <folder>/index-v2-arm64.json
+   mv <folder>/index-v2-arm64.json.sig <folder>/<name>.sig
+   ```
+
+   Then one person joins them (it checks each signature and the threshold of each signers file):
+
+   ```sh
+   node scripts/release/release.mjs join-sigs <folder> --arch aarch64 \
+     --signers <the signers file> <name>@choibot=<folder>/<name>.sig <name2>@choibot=<folder>/<name2>.sig
+   ```
+
+   It writes `index-v2-arm64.json.sigs`.
+6. Publish both chips in one release. An immutable release takes no file after it is published:
+   the four ARM files go into the DRAFT of the x86_64 release (its `gh release create ... --draft`),
+   and only then is the draft published:
+
+   ```sh
+   gh release upload v<version> --repo Choibot/choibot \
+     <folder>/choibot-<version>-<commit12>-linux-arm64.tar.gz <folder>/index-arm64.json \
+     <folder>/index-v2-arm64.json <folder>/index-v2-arm64.json.sigs
+   gh release edit v<version> --repo Choibot/choibot --draft=false
+   ```
+
+What a signature of the ARM index trusts, in addition to the x86_64 release: the GitHub-hosted
+machine of that run and GitHub's record of it (the log and the artifact), and the workflow file
+and the scripts at the commit of the run. No signer builds the ARM archive on their own machine,
+and the build is not the same byte for byte twice: a signer cannot rebuild it and compare. What
+each signer can check is in step 4: the files are those of the run, the run is of the workflow file
+of main and of the commit, and its index says what the x86_64 index says. Node and gh in the archive are checked
+against the SHA-256 pins of `install.sh` at that commit, during the build.

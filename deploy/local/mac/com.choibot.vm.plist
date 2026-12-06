@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.choibot.vm.plist: the start of ChoiBot at log-in. install-mac.sh writes it to
+  ~/Library/LaunchAgents/com.choibot.vm.plist with the home folder of this Mac's user in the
+  place of @HOME@. At log-in it runs the start of the host command for a log-in: the Linux system
+  of ChoiBot starts when its set-up is done, with no browser window. `choibot remove` deletes
+  this file.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.choibot.vm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>@HOME@/.choibot/bin/choibot</string>
+    <string>start</string>
+    <string>--at-login</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/.choibot/at-login.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.choibot/at-login.log</string>
+</dict>
+</plist>

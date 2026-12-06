@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # scripts/install-test/release-layout.sh — the proof of the release layout (server/layout.ts) on one
 # release, in the install harness (run.sh: env -i, its own HOME and port, fakes for the system):
+#   0. the chip: a release of another chip is refused before anything of it runs (the harness's
+#      fake `uname -m`): a third chip; the index on a server of the other chip; no index, on a
+#      server of the other chip (the ELF header of its Node); an index changed to the other chip;
+#      an index whose file has the other chip's name;
 #   1. a fresh install from the release (CHOIBOT_RELEASE, with its index);
 #   2. the settings file is <home>/console.env (0600), app/ has no .env, the unit reads console.env;
 #   3. app/ holds exactly the release's app/ entries: no file that the install, the set-up or the
@@ -9,7 +13,9 @@
 #      and writes (a code of "Add a device"), no write error in its log, and app/ is still exactly
 #      the release's.
 #
-#   scripts/install-test/release-layout.sh <folder with index.json and the release tar> [<name>]
+#   scripts/install-test/release-layout.sh <folder with the index and the release tar> [<name>]
+#
+# The index of this machine's chip: index.json on x86_64, index-arm64.json on aarch64.
 #
 # It uses the root /tmp/choibot-it-<name> (default: layout) and removes it at the end.
 set -euo pipefail
@@ -22,8 +28,14 @@ PORT=4310
 fail() { echo "✖ $*" >&2; exit 1; }
 ok() { echo "✔ $*"; }
 
-file=$(sed -n 's/^  "file": "\(.*\)",$/\1/p' "$REL/index.json")
-[ -n "$file" ] && [ -f "$REL/$file" ] || fail "no release tar named by $REL/index.json"
+MACHINE=$(uname -m)
+case $MACHINE in
+  x86_64) IDX=index.json OTHER=aarch64 OTHER_TAIL=-linux-arm64.tar.gz ;;
+  aarch64) IDX=index-arm64.json OTHER=x86_64 OTHER_TAIL=-linux-x64.tar.gz ;;
+  *) fail "a release is of x86_64 or aarch64 (this machine: $MACHINE)" ;;
+esac
+file=$(sed -n 's/^  "file": "\(.*\)",$/\1/p' "$REL/$IDX")
+[ -n "$file" ] && [ -f "$REL/$file" ] || fail "no release tar named by $REL/$IDX"
 [ ! -e "$ROOT" ] || fail "$ROOT exists: remove it first (after: $RUN down $ROOT)"
 # The test install's folder: the harness HOME, then the install line's default folder name.
 THOME=$ROOT/home
@@ -34,10 +46,36 @@ trap cleanup EXIT
 
 "$RUN" new "$ROOT" >/dev/null
 mkdir "$ROOT/rel"
-cp -l "$REL/index.json" "$REL/$file" "$ROOT/rel/" 2>/dev/null || cp "$REL/index.json" "$REL/$file" "$ROOT/rel/"
+cp -l "$REL/$IDX" "$REL/$file" "$ROOT/rel/" 2>/dev/null || cp "$REL/$IDX" "$REL/$file" "$ROOT/rel/"
+
+# 0. the chip
+refused() { # <what> <a text of the stop> <KEY=value of the install>…
+  local what=$1 want=$2
+  shift 2
+  if "$RUN" install "$ROOT" TTY=0 "$@" >"$WORK/chip.txt" 2>&1; then fail "chip: $what: the install did not stop"; fi
+  grep -qF -- "$want" "$WORK/chip.txt" || { tail -5 "$WORK/chip.txt"; fail "chip: $what: not the stop of the chip check"; }
+  [ ! -e "$H/app" ] && [ ! -e "$H/node" ] && [ ! -e "$H/.release-new" ] || fail "chip: $what: a part of the release is in $H"
+  ok "chip: $what: refused, nothing of the release in place"
+}
+R=CHOIBOT_RELEASE=$ROOT/rel/$file I=CHOIBOT_RELEASE_INDEX=$ROOT/rel/$IDX
+"$RUN" set "$ROOT" machine riscv64
+# A third chip stops at the first check of the server, before the release checks.
+refused "a third chip (riscv64)" "This server has a riscv64 processor." "$R" "$I"
+"$RUN" set "$ROOT" machine "$OTHER"
+refused "the index on a server of the other chip ($OTHER)" "on $MACHINE, not for this server ($OTHER)." "$R" "$I"
+refused "no index, on a server of the other chip ($OTHER)" "The release is for $MACHINE, and this server is $OTHER. Nothing of it ran." "$R"
+"$RUN" set "$ROOT" machine
+sed "s/^  \"arch\": \"$MACHINE\",\$/  \"arch\": \"$OTHER\",/" "$ROOT/rel/$IDX" >"$ROOT/rel/changed.json"
+! cmp -s "$ROOT/rel/$IDX" "$ROOT/rel/changed.json" || fail "chip: the arch line of $IDX was not found"
+refused "an index changed to the other chip" "on $OTHER, not for this server ($MACHINE)." "$R" "CHOIBOT_RELEASE_INDEX=$ROOT/rel/changed.json"
+renamed=${file%-linux-*}$OTHER_TAIL
+ln "$ROOT/rel/$file" "$ROOT/rel/$renamed" 2>/dev/null || cp "$ROOT/rel/$file" "$ROOT/rel/$renamed"
+sed "s/^  \"file\": \"$file\",\$/  \"file\": \"$renamed\",/" "$ROOT/rel/$IDX" >"$ROOT/rel/renamed.json"
+refused "an index whose file has the other chip's name" "The index is of $renamed: that is not the name of a release for $MACHINE." "CHOIBOT_RELEASE=$ROOT/rel/$renamed" "CHOIBOT_RELEASE_INDEX=$ROOT/rel/renamed.json"
+rm -f "$ROOT/rel/changed.json" "$ROOT/rel/renamed.json" "$ROOT/rel/$renamed"
 
 # 1. the install
-"$RUN" install "$ROOT" TTY=0 "CHOIBOT_RELEASE=$ROOT/rel/$file" "CHOIBOT_RELEASE_INDEX=$ROOT/rel/index.json" >"$WORK/install.txt" 2>&1 \
+"$RUN" install "$ROOT" TTY=0 "CHOIBOT_RELEASE=$ROOT/rel/$file" "CHOIBOT_RELEASE_INDEX=$ROOT/rel/$IDX" >"$WORK/install.txt" 2>&1 \
   || { tail -20 "$WORK/install.txt"; fail "the install failed"; }
 ok "the install from the release ($(grep -c . "$WORK/install.txt") lines)"
 

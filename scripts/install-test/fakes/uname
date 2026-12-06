@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Fake `uname` of the install test: <root>/state/os gives another answer for `uname -s`.
+# Fake `uname` of the install test: <root>/state/os gives another answer for `uname -s`, and
+# <root>/state/machine for `uname -m` (the chip checks of a release).
 . "$(dirname "$(readlink -f "$0")")/_lib.sh"
 if [ "$*" = -s ] && [ -f "$STATE/os" ]; then cat "$STATE/os"; exit 0; fi
+if [ "$*" = -m ] && [ -f "$STATE/machine" ]; then cat "$STATE/machine"; exit 0; fi
 exec /usr/bin/uname "$@"

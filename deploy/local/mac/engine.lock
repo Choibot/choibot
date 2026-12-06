@@ -1,0 +1,16 @@
+# engine.lock: the engine of ChoiBot on a Mac (Lima) and the Ubuntu image of its Linux system,
+# with the SHA-256 of each download, per chip of the Mac (arm64: Apple chip; x86_64: Intel chip).
+# The release index of each chip: the signed list of the newest release of ChoiBot.
+# install-mac.sh carries the same index addresses (scripts/local-test/mac-tool.test.ts checks that they are equal).
+# One line per value: <name>=<value>. No other form.
+engine_version=2.3.0
+engine_url_arm64=https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz
+engine_sha256_arm64=b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc
+engine_url_x86_64=https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz
+engine_sha256_x86_64=d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6
+image_url_arm64=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img
+image_sha256_arm64=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+image_url_x86_64=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
+image_sha256_x86_64=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+index_url_arm64=https://github.com/Choibot/choibot/releases/latest/download/index-v2-arm64.json
+index_url_x86_64=https://github.com/Choibot/choibot/releases/latest/download/index-v2.json
