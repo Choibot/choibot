@@ -2,14 +2,15 @@
 // against the made-up Mac of mac-fake.ts (a made-up engine, browser, caffeinate and web). The tests
 // check the exact command lines of the engine, the settings file, the exit codes of the set-up,
 // `remove` with and without the data, and the checks of the release before any of its files is used.
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  type Mac, type Rel, FILE, GH, IMAGE_URL, INDEX_URL, LINK, LOCAL, LOCKED, MAC, OPEN, REPO,
-  answers, caffeinated, choibot, endMac, exists, installScript, localTree, newMac, publish, restore, run, setState,
-  sha, snapshot, state, waitFor,
+  type Mac, type Rel, FILE, GH, IMAGE_URL, INDEX_URL, LINK, LOCAL, LOCKED, MAC, OPEN, REPO, WINDOW_PROGRAM,
+  answers, caffeinated, choibot, endMac, exists, installScript, localTree, makeLauncher, newMac, publish, restore, run,
+  setState, sha, snapshot, state, waitFor, windowProgram,
 } from "./mac-fake";
 
 const T = 60_000;
@@ -41,6 +42,8 @@ beforeAll(() => {
   writeFileSync(join(m.home, ".lima/default/lima.yaml"), "# the user's own\n");
   mkdirSync(join(m.home, "Applications/Other.app/Contents"), { recursive: true });
   writeFileSync(join(m.home, "Applications/Other.app/Contents/Info.plist"), "<plist/>\n");
+  // An old window program of an earlier install: the release has none, so the install removes it.
+  windowProgram(m);
   answers(m, [LINK, LINK, OPEN]);
   first = run(m, installScript(m), [], { env: { LIMA_INSTANCE: "other", LIMA_SHELL: "/bin/zsh" } });
   const link = opens(first.log)[0] ?? "";
@@ -100,6 +103,7 @@ describe("install-mac.sh: the pasted line, with no test switch", () => {
     expect(opens(first.log)).toEqual([`open http://localhost:3100/first-run#k=${secret}`]);
     expect(first.out).toContain('On it, press "This is my console".');
     expect(first.out).toContain("This browser is paired: it is the first device of ChoiBot.");
+    expect(first.out).not.toContain("own window");
     expect(exists(join(m.cb, "claim"))).toBe(false);
   });
 
@@ -122,6 +126,14 @@ describe("install-mac.sh: the pasted line, with no test switch", () => {
     expect(readFileSync(join(app, "Info.plist"), "utf8")).toContain("<string>com.choibot.launcher</string>");
     expect(mode(join(app, "MacOS/ChoiBot"))).toBe(0o755);
     expect(readFileSync(join(app, "Resources/ChoiBot.icns"), "utf8")).toBe("made-up icns\n");
+    // The icon: the Mac icon of the release, in the sizes of the icon set (16 to 512).
+    expect(readFileSync(join(m.cb, "bin/choibot-icon.png"))).toEqual(readFileSync(join(REPO, "deploy/local/mac/app-icon.png")));
+    expect(first.log.filter((l) => l.startsWith("sips ")).map((l) => l.split(" ")[2])).toEqual(["16", "32", "64", "128", "256", "512"]);
+    // A release with no Mac window program: the launcher of today, with no program and no signature.
+    expect(readFileSync(join(app, "Info.plist"), "utf8")).toContain("<key>LSUIElement</key>");
+    expect(readFileSync(join(app, "Info.plist"), "utf8")).not.toContain("<key>ChoiBotWindow</key>");
+    expect(exists(join(m.cb, "bin/ChoiBot-window"))).toBe(false);
+    expect(first.log.filter((l) => /^(codesign|ChoiBot-window) /.test(l))).toEqual([]);
     const plist = join(m.home, "Library/LaunchAgents/com.choibot.vm.plist");
     const text = readFileSync(plist, "utf8");
     expect(text).toContain(`<string>${m.home}/.choibot/bin/choibot</string>`);
@@ -145,6 +157,120 @@ describe("install-mac.sh: the pasted line, with no test switch", () => {
   });
 });
 
+// The words of the window app in Terminal (T1 of the plan), and the places of its web data.
+const T1 = [
+  '  ChoiBot opens in its own window. On it, press "This is my console".',
+  "  This window becomes the first device of ChoiBot. This step waits for your press (at most 15 minutes).",
+  "  The ChoiBot window is paired: it is the first device of ChoiBot.",
+];
+const WEB = [
+  "Library/WebKit/com.choibot.launcher",
+  "Library/Caches/com.choibot.launcher",
+  "Library/HTTPStorages/com.choibot.launcher",
+  "Library/HTTPStorages/com.choibot.launcher.binarycookies",
+  "Library/Cookies/com.choibot.launcher.binarycookies",
+  "Library/Preferences/com.choibot.launcher.plist",
+  "Library/Saved Application State/com.choibot.launcher.savedState",
+];
+// The same places of another id: they always stay.
+const WEB_OTHER = WEB.map((p) => p.replace("com.choibot.launcher", "com.choibot.launcher.other"));
+// Made-up web data in each place: a folder with a file in it, or a file (a name with .plist or .binarycookies).
+const webData = (home: string, places: string[]) => {
+  for (const p of places) {
+    const f = join(home, p);
+    if (/\.(plist|binarycookies)$/.test(p)) { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, "made-up web data\n"); }
+    else { mkdirSync(f, { recursive: true }); writeFileSync(join(f, "data"), "made-up web data\n"); }
+  }
+};
+
+describe("install-mac.sh with the Mac window program in the release", () => {
+  let w: Mac;
+  let r: ReturnType<typeof run>;
+  const app = () => join(w.home, "Applications/ChoiBot.app");
+  beforeAll(() => {
+    w = mac();
+    publish(w, { window: true });
+    // The page asks for the press two times before it is paired: the install waits for it.
+    answers(w, [LINK, LINK, LINK, OPEN]);
+    r = run(w, installScript(w), []);
+  }, 120_000);
+
+  it("copies the program, makes the window app, and opens it with no address on its command line", () => {
+    expect(r.err).not.toContain("✖");
+    expect(r.code).toBe(0);
+    expect(readFileSync(join(w.cb, "bin/ChoiBot-window"), "utf8")).toBe(`${WINDOW_PROGRAM}\n`);
+    expect(mode(join(w.cb, "bin/ChoiBot-window"))).toBe(0o755);
+    const plist = readFileSync(join(app(), "Contents/Info.plist"), "utf8");
+    expect(plist).toContain("<key>ChoiBotWindow</key>");
+    expect(plist).toContain("<string>com.choibot.launcher</string>");
+    expect(r.out.split("\n")).toContain("  The app: ~/Applications/ChoiBot.app (ChoiBot in its own window).");
+    // The program check of make-launcher.sh comes before the open; the window gets the address itself.
+    expect(opens(r.log)).toEqual([`open -a ${app()}`]);
+    expect(r.log.indexOf("ChoiBot-window --check")).toBeGreaterThanOrEqual(0);
+    expect(r.log.indexOf("ChoiBot-window --check")).toBeLessThan(r.log.findIndex((l) => l.startsWith("open ")));
+  });
+
+  it("says the words of the window, waits for the press, then forgets the claim", () => {
+    const lines = r.out.split("\n");
+    for (const l of T1) expect(lines).toContain(l);
+    expect(lines.indexOf(T1[1])).toBeLessThan(lines.indexOf(T1[2]));
+    expect(r.out).not.toContain("browser");
+    // The first-run route: page_wait, the state, then the wait (two times "link", then "open").
+    const asks = readFileSync(join(w.fake, "web.log"), "utf8").split("\n").filter((u) => u.endsWith("/api/chief/pair/first"));
+    expect(asks).toHaveLength(4);
+    expect(exists(join(w.cb, "claim"))).toBe(false);
+  });
+
+  it("writes only in the places of the install of today", () => {
+    const ours = [".choibot/", "Applications/ChoiBot.app/", "Library/LaunchAgents/com.choibot.vm.plist"];
+    expect(files(w.home).map((f) => relative(w.home, f)).filter((f) => !ours.some((p) => f.startsWith(p)))).toEqual([]);
+  });
+
+  it("update copies ChoiBot-window and makes the window app (from the launcher of today)", () => {
+    rmSync(join(w.cb, "bin/ChoiBot-window"));
+    expect(makeLauncher(w).code).toBe(0);
+    expect(readFileSync(join(app(), "Contents/Info.plist"), "utf8")).not.toContain("<key>ChoiBotWindow</key>");
+    const u = choibot(w, ["update"]);
+    expect(u.code).toBe(0);
+    expect(readFileSync(join(w.cb, "bin/ChoiBot-window"), "utf8")).toBe(`${WINDOW_PROGRAM}\n`);
+    expect(mode(join(w.cb, "bin/ChoiBot-window"))).toBe(0o755);
+    expect(readFileSync(join(app(), "Contents/Info.plist"), "utf8")).toContain("<key>ChoiBotWindow</key>");
+    expect(u.log.filter((l) => /^(codesign|ChoiBot-window) /.test(l))).toEqual([`codesign --force --sign - ${w.home}/Applications/.ChoiBot.app.new`, "ChoiBot-window --check"]);
+    expect(opens(u.log)).toEqual([]);
+  }, T);
+
+  // A release built with no window program gives the Mac the launcher of today: the old program goes.
+  it("update to a release with no window program: ChoiBot-window goes and the app is the launcher of today", () => {
+    expect(readFileSync(join(app(), "Contents/Info.plist"), "utf8")).toContain("<key>ChoiBotWindow</key>");
+    publish(w);
+    const u = choibot(w, ["update"]);
+    expect(u.code).toBe(0);
+    expect(u.err).not.toContain("✖");
+    expect(exists(join(w.cb, "bin/ChoiBot-window"))).toBe(false);
+    const plist = readFileSync(join(app(), "Contents/Info.plist"), "utf8");
+    expect(plist).not.toContain("<key>ChoiBotWindow</key>");
+    expect(plist).toContain("<string>com.choibot.launcher</string>");
+    expect(plist).toContain("<key>LSUIElement</key>");
+    expect(readFileSync(join(app(), "Contents/MacOS/ChoiBot"), "utf8")).toMatch(/^#!\/bin\/bash\n# ChoiBot\.app: starts the Linux system of ChoiBot/);
+    expect(u.log.filter((l) => /^(codesign|ChoiBot-window) /.test(l))).toEqual([]);
+  }, T);
+
+  // The icon of the launcher: the Mac icon of the release; a release made before it has none, then
+  // the console's own icon in the archive.
+  it("update takes the Mac icon of the release, else the console's own icon", () => {
+    const icon = join(w.cb, "bin/choibot-icon.png");
+    writeFileSync(icon, "old picture\n");
+    publish(w);
+    expect(choibot(w, ["update"]).code).toBe(0);
+    expect(readFileSync(icon)).toEqual(readFileSync(join(REPO, "deploy/local/mac/app-icon.png")));
+    publish(w, { noIcon: true });
+    const u = choibot(w, ["update"]);
+    expect(u.code).toBe(0);
+    expect(readFileSync(icon)).toEqual(readFileSync(join(REPO, "src/app/apple-icon.png")));
+    expect(u.log.filter((l) => l.startsWith("sips ")).map((l) => l.split(" ")[4])).toEqual(Array(6).fill(icon));
+  }, T);
+});
+
 describe("the files of the set-up come only from the checked archive", () => {
   it("a changed file on the Mac is replaced by the archive's at the next set-up", () => {
     restore(m, snap);
@@ -160,6 +286,8 @@ describe("the files of the set-up come only from the checked archive", () => {
     const m2 = mac();
     publish(m2);
     const dir = localTree(m2, join(m2.T, "sw/app/deploy/local"), "test tree");
+    // A test tree with no Mac icon: the console's own icon of the tree is used.
+    rmSync(join(dir, "mac/app-icon.png"));
     mkdirSync(join(m2.T, "sw/app/src/app"), { recursive: true });
     cpSync(join(REPO, "src/app/apple-icon.png"), join(m2.T, "sw/app/src/app/apple-icon.png"));
     // Port 3100 is taken on 127.0.0.1: the first free port is used.
@@ -171,6 +299,7 @@ describe("the files of the set-up come only from the checked archive", () => {
     expect(r.err.split("\n").filter((l) => l === line).length).toBe(2); // install-mac.sh and choibot
     expect(readFileSync(guestFile(m2, `${SETUP}/guest-setup.sh`), "utf8").endsWith("# test tree\n")).toBe(true);
     expect(state(m2).port).toBe(3101);
+    expect(readFileSync(join(m2.cb, "bin/choibot-icon.png"))).toEqual(readFileSync(join(REPO, "src/app/apple-icon.png")));
     expect(opens(r.log)[0]).toMatch(/^open http:\/\/localhost:3101\/first-run#k=[A-Za-z0-9_-]{43}$/);
   }, T);
 });
@@ -633,6 +762,7 @@ describe("the other verbs", () => {
       expect(readFileSync(join(m.cb, "bin", f), "utf8")).toBe(readFileSync(join(rel.src, "mac", f), "utf8"));
     }
     expect(mode(join(m.cb, "bin/choibot"))).toBe(0o755);
+    expect(exists(join(m.cb, "bin/ChoiBot-window"))).toBe(false);
     expect(engineLines(r.log)).toEqual([]);
   }, T);
 
@@ -686,7 +816,7 @@ describe("remove", () => {
     const r = choibot(m, ["remove"], { input: "y\n" });
     expect(r.code).toBe(0);
     expect(r.out).toContain("Keep your data?");
-    expect(r.log).toEqual([`launchctl bootout gui/${uid}/com.choibot.vm`, "limactl stop -f choibot", "limactl delete -f choibot"]);
+    expect(r.log).toEqual([`launchctl bootout gui/${uid}/com.choibot.vm`, "defaults delete com.choibot.launcher", "limactl stop -f choibot", "limactl delete -f choibot"]);
     expect(readdirSync(m.cb)).toEqual(["data"]);
     const kept = readdirSync(join(m.cb, "data"));
     expect(kept).toHaveLength(1);
@@ -701,7 +831,7 @@ describe("remove", () => {
     restore(m, snap);
     const r = choibot(m, ["remove"], { input: "n\n" });
     expect(r.code).toBe(0);
-    expect(r.log).toEqual([`launchctl bootout gui/${uid}/com.choibot.vm`, "limactl stop -f choibot", "limactl delete -f choibot"]);
+    expect(r.log).toEqual([`launchctl bootout gui/${uid}/com.choibot.vm`, "defaults delete com.choibot.launcher", "limactl stop -f choibot", "limactl delete -f choibot"]);
     expect(exists(m.cb)).toBe(false);
     expect(ours()).toEqual({ launcher: false, plist: false, vm: false });
     expect(r.out).not.toContain("earlier remove");
@@ -734,12 +864,111 @@ describe("remove", () => {
     expect(exists(join(m.cb, "bin/choibot"))).toBe(true);
   }, T);
 
-  // The same exact match as make-launcher.sh: <string>com.choibot.launcher</string>.
-  it.each([["org.example.other"], ["com.choibot.launcher.other"]])("an app named ChoiBot.app with the id %s stays", (id) => {
+  // The same exact match as make-launcher.sh: <string>com.choibot.launcher</string>. The web data
+  // of our id stays too: nothing of an app that is not ours goes.
+  it.each([["org.example.other"], ["com.choibot.launcher.other"]])("an app named ChoiBot.app with the id %s stays, and so does the web data", (id) => {
     restore(m, snap);
     writeFileSync(join(m.home, "Applications/ChoiBot.app/Contents/Info.plist"), `<string>${id}</string>\n`);
-    choibot(m, ["remove"], { input: "n\n" });
+    webData(m.home, WEB);
+    const r = choibot(m, ["remove"], { input: "n\n" });
+    expect(r.code).toBe(0);
     expect(exists(join(m.home, "Applications/ChoiBot.app/Contents/Info.plist"))).toBe(true);
+    for (const p of WEB) expect(exists(join(m.home, p))).toBe(true);
+    expect(r.log.filter((l) => l.startsWith("defaults "))).toEqual([]);
+    // Its programs are not looked for: nothing of an app that is not ours stops.
+    expect(exists(join(m.fake, "ps.log"))).toBe(false);
+  }, T);
+
+  // The web data that macOS keeps for the window app: the 7 places of our id, each by its full name.
+  it.each([["y"], ["n"]])("answer %s: the web data of the window app goes; the places of another id stay", (answer) => {
+    restore(m, snap);
+    webData(m.home, [...WEB, ...WEB_OTHER]);
+    const r = choibot(m, ["remove"], { input: `${answer}\n` });
+    expect(r.code).toBe(0);
+    expect(r.log).toContain("defaults delete com.choibot.launcher");
+    for (const p of WEB) expect(exists(join(m.home, p))).toBe(false);
+    for (const p of WEB_OTHER) expect(readFileSync(join(m.home, p, /\.(plist|binarycookies)$/.test(p) ? "" : "data"), "utf8")).toBe("made-up web data\n");
+    // All that stays in the home folder: the user's own files, the other id's places and the kept data.
+    const left = files(m.home).map((f) => relative(m.home, f))
+      .filter((f) => ![".lima/", "Applications/Other.app/", ".choibot/data/", ...WEB_OTHER].some((p) => f.startsWith(p)));
+    expect(left).toEqual([]);
+    theirs();
+  }, T);
+
+  // The window app can still run (Cmd+W does not quit it): remove stops it before its files go. The
+  // made-up ps names real programs of this test: the one with the app's exact path stops; the ones
+  // with another path run on.
+  const PS = `ps -U ${uid} -o pid= -o comm=\n`;
+  const REMOVED = "Keep your data? Your projects, the agents and their work stay in a disk file on this Mac. [y/n] " +
+    "  Removed: ChoiBot, its Linux system with all its data, its engine, ChoiBot.app and the start at log-in.\n";
+  const sleeper = (script = "exec /bin/sleep 60") => spawn("bash", ["-c", script], { stdio: "ignore" });
+  // The signal that ended the program, or "runs" when it still runs after 5 s.
+  const ended = (p: ReturnType<typeof spawn>) => new Promise<string | null>((done) => {
+    if (p.exitCode !== null || p.signalCode !== null) return done(p.signalCode);
+    const t = setTimeout(() => done("runs"), 5000);
+    p.once("exit", (_code, signal) => { clearTimeout(t); done(signal); });
+  });
+  const alive = (p: ReturnType<typeof spawn>) => { try { process.kill(p.pid ?? 0, 0); return p.exitCode === null && p.signalCode === null; } catch { return false; } };
+
+  it("a running window app stops (TERM) before its files go; programs of other paths run on", async () => {
+    restore(m, snap);
+    const prog = join(m.home, "Applications/ChoiBot.app/Contents/MacOS/ChoiBot");
+    const ours = sleeper(), other = sleeper(), near = sleeper();
+    try {
+      writeFileSync(join(m.fake, "ps"), [
+        `  ${ours.pid} ${prog}`, `  ${other.pid} /Applications/ChoiBot.app/Contents/MacOS/ChoiBot`, `${near.pid} ${prog}2`, "",
+      ].join("\n"));
+      const r = choibot(m, ["remove"], { input: "n\n" });
+      expect(r.code).toBe(0);
+      expect(r.err).toBe("");
+      expect(r.out).toBe(REMOVED);
+      expect(readFileSync(join(m.fake, "ps.log"), "utf8")).toBe(PS);
+      expect(await ended(ours)).toBe("SIGTERM");
+      expect(alive(other)).toBe(true);
+      expect(alive(near)).toBe(true);
+      expect(exists(join(m.home, "Applications/ChoiBot.app"))).toBe(false);
+    } finally {
+      for (const p of [ours, other, near]) p.kill("SIGKILL");
+    }
+  }, T);
+
+  it("a window app that does not end on TERM gets KILL after the wait", async () => {
+    restore(m, snap);
+    const prog = join(m.home, "Applications/ChoiBot.app/Contents/MacOS/ChoiBot");
+    const ready = join(m.T, "deaf.ready");
+    rmSync(ready, { force: true });
+    const deaf = sleeper(`trap '' TERM; : >"${ready}"; while :; do /bin/sleep 0.2; done`);
+    try {
+      expect(waitFor(() => exists(ready))).toBe(true);
+      writeFileSync(join(m.fake, "ps"), `${deaf.pid} ${prog}\n`);
+      const r = choibot(m, ["remove"], { input: "n\n" });
+      expect(r.code).toBe(0);
+      expect(r.err).toBe("");
+      expect(await ended(deaf)).toBe("SIGKILL");
+    } finally {
+      deaf.kill("SIGKILL");
+    }
+  }, T);
+
+  it.each([["no program", ""], ["only programs of other paths", "  1 /sbin/launchd\n  2 /Applications/Safari.app/Contents/MacOS/Safari\n"]])("no running window app (%s): no error and no other output", (_name, lines) => {
+    restore(m, snap);
+    if (lines) writeFileSync(join(m.fake, "ps"), lines);
+    const r = choibot(m, ["remove"], { input: "n\n" });
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(r.out).toBe(REMOVED);
+    expect(readFileSync(join(m.fake, "ps.log"), "utf8")).toBe(PS);
+    expect(exists(m.cb)).toBe(false);
+  }, T);
+
+  it("no ChoiBot.app (deleted by hand): the web data of our id goes too", () => {
+    restore(m, snap);
+    rmSync(join(m.home, "Applications/ChoiBot.app"), { recursive: true });
+    webData(m.home, WEB);
+    const r = choibot(m, ["remove"], { input: "n\n" });
+    expect(r.code).toBe(0);
+    expect(r.log).toContain("defaults delete com.choibot.launcher");
+    for (const p of WEB) expect(exists(join(m.home, p))).toBe(false);
   }, T);
 });
 
@@ -754,5 +983,215 @@ describe("the launcher's program", () => {
     expect(r.log).toEqual([
       `osascript -e on run argv -e display alert (item 1 of argv) message (item 2 of argv) giving up after 600 -e end run ChoiBot did not start. ${line}`,
     ]);
+  }, T);
+});
+
+describe("make-launcher.sh: the window app, else the launcher of today", () => {
+  const M1 = "ChoiBot opens in your browser: its own window could not be made on this Mac.";
+  const M2 = "  The app: ~/Applications/ChoiBot.app (ChoiBot in its own window).";
+  const TODAY = "  The launcher: ~/Applications/ChoiBot.app (one click starts ChoiBot and opens its page).";
+  const NEW = () => join(m.home, "Applications/.ChoiBot.app.new");
+  const app = (p: string) => join(m.home, "Applications/ChoiBot.app/Contents", p);
+  // The keys of Info.plist with the first line of each value (the keys of an inner dict too).
+  const keys = () => {
+    const l = readFileSync(app("Info.plist"), "utf8").split("\n").map((t) => t.trim());
+    return Object.fromEntries(l.flatMap((t, k) => { const x = /^<key>(.*)<\/key>$/.exec(t); return x ? [[x[1], l[k + 1]]] : []; }));
+  };
+  const HEAD = {
+    CFBundleIdentifier: "<string>com.choibot.launcher</string>", CFBundleName: "<string>ChoiBot</string>",
+    CFBundleDisplayName: "<string>ChoiBot</string>", CFBundleExecutable: "<string>ChoiBot</string>",
+    CFBundleIconFile: "<string>ChoiBot</string>", CFBundlePackageType: "<string>APPL</string>",
+    LSMinimumSystemVersion: "<string>14.0</string>",
+  };
+  const ones = (log: string[]) => log.filter((l) => /^(codesign|ChoiBot-window) /.test(l));
+  // The launcher of today: the script app of version 1, and the app being made is gone.
+  const todays = (r: ReturnType<typeof run>) => {
+    expect(r.code).toBe(0);
+    expect(keys()).toEqual({ ...HEAD, CFBundleShortVersionString: "<string>1</string>", CFBundleVersion: "<string>1</string>", LSUIElement: "<true/>" });
+    expect(readFileSync(app("MacOS/ChoiBot"), "utf8")).toMatch(/^#!\/bin\/bash\n# ChoiBot\.app: starts the Linux system of ChoiBot/);
+    expect(mode(app("MacOS/ChoiBot"))).toBe(0o755);
+    expect(readFileSync(app("Resources/ChoiBot.icns"), "utf8")).toBe("made-up icns\n");
+    expect(r.out.split("\n")).toContain(TODAY);
+    expect(r.out).not.toContain(M2);
+    expect(exists(NEW())).toBe(false);
+  };
+
+  it("makes the window app when the program starts", () => {
+    restore(m, snap);
+    const prog = windowProgram(m);
+    const r = makeLauncher(m);
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(keys()).toEqual({
+      ...HEAD, CFBundleShortVersionString: "<string>2</string>", CFBundleVersion: "<string>2</string>",
+      NSPrincipalClass: "<string>NSApplication</string>", NSHighResolutionCapable: "<true/>",
+      NSAppTransportSecurity: "<dict>", NSAllowsLocalNetworking: "<true/>", ChoiBotWindow: "<string>2</string>",
+    });
+    expect(readFileSync(app("Info.plist"), "utf8")).toContain("  <key>ChoiBotWindow</key>\n  <string>2</string>\n");
+    expect(readFileSync(app("MacOS/ChoiBot"))).toEqual(readFileSync(prog));
+    expect(mode(app("MacOS/ChoiBot"))).toBe(0o755);
+    expect(readFileSync(app("Resources/ChoiBot.icns"), "utf8")).toBe("made-up icns\n");
+    // The signature comes first: the check runs the signed program in the app being made.
+    expect(ones(r.log)).toEqual([`codesign --force --sign - ${NEW()}`, "ChoiBot-window --check"]);
+    expect(r.out.split("\n")).toContain(M2);
+    expect(r.out).not.toContain(TODAY);
+    expect(exists(NEW())).toBe(false);
+  }, T);
+
+  it.each([["exits 1", "exit 1"], ["prints another line", 'echo "ChoiBot window 1"']])("keeps the launcher of today when the program %s", (_name, body) => {
+    restore(m, snap);
+    windowProgram(m, body);
+    const r = makeLauncher(m);
+    todays(r);
+    expect(r.err.split("\n")).toContain(M1);
+    expect(r.out).not.toContain(M1);
+  }, T);
+
+  it("keeps the launcher of today when the signature fails; the program does not run", () => {
+    restore(m, snap);
+    windowProgram(m);
+    const r = makeLauncher(m, { env: { FAKE_CODESIGN_RC: "1" } });
+    todays(r);
+    expect(r.err.split("\n")).toContain(M1);
+    expect(ones(r.log)).toEqual([`codesign --force --sign - ${NEW()}`]);
+  }, T);
+
+  it("keeps the launcher of today when the program hangs: the check stops after 10 s", () => {
+    restore(m, snap);
+    const pid = join(m.T, "hang.pid");
+    windowProgram(m, `echo $$ >"${pid}"\nexec /bin/sleep 60`);
+    const t0 = Date.now();
+    const r = makeLauncher(m);
+    const took = Date.now() - t0;
+    todays(r);
+    expect(r.err.split("\n")).toContain(M1);
+    expect(took).toBeGreaterThanOrEqual(8_000);
+    expect(took).toBeLessThan(15_000);
+    // The check is stopped, not left to run.
+    expect(() => process.kill(Number(readFileSync(pid, "utf8")), 0)).toThrow();
+  }, T);
+
+  it("no program (a release of before): the launcher of today, no M1, no signature", () => {
+    restore(m, snap);
+    const r = makeLauncher(m);
+    todays(r);
+    expect(r.err).toBe("");
+    expect(ones(r.log)).toEqual([]);
+  }, T);
+
+  it("an app of this name with another id stays; the program is not copied, signed or run", () => {
+    restore(m, snap);
+    windowProgram(m);
+    writeFileSync(app("Info.plist"), "<string>org.example.other</string>\n");
+    const r = makeLauncher(m);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("is not the launcher of ChoiBot: it stays as it is.");
+    expect(readFileSync(app("Info.plist"), "utf8")).toBe("<string>org.example.other</string>\n");
+    expect(r.log).toEqual([]);
+    expect(exists(NEW())).toBe(false);
+  }, T);
+});
+
+describe("the window app: start --app, and open", () => {
+  const APP = () => join(m.home, "Applications/ChoiBot.app");
+  const CLAIM = "made-up-claim-value-of-this-mac-0123456789";
+  const last = (out: string) => out.trimEnd().split("\n").at(-1);
+  // Any command of the made-up open (a browser or an app).
+  const anyOpen = (log: string[]) => log.filter((l) => /^open( |$)/.test(l));
+  const windowApp = () => { windowProgram(m); expect(makeLauncher(m).code).toBe(0); };
+
+  it("start --app starts the Linux system, prints the claim link as the last line and opens nothing", () => {
+    restore(m, snap);
+    windowApp();
+    choibot(m, ["stop"]);
+    writeFileSync(join(m.cb, "claim"), CLAIM);
+    answers(m, [LINK]);
+    const r = choibot(m, ["start", "--app"]);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(engineLines(r.log)).toEqual(["limactl start --tty=false choibot"]);
+    expect(last(r.out)).toBe(`page http://localhost:3100/first-run#k=${CLAIM}`);
+    expect(r.out.split("\n").filter((l) => l.startsWith("page "))).toHaveLength(1);
+    expect(anyOpen(r.log)).toEqual([]);
+    // No wait for the press: the window shows the page; the claim stays until a device is paired.
+    expect(readFileSync(join(m.cb, "claim"), "utf8")).toBe(CLAIM);
+    expect(r.out).not.toContain("press");
+  }, T);
+
+  const states: [string, string, boolean, boolean][] = [
+    ["open: the claim goes", OPEN, true, false],
+    ["locked: the claim stays", LOCKED, true, true],
+    ["link with no claim file", LINK, false, false],
+  ];
+  it.each(states)("start --app in the state %s; the page of the console is the last line", (_name, answer, claim, kept) => {
+    restore(m, snap);
+    windowApp();
+    if (claim) writeFileSync(join(m.cb, "claim"), CLAIM);
+    answers(m, [answer]);
+    const r = choibot(m, ["start", "--app"]);
+    expect(r.code).toBe(0);
+    expect(last(r.out)).toBe("page http://localhost:3100/");
+    expect(anyOpen(r.log)).toEqual([]);
+    expect(exists(join(m.cb, "claim"))).toBe(kept);
+  }, T);
+
+  it("start --app: a stop (another program on the port) has its ✖ line and no page line", () => {
+    restore(m, snap);
+    writeFileSync(join(m.fake, "listen"), "[::1]:3100\n");
+    answers(m, [OPEN]);
+    const r = choibot(m, ["start", "--app"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("✖ Another program listens on port 3100 of this Mac: a program on [::1]:3100.");
+    expect(r.out).not.toMatch(/^page /m);
+    expect(anyOpen(r.log)).toEqual([]);
+  }, T);
+
+  it.each([["--install"], ["--at-login"]])("start --app with %s ends with 2 and does nothing", (o) => {
+    restore(m, snap);
+    for (const args of [["start", "--app", o], ["start", o, "--app"]]) {
+      const r = choibot(m, args);
+      expect(r.code).toBe(2);
+      expect(r.err).toContain("✖ start --app takes no other option.");
+      expect(r.log).toEqual([]);
+    }
+  }, T);
+
+  it("open with the window app: open -a with no address; when the app does not open, the browser", () => {
+    restore(m, snap);
+    windowApp();
+    answers(m, [OPEN]);
+    let r = choibot(m, ["open"]);
+    expect(r.code).toBe(0);
+    expect(anyOpen(r.log)).toEqual([`open -a ${APP()}`]);
+    expect(r.out).toContain("ChoiBot is open: http://localhost:3100");
+    r = choibot(m, ["open"], { env: { FAKE_OPEN_APP_RC: "1" } });
+    expect(r.code).toBe(0);
+    expect(anyOpen(r.log)).toEqual([`open -a ${APP()}`, "open http://localhost:3100/"]);
+  }, T);
+
+  it("open with a claim: the words of the window; with an app that does not open, the words of the browser", () => {
+    restore(m, snap);
+    windowApp();
+    writeFileSync(join(m.cb, "claim"), CLAIM);
+    answers(m, [LINK, LINK, OPEN]);
+    let r = choibot(m, ["open"]);
+    expect(r.code).toBe(0);
+    expect(anyOpen(r.log)).toEqual([`open -a ${APP()}`]);
+    for (const l of T1) expect(r.out.split("\n")).toContain(l);
+    expect(exists(join(m.cb, "claim"))).toBe(false);
+    writeFileSync(join(m.cb, "claim"), CLAIM);
+    answers(m, [LINK, LINK, OPEN]);
+    r = choibot(m, ["open"], { env: { FAKE_OPEN_APP_RC: "1" } });
+    expect(r.code).toBe(0);
+    expect(anyOpen(r.log)).toEqual([`open -a ${APP()}`, `open http://localhost:3100/first-run#k=${CLAIM}`]);
+    expect(r.out).toContain("This browser is paired: it is the first device of ChoiBot.");
+    expect(r.out).not.toContain("own window");
+  }, T);
+
+  it("a launcher of today (no mark): open opens the browser, as before", () => {
+    restore(m, snap);
+    answers(m, [OPEN]);
+    const r = choibot(m, ["open"]);
+    expect(anyOpen(r.log)).toEqual(["open http://localhost:3100/"]);
   }, T);
 });

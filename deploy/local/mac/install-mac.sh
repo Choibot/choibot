@@ -10,11 +10,14 @@
 #                          pinned by its SHA-256 in engine.lock).
 #   3/5 Start Linux        the Linux system of ChoiBot starts. No folder of this Mac is shared.
 #   4/5 Install ChoiBot    guest-setup.sh of the release runs in the Linux system, to its end.
-#   5/5 Open ChoiBot       the browser opens the page with the claim link of this Mac.
+#   5/5 Open ChoiBot       ChoiBot opens in its own window (ChoiBot.app) with the claim link of
+#                          this Mac; when its window cannot be made, the browser opens it.
 # This file does steps 1 and 2, then the host command (~/.choibot/bin/choibot start) does the rest.
 #
-# No sudo and no password on this Mac. All files go into ~/.choibot, plus the launcher
+# No sudo and no password on this Mac. All files go into ~/.choibot, plus the app
 # ~/Applications/ChoiBot.app and the start at log-in ~/Library/LaunchAgents/com.choibot.vm.plist.
+# The window of the app has web data that macOS keeps in ~/Library under the id com.choibot.launcher
+# (WebKit, Caches, HTTPStorages, Cookies, Preferences, Saved Application State).
 # `choibot remove` takes all of it away. Nothing is sent to a server of ChoiBot.
 #
 # Written for the Mac's own bash (3.2): no feature of bash 4.
@@ -206,11 +209,15 @@ else
     || stop "Release $version has no Mac part (app/deploy/local/mac)." "The Mac needs a newer release of ChoiBot."
   mv -- "$RELEASE_DIR/x/app/deploy/local" "$src" && rm -rf -- "$RELEASE_DIR/x"
 fi
-# The picture of the launcher's icon (the console's own icon in the archive).
-icon=${TEST_DIR%/}/../../src/app/apple-icon.png
-if [ -z "$TEST_DIR" ]; then
-  mkdir -p "$RELEASE_DIR/x" && tar -xzf "$tarf" -C "$RELEASE_DIR/x" app/src/app/apple-icon.png 2>/dev/null
-  icon=$RELEASE_DIR/x/app/src/app/apple-icon.png
+# The picture of the launcher's icon: the Mac icon of the release (mac/app-icon.png, a round-cornered
+# square on a clear background). An older release has none: then the console's own icon in the archive.
+icon=$src/mac/app-icon.png
+if [ ! -f "$icon" ]; then
+  icon=${TEST_DIR%/}/../../src/app/apple-icon.png
+  if [ -z "$TEST_DIR" ]; then
+    mkdir -p "$RELEASE_DIR/x" && tar -xzf "$tarf" -C "$RELEASE_DIR/x" app/src/app/apple-icon.png 2>/dev/null
+    icon=$RELEASE_DIR/x/app/src/app/apple-icon.png
+  fi
 fi
 [ ! -f "$icon" ] || cp -- "$icon" "$BIN/choibot-icon.png"
 rm -rf -- "$RELEASE_DIR/x"
@@ -219,6 +226,15 @@ for t in choibot choibot.yaml engine.lock make-launcher.sh com.choibot.vm.plist;
   cp -- "$src/mac/$t" "$BIN/$t.new" && mv -f -- "$BIN/$t.new" "$BIN/$t" || stop "$BIN/$t could not be written."
 done
 chmod 0755 "$BIN/choibot" "$BIN/make-launcher.sh"
+# The Mac window program, when the release has it (a release built with no window program has none,
+# and the install goes on without it). make-launcher.sh below makes the window app from it. With no
+# program in the release, an old one of an earlier install goes: the app is the launcher of today.
+if [ -f "$src/mac/ChoiBot-window" ]; then
+  cp -- "$src/mac/ChoiBot-window" "$BIN/ChoiBot-window.new" && mv -f -- "$BIN/ChoiBot-window.new" "$BIN/ChoiBot-window" \
+    && chmod 0755 "$BIN/ChoiBot-window" || stop "$BIN/ChoiBot-window could not be written."
+else
+  rm -f -- "$BIN/ChoiBot-window"
+fi
 say "The host command: ~/.choibot/bin/choibot."
 
 # The launcher ChoiBot.app (made on this Mac: no download, so no download mark).

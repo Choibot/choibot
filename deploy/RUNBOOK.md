@@ -679,20 +679,59 @@ of the archive runs. The signatures cover `arch`, `file` and `sha256`: an index 
 pass as the index of the other. The hosted updater runs on x86_64 only: the ARM release has no
 updater file, and its v1 index gets no signature (the v1 signature is for that updater only).
 
+Each archive can also hold the Mac window program, `app/deploy/local/mac/ChoiBot-window` (mode
+0755): one universal Mac file for the two Mac chips (x86_64 and arm64), the same bytes in the two
+archives. It is optional. A Mac takes it from the archive of its own chip; an archive without it is
+a full release, and on a Mac ChoiBot then opens in the browser (the launcher of today).
+
 `build.sh` builds the release of the machine's chip. The ARM release is built on a GitHub-hosted
 Ubuntu 24.04 ARM machine by the workflow `.github/workflows/release-arm64.yaml`. The workflow starts
 by hand only. It has no secret and no key: it signs, publishes and pushes nothing. The same machine
 runs the build's own checks, the install test of a release (`release-layout.sh`) and the start and
 health test (`try.sh`, also `--strong`). The three files and their SHA-256 are the run's artifact
-(kept 7 days).
+(kept 7 days). The Mac window program comes from a second workflow,
+`.github/workflows/release-mac-window.yaml`, on a GitHub-hosted macOS 15 machine: by hand only, no
+secret, no key; the program and its SHA-256 are the artifact of its run (kept 7 days).
 
+The order: the commit is on public main first; then the Mac window program (step 0); then the
+x86_64 build (step 1); then the ARM run (step 2), which takes the same program by its SHA-256.
+
+0. The Mac window program. Start its workflow on main, at the commit of the release:
+
+   ```sh
+   gh workflow run release-mac-window.yaml --repo Choibot/choibot --ref main \
+     -f commit=<the 40-hex commit of the release>
+   gh run list --repo Choibot/choibot --workflow release-mac-window.yaml --limit 1
+   gh run watch <mac run id> --repo Choibot/choibot --exit-status
+   gh run view <mac run id> --repo Choibot/choibot --log | grep -F 'sha256 '
+   gh api repos/Choibot/choibot/actions/runs/<mac run id> \
+     --jq '.path, .event, .head_branch, .head_sha, .conclusion'
+   gh run download <mac run id> --repo Choibot/choibot --name mac-window-<commit> --dir <new empty folder>
+   (cd <that folder> && sha256sum -c SHA256SUMS)
+   sha256sum <that folder>/ChoiBot-window
+   ```
+
+   Keep the run id and the SHA-256 (the line `sha256 <hex>` of the log). The `gh api` lines are
+   `.github/workflows/release-mac-window.yaml`, `workflow_dispatch`, `main`, a commit id on main (check
+   it as in step 4) and `success`. The last command gives the same SHA-256 as the log.
+   The x86_64 build of step 1 adds the two flags
+   `--mac-window <that folder>/ChoiBot-window --mac-window-sha256 <hex>`, and the ARM run of step 2
+   gets the same run id and SHA-256 as the inputs `mac_window_run` and `mac_window_sha256`.
+   With no Mac run (no Mac machine, a failed run), the release goes on without the program: give
+   neither the flags nor the inputs. Each build then prints line B1 at its start and at its end,
+   `warning: the archive has no Mac window program (no --mac-window): on a Mac, ChoiBot opens in the browser`,
+   and a Mac gets the launcher of today.
 1. Cut the x86_64 release of the commit first, as before: built, proved and signed, NOT published.
+   Its `build.sh` gets `--mac-window <the folder of step 0>/ChoiBot-window --mac-window-sha256 <hex>`
+   (both or neither). `build.sh` checks the SHA-256 and the fat header (two slices, x86_64 and
+   arm64) before it downloads or builds anything.
 2. Start the workflow on main (`--ref main`), never on another branch:
 
    ```sh
    gh workflow run release-arm64.yaml --repo Choibot/choibot --ref main \
      -f commit=<the 40-hex commit of the x86_64 release> \
-     -F notes_of=@<the x86_64 output folder>/index-v2.json -f expires_days=90
+     -F notes_of=@<the x86_64 output folder>/index-v2.json -f expires_days=90 \
+     -f mac_window_run=<mac run id> -f mac_window_sha256=<the SHA-256 of step 0>
    gh run list --repo Choibot/choibot --workflow release-arm64.yaml --limit 1
    gh run watch <run id> --repo Choibot/choibot --exit-status
    ```
@@ -701,7 +740,10 @@ health test (`try.sh`, also `--strong`). The three files and their SHA-256 are t
    `trust` block (when the x86_64 index has one: the same signers text, given to `build.sh --trust`)
    of the x86_64 index, and an end time. Give the same `expires_days` as the x86_64 build. The
    commit must be on main. Without `notes_of` it is a proof build (`--unmerged`, no end time): never
-   publish it.
+   publish it. With `mac_window_run` and `mac_window_sha256` (both or neither), the run downloads
+   the artifact `mac-window-<commit>` of that Mac run (its own token, `actions: read`), checks its
+   SHA-256 against the input, and gives the program to `build.sh` (`--mac-window`). With no Mac run,
+   leave both out: the ARM archive then has no program, as the x86_64 one.
 3. Get the artifact into a new empty folder:
 
    ```sh
@@ -743,7 +785,18 @@ health test (`try.sh`, also `--strong`). The three files and their SHA-256 are t
      two ARM index files name the same archive). The ARM end time is some days after its own
      build, so it is not the x86_64 end time: it is not `null`, and it is at most 7 days after the
      x86_64 end (the first of the two lines). A later one: run the workflow again, with the same
-     `expires_days` as the x86_64 build.
+     `expires_days` as the x86_64 build;
+   - the SHA-256 of `app/deploy/local/mac/ChoiBot-window` is the same in both archives, and it is
+     the SHA-256 of step 0:
+
+     ```sh
+     tar -xzf <x86_64 folder>/choibot-*-linux-x64.tar.gz -O app/deploy/local/mac/ChoiBot-window | sha256sum
+     tar -xzf <folder>/choibot-*-linux-arm64.tar.gz -O app/deploy/local/mac/ChoiBot-window | sha256sum
+     ```
+
+     With no Mac run, tar says `Not found in archive` for both, and the two lines are the SHA-256
+     of no bytes (`e3b0c442…`): then neither archive has the program. When the two lines differ, or
+     only one tar says `Not found in archive`, do not sign.
 5. Sign as for x86_64: the same signers file, the same number of signatures, the same namespace.
    The person who started the run sends the SHA-256 of `index-v2-arm64.json` from the run's log
    over a second channel. Each signer:
@@ -778,4 +831,7 @@ and the scripts at the commit of the run. No signer builds the ARM archive on th
 and the build is not the same byte for byte twice: a signer cannot rebuild it and compare. What
 each signer can check is in step 4: the files are those of the run, the run is of the workflow file
 of main and of the commit, and its index says what the x86_64 index says. Node and gh in the archive are checked
-against the SHA-256 pins of `install.sh` at that commit, during the build.
+against the SHA-256 pins of `install.sh` at that commit, during the build. The Mac window program
+is the same case: a signature trusts the GitHub-hosted Mac machine of the run of step 0, its log
+and artifact, and the workflow file and the window sources at its commit. Steps 0 and 4 check that
+both archives hold the bytes of that run, and that the run is of the workflow file of main.

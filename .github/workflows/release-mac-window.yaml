@@ -1,0 +1,80 @@
+# The Mac window program of ONE commit (step 0 of a release): deploy/local/mac/window/build.sh
+# builds it on a GitHub-hosted macOS 15 machine, one universal file for the two Mac chips (x86_64
+# and arm64). It starts by hand only. It has no secret, no key and no login: it signs nothing,
+# publishes nothing and pushes nothing. The program (ChoiBot-window) and its SHA-256 (SHA256SUMS)
+# are the artifact of the run, mac-window-<commit>. The release takes it by its SHA-256: build.sh
+# --mac-window <file> --mac-window-sha256 <hex> on the release machine, and the same run id and
+# SHA-256 as inputs of release-arm64.yaml. deploy/RUNBOOK.md, "The release of 64-bit ARM", step 0.
+#
+# Input (it reaches the steps as an environment value, never as script text):
+#   commit        the commit to build: 40 hex characters, the commit of the release. It must be on
+#                 main (origin/main): else the job stops before the build.
+name: release-mac-window
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "The commit to build (40 hex characters)"
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: The input
+        run: |
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not 40 hex characters (a full commit id)"; exit 1; }
+          echo "The Mac window program of $COMMIT."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The machine and its tools
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::the checkout is not at $COMMIT"; exit 1; }
+          echo "macOS $(sw_vers -productVersion) on $(uname -m); $(swiftc --version 2>&1 | sed -n 1p)"
+          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || git fetch -q origin main:refs/remotes/origin/main
+          echo "origin/main: $(git rev-parse refs/remotes/origin/main)"
+          # The commit of a release is on public main first (deploy/RUNBOOK.md, step 0).
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main \
+            || { echo "::error::commit $COMMIT is not on main: put it on public main first (deploy/RUNBOOK.md, step 0)"; exit 1; }
+          [ -f deploy/local/mac/window/build.sh ] || { echo "::error::commit $COMMIT has no deploy/local/mac/window/build.sh"; exit 1; }
+
+      - name: The build (deploy/local/mac/window/build.sh)
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          bash deploy/local/mac/window/build.sh "$RUNNER_TEMP/out/ChoiBot-window" | tee "$RUNNER_TEMP/build.txt"
+
+      - name: The SHA-256 of the program
+        run: |
+          cd "$RUNNER_TEMP/out"
+          ls -l ChoiBot-window
+          shasum -a 256 ChoiBot-window | tee SHA256SUMS
+          sum=$(cut -d' ' -f1 SHA256SUMS)
+          [[ $sum =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no SHA-256 of ChoiBot-window"; exit 1; }
+          # The last line of build.sh names the same SHA-256.
+          [ "$(tail -n 1 "$RUNNER_TEMP/build.txt")" = "sha256 $sum" ] || { echo "::error::the last line of build.sh is not \"sha256 $sum\""; exit 1; }
+          head=$(od -An -tx1 -N4 ChoiBot-window | tr -d ' \n')
+          [ "$head" = cafebabe ] || { echo "::error::ChoiBot-window is not a universal Mac program ($head)"; exit 1; }
+          echo "lipo: $(lipo -archs ChoiBot-window)"
+          echo "::notice::ChoiBot-window of $COMMIT: sha256 $sum (run $GITHUB_RUN_ID)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-window-${{ env.COMMIT }}
+          path: |
+            ${{ runner.temp }}/out/ChoiBot-window
+            ${{ runner.temp }}/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

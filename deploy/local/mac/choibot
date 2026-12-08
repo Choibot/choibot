@@ -3,7 +3,8 @@
 #
 # ChoiBot runs in a Linux system of its own on this Mac: a virtual machine of the engine Lima, with
 # Apple's own driver (vz). This command makes the Linux system, starts it, sets it up, and opens the
-# page of ChoiBot in the browser. install-mac.sh (the pasted line) puts it in ~/.choibot/bin.
+# page of ChoiBot: in its own window (the window app ChoiBot.app) or in the browser. install-mac.sh
+# (the pasted line) puts it in ~/.choibot/bin.
 #
 #   choibot start            start the Linux system and open ChoiBot (the first start sets it up)
 #   choibot stop             stop ChoiBot and its Linux system
@@ -18,9 +19,14 @@
 #   choibot remove           remove ChoiBot from this Mac (it asks: "Keep your data?")
 #   choibot <other>          the console's own command in the Linux system (choibot pair, ...)
 #
+# `choibot start --app` is the start of the window app ChoiBot.app: the same start, then the line
+# "page <address>" as the last line of the output. It opens nothing and does not wait.
+#
 # The places on this Mac: ~/.choibot (this command, the engine, the Linux system, the settings in
-# ~/.choibot/state.json), ~/Applications/ChoiBot.app (the launcher) and
-# ~/Library/LaunchAgents/com.choibot.vm.plist (the start at log-in). Nothing else.
+# ~/.choibot/state.json), ~/Applications/ChoiBot.app (the app) and
+# ~/Library/LaunchAgents/com.choibot.vm.plist (the start at log-in). Nothing else. The window of the
+# app has web data that macOS keeps in ~/Library under the id com.choibot.launcher; `remove`
+# deletes it too.
 # No sudo and no password on this Mac. Each download is https only and pinned by its SHA-256 or
 # checked by the signatures of the release. Nothing is sent to a server of ChoiBot.
 #
@@ -50,7 +56,7 @@ GUEST_SETUP=/usr/local/lib/choibot-setup     # the set-up files in the Linux sys
 GUEST_STATE=/var/lib/choibot-local           # guest-setup.sh's own folder (root's)
 GUEST_DATA=/mnt/lima-$DISK
 SETUP_FILES="guest-setup.sh wsl.conf chrony-local.conf release-signers"
-TOOL_FILES="choibot choibot.yaml engine.lock make-launcher.sh com.choibot.vm.plist"
+TOOL_FILES="choibot choibot.yaml engine.lock make-launcher.sh com.choibot.vm.plist"  # not ChoiBot-window: optional, see cmd_update
 NAMESPACE=choibot-release
 MIN_SIGNATURES=2
 
@@ -534,6 +540,22 @@ browser() { # <address>: the default browser of this Mac
   say "The browser did not open. Open this address in your browser:"
   say "$1"
 }
+# ChoiBot.app is the window app: its Info.plist has our id and the mark that make-launcher.sh
+# writes only for the window app. The launcher of today has no mark; an app of another maker has
+# another id.
+window_app() {
+  grep -q "<string>$LAUNCHER_ID</string>" "$LAUNCHER/Contents/Info.plist" 2>/dev/null \
+    && grep -q '<key>ChoiBotWindow</key>' "$LAUNCHER/Contents/Info.plist" 2>/dev/null
+}
+# The page for the person: the window app when it is there, else the browser. The window app gets
+# its address itself (from `start --app`), so no address goes on its command line. When the app
+# does not open, the browser opens the address. SHOWN tells the words after it which one opened.
+SHOWN=''
+show() { # <address>
+  if window_app && open -a "$LAUNCHER" 2>/dev/null; then SHOWN=window; return 0; fi
+  SHOWN=browser
+  browser "$1"
+}
 open_page() {
   port_check
   page_wait
@@ -541,9 +563,14 @@ open_page() {
   if [ "$st" = link ] && [ -s "$CLAIM_FILE" ]; then
     # Once more just before the claim link: a program can start on the port during the wait.
     port_check
-    browser "$(page)/first-run#k=$(cat "$CLAIM_FILE")"
-    say "Your browser opens the page of ChoiBot. On it, press \"This is my console\"."
-    say "This browser becomes the first device of ChoiBot. This step waits for your press (at most 15 minutes)."
+    show "$(page)/first-run#k=$(cat "$CLAIM_FILE")"
+    if [ "$SHOWN" = window ]; then
+      say "ChoiBot opens in its own window. On it, press \"This is my console\"."
+      say "This window becomes the first device of ChoiBot. This step waits for your press (at most 15 minutes)."
+    else
+      say "Your browser opens the page of ChoiBot. On it, press \"This is my console\"."
+      say "This browser becomes the first device of ChoiBot. This step waits for your press (at most 15 minutes)."
+    fi
     n=0
     while [ "$(first_state)" != open ]; do
       n=$((n + 1))
@@ -554,14 +581,35 @@ open_page() {
       sleep 2
     done
     rm -f -- "$CLAIM_FILE"
-    say "This browser is paired: it is the first device of ChoiBot."
+    if [ "$SHOWN" = window ]; then
+      say "The ChoiBot window is paired: it is the first device of ChoiBot."
+    else
+      say "This browser is paired: it is the first device of ChoiBot."
+    fi
   elif [ "$st" = locked ] || [ "$st" = link ]; then
-    browser "$(page)/"
+    show "$(page)/"
     say "No device is paired yet. For a pairing code, run: $ME pair"
   else
     [ "$st" != open ] || rm -f -- "$CLAIM_FILE"
-    browser "$(page)/"
+    show "$(page)/"
     say "ChoiBot is open: $(page)"
+  fi
+}
+# The address for the window app (`start --app`): the same checks as open_page, then one line
+# "page <address>", the last line of the output (the app reads it). It opens nothing and does not
+# wait for the press: the window itself shows the page.
+app_page() {
+  port_check
+  page_wait
+  st=$(first_state)
+  if [ "$st" = link ] && [ -s "$CLAIM_FILE" ]; then
+    # Once more just before the claim link, as in open_page.
+    port_check
+    printf 'page %s\n' "$(page)/first-run#k=$(cat "$CLAIM_FILE")"
+  else
+    # A paired device: the claim is not needed any more (as in open_page).
+    [ "$st" != open ] || rm -f -- "$CLAIM_FILE"
+    printf 'page %s/\n' "$(page)"
   fi
 }
 
@@ -569,10 +617,12 @@ open_page() {
 need_state() { st_load || stop "ChoiBot is not installed on this Mac." "Paste the install line again."; }
 
 cmd_start() {
-  install=0 at_login=0
+  install=0 at_login=0 app=0
   for a in "$@"; do
-    case $a in --install) install=1 ;; --at-login) at_login=1 ;; *) bad "Unknown option of start: $a" ;; esac
+    case $a in --install) install=1 ;; --at-login) at_login=1 ;; --app) app=1 ;; *) bad "Unknown option of start: $a" ;; esac
   done
+  # --app is only the start of the window app: never with the steps of the install or the start at log-in.
+  [ "$app" = 0 ] || [ "$install$at_login" = 00 ] || bad "start --app takes no other option."
   [ "$install" = 0 ] || STEPS=5
   st_load || st_new
   # At log-in: only a Linux system whose set-up is done starts, with no browser.
@@ -617,6 +667,11 @@ cmd_start() {
     setup_guest
   fi
   [ "$at_login" = 0 ] || exit 0
+  # The window app: its address as the last line, and nothing opens (open_page does not run).
+  if [ "$app" = 1 ]; then
+    app_page
+    return 0
+  fi
   step 5 "Open ChoiBot"
   open_page
   say "They work while this computer is awake."
@@ -706,7 +761,19 @@ cmd_update() {
     cp -- "$src/mac/$f" "$BIN/$f.new" && mv -f -- "$BIN/$f.new" "$BIN/$f" || stop "$BIN/$f could not be written."
   done
   chmod 0755 "$BIN/choibot" "$BIN/make-launcher.sh" 2>/dev/null
-  if [ -z "$TEST_DIR" ] && tar -xzf "$R_TAR" -C "$RELEASE_DIR" app/src/app/apple-icon.png 2>/dev/null; then
+  # The Mac window program is optional: a release built with no window program has none. Then the
+  # old program goes too, so make-launcher.sh below makes the launcher of today.
+  if [ -f "$src/mac/ChoiBot-window" ]; then
+    cp -- "$src/mac/ChoiBot-window" "$BIN/ChoiBot-window.new" && mv -f -- "$BIN/ChoiBot-window.new" "$BIN/ChoiBot-window" \
+      && chmod 0755 "$BIN/ChoiBot-window" || stop "$BIN/ChoiBot-window could not be written."
+  else
+    rm -f -- "$BIN/ChoiBot-window"
+  fi
+  # The icon of the launcher: the Mac icon of the release; an older release has none, then the
+  # console's own icon in the archive.
+  if [ -f "$src/mac/app-icon.png" ]; then
+    cp -- "$src/mac/app-icon.png" "$BIN/choibot-icon.png.new" && mv -f -- "$BIN/choibot-icon.png.new" "$BIN/choibot-icon.png"
+  elif [ -z "$TEST_DIR" ] && tar -xzf "$R_TAR" -C "$RELEASE_DIR" app/src/app/apple-icon.png 2>/dev/null; then
     mv -f -- "$RELEASE_DIR/app/src/app/apple-icon.png" "$BIN/choibot-icon.png"
   fi
   rm -rf -- "$RELEASE_DIR/app"
@@ -764,6 +831,31 @@ cmd_shell() {
   gsh sudo -iu choibot
 }
 
+# The window app can still run when remove starts (Cmd+W closes its window, not the app). It stops
+# first, so that it does not write its settings and its window state again after they are deleted.
+# Its processes: the ones of this user whose program is exactly $LAUNCHER/Contents/MacOS/ChoiBot
+# (on a Mac, comm is the full path of the program; a plain string compare, no pattern). TERM
+# first, at most 5 s for the end, then KILL. No AppleScript: it would ask for a right first.
+app_stop() {
+  prog=$LAUNCHER/Contents/MacOS/$NAME
+  pids=$(ps -U "$(id -u)" -o pid= -o comm= 2>/dev/null | while read -r pid comm; do
+    [ "$comm" = "$prog" ] && is_num "$pid" && printf '%s\n' "$pid"
+  done)
+  [ -n "$pids" ] || return 0
+  kill $pids 2>/dev/null
+  n=0
+  while [ "$n" -lt 5 ]; do
+    left=''
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && left="$left $pid"; done
+    pids=$left
+    [ -n "$pids" ] || return 0
+    sleep 1
+    n=$((n + 1))
+  done
+  kill -9 $pids 2>/dev/null
+  return 0
+}
+
 cmd_remove() {
   [ -d "$CB" ] || [ -d "$LAUNCHER" ] || [ -d "$LAUNCHER_NEW" ] || [ -f "$LOGIN_ITEM" ] || { say "ChoiBot is not on this Mac."; return 0; }
   st_load >/dev/null 2>&1 || S_ENGINE=$(lock_get engine_version 2>/dev/null)
@@ -779,9 +871,27 @@ cmd_remove() {
   awake_stop
   launchctl bootout "gui/$(id -u)/$LOGIN_LABEL" >/dev/null 2>&1
   rm -f -- "$LOGIN_ITEM"
-  # The same match as make-launcher.sh: an app of another maker with this name stays.
-  if [ -f "$LAUNCHER/Contents/Info.plist" ] && grep -q "<string>$LAUNCHER_ID</string>" "$LAUNCHER/Contents/Info.plist"; then rm -rf -- "$LAUNCHER"; fi
+  # The same match as make-launcher.sh: an app of another maker with this name stays. web=1: the
+  # app was ours or no app is there, so the web data of our id goes too (else it stays).
+  web=0
+  if [ ! -e "$LAUNCHER" ]; then
+    web=1
+  elif [ -f "$LAUNCHER/Contents/Info.plist" ] && grep -q "<string>$LAUNCHER_ID</string>" "$LAUNCHER/Contents/Info.plist"; then
+    app_stop
+    rm -rf -- "$LAUNCHER"
+    web=1
+  fi
   rm -rf -- "$LAUNCHER_NEW"
+  if [ "$web" = 1 ]; then
+    # The web data that macOS keeps for the window of the app, each place by its full name (no
+    # pattern). defaults first: it also clears the copy of the app's settings that macOS keeps in
+    # memory. A Mac with no such data gives an error here, which is not shown.
+    defaults delete "$LAUNCHER_ID" >/dev/null 2>&1
+    lib=$HOME/Library
+    rm -rf -- "$lib/WebKit/$LAUNCHER_ID" "$lib/Caches/$LAUNCHER_ID" "$lib/HTTPStorages/$LAUNCHER_ID" \
+      "$lib/HTTPStorages/$LAUNCHER_ID.binarycookies" "$lib/Cookies/$LAUNCHER_ID.binarycookies" \
+      "$lib/Preferences/$LAUNCHER_ID.plist" "$lib/Saved Application State/$LAUNCHER_ID.savedState"
+  fi
   if [ -x "$(limactl_path)" ] && [ -n "$(vm_status)" ]; then
     lima stop -f "$VM" >/dev/null 2>&1
     lima delete -f "$VM" >/dev/null 2>&1 || stop "The engine could not delete the Linux system." "Run: $ME remove again."

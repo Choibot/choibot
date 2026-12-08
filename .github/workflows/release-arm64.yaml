@@ -14,6 +14,13 @@
 #                 text) become those of this one (build.sh --notes-of, --root-floor, --revoke,
 #                 --security, --trust), and the build gets an end time.
 #   expires_days  a published release ends this many days after its build: 1 to 400 (default 90).
+#   mac_window_run, mac_window_sha256  (both or neither; empty by default) the run id of
+#                 release-mac-window.yaml at the same commit, and the SHA-256 of its program (64 hex):
+#                 the one the x86_64 build took. The step "The Mac window program" checks the run (of
+#                 release-mac-window.yaml, ended with success, started by hand), downloads the
+#                 artifact mac-window-<commit> of that run (the job's own token, actions: read) and
+#                 checks the SHA-256; build.sh gets --mac-window and --mac-window-sha256. Without them
+#                 the archive has no Mac window program (build.sh prints line B1).
 name: release-arm64
 on:
   workflow_dispatch:
@@ -32,8 +39,19 @@ on:
         required: false
         type: string
         default: "90"
+      mac_window_run:
+        description: "Empty, or the run id of release-mac-window at the same commit (with mac_window_sha256)"
+        required: false
+        type: string
+        default: ""
+      mac_window_sha256:
+        description: "Empty, or the SHA-256 of the Mac window program of that run (64 hex, with mac_window_run)"
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -45,6 +63,8 @@ jobs:
       COMMIT: ${{ inputs.commit }}
       NOTES_OF: ${{ inputs.notes_of }}
       EXPIRES_DAYS: ${{ inputs.expires_days || '90' }}
+      MAC_RUN: ${{ inputs.mac_window_run }}
+      MAC_SHA256: ${{ inputs.mac_window_sha256 }}
     steps:
       - name: The inputs
         run: |
@@ -54,6 +74,16 @@ jobs:
             echo "A published release of $COMMIT: the notes of the x86_64 index, an end $EXPIRES_DAYS days after the build."
           else
             echo "A proof build of $COMMIT: no end time."
+          fi
+          [[ $MAC_RUN =~ ^([1-9][0-9]{0,19})?$ ]] || { echo "::error::mac_window_run is not a run id (digits)"; exit 1; }
+          [[ $MAC_SHA256 =~ ^([0-9a-f]{64})?$ ]] || { echo "::error::mac_window_sha256 is not a SHA-256 (64 lowercase hex)"; exit 1; }
+          if [ -n "$MAC_RUN$MAC_SHA256" ] && { [ -z "$MAC_RUN" ] || [ -z "$MAC_SHA256" ]; }; then
+            echo "::error::give mac_window_run and mac_window_sha256 together, or neither"; exit 1
+          fi
+          if [ -n "$MAC_RUN" ]; then
+            echo "The Mac window program: run $MAC_RUN of release-mac-window, sha256 $MAC_SHA256."
+          else
+            echo "No Mac window program: on a Mac, ChoiBot opens in the browser."
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,6 +106,28 @@ jobs:
           sudo loginctl enable-linger "$USER"
           for i in $(seq 1 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
+
+      - name: The Mac window program (the artifact of release-mac-window)
+        if: env.MAC_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The run first: a run of the workflow file release-mac-window.yaml (by the id of that
+          # file, and by its name), ended with success, started by hand. Else nothing of it is used.
+          wf=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-mac-window.yaml" --jq .id) \
+            || { echo "::error::the workflow release-mac-window.yaml of this repository could not be read"; exit 1; }
+          seen=$(gh run view "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --json workflowDatabaseId,workflowName,conclusion,event \
+            --jq '"\(.workflowDatabaseId) \(.workflowName) \(.conclusion) \(.event)"') \
+            || { echo "::error::run $MAC_RUN could not be read"; exit 1; }
+          [ "$seen" = "$wf release-mac-window success workflow_dispatch" ] \
+            || { echo "::error::run $MAC_RUN is not a run of release-mac-window.yaml that ended with success and was started by hand (it is: $seen)"; exit 1; }
+          # The artifact of that run at this commit (another commit has another name), then the
+          # SHA-256 of the input: the one the x86_64 build took.
+          gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" -n "mac-window-$COMMIT" -D "$RUNNER_TEMP/macwin"
+          ls -l "$RUNNER_TEMP/macwin"
+          got=$(sha256sum <"$RUNNER_TEMP/macwin/ChoiBot-window" | cut -d' ' -f1)
+          [ "$got" = "$MAC_SHA256" ] || { echo "::error::ChoiBot-window of run $MAC_RUN has the SHA-256 $got, not mac_window_sha256"; exit 1; }
+          echo "ChoiBot-window of run $MAC_RUN: sha256 $got, as given."
 
       - name: The build (scripts/release/build.sh)
         run: |
@@ -104,6 +156,7 @@ jobs:
             fi
             echo "From the x86_64 index: rootFloor $floor, rootRevoked [${revoked}], security $security, a trust block: $trust."
           fi
+          [ -z "$MAC_RUN" ] || flags+=(--mac-window "$RUNNER_TEMP/macwin/ChoiBot-window" --mac-window-sha256 "$MAC_SHA256")
           s=$SECONDS
           bash scripts/release/build.sh --ref "$COMMIT" --out "$RUNNER_TEMP/rel" "${flags[@]}" 2>&1 | tee "$RUNNER_TEMP/build.txt"
           echo "build seconds: $((SECONDS - s))"

@@ -2,6 +2,7 @@
 // build, no download): the first-parent count, or a public tree's release-source.json, and the
 // refusals of the format (release-format.md section 2). A small git repo of its own for each case.
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,6 +12,10 @@ import { ARCHES, ROOT_PARTS, WORK_PREFIX, tarName } from "./release.mjs";
 const BUILD = join(process.cwd(), "scripts", "release", "build.sh");
 const SRC_A = "a".repeat(40), SRC_B = "b".repeat(40), SRC_C = "c".repeat(40);
 const source = (version: number, commit: string) => `${JSON.stringify({ v: 1, version, commit })}\n`;
+// B1: the line of a build with no Mac window program (at its start and again at its end). The
+// tests of the other warnings count them without it.
+const B1 = "warning: the archive has no Mac window program (no --mac-window): on a Mac, ChoiBot opens in the browser";
+const warnings = (all: string) => all.split("\n").filter((l) => l.startsWith("warning:") && l !== B1);
 
 // This tree holds release-source.json (the export writes it): its releases keep the number of
 // their source commit.
@@ -201,7 +206,6 @@ describe("build.sh: a published release, checked before the build", () => {
   });
 
   it("a published release without --updater-from: one warning line, not a refusal; none with it, none for a local release", () => {
-    const warnings = (all: string) => all.split("\n").filter((l) => l.startsWith("warning:"));
     const published = ["--expires-days", "90", "--notes-file", notes("One line.\n"), "--scan", tool(false)];
     const r = build(...published);
     expect(r.err).toMatch(PAST);
@@ -302,7 +306,6 @@ describe("build.sh: index v2 flags, checked before the build", () => {
   });
 
   it("a later commit on main that changes the updater: the list and a warning, not a refusal; --unmerged skips it", () => {
-    const warnings = (all: string) => all.split("\n").filter((l) => l.startsWith("warning:"));
     const WARNING = `warning: origin/main of ${other} has later commits that change the updater (listed above); give the newest, or agree on the older one`;
     writeFileSync(join(other, "image", "update", "choibot-update"), "#!/usr/bin/env python3\nprint(3)\n");
     git("commit", "-q", "-a", "-m", "a later updater");
@@ -330,7 +333,7 @@ describe("build.sh: index v2 flags, checked before the build", () => {
     const r = build("--updater-from", other, "--updater-commit", good);
     expect(r.err).toMatch(PAST);
     expect(r.out).toContain("  no later commit on origin/main changes image/update/choibot-update\n");
-    expect(r.all.split("\n").filter((l) => l.startsWith("warning:"))).toEqual([]);
+    expect(warnings(r.all)).toEqual([]);
   });
 
   it("the later-updater warning is also a last line of the build, after a warning given before it", () => {
@@ -733,7 +736,7 @@ describe("build.sh: the chip of the machine", () => {
     // Good flags go on (here: the commit is looked at next); no updater warning on aarch64.
     const r = build("aarch64", "--expires-days", "90", "--notes-of", of);
     expect(r.err).toMatch(PAST);
-    expect(r.all.split("\n").filter((l) => l.startsWith("warning:"))).toEqual([]);
+    expect(warnings(r.all)).toEqual([]);
   });
 
   it("--trust with --notes-of on aarch64 (the signers text of the x86_64 trust block): checked early as on x86_64", () => {
@@ -772,5 +775,388 @@ describe("build.sh: the chip of the machine", () => {
     expect(build("aarch64", "--updater-commit", "1".repeat(40)).err).toBe(msg);
     expect(build("aarch64", "--updater-from", dir).err).toBe(msg);
     expect(build("x86_64", "--updater-from", dir).err).toBe("✖ --updater-from needs --updater-commit <40 hex>");
+  });
+});
+
+// The Mac window program (--mac-window, --mac-window-sha256): a universal Mac file of two chips,
+// built by .github/workflows/release-mac-window.yaml, pinned by its SHA-256. Every refusal comes
+// before any download (the commit is not even looked at). The seam of the accept case: the run
+// goes on to the next check, the commit (here "no-such-commit-here is not a commit"), which needs
+// no network. A release never waits for the program: with no flag, line B1, and the build goes on.
+describe("build.sh: the Mac window program, checked before the build", () => {
+  let dir: string;
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: tmpdir(), LANG: "C.UTF-8" };
+  const build = (...args: string[]) => {
+    const r = spawnSync("bash", [BUILD, "--ref", "no-such-commit-here", "--out", join(dir, "out"), ...args], { encoding: "utf8", env });
+    return { code: r.status, err: r.stderr.trim().split("\n").at(-1) ?? "", all: r.stderr, out: r.stdout };
+  };
+  const PAST = /no-such-commit-here is not a commit/;
+  const X86 = 0x01000007, ARM = 0x0100000c;
+  // A made-up universal header: the magic, the slice count, then one fat_arch (20 bytes) per slice,
+  // all big-endian; then some bytes of "program".
+  const fat = (cpus: number[], magic = 0xcafebabe, count = cpus.length) => {
+    const b = Buffer.alloc(8 + 20 * cpus.length + 64, 0x5a);
+    b.writeUInt32BE(magic, 0);
+    b.writeUInt32BE(count, 4);
+    cpus.forEach((c, k) => {
+      const at = 8 + 20 * k;
+      b.writeUInt32BE(c, at);
+      b.writeUInt32BE(k === 0 ? 3 : 0, at + 4);
+      b.writeUInt32BE(0x4000 * (k + 1), at + 8);
+      b.writeUInt32BE(0x40, at + 12);
+      b.writeUInt32BE(14, at + 16);
+    });
+    return b;
+  };
+  const put = (name: string, bytes: Buffer) => { writeFileSync(join(dir, name), bytes); return join(dir, name); };
+  const sum = (f: string) => createHash("sha256").update(readFileSync(f)).digest("hex");
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "release-mac-window-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it("the two flags come together", () => {
+    const f = put("ChoiBot-window", fat([X86, ARM]));
+    expect(build("--mac-window", f).err).toBe("✖ --mac-window needs --mac-window-sha256 <64 lowercase hex>");
+    expect(build("--mac-window-sha256", sum(f)).err).toBe("✖ --mac-window-sha256 needs --mac-window <file>");
+  });
+
+  it("refuses a sum of another form", () => {
+    const f = put("ChoiBot-window", fat([X86, ARM]));
+    for (const bad of [sum(f).toUpperCase(), sum(f).slice(0, 63), `${sum(f)}0`, `${sum(f).slice(0, 63)}g`, ` ${sum(f).slice(1)}`]) {
+      expect([bad, build("--mac-window", f, "--mac-window-sha256", bad).err]).toEqual([bad, "✖ --mac-window-sha256 is not a SHA-256 (64 lowercase hex)"]);
+    }
+  });
+
+  it("refuses a file that is not there, and a file whose sum differs", () => {
+    const f = put("ChoiBot-window", fat([X86, ARM]));
+    const none = join(dir, "none");
+    expect(build("--mac-window", none, "--mac-window-sha256", sum(f)).err).toBe(`✖ --mac-window ${none} is not a file`);
+    expect(build("--mac-window", dir, "--mac-window-sha256", sum(f)).err).toBe(`✖ --mac-window ${dir} is not a file`);
+    const other = "0".repeat(64);
+    expect(build("--mac-window", f, "--mac-window-sha256", other).err).toBe(`✖ --mac-window ${f} has the SHA-256 ${sum(f)}, not the one of --mac-window-sha256 (${other})`);
+  });
+
+  it("refuses a file that is not a universal program of the two Mac chips", () => {
+    const cases: [Buffer, string][] = [
+      [Buffer.from("feedface", "hex"), "is not a universal Mac program: its first 4 bytes are feedface, not cafebabe"],
+      [Buffer.from("cffaedfe07000001030000000200000000000000", "hex"), "is not a universal Mac program: its first 4 bytes are cffaedfe, not cafebabe"],
+      [Buffer.alloc(0), "is not a universal Mac program: its first 4 bytes are none, not cafebabe"],
+      [fat([X86]), "has not 2 slices (x86_64 and arm64): bytes 4-7 are 00000001"],
+      [fat([X86, ARM, 0x00000007]), "has not 2 slices (x86_64 and arm64): bytes 4-7 are 00000003"],
+      [fat([X86, ARM], 0xcafebabe, 2).subarray(0, 6), "has not 2 slices (x86_64 and arm64): bytes 4-7 are 0000"],
+      [fat([X86, X86]), "is not of the two Mac chips: its cputypes are 01000007 and 01000007 (x86_64 is 01000007, arm64 is 0100000c)"],
+      [fat([ARM, 0x00000007]), "is not of the two Mac chips: its cputypes are 0100000c and 00000007 (x86_64 is 01000007, arm64 is 0100000c)"],
+      [fat([X86, ARM]).subarray(0, 30), "is not of the two Mac chips: its cputypes are 01000007 and 0100 (x86_64 is 01000007, arm64 is 0100000c)"],
+    ];
+    for (const [bytes, why] of cases) {
+      const f = put("bad", bytes);
+      expect(build("--mac-window", f, "--mac-window-sha256", sum(f)).err).toBe(`✖ --mac-window ${f} ${why}`);
+    }
+  });
+
+  it("accepts a made-up universal header (x86_64 and arm64, in either order): the run goes on to the commit, with no B1", () => {
+    for (const cpus of [[X86, ARM], [ARM, X86]]) {
+      const f = put("ChoiBot-window", fat(cpus));
+      const r = build("--mac-window", f, "--mac-window-sha256", sum(f));
+      expect(r.err).toMatch(PAST);
+      expect(r.all).not.toContain("Mac window program");
+    }
+  });
+
+  it("with no flag: B1 once at the start (before the commit is looked at), and the build goes on; --print-version: no B1 and no check", () => {
+    const r = build();
+    expect(r.err).toMatch(PAST);
+    expect(r.all.split("\n").filter((l) => l === B1)).toEqual([B1]);
+    expect(r.all.indexOf(B1)).toBeLessThan(r.all.indexOf("✖ "));
+    const p = spawnSync("bash", [BUILD, "--ref", "no-such-commit-here", "--print-version"], { encoding: "utf8", env });
+    expect(p.stderr).toMatch(PAST);
+    expect(p.stderr).not.toContain(B1);
+    // --print-version builds nothing: the file is not read (the pair rule still holds).
+    const bad = put("bad", Buffer.from("feedface", "hex"));
+    const q = spawnSync("bash", [BUILD, "--ref", "no-such-commit-here", "--print-version", "--mac-window", bad, "--mac-window-sha256", "0".repeat(64)], { encoding: "utf8", env });
+    expect(q.stderr).toMatch(PAST);
+  });
+
+  it("B1 is also a last line of the build, just before the updater warning (no test here reaches the end of a build: the text is read)", () => {
+    const text = readFileSync(BUILD, "utf8");
+    const lines = text.trimEnd().split("\n");
+    expect(lines.at(-2)).toBe(`[ -z "$MAC_WINDOW_WARNING" ] || printf '%s\\n' "$MAC_WINDOW_WARNING" >&2`);
+    expect(text).toContain(`MAC_WINDOW_WARNING="${B1}"`);
+    // B1 is set with the other early checks, before the commit and before any download.
+    expect(text.indexOf(`MAC_WINDOW_WARNING="${B1}"`)).toBeLessThan(text.indexOf('step "the commit"'));
+    expect(text.indexOf(`MAC_WINDOW_WARNING="${B1}"`)).toBeLessThan(text.indexOf("fetch() {"));
+  });
+
+  it("the install step: after git archive, mode 0755 whatever the umask, the later chmod keeps it", () => {
+    const text = readFileSync(BUILD, "utf8");
+    const a = text.indexOf('if [ -n "$MAC_WINDOW" ]; then\n  # The Mac window program into the stage');
+    const fi = text.indexOf("\nfi\n", a) + 4;
+    const b = text.indexOf("chmod -R u+rwX,go+rX,go-w,ug-s,-t");
+    expect(a).toBeGreaterThan(text.indexOf('git -C "$REPO" archive --format=tar "$COMMIT" | tar -x -C "$STAGE/app"'));
+    expect(a).toBeLessThan(text.indexOf('step "its packages'));
+    expect(b).toBeGreaterThan(fi);
+    const f = put("ChoiBot-window", fat([X86, ARM]));
+    const stage = join(dir, "stage");
+    mkdirSync(join(stage, "app", "deploy", "local", "mac"), { recursive: true });
+    const script = `set -euo pipefail\nsay() { :; }\ndie() { echo "$*" >&2; exit 1; }\numask 077\n${text.slice(a, fi)}${text.slice(b, text.indexOf("\n", b))}\n`;
+    writeFileSync(join(dir, "run.sh"), script);
+    const r = spawnSync("bash", [join(dir, "run.sh")], { encoding: "utf8", env: { ...env, STAGE: stage, MAC_WINDOW: f } });
+    expect(r.stderr).toBe("");
+    const to = join(stage, "app", "deploy", "local", "mac", "ChoiBot-window");
+    expect(statSync(to).isFile()).toBe(true);
+    expect(statSync(to).mode & 0o7777).toBe(0o755);
+    expect(sum(to)).toBe(sum(f));
+  });
+
+  it("the tar is read back for the program when it was given: there, mode 0755, the bytes of its SHA-256", () => {
+    const text = readFileSync(BUILD, "utf8");
+    const a = text.indexOf('if [ -n "$MAC_WINDOW" ]; then\n  # The Mac window program, read back');
+    const fi = text.indexOf("\nfi\n", a) + 4;
+    expect(a).toBeGreaterThan(text.indexOf('tar -tzf "$REL/$NAME" > "$WORK/names.txt"'));
+    expect(a).toBeLessThan(text.indexOf('step "$INDEX"'));
+    const script = `set -euo pipefail\ndie() { printf '✖ %s\\n' "$*" >&2; exit 1; }\n${text.slice(a, fi)}`;
+    writeFileSync(join(dir, "run.sh"), script);
+    const program = fat([X86, ARM]);
+    const want = createHash("sha256").update(program).digest("hex");
+    // A tar as build.sh makes it, and its two lists.
+    const tarOf = (mode: number, bytes: Buffer | null) => {
+      const stage = mkdtempSync(join(dir, "stage-"));
+      mkdirSync(join(stage, "app", "deploy", "local", "mac"), { recursive: true });
+      writeFileSync(join(stage, "app", "server.txt"), "x");
+      if (bytes) {
+        writeFileSync(join(stage, "app", "deploy", "local", "mac", "ChoiBot-window"), bytes);
+        execFileSync("chmod", [mode.toString(8), join(stage, "app", "deploy", "local", "mac", "ChoiBot-window")]);
+      }
+      const work = mkdtempSync(join(dir, "work-"));
+      execFileSync("bash", ["-c", 'tar --sort=name --owner=0 --group=0 --numeric-owner --format=gnu -C "$1" -cf - app | gzip -n > "$2/r.tar.gz" && tar -tvzf "$2/r.tar.gz" > "$2/list.txt" && tar -tzf "$2/r.tar.gz" > "$2/names.txt"', "x", stage, work]);
+      return work;
+    };
+    const run = (work: string, given: string) => {
+      const r = spawnSync("bash", [join(dir, "run.sh")], { encoding: "utf8", env: { ...env, WORK: work, REL: work, NAME: "r.tar.gz", MAC_WINDOW: given, MAC_WINDOW_SHA256: want } });
+      return { code: r.status, err: r.stderr };
+    };
+    expect(run(tarOf(0o755, program), "/x/ChoiBot-window")).toEqual({ code: 0, err: "" });
+    expect(run(tarOf(0o755, null), "/x/ChoiBot-window")).toEqual({ code: 1, err: "✖ the tar has no app/deploy/local/mac/ChoiBot-window (--mac-window)\n" });
+    expect(run(tarOf(0o644, program), "/x/ChoiBot-window")).toEqual({ code: 1, err: "✖ app/deploy/local/mac/ChoiBot-window in the tar is not a file of mode 0755 (-rw-r--r--)\n" });
+    const other = fat([ARM, X86]);
+    expect(run(tarOf(0o755, other), "/x/ChoiBot-window")).toEqual({ code: 1, err: `✖ app/deploy/local/mac/ChoiBot-window in the tar has the SHA-256 ${createHash("sha256").update(other).digest("hex")}, not ${want} (--mac-window-sha256)\n` });
+    // Not given: no check (a release with no program).
+    expect(run(tarOf(0o755, null), "")).toEqual({ code: 0, err: "" });
+  });
+
+  it("a console commit that holds deploy/local/mac/ChoiBot-window is refused: the program comes from --mac-window only", () => {
+    const repo = join(dir, "repo");
+    mkdirSync(join(repo, "server"), { recursive: true });
+    mkdirSync(join(repo, "deploy", "local", "mac"), { recursive: true });
+    writeFileSync(join(repo, "server", "buildid.mjs"), "x\n");
+    writeFileSync(join(repo, "deploy", "local", "mac", "ChoiBot-window"), "x\n");
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", env }).trim();
+    git("init", "-q");
+    git("add", "-A");
+    git("commit", "-q", "-m", "c");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    const r = spawnSync("bash", [BUILD, "--repo", repo, "--ref", "HEAD", "--out", join(dir, "out")], { encoding: "utf8", env });
+    expect(r.stderr.trim().split("\n").at(-1)).toBe(`✖ commit ${git("rev-parse", "--short=12", "HEAD")} already has deploy/local/mac/ChoiBot-window: the Mac window program of a release comes from --mac-window only`);
+  });
+});
+
+// The two workflows of a release on GitHub machines. Their inputs reach the steps as environment
+// values only, never as script text; they pin the same actions; the Mac one has no secret.
+describe("the release workflows (release-mac-window.yaml, release-arm64.yaml)", () => {
+  const WF = join(process.cwd(), ".github", "workflows");
+  const mac = existsSync(join(WF, "release-mac-window.yaml")) ? readFileSync(join(WF, "release-mac-window.yaml"), "utf8") : "";
+  const arm = readFileSync(join(WF, "release-arm64.yaml"), "utf8");
+  // The text of every run: script of a workflow (a block or one line).
+  const runs = (yaml: string) => {
+    const lines = yaml.split("\n");
+    const out: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^\s*(?:- )?run: ?(.*)$/.exec(lines[i]);
+      if (!m) continue;
+      if (m[1] !== "|") { out.push(m[1]); continue; }
+      const col = lines[i].indexOf("run:");
+      while (i + 1 < lines.length && (lines[i + 1].trim() === "" || lines[i + 1].search(/\S/) > col)) out.push(lines[++i]);
+    }
+    return out;
+  };
+  // The run: block of the step of this name, without its indent.
+  const stepRun = (yaml: string, name: string) => {
+    const lines = yaml.split("\n");
+    const at = lines.findIndex((l) => l.trim() === `- name: ${name}`);
+    expect(at, `no step "${name}"`).toBeGreaterThan(-1);
+    const r = lines.findIndex((l, k) => k > at && /^\s+run: \|$/.test(l));
+    const col = lines[r].indexOf("run:");
+    const body: string[] = [];
+    for (let k = r + 1; k < lines.length && (lines[k].trim() === "" || lines[k].search(/\S/) > col); k++) body.push(lines[k]);
+    const cut = Math.min(...body.filter((l) => l.trim()).map((l) => l.search(/\S/)));
+    return body.map((l) => l.slice(cut)).join("\n");
+  };
+  const pins = (yaml: string) => Object.fromEntries([...yaml.matchAll(/uses: ([\w./-]+)@(\S+)/g)].map((m) => [m[1], m[2]]));
+  const step = (yaml: string, name: string, vars: Record<string, string>, cwd?: string) => {
+    const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", stepRun(yaml, name)], { cwd, encoding: "utf8", env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", ...vars } });
+    return { code: r.status, out: r.stdout };
+  };
+  const C = "1".repeat(40), S = "e".repeat(64);
+
+  it("release-mac-window.yaml is there, as .yaml (no .yml file in the folder)", () => {
+    expect(mac, "no .github/workflows/release-mac-window.yaml").not.toBe("");
+    expect(readdirSync(WF).filter((f) => f.endsWith(".yml"))).toEqual([]);
+  });
+
+  it("inputs reach the steps as env values only: no ${{ in a script, each input on an env line", () => {
+    for (const y of [mac, arm]) {
+      expect(runs(y).length).toBeGreaterThan(3);
+      expect(runs(y).filter((l) => l.includes("${{"))).toEqual([]);
+      const uses = y.split("\n").filter((l) => l.includes("${{ inputs."));
+      expect(uses.length).toBeGreaterThan(0);
+      for (const l of uses) expect(l).toMatch(/^ {6}[A-Z][A-Z0-9_]*: \$\{\{ inputs\.[a-z][a-z0-9_]*( \|\| '[0-9]*')? \}\}$/);
+    }
+  });
+
+  it("the Mac workflow pins the same actions as release-arm64.yaml, has no secret and no login, and reads only", () => {
+    const a = pins(arm), m = pins(mac);
+    expect(Object.keys(m).sort()).toEqual(["actions/checkout", "actions/upload-artifact"]);
+    for (const [k, v] of Object.entries(m)) {
+      expect(v).toMatch(/^[0-9a-f]{40}$/);
+      expect(v).toBe(a[k]);
+    }
+    expect(mac).not.toContain("secrets.");
+    expect(mac).not.toContain("github.token");
+    expect(mac).not.toContain("GH_TOKEN");
+    expect(mac).toMatch(/^permissions:\n {2}contents: read\njobs:$/m);
+    expect(mac).toContain("persist-credentials: false");
+    expect(mac).toMatch(/^ {4}runs-on: macos-15$/m);
+    expect(mac).toMatch(/^ {4}timeout-minutes: 20$/m);
+    expect(mac).toContain('bash deploy/local/mac/window/build.sh "$RUNNER_TEMP/out/ChoiBot-window"');
+    expect(mac).toContain("name: mac-window-${{ env.COMMIT }}");
+    expect(mac).toContain("retention-days: 7");
+    expect(mac).toContain("if-no-files-found: error");
+    expect(mac).toMatch(/^on:\n {2}workflow_dispatch:\n/m);
+    expect(mac).not.toMatch(/^\s+(push|pull_request|schedule):/m);
+  });
+
+  it("the Mac workflow: its input is 40 hex; the checkout is checked and origin/main is printed", () => {
+    expect(step(mac, "The input", { COMMIT: C }).code).toBe(0);
+    for (const bad of ["", C.slice(1), C.toUpperCase().replace(/1/g, "A"), `${C}\n`, "main"]) expect([bad, step(mac, "The input", { COMMIT: bad }).code]).toEqual([bad, 1]);
+    const tools = stepRun(mac, "The machine and its tools");
+    expect(tools).toContain('[ "$(git rev-parse HEAD)" = "$COMMIT" ] ||');
+    expect(tools).toContain('echo "origin/main: $(git rev-parse refs/remotes/origin/main)"');
+  });
+
+  // RUNBOOK step 0: the commit is on public main first. A small repo with a made-up public main.
+  it("the Mac workflow: a commit that is not on origin/main stops; origin/main is fetched when the checkout has none", () => {
+    const top = mkdtempSync(join(tmpdir(), "release-mac-window-main-"));
+    try {
+      const pub = join(top, "public.git"), repo = join(top, "work");
+      execFileSync("git", ["init", "-q", "--bare", "-b", "main", pub]);
+      execFileSync("git", ["init", "-q", "-b", "main", repo]);
+      const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+      mkdirSync(join(repo, "deploy/local/mac/window"), { recursive: true });
+      writeFileSync(join(repo, "deploy/local/mac/window/build.sh"), "# made-up\n");
+      git("add", ".");
+      git("commit", "-q", "-m", "on main");
+      const onMain = git("rev-parse", "HEAD");
+      git("remote", "add", "origin", pub);
+      git("push", "-q", "origin", "main");
+      git("commit", "-q", "--allow-empty", "-m", "not on main");
+      const off = git("rev-parse", "HEAD");
+      const tools = (commit: string) => step(mac, "The machine and its tools", { COMMIT: commit, HOME: top }, repo);
+      const r = tools(off);
+      expect(r.code).toBe(1);
+      expect(r.out.trimEnd().split("\n").at(-1)).toBe(`::error::commit ${off} is not on main: put it on public main first (deploy/RUNBOOK.md, step 0)`);
+      git("checkout", "-q", "--detach", onMain);
+      git("update-ref", "-d", "refs/remotes/origin/main");
+      const ok = tools(onMain);
+      expect(ok.code).toBe(0);
+      expect(ok.out).toContain(`origin/main: ${onMain}`);
+      expect(ok.out).not.toContain("::error::");
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
+  });
+
+  it("release-arm64.yaml: the two Mac inputs, both or neither, digits and 64 hex; actions: read", () => {
+    for (const k of ["mac_window_run", "mac_window_sha256"]) expect(arm).toMatch(new RegExp(` {6}${k}:\\n(?: {8}.*\\n)*? {8}default: ""\\n`));
+    expect(arm).toMatch(/^permissions:\n {2}contents: read\n {2}actions: read\njobs:$/m);
+    const inputs = (o: Record<string, string>) => step(arm, "The inputs", { COMMIT: C, NOTES_OF: "", EXPIRES_DAYS: "90", MAC_RUN: "", MAC_SHA256: "", ...o }).code;
+    expect(inputs({})).toBe(0);
+    expect(inputs({ MAC_RUN: "12345678901", MAC_SHA256: S })).toBe(0);
+    expect(inputs({ MAC_RUN: "12345678901" })).toBe(1);
+    expect(inputs({ MAC_SHA256: S })).toBe(1);
+    for (const bad of ["12a", "-1", "0", "1 2", "1;x"]) expect([bad, inputs({ MAC_RUN: bad, MAC_SHA256: S })]).toEqual([bad, 1]);
+    for (const bad of [S.toUpperCase(), S.slice(1), `${S}0`]) expect([bad, inputs({ MAC_RUN: "7", MAC_SHA256: bad })]).toEqual([bad, 1]);
+  });
+
+  it("release-arm64.yaml: the program comes from the Mac run, is checked by its SHA-256, and goes to build.sh", () => {
+    const get = stepRun(arm, "The Mac window program (the artifact of release-mac-window)");
+    expect(get).toContain('gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" -n "mac-window-$COMMIT" -D "$RUNNER_TEMP/macwin"');
+    expect(get).toContain("sha256sum");
+    expect(get).toContain('"$MAC_SHA256"');
+    const lines = arm.split("\n");
+    const at = lines.findIndex((l) => l.trim() === "- name: The Mac window program (the artifact of release-mac-window)");
+    expect(lines.slice(at, at + 5).join("\n")).toMatch(/if: env\.MAC_RUN != ''\n\s+env:\n\s+GH_TOKEN: \$\{\{ github\.token \}\}/);
+    expect(at).toBeLessThan(lines.findIndex((l) => l.trim() === "- name: The build (scripts/release/build.sh)"));
+    const b = stepRun(arm, "The build (scripts/release/build.sh)");
+    expect(b).toContain('flags+=(--mac-window "$RUNNER_TEMP/macwin/ChoiBot-window" --mac-window-sha256 "$MAC_SHA256")');
+    expect(b.indexOf("--mac-window")).toBeLessThan(b.indexOf("bash scripts/release/build.sh"));
+  });
+
+  // Before the download: the run is one of release-mac-window.yaml (the id of that file and its
+  // name), ended with success, started by hand. A made-up gh answers; its command lines go to a log.
+  it("release-arm64.yaml: only a run of release-mac-window.yaml, with success, started by hand, is downloaded", () => {
+    const top = mkdtempSync(join(tmpdir(), "release-arm64-macrun-"));
+    try {
+      const bin = join(top, "bin"), log = join(top, "gh.log");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "gh"), [
+        "#!/bin/bash",
+        'printf "%s\\n" "$*" >>"$GH_LOG"',
+        'case "$1 $2" in',
+        '  "api repos/"*) [ "$WF_RC" = 0 ] && echo "$WF_ID"; exit "$WF_RC" ;;',
+        '  "run view") [ "$RUN_RC" = 0 ] && echo "$RUN_SEEN"; exit "$RUN_RC" ;;',
+        '  "run download") d=${!#}; mkdir -p "$d"; printf "made-up program\\n" >"$d/ChoiBot-window" ;;',
+        "  *) exit 9 ;;",
+        "esac",
+        "",
+      ].join("\n"), { mode: 0o755 });
+      const program = createHash("sha256").update("made-up program\n").digest("hex");
+      const GOOD = "555 release-mac-window success workflow_dispatch";
+      const get = (o: Record<string, string>) => {
+        rmSync(log, { force: true });
+        rmSync(join(top, "tmp"), { recursive: true, force: true });
+        mkdirSync(join(top, "tmp"));
+        const r = step(arm, "The Mac window program (the artifact of release-mac-window)", {
+          PATH: `${bin}:/usr/bin:/bin`, GH_LOG: log, GITHUB_REPOSITORY: "made-up/repo", COMMIT: C, MAC_RUN: "42",
+          MAC_SHA256: program, RUNNER_TEMP: join(top, "tmp"), WF_ID: "555", WF_RC: "0", RUN_SEEN: GOOD, RUN_RC: "0", ...o,
+        });
+        return { ...r, gh: existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [] };
+      };
+      const ok = get({});
+      expect(ok.code).toBe(0);
+      expect(ok.gh).toEqual([
+        "api repos/made-up/repo/actions/workflows/release-mac-window.yaml --jq .id",
+        'run view 42 --repo made-up/repo --json workflowDatabaseId,workflowName,conclusion,event --jq "\\(.workflowDatabaseId) \\(.workflowName) \\(.conclusion) \\(.event)"',
+        `run download 42 --repo made-up/repo -n mac-window-${C} -D ${join(top, "tmp/macwin")}`,
+      ]);
+      const bad: [string, Record<string, string>][] = [
+        ["a run of another workflow file", { RUN_SEEN: "556 release-mac-window success workflow_dispatch" }],
+        ["a run of another name", { RUN_SEEN: "555 release-arm64 success workflow_dispatch" }],
+        ["a run that failed", { RUN_SEEN: "555 release-mac-window failure workflow_dispatch" }],
+        ["a run that was cancelled", { RUN_SEEN: "555 release-mac-window cancelled workflow_dispatch" }],
+        ["a run that is not done", { RUN_SEEN: "555 release-mac-window  workflow_dispatch" }],
+        ["a run of a push", { RUN_SEEN: "555 release-mac-window success push" }],
+        ["no workflow file", { WF_RC: "1", WF_ID: "" }],
+        ["no such run", { RUN_RC: "1", RUN_SEEN: "" }],
+      ];
+      for (const [name, o] of bad) {
+        const r = get(o);
+        expect(r.code, name).toBe(1);
+        expect(r.out, name).toMatch(/^::error::/m);
+        expect(r.gh.filter((l) => l.startsWith("run download")), name).toEqual([]);
+      }
+      // The SHA-256 check stays: another program of a good run stops too.
+      expect(get({ MAC_SHA256: "e".repeat(64) }).code).toBe(1);
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
   });
 });

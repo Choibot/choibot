@@ -235,7 +235,7 @@ describe("the template, rendered by the host command", () => {
 
 // ---- the Mac's own bash (3.2) and its own tools --------------------------------------------------
 describe("the Mac scripts run on bash 3.2 with the tools of macOS", () => {
-  const scripts = ["choibot", "install-mac.sh", "make-launcher.sh"];
+  const scripts = ["choibot", "install-mac.sh", "make-launcher.sh", "window/build.sh"];
   // The commands of a script: no comment line, and a line that ends with "\" joined to the next.
   const code = (f: string) => {
     const out: { t: string; n: number }[] = [];

@@ -10,6 +10,7 @@
 #                            [--updater-from <checkout> --updater-commit <40 hex>]
 #                            [--root-floor <n>] [--revoke <n[,n...]>] [--trust <signers file>]
 #                            [--security]
+#                            [--mac-window <file> --mac-window-sha256 <64 hex>]
 #   scripts/release/build.sh --ref <commit> --print-version [--repo <checkout>] [--unmerged]
 #
 # It writes three files into --out, with the names of the machine's chip (release.mjs ARCHES):
@@ -55,6 +56,13 @@
 #                 before anything is downloaded or built.
 #   --security    a release that fixes a security problem: index-v2.json security is true (default
 #                 false). index.json always has false.
+#   --mac-window, --mac-window-sha256  (both or neither) the Mac window program, built by the
+#                 workflow release-mac-window.yaml (RUNBOOK, step 0), and its SHA-256 (64 lowercase
+#                 hex). It is checked at once, before anything is downloaded or built: its SHA-256,
+#                 and a universal Mac program of two slices, x86_64 and arm64 (the fat header). It
+#                 goes into the tar at app/deploy/local/mac/ChoiBot-window (mode 0755). Without them
+#                 the build goes on, with line B1 at its start and again at its end: on a Mac,
+#                 ChoiBot then opens in the browser (the launcher of today).
 #   --print-version  only the version that the commit gets, and its commit, on one line
 #                 ("842 <commit>"); nothing is built (git, and node for a public tree, only).
 #
@@ -85,6 +93,7 @@ step() { printf '\n→ %s (%ss)\n' "$*" "$((SECONDS - START))"; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REF= OUT= REPO= NOTES_FROM= UNMERGED=0 KEEP=0 PRINT=0 EXPIRES_DAYS= NOTES_FILE= SCAN= NOTES_OF=
 UPDATER_FROM= UPDATER_COMMIT= ROOT_FLOOR=0 REVOKE= REVOKE_GIVEN=0 TRUST= SECURITY=0
+MAC_WINDOW= MAC_WINDOW_SHA256=
 while [ $# -gt 0 ]; do
   case $1 in
     --ref) REF=${2:?--ref <commit>}; shift 2 ;;
@@ -104,6 +113,8 @@ while [ $# -gt 0 ]; do
     --revoke) [ $# -ge 2 ] || die "give --revoke <n[,n...]>"; REVOKE=$2; REVOKE_GIVEN=1; shift 2 ;;
     --trust) TRUST=${2:?--trust <signers file>}; shift 2 ;;
     --security) SECURITY=1; shift ;;
+    --mac-window) MAC_WINDOW=${2:?--mac-window <file>}; shift 2 ;;
+    --mac-window-sha256) MAC_WINDOW_SHA256=${2:?--mac-window-sha256 <64 hex>}; shift 2 ;;
     *) die "unknown argument: $1 (see the head of $0)" ;;
   esac
 done
@@ -160,6 +171,33 @@ UPDATER_WARNING=
 if [ -n "$EXPIRES_DAYS" ] && [ -z "$UPDATER_FROM" ] && [ "$PRINT" = 0 ] && [ "$MACHINE" = x86_64 ]; then
   UPDATER_WARNING="warning: a published release without --updater-from: index-v2.json has no updater field, so no server updates its updater"
   printf '%s\n' "$UPDATER_WARNING" >&2
+fi
+# The Mac window program, checked before anything is downloaded or built. A release never waits for
+# a Mac machine: with no program, line B1 here and again at the end, and the build goes on.
+[ -z "$MAC_WINDOW" ] || [ -n "$MAC_WINDOW_SHA256" ] || die "--mac-window needs --mac-window-sha256 <64 lowercase hex>"
+[ -z "$MAC_WINDOW_SHA256" ] || [ -n "$MAC_WINDOW" ] || die "--mac-window-sha256 needs --mac-window <file>"
+MAC_WINDOW_WARNING=
+if [ "$PRINT" = 0 ] && [ -z "$MAC_WINDOW" ]; then
+  MAC_WINDOW_WARNING="warning: the archive has no Mac window program (no --mac-window): on a Mac, ChoiBot opens in the browser"
+  printf '%s\n' "$MAC_WINDOW_WARNING" >&2
+elif [ "$PRINT" = 0 ]; then
+  [[ $MAC_WINDOW_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "--mac-window-sha256 is not a SHA-256 (64 lowercase hex)"
+  [ -f "$MAC_WINDOW" ] || die "--mac-window $MAC_WINDOW is not a file"
+  MAC_GOT=$(sha256sum < "$MAC_WINDOW" | cut -d' ' -f1) || die "--mac-window $MAC_WINDOW cannot be read"
+  [ "$MAC_GOT" = "$MAC_WINDOW_SHA256" ] \
+    || die "--mac-window $MAC_WINDOW has the SHA-256 $MAC_GOT, not the one of --mac-window-sha256 ($MAC_WINDOW_SHA256)"
+  # The fat header, big-endian: magic (bytes 0-3), the slice count (4-7), then one 20-byte entry per
+  # slice, its cputype first (bytes 8-11 and 28-31). x86_64 is 0x01000007, arm64 is 0x0100000c.
+  mac_hex() { local h; h=$(od -An -tx1 -j "$1" -N 4 -- "$MAC_WINDOW" | tr -d ' \n') || die "--mac-window $MAC_WINDOW cannot be read"; printf '%s' "${h:-none}"; }
+  MAC_MAGIC=$(mac_hex 0)
+  [ "$MAC_MAGIC" = cafebabe ] \
+    || die "--mac-window $MAC_WINDOW is not a universal Mac program: its first 4 bytes are $MAC_MAGIC, not cafebabe"
+  MAC_SLICES=$(mac_hex 4)
+  [ "$MAC_SLICES" = 00000002 ] || die "--mac-window $MAC_WINDOW has not 2 slices (x86_64 and arm64): bytes 4-7 are $MAC_SLICES"
+  MAC_CPU1=$(mac_hex 8) MAC_CPU2=$(mac_hex 28)
+  [ "$MAC_CPU1 $MAC_CPU2" = "01000007 0100000c" ] || [ "$MAC_CPU1 $MAC_CPU2" = "0100000c 01000007" ] \
+    || die "--mac-window $MAC_WINDOW is not of the two Mac chips: its cputypes are $MAC_CPU1 and $MAC_CPU2 (x86_64 is 01000007, arm64 is 0100000c)"
+  say "  the Mac window program: $MAC_WINDOW, sha256 $MAC_WINDOW_SHA256 (x86_64 and arm64)"
 fi
 [[ $ROOT_FLOOR =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "--root-floor is not a whole number (0 or more)"
 if [ "$REVOKE_GIVEN" = 1 ]; then
@@ -230,6 +268,8 @@ step "the commit"
 COMMIT=$(git -C "$REPO" rev-parse --verify --quiet "$REF^{commit}") || die "$REF is not a commit in $REPO"
 ! git -C "$REPO" cat-file -e "$COMMIT:deploy/choibot-update" 2> /dev/null \
   || die "commit ${COMMIT:0:12} already has deploy/choibot-update: the updater of a release comes from --updater-from only"
+! git -C "$REPO" cat-file -e "$COMMIT:deploy/local/mac/ChoiBot-window" 2> /dev/null \
+  || die "commit ${COMMIT:0:12} already has deploy/local/mac/ChoiBot-window: the Mac window program of a release comes from --mac-window only"
 git -C "$REPO" cat-file -e "$COMMIT:server/buildid.mjs" 2> /dev/null \
   || die "commit ${COMMIT:0:12} has no server/buildid.mjs: its build cannot record its commit (it is older than the version PR)"
 MAIN=$(git -C "$REPO" rev-parse --verify --quiet refs/remotes/origin/main) || die "$REPO has no origin/main: fetch it first"
@@ -359,6 +399,14 @@ tar -xzf "$CACHE/gh_${GH_VERSION}_linux_$GH_ARCH.tar.gz" -C "$STAGE/gh" --strip-
 step "the console at ${COMMIT:0:12} (git archive)"
 git -C "$REPO" archive --format=tar "$COMMIT" | tar -x -C "$STAGE/app"
 [ "$(tr -d '\n' < "$STAGE/app/server/release-commit.txt")" = "$COMMIT" ] || die "git archive did not write the commit into server/release-commit.txt"
+if [ -n "$MAC_WINDOW" ]; then
+  # The Mac window program into the stage (checked at the start): a plain file of mode 0755, whatever
+  # the umask (the chmod -R below keeps it).
+  MAC_TO=$STAGE/app/deploy/local/mac/ChoiBot-window
+  [ ! -e "$MAC_TO" ] && [ ! -L "$MAC_TO" ] || die "the console commit already has app/deploy/local/mac/ChoiBot-window: the program comes from --mac-window only"
+  install -D -m 0755 -- "$MAC_WINDOW" "$MAC_TO"
+  say "  the Mac window program: app/deploy/local/mac/ChoiBot-window"
+fi
 
 step "its packages (pnpm install --frozen-lockfile)"
 (cd "$STAGE/app" && "${B[@]}" pnpm install --frozen-lockfile > "$WORK/install.log" 2>&1) \
@@ -457,6 +505,17 @@ EXTRACTED=$(awk '{ s += $3 } END { printf "%d", s }' "$WORK/list.txt")
 [ "$ENTRIES" -le 400000 ] || die "the tar has $ENTRIES entries (the cap: 400000)"
 [ "$EXTRACTED" -le 4294967296 ] || die "the tar holds $EXTRACTED bytes (the cap: 4 GiB)"
 for f in app/server/release-commit.txt node/bin/node gh/bin/gh; do grep -qx "$f" "$WORK/names.txt" || die "the tar has no $f"; done
+if [ -n "$MAC_WINDOW" ]; then
+  # The Mac window program, read back from the tar: there, a plain file of mode 0755, with the bytes
+  # of --mac-window-sha256.
+  grep -qx app/deploy/local/mac/ChoiBot-window "$WORK/names.txt" || die "the tar has no app/deploy/local/mac/ChoiBot-window (--mac-window)"
+  MAC_MODE=$(awk '$6 == "app/deploy/local/mac/ChoiBot-window" { print $1 }' "$WORK/list.txt")
+  [ "$MAC_MODE" = -rwxr-xr-x ] || die "app/deploy/local/mac/ChoiBot-window in the tar is not a file of mode 0755 ($MAC_MODE)"
+  MAC_GOT=$(tar -xzOf "$REL/$NAME" app/deploy/local/mac/ChoiBot-window | sha256sum | cut -d' ' -f1) \
+    || die "app/deploy/local/mac/ChoiBot-window cannot be read back from the tar"
+  [ "$MAC_GOT" = "$MAC_WINDOW_SHA256" ] \
+    || die "app/deploy/local/mac/ChoiBot-window in the tar has the SHA-256 $MAC_GOT, not $MAC_WINDOW_SHA256 (--mac-window-sha256)"
+fi
 
 step "$INDEX"
 "$STAGE/node/bin/node" "$HERE/release.mjs" index "$REL" "$FACTS" "$STAGE"
@@ -501,4 +560,6 @@ say "  $NAME: $SIZE bytes ($((SIZE / 1048576)) MiB), sha256 $(sha256sum "$OUT/$N
 say "  $ENTRIES entries, $EXTRACTED bytes ($((EXTRACTED / 1048576)) MiB) extracted"
 say "  version $VERSION, commit $COMMIT, channel $CHANNEL, chip $MACHINE; $((SECONDS - START)) s"
 if [ -n "$EXPIRES" ]; then say "  a release to publish: it ends $EXPIRES"; else say "  a local release: no end time (the updater does not download it)"; fi
+[ -z "$MAC_WINDOW" ] || say "  the Mac window program: app/deploy/local/mac/ChoiBot-window, sha256 $MAC_WINDOW_SHA256"
+[ -z "$MAC_WINDOW_WARNING" ] || printf '%s\n' "$MAC_WINDOW_WARNING" >&2
 [ -z "$UPDATER_WARNING" ] || printf '%s\n' "$UPDATER_WARNING" >&2

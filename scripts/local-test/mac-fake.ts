@@ -1,7 +1,8 @@
 // A made-up Mac for the tests of the Mac host tool (deploy/local/mac): stand-ins for the programs
-// of macOS (osascript, sysctl, sw_vers, caffeinate, open, launchctl, lsof, sips, iconutil), a
-// made-up engine (limactl) with a made-up guest folder, a stand-in curl with a web folder, and a
-// made-up release signed with test keys. Each stand-in writes its command line to one log.
+// of macOS (osascript, sysctl, sw_vers, caffeinate, open, launchctl, defaults, lsof, ps, sips,
+// iconutil, codesign), a made-up engine (limactl) with a made-up guest folder, a stand-in curl with a web
+// folder, and a made-up release signed with test keys. Each stand-in writes its command line to
+// one log.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -64,11 +65,23 @@ function fakeBin(bin: string) {
     "end=$((SECONDS + 20))",
     'while [ "$SECONDS" -lt "$end" ]; do /bin/sleep 0.2; done',
   ]);
-  for (const p of ["open", "launchctl"]) script(join(bin, p), [log.replace("$*", `${p} $*`)]);
+  for (const p of ["launchctl", "defaults"]) script(join(bin, p), [log.replace("$*", `${p} $*`)]);
+  // open: `open -a <app>` ends with FAKE_OPEN_APP_RC (0 when it is not set): an app that does not open.
+  script(join(bin, "open"), [log.replace("$*", "open $*"), '[ "$1" != -a ] || exit "${FAKE_OPEN_APP_RC:-0}"']);
   script(join(bin, "sleep"), ["exit 0"]);
   script(join(bin, "lsof"), ['[ -f "$FAKE_DIR/lsof" ] || exit 1', 'cat "$FAKE_DIR/lsof"']);
+  // ps -U (the programs of a user): the lines of $FAKE_DIR/ps ("<pid> <program>", as
+  // `ps -o pid= -o comm=` of a Mac prints them), no line when it is not there; its command line
+  // goes to $FAKE_DIR/ps.log. Any other ps (ps -p of the caffeinate check) is the real one.
+  script(join(bin, "ps"), [
+    '[ "${1:-}" = -U ] || exec /usr/bin/ps "$@"',
+    'printf "ps %s\\n" "$*" >>"$FAKE_DIR/ps.log"',
+    '[ ! -f "$FAKE_DIR/ps" ] || cat "$FAKE_DIR/ps"',
+  ]);
   script(join(bin, "sips"), [log.replace("$*", "sips $*"), 'cp "$4" "$6"']);
   script(join(bin, "iconutil"), [log.replace("$*", "iconutil $*"), 'printf "made-up icns\\n" >"$5"']);
+  // codesign: the exit code comes from FAKE_CODESIGN_RC (0 when it is not set).
+  script(join(bin, "codesign"), [log.replace("$*", "codesign $*"), 'exit "${FAKE_CODESIGN_RC:-0}"']);
   // curl: https from the web folder; the console's first-run route answers from $FAKE_DIR/first
   // (one line per call, the last line stays); a connect to a loopback port works only for a line
   // "<host>:<port>" of $FAKE_DIR/listen (else code 7: nothing listens).
@@ -209,13 +222,17 @@ export function localTree(m: Mac, dir: string, mark: string) {
 }
 
 // The made-up release 941 on the web folder: the archive (app/deploy/local and the icon), its
-// index at the address of the newest release, and the signatures of the given keys.
-export type Rel = { index?: Record<string, unknown>; keys?: string[]; tamper?: (b: Buffer) => Buffer; noMac?: boolean };
+// index at the address of the newest release, and the signatures of the given keys. window: the
+// archive also holds the made-up Mac window program (app/deploy/local/mac/ChoiBot-window). noIcon:
+// the archive has no Mac icon (app/deploy/local/mac/app-icon.png), as a release made before it.
+export type Rel = { index?: Record<string, unknown>; keys?: string[]; tamper?: (b: Buffer) => Buffer; noMac?: boolean; window?: boolean; noIcon?: boolean };
 export function publish(m: Mac, rel: Rel = {}) {
   const src = join(m.T, "rel-src");
   rmSync(src, { recursive: true, force: true });
   localTree(m, join(src, "app/deploy/local"), "made-up release 941");
   if (rel.noMac) rmSync(join(src, "app/deploy/local/mac"), { recursive: true });
+  if (rel.window) script(join(src, "app/deploy/local/mac/ChoiBot-window"), WINDOW_PROGRAM.split("\n"));
+  if (rel.noIcon) rmSync(join(src, "app/deploy/local/mac/app-icon.png"));
   mkdirSync(join(src, "app/src/app"), { recursive: true });
   cpSync(join(REPO, "src/app/apple-icon.png"), join(src, "app/src/app/apple-icon.png"));
   const dl = join(m.web, GH, "download/v941");
@@ -255,6 +272,20 @@ export function installScript(m: Mac) {
   return p;
 }
 
+// A made-up Mac window program (~/.choibot/bin/ChoiBot-window). The default one logs its command
+// line and passes the program check; a test gives another body for a program that fails or hangs.
+export const WINDOW_PROGRAM = [
+  "#!/bin/bash",
+  'printf "ChoiBot-window %s\\n" "$*" >>"$FAKE_LOG"',
+  '[ "$1" = --check ] && echo "ChoiBot window 2"',
+].join("\n");
+export function windowProgram(m: Mac, body = WINDOW_PROGRAM) {
+  const p = join(m.cb, "bin/ChoiBot-window");
+  mkdirSync(dirname(p), { recursive: true });
+  script(p, body.split("\n"));
+  return p;
+}
+
 export type Run = { code: number | null; out: string; err: string; all: string; log: string[] };
 export function run(m: Mac, file: string, args: string[], opts: { env?: Record<string, string>; input?: string } = {}): Run {
   writeFileSync(join(m.fake, "log"), "");
@@ -263,6 +294,8 @@ export function run(m: Mac, file: string, args: string[], opts: { env?: Record<s
 }
 export const choibot = (m: Mac, args: string[], opts: { env?: Record<string, string>; input?: string } = {}) =>
   run(m, join(m.cb, "bin/choibot"), args, opts);
+// make-launcher.sh of the repository, on this made-up Mac.
+export const makeLauncher = (m: Mac, opts: { env?: Record<string, string> } = {}) => run(m, join(MAC, "make-launcher.sh"), [], opts);
 
 export const answers = (m: Mac, lines: string[]) => writeFileSync(join(m.fake, "first"), `${lines.join("\n")}\n`);
 export const LINK = '{"locked":true,"link":"open","hosted":false}';
@@ -290,7 +323,7 @@ export function restore(m: Mac, s: string) {
     rmSync(to, { recursive: true, force: true });
     cpSync(from, to, { recursive: true });
   }
-  for (const f of ["first", "setup-rcs", "setup-runs", "listen", "lsof", "validate-fails", "start-fails", "web.log", "env.log", "setup-extra", "guest-log"]) rmSync(join(m.fake, f), { force: true });
+  for (const f of ["first", "setup-rcs", "setup-runs", "listen", "lsof", "validate-fails", "start-fails", "web.log", "env.log", "setup-extra", "guest-log", "ps", "ps.log"]) rmSync(join(m.fake, f), { force: true });
 }
 
 // An installed Mac with no release: the host command, its template and engine.lock, the made-up

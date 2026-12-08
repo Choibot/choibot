@@ -35,9 +35,12 @@ curl -fsSL https://raw.githubusercontent.com/Choibot/choibot/main/deploy/local/m
 
 Needs macOS 14 or newer, 8 GB of memory and 15 GB free on the disk. It asks for no sudo and no
 password. ChoiBot runs in a Linux system of its own on the Mac; no folder of the Mac is shared with
-it. All files go into `~/.choibot`, plus `~/Applications/ChoiBot.app` and
-`~/Library/LaunchAgents/com.choibot.vm.plist`. At the end, the browser opens the page with the
-claim link of this Mac. `~/.choibot/bin/choibot remove` takes all of it away.
+it. All files go into `~/.choibot`, plus `~/Applications/ChoiBot.app`,
+`~/Library/LaunchAgents/com.choibot.vm.plist` and the web data that macOS keeps for the app's
+window (`com.choibot.launcher` in `~/Library`: WebKit, Caches, HTTPStorages, Cookies, Preferences,
+Saved Application State). At the end, ChoiBot opens in its own window with the claim link of this
+Mac; when its window cannot be made, the browser opens it. `~/.choibot/bin/choibot remove` takes
+all of it away.
 
 ### From a clone
 
@@ -55,7 +58,8 @@ its questions in a terminal; `pnpm choibot setup --auto` asks none. More: [docs/
 
 1. **Pair your first device.** Open the console in the browser of that device and type the code
    from the end of the install. The code works one time, for 10 minutes; `choibot pair` prints a
-   new one. On a Mac, the claim link at the end of the install pairs the browser.
+   new one. On a Mac, the claim link at the end of the install pairs the ChoiBot window (or the
+   browser, when the window cannot be made).
 2. **Sign in to Claude** on the Set-up page of the console: a sign-in link and a code, no
    terminal. A paid plan is needed: Pro, Max, Team or Enterprise.
 3. **Check the set-up** with `choibot doctor`.
