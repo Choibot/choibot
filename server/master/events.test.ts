@@ -439,6 +439,17 @@ describe("EventQueue queue lines: drain, cap, order, validation (fix round 1)", 
     ], q);
     expect(q.digest()).toBe("[events] queue qaaaaaaa1 choice app-shop");
   });
+
+  it("requeueDigest skips a ticket on hold: the master gets no line to recommend on it", () => {
+    const { q } = setup();
+    const it = (id: string, o: Partial<QueueItem>) => ({ id, kind: "choice", repo: "app-shop", agentId: A, status: "open", ...o }) as QueueItem;
+    requeueDigest([
+      it("qaaaaaaa1", { status: "snoozed", backlog: { at: 1 } }),
+      it("qaaaaaaa2", { status: "withdrawn", lastError: "agent-gone", backlog: { at: 1 } }),
+      it("qaaaaaaa3", { status: "snoozed", snoozedUntil: 99 }),
+    ], q);
+    expect(q.digest()).toBe("[events] queue qaaaaaaa3 choice app-shop");
+  });
 });
 
 describe("lead digests (Task 3-5)", () => {

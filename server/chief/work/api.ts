@@ -1,7 +1,8 @@
 // server/chief/work/api.ts — the work list routes: a lead's own (LEAD level), the page's reads
 // (user, master) and writes (USER only), and the hook's read of the lead's own list (its own token).
-// Every text that reaches a lead from here is contextText or a [work] line: only words of the lead
-// and of the user, ids, counts and dates.
+// The goals of the user: the user makes, renames and removes them; a lead reads them and labels its
+// own items. Every text that reaches a lead from here is contextText, a [work] line or a refusal:
+// only words of the lead and of the user (a goal name is the user's), ids, counts and dates.
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -12,25 +13,30 @@ import { gateRoute, gateUser, pairRequired, type ChiefGate } from "../gate.js";
 import { AREA_RE, leadId } from "../leads/areas.js";
 import type { QueueStore } from "../queue/store.js";
 import { ITEM_ID_RE } from "../queue/store.js";
+import { GOAL_ERR, goalRefusal, type GoalStore } from "./goals.js";
 import {
-  REF_ERR, addItem, backItem, dismissTicket, doneItem, dropItem, linkRef, moveToTop, orderIds, setItem,
+  KIND_ERR, REF_ERR, addItem, backItem, clearGoal, dismissTicket, doneItem, dropItem, isKind, linkRef, moveToTop, orderIds, setItem,
   type Res,
 } from "./ops.js";
 import type { WorkStore } from "./store.js";
-import { contextText, lines } from "./text.js";
-import type { Facts, WorkFile, WorkView } from "./types.js";
+import { contextText, lines, type LabelChange } from "./text.js";
+import type { AllWork, Facts, Goal, WorkFile, WorkItem, WorkView } from "./types.js";
 import { deriveView, ownTickets } from "./view.js";
 
 export type WorkApiDeps = {
   gate: ChiefGate; store: WorkStore; agents: Pick<SessionStore, "load" | "list">;
   queue: Pick<QueueStore, "list" | "get">; areas: () => Promise<string[]>; // live lead areas (no removed one)
   notify: (area: string, line: string) => void; // one line to that lead (dropped if it does not run)
+  goals: Pick<GoalStore, "list" | "add" | "rename" | "remove">; // the goals of the user (goals.ts)
   cli: string; now?: () => number; log?: (s: string) => void;
 };
 
-export async function factsFor(area: string, d: Pick<WorkApiDeps, "agents" | "queue" | "now">): Promise<Facts> {
-  const [tickets, agents] = await Promise.all([d.queue.list(), d.agents.list()]);
-  return { leadId: leadId(area), now: (d.now ?? Date.now)(), tickets, agents };
+// goals: with none (the watch), the facts carry no goal ids and no row shows a goal.
+export async function factsFor(
+  area: string, d: Pick<WorkApiDeps, "agents" | "queue" | "now"> & { goals?: Pick<GoalStore, "list"> },
+): Promise<Facts> {
+  const [tickets, agents, goals] = await Promise.all([d.queue.list(), d.agents.list(), d.goals?.list()]);
+  return { leadId: leadId(area), now: (d.now ?? Date.now)(), tickets, agents, ...(goals ? { goals: goals.map((g) => g.id) } : {}) };
 }
 
 // A lead area in use: in the live list (areas.ts read() hides a removed lead) and with no removedAt on
@@ -44,16 +50,25 @@ export async function liveArea(area: string, d: Pick<WorkApiDeps, "agents" | "ar
 export const LEAD_GONE = "this lead is removed";
 
 const str = z.string().max(2000);
-const addBody = z.object({ title: str, note: str.optional(), from: str.optional(), after: str.optional() }).strict();
-const setBody = z.object({ title: str.optional(), note: str.nullable().optional(), after: str.nullable().optional(), open: z.literal(true).optional() }).strict();
+const addBody = z.object({
+  title: str, note: str.optional(), from: str.optional(), after: str.optional(), kind: str.optional(), goal: str.optional(),
+}).strict();
+const setBody = z.object({
+  title: str.optional(), note: str.nullable().optional(), after: str.nullable().optional(), open: z.literal(true).optional(),
+  kind: str.nullable().optional(), goal: str.nullable().optional(),
+}).strict();
 const refBody = z.object({ ref: str }).strict();
 const doneBody = z.object({ line: str.optional() }).strict();
 const lineBody = z.object({ line: str }).strict();
 const titleBody = z.object({ title: str }).strict();
+const userAddBody = z.object({ title: str, note: str.optional(), kind: str.optional(), goal: str.optional() }).strict();
+const userSetBody = z.object({ title: str.optional(), kind: str.nullable().optional(), goal: str.nullable().optional() }).strict()
+  .refine((b) => b.title !== undefined || b.kind !== undefined || b.goal !== undefined);
+const nameBody = z.object({ name: str }).strict();
 const orderBody = z.object({ ids: z.array(str).max(1000) }).strict();
 
 const BAD_BODY = "the body is not valid";
-const USER_ONLY = "the user's page only";
+export const USER_ONLY = "the user's page only";
 
 export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
   const { gate, store } = d;
@@ -62,8 +77,16 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
   const notify = (area: string, line: string): void => {
     try { d.notify(area, line); } catch (err) { log(`[work] no line to ${area}: ${(err as Error).message}`); }
   };
-  const view = async (area: string, file?: WorkFile, o?: { nest?: boolean }): Promise<WorkView> =>
-    deriveView(area, file ?? (await store.read(area)), await factsFor(area, d), o);
+  const view = async (area: string, file?: WorkFile, o?: { nest?: boolean; goals?: Goal[] }): Promise<WorkView> => {
+    const goals = o?.goals;
+    const facts = await factsFor(area, goals ? { ...d, goals: { list: async () => goals } } : d);
+    return deriveView(area, file ?? (await store.read(area)), facts, o?.nest !== undefined ? { nest: o.nest } : undefined);
+  };
+  // The text of a lead's session: its list and the goals of the user (one read of the goals).
+  const leadText = async (area: string): Promise<string> => {
+    const goals = await d.goals.list();
+    return contextText(await view(area, undefined, { goals }), { cli: d.cli, goals });
+  };
   const fail = (reply: FastifyReply, e: { error: string }, code = 400): FastifyReply => reply.code(code).send({ error: e.error });
   const guard = (fn: (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>) =>
     async (req: FastifyRequest, reply: FastifyReply): Promise<unknown> => {
@@ -84,17 +107,19 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
   }
 
   // USER routes: the user, or an agent's request gets 403 (its own words, or pair-required).
-  async function userArea(req: FastifyRequest, reply: FastifyReply): Promise<string | null> {
-    if (!gateRoute(gate, reply)) return null;
+  async function userOnly(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+    if (!gateRoute(gate, reply)) return false;
     const caller = await gate.caller(req);
-    if (caller.level === "user") {
-      const area = await knownArea(req);
-      if (!area) { reply.code(404).send({ error: "no lead with this name" }); return null; }
-      return area;
-    }
+    if (caller.level === "user") return true;
     if (caller.agentHeaders) reply.code(403).send({ error: USER_ONLY });
     else pairRequired(gate, reply);
-    return null;
+    return false;
+  }
+  async function userArea(req: FastifyRequest, reply: FastifyReply): Promise<string | null> {
+    if (!(await userOnly(req, reply))) return null;
+    const area = await knownArea(req);
+    if (!area) { reply.code(404).send({ error: "no lead with this name" }); return null; }
+    return area;
   }
   async function knownArea(req: FastifyRequest): Promise<string | null> {
     const area = (req.params as { area?: string }).area ?? "";
@@ -114,19 +139,47 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     return { ...(item ? { item } : {}), file: out };
   }
 
+  // The labels of a body, before the change: a kind of the list, and a goal of the user (null
+  // clears). The 400 names the goals there are, or says that only the user makes one.
+  async function labelsOf(b: { kind?: string | null; goal?: string | null }): Promise<{ error: string } | { goal?: Goal | null }> {
+    if (b.kind !== undefined && b.kind !== null && !isKind(b.kind)) return { error: KIND_ERR };
+    if (b.goal === undefined || b.goal === null) return b.goal === null ? { goal: null } : {};
+    const goals = await d.goals.list();
+    const goal = goals.find((g) => g.id === b.goal);
+    return goal ? { goal } : { error: goalRefusal(goals) };
+  }
+
+  // A body whose only fault is the form of its kind or of its goal (a number, a list) gets the
+  // line that names the list, as a kind or a goal that is not in the list does.
+  async function bodyError(err: z.ZodError): Promise<string> {
+    const keys = new Set(err.issues.map((i) => i.path[0]));
+    if (keys.size === 1 && keys.has("kind")) return KIND_ERR;
+    if (keys.size === 1 && keys.has("goal")) return goalRefusal(await d.goals.list());
+    return BAD_BODY;
+  }
+
   // ------------------------------------------------------------------ the lead's own routes
 
   app.get("/api/lead-work", guard(async (req, reply) => {
     const area = await leadArea(req, reply);
     if (!area) return reply;
-    return { text: contextText(await view(area), { cli: d.cli }) };
+    return { text: await leadText(area) };
+  }));
+
+  // `work goals`: the goals of the user, for the labels of the lead's own items.
+  app.get("/api/lead-work/goals", guard(async (req, reply) => {
+    const area = await leadArea(req, reply);
+    if (!area) return reply;
+    return { goals: await d.goals.list() };
   }));
 
   app.post("/api/lead-work/items", guard(async (req, reply) => {
     const area = await leadArea(req, reply);
     if (!area) return reply;
     const b = addBody.safeParse(req.body ?? {});
-    if (!b.success) return reply.code(400).send({ error: BAD_BODY });
+    if (!b.success) return reply.code(400).send({ error: await bodyError(b.error) });
+    const labels = await labelsOf(b.data);
+    if ("error" in labels) return reply.code(400).send({ error: labels.error });
     const facts = await factsFor(area, d);
     let decidedAt: number | undefined;
     if (b.data.from !== undefined) {
@@ -137,7 +190,8 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const r = await change(area, reply, (f) => addItem(f, {
       title: b.data.title, ...(b.data.note !== undefined ? { note: b.data.note } : {}),
       origin: b.data.from ? "ticket" : "lead", ...(b.data.from ? { from: b.data.from } : {}),
-      ...(decidedAt !== undefined ? { decidedAt } : {}), ...(b.data.after !== undefined ? { after: b.data.after } : {}), now: now(),
+      ...(decidedAt !== undefined ? { decidedAt } : {}), ...(b.data.after !== undefined ? { after: b.data.after } : {}),
+      ...(b.data.kind !== undefined ? { kind: b.data.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: now(),
     }));
     if (!r) return reply;
     return { item: r.item };
@@ -147,7 +201,9 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const area = await leadArea(req, reply);
     if (!area) return reply;
     const b = setBody.safeParse(req.body ?? {});
-    if (!b.success) return reply.code(400).send({ error: BAD_BODY });
+    if (!b.success) return reply.code(400).send({ error: await bodyError(b.error) });
+    const labels = await labelsOf(b.data);
+    if ("error" in labels) return reply.code(400).send({ error: labels.error });
     const id = (req.params as { id: string }).id;
     const r = await change(area, reply, (f) => setItem(f, id, { ...b.data, by: "lead", now: now() }));
     if (!r) return reply;
@@ -236,15 +292,19 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const nest = wantsNest(req, level);
     const out: WorkView[] = [];
     // One bad file costs only its own area: it is logged and left out. A removed lead and an area
-    // with no file are left out too; this read writes no file.
+    // with no file are left out too; this read writes no file. The goals are read once.
+    // "leads" names each live area, also one with no file: the page can give it its first task.
+    const goals = await d.goals.list();
+    const leads: string[] = [];
     for (const area of await d.areas()) {
       try {
         if (!(await liveArea(area, d))) continue;
+        leads.push(area);
         const f = await store.peek(area);
-        if (f) out.push(await view(area, f, { nest }));
+        if (f) out.push(await view(area, f, { nest, goals }));
       } catch (err) { log(`[work] the list of ${area} could not be read: ${(err as Error).message}`); }
     }
-    return { areas: out };
+    return { areas: out, goals, leads } satisfies AllWork;
   }));
 
   app.get("/api/work/:area", guard(async (req, reply) => {
@@ -260,25 +320,42 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
   app.post("/api/work/:area/items", guard(async (req, reply) => {
     const area = await userArea(req, reply);
     if (!area) return reply;
-    const b = titleBody.safeParse(req.body ?? {});
-    if (!b.success) return reply.code(400).send({ error: BAD_BODY });
+    const b = userAddBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: await bodyError(b.error) });
+    const labels = await labelsOf(b.data);
+    if ("error" in labels) return reply.code(400).send({ error: labels.error });
     const t = now();
-    const r = await change(area, reply, (f) => addItem(f, { title: b.data.title, origin: "user", decidedAt: t, now: t }));
+    const r = await change(area, reply, (f) => addItem(f, {
+      title: b.data.title, ...(b.data.note !== undefined ? { note: b.data.note } : {}), origin: "user", decidedAt: t,
+      ...(b.data.kind !== undefined ? { kind: b.data.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: t,
+    }));
     if (!r) return reply;
     notify(area, lines.userAdded(r.item!.id, r.item!.title));
     return { item: r.item };
   }));
 
+  // The title (userChanged) and the labels (userLabels: only the labels that changed) of an item.
   app.post("/api/work/:area/items/:id", guard(async (req, reply) => {
     const area = await userArea(req, reply);
     if (!area) return reply;
-    const b = titleBody.safeParse(req.body ?? {});
-    if (!b.success) return reply.code(400).send({ error: BAD_BODY });
+    const b = userSetBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: await bodyError(b.error) });
+    const labels = await labelsOf(b.data);
+    if ("error" in labels) return reply.code(400).send({ error: labels.error });
     const id = (req.params as { id: string }).id;
-    const r = await change(area, reply, (f) => setItem(f, id, { title: b.data.title, by: "user", now: now() }));
+    let before: WorkItem | undefined;
+    const r = await change(area, reply, (f) => {
+      before = f.items.find((x) => x.id === id);
+      return setItem(f, id, { ...b.data, by: "user", now: now() });
+    });
     if (!r) return reply;
-    notify(area, lines.userChanged(r.item!.id, r.item!.title));
-    return { item: r.item };
+    const item = r.item!;
+    if (b.data.title !== undefined) notify(area, lines.userChanged(item.id, item.title));
+    const c: LabelChange = {};
+    if (b.data.kind !== undefined && before?.kind !== item.kind) c.kind = item.kind ?? null;
+    if (labels.goal !== undefined && before?.goal !== item.goal) c.goal = labels.goal;
+    if (c.kind !== undefined || c.goal !== undefined) notify(area, lines.userLabels(item.id, c));
+    return { item };
   }));
 
   app.post("/api/work/:area/items/:id/top", guard(async (req, reply) => {
@@ -287,6 +364,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const id = (req.params as { id: string }).id;
     const r = await change(area, reply, (f) => moveToTop(f, id));
     if (!r) return reply;
+    notify(area, lines.userTop(id));
     return { ok: true };
   }));
 
@@ -297,6 +375,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     if (!b.success) return reply.code(400).send({ error: "ids must be a list of item ids" });
     const r = await change(area, reply, (f) => orderIds(f, b.data.ids));
     if (!r) return reply;
+    notify(area, lines.userOrder(d.cli));
     return { ok: true };
   }));
 
@@ -345,6 +424,43 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     return { item: r.item };
   }));
 
+  // ------------------------------------------------------------------ the goals of the user (USER only)
+
+  app.post("/api/work-goals", guard(async (req, reply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const b = nameBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: GOAL_ERR.name });
+    const goal = await d.goals.add(b.data.name);
+    if ("error" in goal) return fail(reply, goal);
+    return { goal };
+  }));
+
+  app.post("/api/work-goals/:id", guard(async (req, reply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const b = nameBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: GOAL_ERR.name });
+    const goal = await d.goals.rename((req.params as { id: string }).id, b.data.name);
+    if ("error" in goal) return fail(reply, goal, goal.error === GOAL_ERR.none ? 404 : 400);
+    return { goal };
+  }));
+
+  // First the goal leaves every live lead's file: its items and its count of old done items (one
+  // bad file costs only itself and is logged), then the goal goes. A file with nothing of the goal
+  // is not written.
+  app.post("/api/work-goals/:id/remove", guard(async (req, reply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const id = (req.params as { id: string }).id;
+    if (!(await d.goals.list()).some((g) => g.id === id)) return reply.code(404).send({ error: GOAL_ERR.none });
+    for (const area of await d.areas()) {
+      try {
+        if (!(await liveArea(area, d))) continue;
+        await store.update(area, (f) => clearGoal(f, id) ?? { error: "nothing of this goal" }, { existing: true });
+      } catch (err) { log(`[work] the goal ${id} could not leave the list of ${area}: ${(err as Error).message}`); }
+    }
+    if (!(await d.goals.remove(id))) return reply.code(404).send({ error: GOAL_ERR.none });
+    return { ok: true };
+  }));
+
   // ------------------------------------------------------------------ the hook's read
 
   // Loopback, with the lead's own hook token (access.ts OWN_TOKEN_ROUTES): the list of THAT
@@ -363,6 +479,6 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     if (!ok || rec.kind !== "lead" || !rec.area || !AREA_RE.test(rec.area)) return reply.code(403).send({ error: "not allowed" });
     // A removed lead (its record or its area mark): the same 403, and the hook prints nothing.
     if (rec.removedAt !== undefined || !(await liveArea(rec.area, d))) return reply.code(403).send({ error: "not allowed" });
-    return reply.type("text/plain; charset=utf-8").send(contextText(await view(rec.area), { cli: d.cli }));
+    return reply.type("text/plain; charset=utf-8").send(await leadText(rec.area));
   }));
 }

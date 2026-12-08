@@ -17,6 +17,7 @@ import { BUSY_TIMEOUT_MS, InboxError, type MasterInbox } from "../../master/inbo
 import { FLEET_MASTER_ID } from "../../master/paths.js";
 import type { RuleStore } from "../brain/store.js";
 import { pruneDrafts } from "./answerImages.js";
+import { goneHeld, snoozeDue } from "./backlog.js";
 import { formatAnswerLine, formatMergedLine, formatWithdrawalLine, isMergedNotice, withdrawalSeq } from "./lines.js";
 import { isAgentGone } from "./sections.js";
 import type { QueueStore } from "./store.js";
@@ -76,7 +77,8 @@ function withSlot(item: QueueItem, name: SlotName, state: Delivery["state"], set
 // so nothing is sent for it again and a withdrawn item never shows in
 // Undelivered. A `delivering` slot is left to its in-flight send (a master
 // timeout then fails it too, see settle). An item already withdrawn keeps its
-// own closedAt and lastError.
+// own closedAt and lastError. A ticket on hold keeps its `backlog` mark: its
+// row stays in the Backlog, marked agent gone (backlog.ts goneHeld).
 function withdrawnGone(item: QueueItem, now: number): QueueItem {
   let next: QueueItem = item.status === "withdrawn" ? item : { ...item, status: "withdrawn", lastError: "agent-gone", closedAt: now };
   for (const name of SLOTS) {
@@ -245,7 +247,8 @@ export class Deliverer {
     const { store, agents } = this.d;
     // Retention (§10): 30 days after closedAt; checked once an hour. A ticket shared outside
     // (share.ts) stays until the user stops sharing it: it holds the page id that Stop sharing needs.
-    if (purge && read.closedAt !== undefined && !read.share && now - read.closedAt > RETENTION_MS) {
+    // A ticket on hold whose agent is gone (backlog.ts) stays in the Backlog until the user acts.
+    if (purge && read.closedAt !== undefined && !read.share && !goneHeld(read) && now - read.closedAt > RETENTION_MS) {
       await store.remove(read.id);
       return false;
     }
@@ -258,7 +261,8 @@ export class Deliverer {
         await store.write(withdrawnGone(item, now));
         return false;
       }
-      if (item.status === "snoozed" && (item.snoozedUntil ?? 0) <= now) {
+      // A ticket on hold has no end: no time wakes it (backlog.ts).
+      if (snoozeDue(item, now)) {
         const { snoozedUntil: _woken, ...rest } = item;
         item = { ...rest, status: "open" };
       }

@@ -3,7 +3,7 @@
 import { isAgentId } from "../../ids.js";
 import { oneLine } from "../../text.js";
 import { ITEM_ID_RE } from "../queue/store.js";
-import type { WorkFile, WorkItem, WorkOrigin } from "./types.js";
+import { WORK_KINDS, type WorkFile, type WorkItem, type WorkKind, type WorkOrigin } from "./types.js";
 
 export type Res = { file: WorkFile; item?: WorkItem } | { error: string };
 
@@ -14,9 +14,13 @@ export const MAX_ITEMS = 300;
 export const DONE_KEEP_MS = 60 * 86_400_000;
 export const DISMISSED_KEEP_MS = 30 * 86_400_000;
 export const ITEM_RE = /^w[1-9][0-9]{0,5}$/;
+export const GOAL_ID_RE = /^g[1-9][0-9]{0,8}$/;
 const PR_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 
 export const REF_ERR = "ref must be a ticket id, an agent id or a pull request address";
+export const KIND_ERR = `kind must be one of: ${WORK_KINDS.join(", ")}`;
+// The form only: the caller checks the goal against the goals of the user (goals.ts goalRefusal).
+export const GOAL_FORM_ERR = "goal must be a goal id (g1, g2, ...)";
 const TITLE_ERR = "title must be 1 to 120 characters";
 const NOTE_ERR = "note must be 0 to 160 characters";
 const LINE_ERR = "line must be 1 to 160 characters";
@@ -43,14 +47,18 @@ function lineText(s: string): string | { error: string } {
   return t.length >= 1 && t.length <= LINE_MAX ? t : { error: LINE_ERR };
 }
 const bad = (v: unknown): v is { error: string } => typeof v === "object" && v !== null && "error" in v;
+export const isKind = (v: unknown): v is WorkKind => typeof v === "string" && (WORK_KINDS as readonly string[]).includes(v);
+const isGoalId = (v: unknown): v is string => typeof v === "string" && GOAL_ID_RE.test(v);
 
 function replace(f: WorkFile, item: WorkItem): WorkFile {
   return { ...f, items: f.items.map((i) => (i.id === item.id ? item : i)) };
 }
 
-export function addItem(f: WorkFile, i: { title: string; note?: string; origin: WorkOrigin; from?: string; decidedAt?: number; after?: string; now: number }): Res {
+export function addItem(f: WorkFile, i: { title: string; note?: string; origin: WorkOrigin; from?: string; decidedAt?: number; after?: string; kind?: string; goal?: string; now: number }): Res {
   const t = title(i.title);
   if (bad(t)) return t;
+  if (i.kind !== undefined && !isKind(i.kind)) return { error: KIND_ERR };
+  if (i.goal !== undefined && !isGoalId(i.goal)) return { error: GOAL_FORM_ERR };
   let n: string | undefined;
   if (i.note !== undefined) {
     const r = note(i.note);
@@ -64,6 +72,7 @@ export function addItem(f: WorkFile, i: { title: string; note?: string; origin: 
   const order = f.items.reduce((m, x) => Math.max(m, x.order), 0) + 1;
   const item: WorkItem = {
     id, title: t, ...(n ? { note: n } : {}), origin: i.origin, ...(i.from ? { from: i.from } : {}),
+    ...(i.kind !== undefined ? { kind: i.kind as WorkKind } : {}), ...(i.goal !== undefined ? { goal: i.goal } : {}),
     madeAt: i.now, ...(i.decidedAt !== undefined ? { decidedAt: i.decidedAt } : {}), stepAt: i.now,
     ...(i.after ? { after: i.after } : {}), order, links: { tickets: [], agents: [], prs: [] },
   };
@@ -74,13 +83,27 @@ export function addItem(f: WorkFile, i: { title: string; note?: string; origin: 
 export const USER_TITLE_ERR = "the user wrote this title: write a note instead";
 export const USER_DROPPED_ERR = "the user dropped this item: only the user can bring it back";
 
-export function setItem(f: WorkFile, id: string, p: { title?: string; note?: string | null; after?: string | null; open?: true; by: "lead" | "user"; now: number }): Res {
+// kind and goal: null clears. A change of the labels alone is no step: stepAt stays, so a late item
+// does not leave the late line when it gets a label. Any other change (or none: a touch) is a step.
+export function setItem(f: WorkFile, id: string, p: { title?: string; note?: string | null; after?: string | null; open?: true; kind?: string | null; goal?: string | null; by: "lead" | "user"; now: number }): Res {
   const cur = find(f, id);
   if (!cur) return noItem(id);
   // The user's words stay the user's: a lead does not change the title of an item the user added,
   // and does not bring back an item the user dropped.
   if (p.by === "lead" && p.open && cur.dropped?.by === "user") return { error: USER_DROPPED_ERR };
-  const next: WorkItem = { ...cur, stepAt: p.now };
+  const labelsOnly = (p.kind !== undefined || p.goal !== undefined)
+    && p.title === undefined && p.note === undefined && p.after === undefined && !p.open;
+  const next: WorkItem = { ...cur, stepAt: labelsOnly ? cur.stepAt : p.now };
+  if (p.kind !== undefined) {
+    if (p.kind === null) delete next.kind;
+    else if (!isKind(p.kind)) return { error: KIND_ERR };
+    else next.kind = p.kind;
+  }
+  if (p.goal !== undefined) {
+    if (p.goal === null) delete next.goal;
+    else if (!isGoalId(p.goal)) return { error: GOAL_FORM_ERR };
+    else next.goal = p.goal;
+  }
   if (p.title !== undefined) {
     const t = title(p.title);
     if (bad(t)) return t;
@@ -193,6 +216,8 @@ export function dismissTicket(f: WorkFile, ticket: string, line: string, now: nu
   return { file: { ...f, sorted: { ...f.sorted, [ticket]: { dismissed: { line: l, at: now } } } } };
 }
 
+// A done (not dropped) item with a goal that goes here is counted in f.goalDone first: the count
+// of a goal (view.ts goalDone) never goes back, and the file keeps its limits.
 export function prune(f: WorkFile, now: number): WorkFile {
   const endAt = (i: WorkItem): number | undefined => i.done?.at ?? i.dropped?.at;
   let items = f.items.filter((i) => { const e = endAt(i); return e === undefined || now - e <= DONE_KEEP_MS; });
@@ -202,6 +227,14 @@ export function prune(f: WorkFile, now: number): WorkFile {
         .slice(0, items.length - MAX_ITEMS).map((i) => i.id),
     );
     items = items.filter((i) => !drop.has(i.id));
+  }
+  let goalDone = f.goalDone;
+  if (items.length < f.items.length) {
+    const stay = new Set(items.map((i) => i.id));
+    for (const i of f.items) {
+      if (stay.has(i.id) || !i.done || i.dropped || i.goal === undefined) continue;
+      goalDone = { ...goalDone, [i.goal]: (goalDone?.[i.goal] ?? 0) + 1 };
+    }
   }
   const sorted: WorkFile["sorted"] = {};
   for (const [k, v] of Object.entries(f.sorted)) {
@@ -213,5 +246,19 @@ export function prune(f: WorkFile, now: number): WorkFile {
   for (const [k, v] of Object.entries(f.marked)) {
     if (ITEM_RE.test(k) ? items.some((i) => i.id === k) : now - v <= DISMISSED_KEEP_MS) marked[k] = v;
   }
-  return { ...f, items, sorted, marked };
+  return { ...f, items, sorted, marked, ...(goalDone ? { goalDone } : {}) };
+}
+
+// A removed goal leaves the file: its items have no goal then, and its count of old done items
+// goes. null: the file has nothing of this goal.
+export function clearGoal(f: WorkFile, goal: string): WorkFile | null {
+  const counted = f.goalDone !== undefined && goal in f.goalDone;
+  if (!counted && !f.items.some((i) => i.goal === goal)) return null;
+  const items = f.items.map((i) => { if (i.goal !== goal) return i; const next = { ...i }; delete next.goal; return next; });
+  const out: WorkFile = { ...f, items };
+  if (counted) {
+    const { [goal]: _gone, ...rest } = f.goalDone!;
+    if (Object.keys(rest).length) out.goalDone = rest; else delete out.goalDone;
+  }
+  return out;
 }

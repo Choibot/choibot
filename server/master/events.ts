@@ -11,6 +11,7 @@ import type { Issue, IssueStore } from "../issues/store.js";
 import type { QueueKind } from "../chief/kinds.js";
 import { AREA_RE } from "../chief/leads/areas.js";
 import { workDirArea } from "../chief/leads/workdir.js";
+import { onHold } from "../chief/queue/backlog.js";
 import { isAgentItem, type QueueItem } from "../chief/queue/types.js";
 import { NAME_RE as CRON_NAME_RE } from "../../bin/lib/cronspec.js";
 import { COORDINATOR_ID } from "../coordinator/paths.js";
@@ -120,12 +121,13 @@ export function queueDigestLine(e: QueueDigestEvent): string | null {
   return `queue ${e.itemId} ${e.kind} ${e.repo}`;
 }
 
-// Boot: the open or snoozed items the master has not yet recommended on (its own never).
+// Boot: the open or snoozed items the master has not yet recommended on (its own never). Never a
+// ticket on hold (chief/queue/backlog.ts): the user answers it later, so the master has no line for it.
 export function requeueDigest(items: QueueItem[], events: Pick<EventQueue, "addQueue">,
   log: (s: string) => void = (s) => console.warn(s)): void {
   for (const i of items) {
     // Never the console's own deploy ticket: the master gets no event for it (spec §5.7).
-    if (isAgentItem(i) && (i.status === "open" || i.status === "snoozed") && !i.recommend) {
+    if (isAgentItem(i) && (i.status === "open" || i.status === "snoozed") && !onHold(i) && !i.recommend) {
       events.addQueue(i.id, i.kind, i.repo, i.agentId)
         .catch((e) => log(`[master] queue digest re-add of ${i.id} failed: ${e instanceof Error ? e.message : String(e)}`));
     }

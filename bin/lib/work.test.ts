@@ -69,6 +69,41 @@ describe("choibot work", () => {
     expect(w.out).toEqual(["w4"]);
     expect(await runWork("set", [], world({}).deps)).toBe(1);
   });
+  it("add and set pass kind and goal as they are; null clears", async () => {
+    const w = world({
+      "POST /api/lead-work/items": () => ({ body: { item } }),
+      "POST /api/lead-work/items/w4": () => ({ body: { item: { id: "w4" } } }),
+    }, { readStdin: async () => '{"title":"t","kind":"bug","goal":"g2"}' });
+    expect(await runWork("add", [], w.deps)).toBe(0);
+    expect(w.calls[0]!.body).toEqual({ title: "t", kind: "bug", goal: "g2" });
+    const s = world({ "POST /api/lead-work/items/w4": () => ({ body: { item: { id: "w4" } } }) }, { readStdin: async () => '{"kind":null,"goal":null}' });
+    expect(await runWork("set", ["w4"], s.deps)).toBe(0);
+    expect(s.calls[0]!.body).toEqual({ kind: null, goal: null });
+  });
+  it("a refused label prints the server's line on stderr with exit 1", async () => {
+    const line = 'goal must be one of: g1 "Sign-up in one minute", g3 "Fewer bugs"';
+    const w = world({ "POST /api/lead-work/items/w4": () => ({ status: 400, body: { error: line } }) }, { readStdin: async () => '{"goal":"g9"}' });
+    expect(await runWork("set", ["w4"], w.deps)).toBe(1);
+    expect(w.err).toEqual([line]);
+    expect(w.out).toEqual([]);
+  });
+  it("goals prints one goal per line, or a plain line with none", async () => {
+    const goals = [{ id: "g1", name: "Sign-up in one minute", madeAt: 1 }, { id: "g3", name: "Fewer bugs", madeAt: 2 }];
+    const w = world({ "GET /api/lead-work/goals": () => ({ body: { goals } }) });
+    expect(await runWork("goals", [], w.deps)).toBe(0);
+    expect(w.out).toEqual(["g1  Sign-up in one minute\ng3  Fewer bugs"]);
+    expect(w.calls[0]!.headers["x-choibot-agent"]).toBe("lead-console");
+    const n = world({ "GET /api/lead-work/goals": () => ({ body: { goals: [] } }) });
+    expect(await runWork("goals", [], n.deps)).toBe(0);
+    expect(n.out).toEqual(["There is no goal yet: only the user makes one."]);
+  });
+  it("the help names goals, kind and goal", async () => {
+    const h = world({});
+    expect(await runWork("help", [], h.deps)).toBe(2);
+    expect(h.out[0]).toContain("goals  ");
+    expect(h.out[0]).toContain('"kind"?, "goal"?');
+    expect(h.out[0]).toContain("kind: feature, bug, infra or chore");
+  });
   it("link needs an id and a ref", async () => {
     const w = world({ "POST /api/lead-work/items/w4/link": () => ({ body: { item } }) });
     expect(await runWork("link", ["w4"], w.deps)).toBe(1);

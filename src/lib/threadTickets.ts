@@ -8,17 +8,20 @@
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isNotice, NOTICE_DONE } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
+import { onHold } from "../../server/chief/queue/backlog";
 import { isPinKept } from "../../server/chief/queue/sections";
 import { CONSOLE_AGENT_ID, DEPLOY_CLOSED, runLine, updateLine } from "../../server/chief/deploy/ticket";
 import { LIMIT_CLOSED } from "../../server/chief/limit/ticket";
 import { SERVICE_CLOSED } from "../../server/svc/ticket";
 import { toBlocks, type Block, type Shown } from "./thread";
 
-export type TicketPhase = "open" | "snoozed" | "answered" | "withdrawn";
+export type TicketPhase = "open" | "snoozed" | "hold" | "answered" | "withdrawn";
 
-// Open by the Queue view's own rule (sortOpen: open, or a snooze that ended).
+// Open by the Queue view's own rule (sortOpen: open, or a snooze that ended). A ticket on hold
+// (server/chief/queue/backlog) is never open and has no end time.
 export function ticketPhase(i: QueueItem, now: number): TicketPhase {
   if (sortOpen([i], now).length === 1) return "open";
+  if (onHold(i)) return "hold";
   if (i.status === "snoozed") return "snoozed";
   return i.status === "withdrawn" ? "withdrawn" : "answered";
 }

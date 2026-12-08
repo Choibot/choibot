@@ -1028,7 +1028,7 @@ run() {
   for d in "$STATE" "$BASE"; do
     free_kb=$(df -Pk -- "$d" 2>/dev/null | awk 'NR == 2 { print $4 }')
     [[ $free_kb =~ ^[0-9]+$ ]] && [ "$free_kb" -ge $((NEW_SIZE / 1024 * 8 + 262144)) ] \
-      || end failed-back disk "not enough free space in $d for release $NEW_V (8 times its archive and 256 MiB)"
+      || end refused disk "not enough free space in $d for release $NEW_V (8 times its archive and 256 MiB)"
   done
 
   # 6. The archive, from the folder of the index's own release, with the index's size as the cap.

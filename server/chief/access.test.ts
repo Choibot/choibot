@@ -142,6 +142,28 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(got).not.toContain("POST /api/master");
   });
 
+  it("hold, back and forget of a ticket (the Backlog): registered, and no level but the user reaches them", async () => {
+    const MOVES = ["POST /api/queue/:id/back", "POST /api/queue/:id/forget", "POST /api/queue/:id/hold"];
+    for (const k of MOVES) expect(ROUTES, k).toContain(k);
+    for (const level of ["none", "agent", "lead", "master", "coordinator", "console"] as const) {
+      const got = await allowedFor(level);
+      for (const k of MOVES) expect(got, `${level} ${k}`).not.toContain(k);
+    }
+  });
+
+  it("the Backlog's ideas and Give to a lead (backlog/api.ts): the user's alone; the Coordinator reaches only the read, which refuses it", async () => {
+    const BACKLOG = [
+      "DELETE /api/backlog/ideas/:id", "GET /api/backlog/ideas", "POST /api/backlog/ideas", "POST /api/backlog/ideas/:id",
+      "POST /api/backlog/ideas/:id/give", "POST /api/backlog/tickets/:id/give",
+    ];
+    expect(API.filter((k) => k.split(" ")[1].startsWith("/api/backlog"))).toEqual(BACKLOG);
+    const of = async (level: CallerLevel) => (await allowedFor(level)).filter((k) => k.split(" ")[1].startsWith("/api/backlog"));
+    for (const level of ["none", "agent", "lead", "master", "console"] as const) expect(await of(level), level).toEqual([]);
+    // Every read passes the Coordinator's gate; the route checks the caller itself (backlog/api.test.ts).
+    expect(await of("coordinator")).toEqual(["GET /api/backlog/ideas"]);
+    expect(await of("user")).toEqual(BACKLOG);
+  });
+
   it("the Coordinator: its gate as it is (every read, its 6 writes)", async () => {
     const want = API.filter((k) => k.startsWith("GET ") || COORDINATOR_WRITES.has(k) || NONE_ROUTES.has(k));
     expect(await allowedFor("coordinator")).toEqual(want.sort());
@@ -591,6 +613,11 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "agents changes": { routes: ["GET /api/agents/:id/diff"], levels: ["lead", "master"] },
   "agents pr": { routes: ["POST /api/agents/:id/pr"], levels: ["agent", "lead", "master"] },
   "agents fetch-base": { routes: ["POST /api/agents/:id/fetch-base"], levels: ["agent", "lead", "master"] },
+  // The GitHub issues of the caller's own repo (gh/issues.ts): an agent or a lead for itself only.
+  "issues list": { routes: ["GET /api/agents/:id/issues"], levels: ["agent", "lead"] },
+  "issues show": { routes: ["GET /api/agents/:id/issues/:number"], levels: ["agent", "lead"] },
+  "issues comment": { routes: ["POST /api/agents/:id/issues/:number/comments"], levels: ["agent", "lead"] },
+  "issues new": { routes: ["POST /api/agents/:id/issues"], levels: ["agent", "lead"] },
   "leads start": { routes: ["POST /api/leads"], levels: ["user"] },
   "leads report": { routes: ["POST /api/leads/report"], levels: ["lead"] },
   "leads show": { routes: ["GET /api/leads/:area"], levels: ["lead", "master", "coordinator"] },
@@ -623,6 +650,7 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "cron note": { routes: ["POST /api/cron/jobs/:name/note"], levels: ["master", "coordinator"] },
   "fleet": { routes: ["GET /api/queue", "GET /api/agents", "GET /api/leads", "GET /api/cron/jobs", "GET /api/coordinator", "GET /api/work"], levels: ["master"] },
   "work list": { routes: ["GET /api/lead-work"], levels: ["lead"] },
+  "work goals": { routes: ["GET /api/lead-work/goals"], levels: ["lead"] },
   "work list --area": { routes: ["GET /api/work/:area"], levels: ["master"] },
   "work add": { routes: ["POST /api/lead-work/items"], levels: ["lead"] },
   "work set": { routes: ["POST /api/lead-work/items/:id"], levels: ["lead"] },

@@ -3,7 +3,7 @@
 // (spec §3.1 steps 1 and 3). Phase 1b adds clauses a (q:k q:d q:p q:q), b
 // (quoted replies to rule and proposal cards) and d (`rule:` lines), the
 // Master-topic decision log, and the rule and proposal cards. Phase 2b adds
-// the queue item taps (q:a q:c q:o q:r q:s q:u q:x) and the quoted replies
+// the queue item taps (q:a q:c q:o q:r q:s q:u q:x, and q:h q:b of the Backlog) and the quoted replies
 // that answer an item card awaiting one.
 // IssuePoller asks this module before the master route and awaits each route
 // in turn, so route() never awaits: it queues the work on a chain, and every
@@ -12,7 +12,7 @@
 // work is awaited; every Telegram call (the 1a client has no timeout) runs
 // beside the chain, so one hung call never stalls the next tap.
 import type { EventHub } from "../events.js";
-import { clip, TelegramError, type TelegramClient, type TgCallbackQuery, type TgMessage, type TgPhotoSize, type TgUpdate } from "../issues/telegram.js";
+import { clip, TelegramError, TG_TEXT_MAX, type TelegramClient, type TgCallbackQuery, type TgMessage, type TgPhotoSize, type TgUpdate } from "../issues/telegram.js";
 import { isCommand, largestPhoto } from "../issues/updates.js";
 import { MAX_UPLOAD_BYTES } from "../agents/upload.js";
 import type { CardChat } from "../master/telegram.js";
@@ -30,6 +30,7 @@ import type { ChiefPaths } from "./paths.js";
 import { PIN_IN_CONSOLE, type ActionResult, type QueueActions } from "./queue/actions.js";
 import { parseItemCallback, QUEUE_GLYPH, type ItemCallback } from "./queue/cards.js";
 import { LIMIT_ALL } from "./limit/ticket.js";
+import { onHold } from "./queue/backlog.js";
 import { isNotice } from "./queue/notice.js";
 import { sortOpen } from "./queue/priority.js";
 import type { QueueStore } from "./queue/store.js";
@@ -84,7 +85,7 @@ export type ChiefTgDeps = {
   queue?: Pick<QueueStore, "list">; now?: () => number;
   // Phase 2b. Without actions, queueStore and cards, item taps are only
   // answered and replies to item cards pass.
-  actions?: Pick<QueueActions, "answerUser" | "answerImage" | "snooze" | "undo" | "withdraw">;
+  actions?: Pick<QueueActions, "answerUser" | "answerImage" | "snooze" | "undo" | "withdraw" | "hold" | "back">;
   // A photo in a reply to a ticket card becomes the answer's image (queue/answerImages.ts). Without
   // it a photo reply gives only its caption, as before.
   files?: Pick<TelegramClient, "getFile" | "downloadFile">;
@@ -355,6 +356,10 @@ export class ChiefTelegram {
       }
       case "c": case "r": return this.awaitReply(q, cb, cardId);
       case "s": r = await q.actions.snooze(id, SNOOZE_MINUTES); break;
+      // Backlog and Back to the Queue (backlog.ts). The action sends the agent its line
+      // (holdline.ts); the poster edits the card, as after a snooze.
+      case "h": r = await q.actions.hold(id); break;
+      case "b": r = await q.actions.back(id); break;
       case "u": r = await q.actions.undo(id, TG_USER, { expectSeq: cb.seq, via: "telegram" }); break;
       case "x": r = await q.actions.withdraw(id, TG_USER); break;
       // Deploy (spec §5.7): routeCallback let only the user's own Telegram account come here.
@@ -563,12 +568,16 @@ export class ChiefTelegram {
     await this.reply(m, CHIEF_TG_TEXT.pairSent);
   }
 
-  // Titles and repos are untrusted agent text: plain text, no parse mode.
+  // Titles and repos are untrusted agent text: plain text, no parse mode. A ticket on hold
+  // (backlog.ts) is not in the list (sortOpen): one line at the end counts them.
   private async queueList(queue: Pick<QueueStore, "list">): Promise<void> {
     const now = (this.d.now ?? Date.now)();
-    const open = sortOpen(await queue.list(), now);
-    const text = open.length === 0 ? "Nothing waits on you." : clip(open.map((i) =>
-      clip(`${QUEUE_GLYPH[i.kind]} · ${oneLine(i.repo)} · ${i.id} · ${ageText(now - i.createdAt)} — ${oneLine(i.title)}`, QUEUE_LINE_MAX)).join("\n"));
+    const all = await queue.list();
+    const open = sortOpen(all, now);
+    const held = all.filter(onHold).length;
+    const tail = held > 0 ? `\n${held} on hold` : "";
+    const text = (open.length === 0 ? "Nothing waits on you." : clip(open.map((i) =>
+      clip(`${QUEUE_GLYPH[i.kind]} · ${oneLine(i.repo)} · ${i.id} · ${ageText(now - i.createdAt)} — ${oneLine(i.title)}`, QUEUE_LINE_MAX)).join("\n"), TG_TEXT_MAX - tail.length)) + tail;
     // An address in the title of a notice opens no preview (its card has the same rule, poster.ts).
     await this.d.tg.sendMessage(this.d.cfg.chatId, text, { threadId: this.d.cfg.threadId, ...(open.some(isNotice) ? { noPreview: true } : {}) });
   }

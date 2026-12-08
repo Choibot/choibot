@@ -127,6 +127,8 @@ export function checkTree(stage) {
       if (st.isSymbolicLink()) {
         const target = readlinkSync(p);
         if (target.startsWith("/")) { add(`${rel}: a link to an absolute path`); continue; }
+        const segs = target.split("/");
+        if (segs.some((x, k) => x === ".." && k > 0 && segs[k - 1] !== "..")) { add(`${rel}: a link that goes up after a name (${target})`); continue; }
         const to = posix.normalize(posix.join(posix.dirname(rel), target));
         if (to !== top && !to.startsWith(`${top}/`)) add(`${rel}: a link out of ${top}/ (${target})`);
         continue;
@@ -881,13 +883,21 @@ function main(argv) {
     if (!WHOLE.test(floor)) fail(`--root-floor is not a whole number: ${JSON.stringify(floor)}`);
     const revoke = o["--revoke"];
     if (revoke !== undefined && !revoke.split(",").every((n) => WHOLE.test(n))) fail(`--revoke is not a list of release numbers: ${JSON.stringify(revoke)}`);
+    // The trust text of a release is the signers file of the tree that builds it, byte for byte.
+    let trust;
+    if (o["--trust"] !== undefined) {
+      trust = readFileSync(o["--trust"]);
+      let own = null;
+      try { own = readFileSync(fileURLToPath(new URL("../../deploy/local/release-signers", import.meta.url))); } catch { /* checked below */ }
+      if (own === null || !own.equals(trust)) fail("the --trust file is not byte-equal to deploy/local/release-signers of this tree");
+    }
     const f = JSON.parse(readFileSync(factsFile, "utf8"));
     const out = resolve(outDir);
     const i = checkIndexV2(indexV2(f, join(out, f.file), resolve(stageDir), {
       rootFloor: Number(floor),
       rootRevoked: revoke === undefined ? [] : revoke.split(",").map(Number),
       updaterCommit: o["--updater-commit"],
-      trust: o["--trust"] === undefined ? undefined : readFileSync(o["--trust"], "utf8"),
+      trust: trust === undefined ? undefined : trust.toString("utf8"),
       security: o["--security"] === true,
     }));
     return writeJson(join(out, archOf(i.arch).indexV2), i, INDEX_MAX);

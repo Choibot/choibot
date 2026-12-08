@@ -132,8 +132,8 @@ The test is made for a machine that runs a live console under the same Linux use
   `sudo` (it runs nothing and counts the calls), `tailscale`, `curl`, `claude` (the login, the
   model of the guide, the session of the install agent, the lead of the tour that starts a
   helper for each message, in a terminal or with a message stream, the helper: for the mission
-  it writes a page and adds its pin ticket, for an own task it makes a commit and a ticket),
-  `gh` (the GitHub tool and GitHub itself: bare git repos in the test folder), a Telegram Bot API on 127.0.0.1 and the
+  it writes a page and adds its pin ticket, for an own task it makes a commit and a ticket; in step b14m it also reads issue #1 and writes a comment with `issues show` and `issues comment`),
+  `gh` (the GitHub tool and GitHub itself: bare git repos in the test folder, the pull requests and the issues as json files), a Telegram Bot API on 127.0.0.1 and the
   private address (a TLS listener on 127.0.0.1).
 - The helper's mode `pin` (the page mission) takes each part from the prompt and the
   instructions: the three fenced files, the ticket line, `widget check`, `queue add` and a widget

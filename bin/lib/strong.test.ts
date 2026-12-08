@@ -12,7 +12,7 @@ import { secretsDirOf } from "../../server/secrets/store.js";
 import { checkHardened, type HardenedFs } from "../../server/chief/hardened.js";
 import { parseEnv } from "./env.js";
 import {
-  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath, openFolderAcl,
+  AGENT_UID_MARK, CHANGED_MARK, CHIEF_SAFE_PRUNE, CHIEF_UID_MARK, CONSOLE_GROUP_CHECK, HELPER_SESSIONS_LINE, HOMES_FILE_CHECK, JOBS_DENY, RESTART_STEP, SHARED_ACL_SH, STRONG_DEFAULTS, applyPlan, checkFacts, ensureSharedDir, findOldHomes, helperConfText, lookupUser, okPath, openFolderAcl,
   oldLayoutRefusal, persistentRecords, planText, runStrongSetup, strongFacts, strongPlan, strongRefusal, sudoersText,
   type Action, type DirAction, type Exec, type StrongFacts, type Who,
 } from "./strong.js";
@@ -225,7 +225,7 @@ describe("the plan of strong-setup", () => {
     at("root: systemd-tmpfiles --create /etc/tmpfiles.d/choibot-dtach-chief.conf");
     expect(r.filter((l) => /agent-homes\/(clones|uploads|settings)/.test(l))).toEqual([]);
     expect(action("shared", (a) => "write" in a)).toEqual({ write: "/etc/tmpfiles.d/choibot-dtach.conf", text: "d /run/choibot-dtach 3770 choibot choibot-shared -\n", mode: 0o644, owner: "root", group: "root" });
-    at("choibot: setfacl -R -m g:choibot-shared:rwX -m d:g:choibot-shared:rwX /opt/choibot/app/.widgets-data");
+    at(`choibot: sh -c ${SHARED_ACL_SH} sh /opt/choibot/app/.widgets-data choibot-shared`);
     at("choibot: chgrp choibot-shared /srv/choibot/workspace");
     at("choibot: chmod 2750 /srv/choibot/workspace");
   });

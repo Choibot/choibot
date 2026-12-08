@@ -1,5 +1,5 @@
 // src/components/QueueView.tsx — the Queue view (spec §8b), laid out as an inbox: a ticket list
-// on the left (Blocks an agent, For review, Undelivered, Snoozed, Done today) and the selected
+// on the left (Blocks an agent, For review, Undelivered, Snoozed, Backlog, Done today) and the selected
 // ticket in full on the right. On a phone the list is the first screen and a tap opens the ticket
 // on the full screen. Also here: the header, the `protection: basic` chip, the pairing card above a
 // read-only list when unpaired, the misconfigured line, the empty state, the key model and undo.
@@ -12,10 +12,12 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
 import { isNotice, NOTICE_FROM } from "../../server/chief/queue/notice";
 import { isUndelivered } from "../../server/chief/queue/sections";
+import { goneHeld, holdable, onHold, snoozeDue, withoutBacklog } from "../../server/chief/queue/backlog";
 import {
-  delivery, EMPTY_TEXT, latestUndoable, metricsLine, openLink, pairingText, previewSrc, sections,
+  back as toQueue, delivery, EMPTY_TEXT, forget, giveTicket, hold as holdTicket, latestUndoable, metricsLine, openLink, pairingText, previewSrc, sections,
   snooze, undo, withdraw,
 } from "../lib/queue";
+import { IDEA_MAX, useIdeas, type Idea, type IdeaDone } from "../lib/useIdeas";
 import { MISCONFIGURED_TEXT, getChiefState } from "../lib/chief";
 import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
@@ -28,6 +30,9 @@ import {
   replyLost, startEnterGuard, startHold, type EnterGuard, type Hold,
 } from "../lib/queueGuard";
 import { useIsMobile } from "../lib/useIsMobile";
+import { useFold } from "../lib/useFold";
+import { MenuButton } from "./MenuButton";
+import { LeadPicker } from "./LeadPicker";
 import { ensureLeadLooks, useLeadLooks } from "../lib/leads";
 import { LeadAvatar } from "./LeadAvatar";
 import { PhoneHeader } from "./PhoneHeader";
@@ -50,8 +55,8 @@ import { MESSAGE_PURIFY, renderMessageMarkdown } from "../lib/markdown";
 import { RichPart } from "./QueueRich";
 import { ShareHead, SharePanel } from "./QueueShare";
 import {
-  ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, openOrder, rowMeta, serviceFrom,
-  snoozedRows, whereParts, type MetaPart,
+  ageText, agentWord, backlogTickets, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, openOrder, rowMeta,
+  serviceFrom, snoozedRows, whereParts, type MetaPart,
 } from "../lib/queueInbox";
 import { canUndo as ticketCanUndo, closedAt, closedMark, closedText, kindWord } from "../lib/threadTickets";
 import { usePrSize, type PrSizeFile } from "../lib/usePrSize";
@@ -101,7 +106,7 @@ const headWords = (i: QueueItem, chipText: string) => [kindWord(i), ...chipText.
 // The dot of the head, as on the thread's ticket card: blue = the agent waits on you (and the
 // console's own tickets), amber = waits on a PR, green = answered, hollow = the rest.
 function headTone(i: QueueItem, now: number): Tone | "ok" | "idle" {
-  const live = i.status === "open" || (i.status === "snoozed" && (i.snoozedUntil ?? 0) <= now);
+  const live = i.status === "open" || snoozeDue(i, now);
   if (live) return prWait(i) ? "wait" : i.blocking || isConsoleTicket(i) ? "turn" : "idle";
   if (i.status === "snoozed") return "idle";
   return i.status === "answered" || i.status === "auto" || closedMark(i) === "✓" ? "ok" : "idle";
@@ -126,6 +131,7 @@ const DEFAULT_UNDO_MS = 10 * 60_000;
 const REPLY_MAX = 1500; // the server's answer text limit
 const VOICE_STATUS_MS = 5_000; // how long a voice error status stays
 const HOLD_TEXT = "Item changed — keys paused. Press Esc to continue.";
+const NOTE_MS = 4_000; // how long the note of a give stays ("Given to …")
 // Below this width of the view itself the two panes do not fit (a narrow window, a tablet):
 // the view then shows one screen at a time, as on a phone.
 const NARROW_PX = 640;
@@ -134,7 +140,7 @@ const SHORTCUTS: [string, string][] = [
   ["j / k, ↓ / ↑", "select a ticket"], ["a", "looks good (preview) / done (notice) / I merged it: check now (pr)"], ["c", "changes requested"],
   ["1–6", "pick option A–F"], ["r", "reply"], ["Enter", "accept the recommendation"], ["u", "undo the last answer"],
   ...(browserSpeech() ? [["v", "push to talk (fills the reply box)"] as [string, string]] : []),
-  ["s", "snooze 1 h"], ["o", "open the link of the ticket"], ["m", "merge (asks first)"], ["g then q", "jump to the Queue"], ["?", "this sheet"],
+  ["s", "snooze 1 h"], ["b", "move to backlog"], ["i", "add an idea"], ["o", "open the link of the ticket"], ["m", "merge (asks first)"], ["g then q", "jump to the Queue"], ["?", "this sheet"],
 ];
 
 // `onOpenAgent` shows the thread of a ticket's agent (page.tsx). `onExit` (the phone shell): the
@@ -154,6 +160,16 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   const peekRef = useRef(peekId);
   peekRef.current = peekId;
   const [doneOpen, setDoneOpen] = useState(false); // "Done today" is folded at first
+  const [backlogOpen, toggleBacklog] = useFold("choibot.queue.backlogOpen", false); // "Backlog" too; the choice stays
+  const backlogOpenRef = useRef(backlogOpen);
+  backlogOpenRef.current = backlogOpen;
+  // The idea of the user shown in the reading pane (read and changed there; the answer keys are off).
+  const [ideaId, setIdeaId] = useState<string | null>(null);
+  const ideaRef = useRef(ideaId);
+  ideaRef.current = ideaId;
+  const ideaInputRef = useRef<HTMLInputElement>(null); // the add field (`i`)
+  const [note, setNote] = useState<string | null>(null); // "Given to …" after a give, for a short time
+  const noteTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const inflight = useRef(new Set<string>()); // ids with a delivery POST in flight
   const [help, setHelp] = useState(false);
   const live = useRef(q);
@@ -190,6 +206,9 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   const undoMs = q.data?.undoMs ?? DEFAULT_UNDO_MS;
   const focused = open.find((i) => i.id === q.state.focusId);
   const readOnly = q.state.readOnly;
+  // The ideas are the user's own: a read-only (unpaired) device does not read them.
+  const ideas = useIdeas(on && !readOnly);
+  const shownIdea = ideaId !== null ? ideas.ideas.find((x) => x.id === ideaId) : undefined;
   // The peeked ticket, while it is not an Open row. A change in flight (an undo that the server
   // has not taken yet) does not count: if it fails, the ticket is closed again and the peek stays.
   // The update ticket of this page's press closed with its end while the pane showed it: the pane
@@ -208,14 +227,16 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   if (on) shownBefore.current = (isMobile ? sheetItem : shown)?.id ?? null;
   useEffect(() => {
     if (autoPeek === null) return;
-    peekFrom.current = live.current.state.focusId;
+    if (ideaRef.current === null) peekFrom.current = live.current.state.focusId;
+    setIdeaId(null);
     setPeekId(autoPeek);
     updateTracker().note({ peeked: true });
   }, [autoPeek]);
   // The answer keys act on the selected open row. They are off while that row is not the ticket
-  // on screen: a peek shows another ticket, or the one-screen layout shows the list.
+  // on screen: a peek shows another ticket, or the one-screen layout shows the list. A peek of a
+  // ticket on hold is the exception: its pane answers it, so the keys act on it (keyTarget).
   const keysOff = useRef(false);
-  keysOff.current = peekNow !== null || (isMobile && !sheetItem);
+  keysOff.current = (peekNow !== null && !(peeked && onHold(peeked))) || ideaId !== null || (isMobile && !sheetItem);
 
   // The view's own width decides between two panes and one screen (measured before the first paint).
   useLayoutEffect(() => {
@@ -390,6 +411,26 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
     setPeekId(null);
     if (peekFrom.current !== live.current.state.focusId) beginHold();
   };
+  // The idea's pane closes as a peek does (the same hold if the selected row changed meanwhile).
+  const closeIdea = () => {
+    if (ideaRef.current === null) return;
+    setIdeaId(null);
+    if (peekFrom.current !== live.current.state.focusId) beginHold();
+  };
+  // The shown idea left the list (the server took its delete or its give, or another device did
+  // so): the pane closes. Its control had the focus: the focus goes to the list, not to body.
+  const ideaLost = ideaId !== null && on && !shownIdea;
+  useEffect(() => {
+    if (!ideaLost) return;
+    closeIdea();
+    if (!document.activeElement || document.activeElement === document.body) toList();
+  }, [ideaLost]); // eslint-disable-line react-hooks/exhaustive-deps
+  const showNote = (text: string) => {
+    clearTimeout(noteTimer.current);
+    setNote(text);
+    noteTimer.current = setTimeout(() => setNote(null), NOTE_MS);
+  };
+  useEffect(() => () => clearTimeout(noteTimer.current), []);
   // The reply of a ticket is its text and its images (lib/answerImages): both go together.
   const clearDraft = (id: string) => { setDrafts((d) => { const { [id]: _x, ...rest } = d; return rest; }); answerImages.clear(id); };
   // A deliberate exit from the reply box (Esc, send, Close): blur it while it is still in the document.
@@ -404,6 +445,16 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   // the closed ticket comes back in the merge's answer (the stream may bring it first).
   const mergeHooks = { commit: afterDetailCommit, merged: (item: QueueItem) => live.current.dispatch({ t: "confirmed", item, now: live.current.now() }) };
   const focusInDetail = () => !!(document.activeElement as HTMLElement | null)?.closest?.("[data-queue-detail]");
+  // The ticket that the answer keys act on: the selected Open row, or the ticket on hold in a peek.
+  const keyTarget = (c: UseQueue): { item: QueueItem; section: "open" | "backlog" } | undefined => {
+    const pk = peekRef.current;
+    if (pk !== null) {
+      const h = c.state.items.find((i) => i.id === pk);
+      return h && onHold(h) ? { item: h, section: "backlog" } : undefined;
+    }
+    const f = sections(c.state.items, c.now()).open.find((i) => i.id === c.state.focusId);
+    return f ? { item: f, section: "open" } : undefined;
+  };
 
   const onAction = (a: QueueAction, from: "keys" | "detail" = "keys") => {
     const cur = live.current;
@@ -412,25 +463,31 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
     if (from === "keys" && enterGuardBlocks(enterGuard.current, a, t0)) return; // a click is deliberate
     if (a.t === "help") return setHelp((h) => !h);
     if (a.t === "cancel") {
-      if (replyEl.current) { const id = cur.state.focusId; if (id) clearDraft(id); leaveReply(); return; }
-      setHelp(false); setSheetId(null); closePeek(); cur.dispatch({ t: "dismissError" }); return;
+      if (replyEl.current) { const id = peekRef.current ?? cur.state.focusId; if (id) clearDraft(id); leaveReply(); return; }
+      setHelp(false); setSheetId(null); closePeek(); closeIdea(); cur.dispatch({ t: "dismissError" }); return;
+    }
+    // `i`: the add field of an idea, while it is on screen (the list is shown).
+    if (a.t === "idea") {
+      const el = ideaInputRef.current;
+      if (el && el.getClientRects().length > 0) el.focus();
+      return;
     }
     if (a.t === "voice") {
       const p = voiceCtl();
       if (!a.down) { p.stop(); return; }
-      const id = cur.state.focusId;
+      const id = keyTarget(cur)?.item.id;
       if (!id || cur.state.readOnly || p.active() || !replyRef.current || keysOff.current) return;
       p.start({
         lang: navigator.language,
         onText: (t) => {
-          if (live.current.state.focusId !== id) return; // the focused item changed: drop it, leave focus alone
+          if (keyTarget(live.current)?.item.id !== id) return; // the item on screen changed: drop it, leave focus alone
           setDrafts((d) => ({ ...d, [id]: appendTranscript(d[id] ?? "", t).slice(0, REPLY_MAX) }));
           replyRef.current?.focus();
         },
       });
       return;
     }
-    if (a.t === "move") { enterGuard.current = null; setPeekId(null); return cur.dispatch({ t: "move", by: a.by, now: cur.now() }); }
+    if (a.t === "move") { enterGuard.current = null; setPeekId(null); setIdeaId(null); return cur.dispatch({ t: "move", by: a.by, now: cur.now() }); }
     if (a.t === "undo") {
       // While a peek shows, `u` is for the ticket on screen (when its answer can still be undone),
       // never for another ticket that the pane does not show.
@@ -443,10 +500,11 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       if (u && ticketCanUndo(u, cur.now(), undoMs, cur.state.readOnly)) void undoItem(u);
       return;
     }
-    // Everything below acts on the focused Open row only (routing lives in lib/queueActions).
-    // Never while that row is not the ticket on screen (keysOff): the user does not see it.
+    // Everything below acts on the focused Open row only, or on the ticket on hold in a peek
+    // (keyTarget; routing lives in lib/queueActions). Never while that ticket is not on screen
+    // (keysOff): the user does not see it.
     if (keysOff.current) return;
-    const f = sections(cur.state.items, cur.now()).open.find((i) => i.id === cur.state.focusId);
+    const f = keyTarget(cur)?.item;
     const plan = planAction(a, {
       ...(f ? { focused: f, images: answerImages.names(f.id), imagesWait: answerImages.blocked(f.id) } : {}),
       readOnly: cur.state.readOnly, draft: f ? draftsRef.current[f.id] ?? "" : "", snoozeMin: SNOOZE_MIN, now: cur.now(),
@@ -474,6 +532,13 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
         void run(plan.item, { ...plan.item, status: "snoozed", snoozedUntil: t + plan.minutes * 60_000 }, () => snooze(plan.item.id, plan.minutes));
         return;
       }
+      // Move to backlog: on hold, with no end time (server/chief/queue/backlog). It leaves Open.
+      case "hold": {
+        if (fromDetail) afterDetailCommit();
+        const { snoozedUntil: _none, ...rest } = plan.item;
+        void run(plan.item, { ...rest, status: "snoozed", backlog: { at: cur.now() } }, () => holdTicket(plan.item.id));
+        return;
+      }
       // The merge is made on the page that opens: the ticket is checked when the user is back.
       case "open": if (f?.kind === "pr") prAutoCheck.opened(f.id); openLink(plan.url); return;
       // A branch ticket: its Reconcile panel in this tab, as the "Open Reconcile" link (a hash route).
@@ -488,11 +553,11 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
     active: on && !zoom, // the zoom overlay owns the keyboard while it is open
     state: () => {
       const c = live.current;
-      const f = keysOff.current ? undefined : sections(c.state.items, c.now()).open.find((i) => i.id === c.state.focusId);
+      const f = keysOff.current ? undefined : keyTarget(c);
       return {
         onQueueTab: true, gPending: false, inReplyBox: replyEl.current !== null,
         voiceEnabled: browserSpeech() !== null, voiceActive: ptt.current?.active() ?? false,
-        ...(f ? { focused: f, focusedSection: "open" as const } : {}),
+        ...(f ? { focused: f.item, focusedSection: f.section } : {}),
       };
     },
     onAction,
@@ -501,7 +566,7 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       // One screen at a time, the list on screen: Enter opens the selected ticket (it answers nothing there).
       const t = e.target;
       const onControl = isTypingTarget(t) || (t?.tagName ?? "").toUpperCase() === "BUTTON" || !!t?.closest?.("a[href], summary, [role=button]");
-      if (e.key === "Enter" && isMobile && !sheetItem && focused && !hold.current && !help && !onControl
+      if (e.key === "Enter" && isMobile && !sheetItem && ideaRef.current === null && focused && !hold.current && !help && !onControl
         && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.isComposing) setSheetId(focused.id);
       if (!hold.current) return;
       hold.current = holdOnKey(hold.current, e.key, Date.now());
@@ -520,18 +585,49 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   const err = q.state.error;
   const groups = inboxGroups(open);
   const snoozed = snoozedRows(q.state.items, now);
+  const backlog = backlogTickets(q.state.items);
   const done = doneToday(q.state.items, now, undoMs);
   const autoN = done.filter((i) => i.status === "auto").length; // answered by the master, still standing
   // The deploy ticket closes itself when the deploy is done: its result stays at the top for an hour.
   const deployed = recentDeployed(q.state.items, now);
 
   // Back to the list: the ticket opens on itself next time, not on its diff screen.
-  const back = () => { blurReply(); setSheetId(null); setPeekId(null); setDiffFor(null); };
+  const back = () => { blurReply(); setSheetId(null); setPeekId(null); setIdeaId(null); setDiffFor(null); };
   // The reply box goes with the pane: blur it first, so that its removal starts no hold (I1).
   const peek = (id: string) => {
     enterGuard.current = null; blurReply();
-    if (peekRef.current === null) peekFrom.current = q.state.focusId;
+    if (peekRef.current === null && ideaRef.current === null) peekFrom.current = q.state.focusId;
+    setIdeaId(null);
     setPeekId(id);
+  };
+  // An idea's row: its pane in place of the reading pane (the full screen on a phone).
+  const openIdea = (id: string) => {
+    enterGuard.current = null; blurReply();
+    if (peekRef.current === null && ideaRef.current === null) peekFrom.current = q.state.focusId;
+    setPeekId(null);
+    setIdeaId(id);
+  };
+  // A new idea goes to the Backlog group: it opens, so the user sees the row.
+  const addIdea = async (text: string): Promise<IdeaDone> => {
+    const r = await ideas.add(text);
+    if (r.ok && !backlogOpenRef.current) toggleBacklog();
+    return r;
+  };
+  // Give to a lead. Not optimistic: the row leaves only when the server took it; then a short
+  // note names the lead. A refusal shows at the picker and the row stays.
+  const giveIdea = async (id: string, area: string, label: string): Promise<IdeaDone> => {
+    const r = await ideas.give(id, area);
+    if (r.ok) showNote(`Given to ${label}`);
+    return r;
+  };
+  // A ticket on hold whose agent is gone (its pane shows Give to a lead only then; never read-only).
+  const giveItem = async (i: QueueItem, area: string, label: string): Promise<IdeaDone> => {
+    const r = await giveTicket(i.id, area);
+    if (!r.ok) return r;
+    live.current.dispatch({ t: "confirmed", item: withoutBacklog(i), now: live.current.now() });
+    if (peekRef.current === i.id) { if (isMobile) back(); else closePeek(); toList(); }
+    showNote(`Given to ${label}`);
+    return r;
   };
   const stop = (fn: () => void) => (e: ReactMouseEvent) => { e.stopPropagation(); fn(); };
   // A row of a ticket that is not open: a press shows it in the reading pane. Enter or Space on
@@ -548,31 +644,56 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
 
   // The reading pane: the selected open ticket with its actions, a peeked ticket read-only, or
   // the empty state. Beside the list on desktop, the full screen on mobile (same state).
-  const readEl = peeked ? (
-    <Closed
-      key={peeked.id} item={peeked} readOnly={readOnly} userAuth={userAuth} canUndo={canUndo(peeked)} {...pane} {...(isMobile ? {} : { onClose: closePeek })}
-      onUndo={() => void undoItem(peeked)} onDeliver={(a) => deliver(peeked, a)}
-      onZoom={(name, n) => setZoom({ item: peeked, name, n })}
-    />
-  ) : focused ? (
+  // Back to the Queue (a ticket on hold): it is open again, and the peek effect selects it.
+  const backToQueue = (i: QueueItem) => {
+    if (isHeld(hold.current, Date.now()) || readOnly) return;
+    void run(i, { ...withoutBacklog(i), status: "open" }, () => toQueue(i.id));
+  };
+  // Delete of a ticket on hold whose agent is gone: only its Backlog mark goes (the server's
+  // forget). The pane goes back to the list at once.
+  const forgetItem = (i: QueueItem) => {
+    if (isHeld(hold.current, Date.now()) || readOnly) return;
+    if (isMobile) back(); else closePeek();
+    void run(i, withoutBacklog(i), () => forget(i.id));
+  };
+  // The pane of a ticket with its actions: the selected open row, or a ticket on hold (a peek).
+  const detailOf = (it: QueueItem, held: boolean) => (
     <Detail
-      key={focused.id} item={focused} readOnly={readOnly} userAuth={userAuth} draft={drafts[focused.id] ?? ""}
-      onDraft={(v) => setDrafts((d) => ({ ...d, [focused.id]: v }))}
+      key={it.id} item={it} readOnly={readOnly} userAuth={userAuth} draft={drafts[it.id] ?? ""}
+      onDraft={(v) => setDrafts((d) => ({ ...d, [it.id]: v }))}
       replyRef={replyRef} onReplyFocus={(el) => { replyEl.current = el; }}
       onReplyBlur={(el) => { if (replyEl.current === el) replyEl.current = null; }}
-      onZoom={(name, n) => setZoom({ item: focused, name, n })}
-      diffPath={diffFor?.id === focused.id ? diffFor.path : null}
-      onDiff={(path) => setDiffFor(path === null ? null : { id: focused.id, path })}
+      onZoom={(name, n) => setZoom({ item: it, name, n })}
+      diffPath={diffFor?.id === it.id ? diffFor.path : null}
+      onDiff={(path) => setDiffFor(path === null ? null : { id: it.id, path })}
       onPick={(key) => onAction({ t: "pick", key }, "detail")}
       onAct={(id) => {
         if (id !== "withdraw") return onAction({ t: id } as QueueAction, "detail");
         if (isHeld(hold.current, Date.now()) || readOnly) return;
         afterDetailCommit();
-        void run(focused, { ...focused, status: "withdrawn" }, () => withdraw(focused.id));
+        void run(it, { ...withoutBacklog(it), status: "withdrawn" }, () => withdraw(it.id));
       }}
       onSend={() => onAction({ t: "send" }, "detail")} {...pane}
+      {...(held ? { onToQueue: () => backToQueue(it) } : {})}
     />
-  ) : (
+  );
+  const readEl = shownIdea ? (
+    <IdeaPane
+      key={shownIdea.id} idea={shownIdea} now={now} {...(isMobile ? { onBack: back } : { onClose: closeIdea })} onLeave={toList}
+      onSave={(text) => ideas.set(shownIdea.id, text)} onDelete={() => ideas.remove(shownIdea.id)}
+      give={<LeadPicker phone={isMobile} onGive={(area, label) => giveIdea(shownIdea.id, area, label)} />}
+    />
+  ) : peeked && onHold(peeked) ? detailOf(peeked, true) : peeked ? (
+    <Closed
+      key={peeked.id} item={peeked} readOnly={readOnly} userAuth={userAuth} canUndo={canUndo(peeked)} {...pane} {...(isMobile ? {} : { onClose: closePeek })}
+      onUndo={() => void undoItem(peeked)} onDeliver={(a) => deliver(peeked, a)}
+      onZoom={(name, n) => setZoom({ item: peeked, name, n })}
+      {...(goneHeld(peeked) ? {
+        onForget: () => forgetItem(peeked),
+        give: <LeadPicker phone={isMobile} onGive={(area, label) => giveItem(peeked, area, label)} />,
+      } : {})}
+    />
+  ) : focused ? detailOf(focused, false) : (
     <section className={s.read} aria-label="Item detail">
       <div className={s.calm}>
         <b>{EMPTY_TEXT}</b>
@@ -585,7 +706,7 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
     <li
       key={i.id} id={`queue-opt-${i.id}`} role="option" aria-selected={i.id === q.state.focusId} className={s.row}
       data-focused={!peeked && i.id === q.state.focusId}
-      onClick={() => { enterGuard.current = null; setPeekId(null); q.dispatch({ t: "focus", id: i.id }); if (isMobile) setSheetId(i.id); }}
+      onClick={() => { enterGuard.current = null; setPeekId(null); setIdeaId(null); q.dispatch({ t: "focus", id: i.id }); if (isMobile) setSheetId(i.id); }}
     >
       <Row item={i} now={now} open />
     </li>
@@ -624,10 +745,11 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
 
   // The list stays mounted under the mobile ticket screen: its scroll place and the Brain panel's state survive.
   const listEl = (
-    <div className={s.list} hidden={!!sheetItem}>
+    <div className={s.list} hidden={!!sheetItem || (isMobile && !!shownIdea)}>
       {headEl}
       {!isMobile && notices}
       <div className={s.listScroll}>
+        {!readOnly && <IdeaField inputRef={ideaInputRef} onAdd={addIdea} onLeave={toList} />}
         {!d.hardened && <div className={s.listChip}><span className={s.chip} title="Your agents and the console run under the same account on your server. Settings, Devices says what that means.">protection: basic</span></div>}
         {deployed && (
           <div className={s.section} role="group" aria-label={deployed.deploy?.release ? "Update" : "Deployed"}>
@@ -676,6 +798,11 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
             {snoozed.map((i) => <div key={i.id} className={s.row} {...peekRow(i)}><Row item={i} now={now} /></div>)}
           </div>
         )}
+        <BacklogGroup
+          count={backlog.length + ideas.ideas.length} open={backlogOpen} onToggle={toggleBacklog}
+          ticketRows={backlog.map((i) => <div key={i.id} className={s.row} {...peekRow(i)}><Row item={i} now={now} /></div>)}
+          ideaRows={ideas.ideas.map((x) => <IdeaRow key={x.id} idea={x} now={now} selected={shownIdea?.id === x.id} onOpen={() => openIdea(x.id)} />)}
+        />
         <div className={s.section} role="group" aria-label="Done today">
           <button type="button" className={s.grpBtn} aria-expanded={doneOpen} onClick={() => setDoneOpen((v) => !v)}>
             <Chevron />
@@ -715,9 +842,9 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
       {isMobile && notices}
       <div className={s.split}>
         {listEl}
-        <MergeHooksContext.Provider value={mergeHooks}>{(!isMobile || sheetItem) && readEl}</MergeHooksContext.Provider>
+        <MergeHooksContext.Provider value={mergeHooks}>{(!isMobile || sheetItem || shownIdea) && readEl}</MergeHooksContext.Provider>
       </div>
-      {held && <div className={s.notice} role="status">{HOLD_TEXT}</div>}
+      {held ? <div className={s.notice} role="status">{HOLD_TEXT}</div> : note && <div className={`${s.notice} ${s.noteText}`} role="status">{note}</div>}
       {voiceView.listening
         ? <div className={s.mic} role="status" aria-label="Listening"><span className={s.micDot} aria-hidden />Listening…</div>
         : voiceView.error && <div className={s.mic} role="status">{voiceView.error}</div>}
@@ -730,6 +857,182 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
         </div>
       )}
     </div>
+  );
+}
+
+// The Backlog group (after Snoozed, before Done today): the tickets on hold, then the ideas of the
+// user (`ideaRows`, from their own list). Folded at first; the view keeps the choice. No group
+// while it has no row. `count`: all its rows.
+export function BacklogGroup({ count, open, onToggle, ticketRows, ideaRows }: {
+  count: number; open: boolean; onToggle: () => void; ticketRows: ReactNode; ideaRows?: ReactNode;
+}) {
+  if (count === 0) return null;
+  return (
+    <div className={s.section} role="group" aria-label="Backlog">
+      <button type="button" className={s.grpBtn} aria-expanded={open} onClick={onToggle}>
+        <Chevron />
+        Backlog <span className={s.count}>{count}</span>
+      </button>
+      {open && ticketRows}
+      {open && ideaRows}
+    </div>
+  );
+}
+
+// The add field of an idea, at the top of the list: one line. Enter adds, Esc leaves, `i` comes
+// here. The text goes only when the server took it; a refusal shows under the field, and the
+// text stays.
+export function IdeaField({ inputRef, onAdd, onLeave }: {
+  inputRef: RefObject<HTMLInputElement | null>; onAdd(text: string): Promise<IdeaDone>; onLeave(): void;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const add = async () => {
+    const t = text.trim();
+    if (!t || busy) return;
+    setBusy(true);
+    const r = await onAdd(t);
+    setBusy(false);
+    if (r.ok) { setText(""); setErr(null); } else setErr(r.text);
+  };
+  return (
+    <div className={s.ideaAdd}>
+      <input
+        ref={inputRef} type="text" className={s.ideaInput} value={text} maxLength={IDEA_MAX} placeholder="Add an idea…" aria-label="Add an idea"
+        autoComplete="off" enterKeyHint="done" readOnly={busy}
+        onChange={(e) => { setText(e.target.value); setErr(null); }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void add(); }
+          else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onLeave(); }
+        }}
+      />
+      {err && <div className={s.ideaErr} role="alert">{err}</div>}
+    </div>
+  );
+}
+
+// An idea's row in the Backlog group: a hollow dot, its text, then "Idea · <age>".
+export function IdeaRow({ idea, now, selected, onOpen }: { idea: Idea; now: number; selected: boolean; onOpen(): void }) {
+  return (
+    <div
+      className={s.row} role="button" tabIndex={0} data-focused={selected} onClick={onOpen}
+      onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onOpen(); } }}
+    >
+      <span className={s.mark}><span className={s.dot} data-tone="idle" /></span>
+      <div className={s.rowT}><b title={idea.text}>{idea.text}</b></div>
+      <div className={s.rowM}><MetaParts parts={[{ text: "Idea" }, { text: ageText(now - idea.at) }]} area="" /></div>
+    </div>
+  );
+}
+
+type IdeaPaneProps = {
+  idea: Idea; now: number;
+  onBack?: () => void; // a phone: back to the list
+  onClose?: () => void; // the desktop: back to the selected open row (also Esc)
+  onLeave?: () => void; // the text field is left (saved, or Esc): the focus goes to the list
+  onSave(text: string): Promise<IdeaDone>; onDelete(): Promise<IdeaDone>;
+  give?: ReactNode; // Give to a lead (LeadPicker)
+};
+
+// The pane of an idea: its text, to change in place (Enter saves, Esc puts it back), one line that
+// says no agent gets it, then Give to a lead and Delete… (which asks first). Nothing changes on
+// screen before the server took it: a refusal shows here, and the typed text stays. (Exported for the tests.)
+export function IdeaPane({ idea, now, onBack, onClose, onLeave, onSave, onDelete, give }: IdeaPaneProps) {
+  // null: the text as the server has it; else what the user typed and did not save yet.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const noRef = useRef<HTMLButtonElement>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
+  const refocus = useRef<"no" | "delete" | null>(null);
+  const value = draft ?? idea.text;
+  // The field is as high as its text (one line for most ideas).
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [value]);
+  useLayoutEffect(() => {
+    const r = refocus.current;
+    refocus.current = null;
+    if (r === "no") noRef.current?.focus();
+    else if (r === "delete") deleteRef.current?.focus();
+  }, [confirmDelete]);
+  const leave = () => { textRef.current?.blur(); onLeave?.(); };
+  const save = async () => {
+    if (busy) return;
+    const t = value.trim();
+    if (!t || t === idea.text) { setDraft(null); setSaveErr(null); leave(); return; }
+    setBusy(true);
+    const r = await onSave(t);
+    setBusy(false);
+    if (r.ok) { setDraft(null); setSaveErr(null); leave(); } else setSaveErr(r.text);
+  };
+  const remove = async () => {
+    if (busy) return;
+    refocus.current = "delete";
+    setConfirmDelete(false); setDeleteErr(null); setBusy(true);
+    const r = await onDelete();
+    setBusy(false);
+    if (!r.ok) setDeleteErr(r.text);
+  };
+  const info = (
+    <div className={s.topInfo}>
+      <span className={s.dot} data-tone="idle" aria-hidden />
+      <span className={s.meta}><MetaParts parts={[{ text: "Idea" }, { text: ageText(now - idea.at) }]} area="" /></span>
+    </div>
+  );
+  return (
+    <section className={s.read} aria-label="Idea">
+      {onBack ? <BackBar onBack={onBack} /> : (
+        <div className={s.rh}>
+          {info}
+          <div className={s.topActs}>
+            {onClose && <button type="button" className={`${s.b} ${s.ghost}`} onClick={onClose}>Close<kbd className={s.key}>Esc</kbd></button>}
+          </div>
+        </div>
+      )}
+      <div className={s.in}>
+        {onBack && <div className={s.top}>{info}</div>}
+        <textarea
+          ref={textRef} className={`${s.title} ${s.ideaEdit}`} aria-label="Idea text" rows={1} maxLength={IDEA_MAX} value={value} readOnly={busy}
+          onChange={(e) => { setDraft(e.target.value.replace(/\s*\n\s*/g, " ")); setSaveErr(null); }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void save(); }
+            // Esc puts the saved text back and leaves the field (it does not close the pane).
+            else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setDraft(null); setSaveErr(null); leave(); }
+          }}
+        />
+        {saveErr && <p className={s.ideaErr} role="alert">{saveErr}</p>}
+        <p className={s.ideaNote}>No agent gets it.</p>
+      </div>
+      <div className={s.foot} data-closed="">
+        {deleteErr && <span className={s.ideaErr} role="alert">{deleteErr}</span>}
+        <div className={s.footActs}>
+          {!confirmDelete && give}
+          <span
+            className={s.withdraw}
+            // Esc in the confirm row backs out (and stays here: it does not reach the view's Esc).
+            onKeyDown={(e) => { if (confirmDelete && e.key === "Escape") { e.stopPropagation(); refocus.current = "delete"; setConfirmDelete(false); } }}
+          >
+            {confirmDelete ? (
+              <>
+                <span className={s.why}>Delete this idea?</span>
+                <button type="button" className={s.b} onClick={() => void remove()}>Yes, delete</button>
+                <button ref={noRef} type="button" className={s.b} onClick={() => { refocus.current = "delete"; setConfirmDelete(false); }}>No</button>
+              </>
+            ) : (
+              <button ref={deleteRef} type="button" className={s.b} onClick={() => { refocus.current = "no"; setDeleteErr(null); setConfirmDelete(true); }}>Delete…</button>
+            )}
+          </span>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -838,17 +1141,24 @@ type DetailProps = PaneProps & {
   replyRef: RefObject<HTMLTextAreaElement | null>; onReplyFocus(el: HTMLTextAreaElement): void; onReplyBlur(el: HTMLTextAreaElement): void;
   onZoom(name: string, n: number): void;
   // The file of the open diff ("": the first changed file), null while the diff is closed.
-  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: DetailAction["id"]): void;
+  diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: DetailAction["id"] | "hold"): void;
   onSend(): void;
+  onToQueue?: () => void; // a ticket on hold: Back to the Queue
 };
 
 // The reading pane of an open ticket (spec §8b). Its footer stays in place: the reply box and the
 // main action. Every item string but the body renders as a React text node. (Exported for the tests.)
-export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom }: DetailProps) {
+// Also the pane of a ticket on hold (server/chief/queue/backlog): it is answered as usual, and a
+// line above the footer has Back to the Queue (its head says On hold: the line does not say it again).
+export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom, onToQueue }: DetailProps) {
   const facts = prFacts(i);
   const rec = recommendLine(i);
   const actions = detailActions(i, readOnly);
-  const canSnooze = actions.some((a) => a.id === "snooze");
+  const held = onHold(i);
+  const canSnooze = !held && actions.some((a) => a.id === "snooze");
+  // Later: Snooze 1 h, or Move to backlog. A ticket that cannot go on hold (the console's own, a
+  // notice, a snooze that ended) keeps the one Snooze button.
+  const later = canSnooze && holdable(i);
   const canWithdraw = actions.some((a) => a.id === "withdraw");
   const [confirmWithdraw, setConfirmWithdraw] = useState(false); // withdraw takes a second, deliberate click
   // F2: the pressed button is replaced by the confirm row (and back). Focus must never fall to body
@@ -943,7 +1253,15 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
     children: (
       <>
         {!onBack && canShare(i) && <ShareHead item={i} readOnly={readOnly} />}
-        {canSnooze && (
+        {later ? (
+          <MenuButton
+            className={`${s.b} ${s.ghost}`} label="Later" placement="below" align="end" {...(onBack ? { sheet: s.sheet } : {})}
+            items={[
+              { key: "snooze", label: "Snooze 1 h", ...(onBack ? {} : { kbd: "s" }), onPick: () => onAct("snooze") },
+              { key: "hold", label: "Move to backlog", ...(onBack ? {} : { kbd: "b" }), onPick: () => onAct("hold") },
+            ]}
+          >Later<span className={s.factCaret} aria-hidden><ChevronIcon open size={10} /></span></MenuButton>
+        ) : canSnooze && (
           <button type="button" className={`${s.b} ${s.ghost}`} onClick={() => onAct("snooze")}>Snooze 1 h{!onBack && <kbd className={s.key}>s</kbd>}</button>
         )}
         {canWithdraw && (
@@ -1072,6 +1390,11 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
         )}
         {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
       </div>
+      {held && onToQueue && !readOnly && (
+        <div className={s.foot} data-closed="">
+          <div className={s.footActs}><button type="button" className={s.b} onClick={onToQueue}>Back to the Queue</button></div>
+        </div>
+      )}
       {isConsoleTicket(i) || ((pinAsk || siteAsk) && !readOnly) ? null : readOnly ? (
         <div className={s.foot} data-closed="">
           <span className={`${s.why} ${s.grow}`}>Read-only. Pair this device to answer.</span>
@@ -1180,13 +1503,32 @@ type ClosedProps = PaneProps & {
   readOnly: boolean; userAuth: UserAuth; canUndo: boolean; onUndo(): void; onDeliver(action: "resend" | "mark-delivered"): void;
   onClose?: () => void; // desktop: back to the selected open row (also Esc)
   onZoom(name: string, n: number): void;
+  // A ticket on hold whose agent is gone (server/chief/queue/backlog goneHeld): the Give to a lead
+  // control (its owner's), and Delete…, which asks first.
+  give?: ReactNode; onForget?: () => void;
 };
 
 // The reading pane of a ticket that is not open (snoozed, answered, withdrawn): the ticket and
 // its answer, read-only. Its footer has Undo while the undo window is open, and the two delivery
-// actions when the answer did not reach the agent. (Exported for the tests.)
-export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo, onUndo, onDeliver, onZoom, onClose }: ClosedProps) {
+// actions when the answer did not reach the agent. A ticket on hold whose agent is gone has Give
+// to a lead and Delete…. (Exported for the tests.)
+export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo, onUndo, onDeliver, onZoom, onClose, give, onForget }: ClosedProps) {
   const snoozed = i.status === "snoozed";
+  const gone = goneHeld(i) && !readOnly;
+  // Delete… takes a second, deliberate press, as Withdraw… does. Focus never falls to body: the
+  // confirm row takes it on its No; No or Esc gives it back to Delete….
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const noRef = useRef<HTMLButtonElement>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
+  const refocus = useRef<"no" | "delete" | null>(null);
+  useLayoutEffect(() => {
+    const r = refocus.current;
+    refocus.current = null;
+    if (r === "no") noRef.current?.focus();
+    else if (r === "delete") deleteRef.current?.focus();
+  }, [confirmDelete]);
+  const askDelete = () => { refocus.current = "no"; setConfirmDelete(true); };
+  const backOut = () => { refocus.current = "delete"; setConfirmDelete(false); };
   const stuck = isUndelivered(i);
   const picked = i.status !== "withdrawn" ? i.answer?.value : undefined;
   const reopening = i.status === "open"; // an undo is in flight
@@ -1237,6 +1579,24 @@ export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
           {stuck && !readOnly && <button type="button" className={s.b} onClick={() => onDeliver("resend")}>Resend</button>}
           {stuck && !readOnly && <button type="button" className={s.b} onClick={() => onDeliver("mark-delivered")}>Mark delivered</button>}
           {canUndo && <button type="button" className={s.b} onClick={onUndo}>Undo{!onBack && <kbd className={s.key}>u</kbd>}</button>}
+          {gone && !confirmDelete && give}
+          {gone && onForget && (
+            <span
+              className={s.withdraw}
+              // Esc in the confirm row backs out (and stays here: it does not reach the view's Esc).
+              onKeyDown={(e) => { if (confirmDelete && e.key === "Escape") { e.stopPropagation(); backOut(); } }}
+            >
+              {confirmDelete ? (
+                <>
+                  <span className={s.why}>Delete this ticket?</span>
+                  <button type="button" className={s.b} onClick={() => { setConfirmDelete(false); onForget(); }}>Yes, delete</button>
+                  <button ref={noRef} type="button" className={s.b} onClick={backOut}>No</button>
+                </>
+              ) : (
+                <button ref={deleteRef} type="button" className={s.b} onClick={askDelete}>Delete…</button>
+              )}
+            </span>
+          )}
         </div>
       </div>
     </section>

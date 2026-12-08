@@ -1,16 +1,21 @@
 import { useEffect, useRef } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only: types.ts has a node:crypto import
 import { isNotice } from "../../server/chief/queue/notice";
+import { holdable } from "../../server/chief/queue/backlog";
 import { canAccept, isPin, isReview, isSite } from "./queueDetail";
 
 export type QueueAction =
   | { t: "move"; by: 1 | -1 } | { t: "approve" } | { t: "changes" } | { t: "pick"; key: "A" | "B" | "C" | "D" | "E" | "F" }
   | { t: "reply" } | { t: "accept" } | { t: "send" } | { t: "cancel" } | { t: "undo" } | { t: "snooze" } | { t: "open" }
+  // `b` moves the ticket to the Backlog: on hold, with no end time (server/chief/queue/backlog).
+  | { t: "hold" }
   | { t: "merge" }
   // A pin ticket: `p` pins the widget as a page, `n` says no (queueDetail isPin).
   | { t: "pin" } | { t: "no" }
   // A site ticket: Keep or Replace by a press of its button only (no key); `n` says no (isSite).
   | { t: "keep" } | { t: "replace" }
+  // `i` goes to the add field of an idea (the Backlog). Not `n`: `n` says no on a pin or site ticket.
+  | { t: "idea" }
   | { t: "goQueue" } | { t: "help" } | { t: "voice"; down: boolean };
 
 type TypingEl = { tagName?: string; isContentEditable?: boolean; closest?(s: string): unknown };
@@ -56,6 +61,8 @@ export function keyToAction(key: string, o: {
     case "v": return o.voiceEnabled ? { t: "voice", down: true } : null;
     case "?": return { t: "help" };
     case "s": return f ? { t: "snooze" } : null;
+    case "b": return f && holdable(f) ? { t: "hold" } : null;
+    case "i": return { t: "idea" };
     case "a": return f && (isReview(f) || isNotice(f)) ? { t: "approve" } : null;
     case "c": return f && isReview(f) ? { t: "changes" } : null;
     case "r": return f && (f.kind === "choice" || f.kind === "question") && !isPin(f) ? { t: "reply" } : null;
@@ -82,7 +89,7 @@ export type KeyEventLike = {
 };
 export type KeyState = {
   onQueueTab: boolean; // the Queue is shown (Agents tab, Queue row; lib/queueRow onQueueRow); elsewhere only `g` then `q` acts
-  gPending: boolean; inReplyBox: boolean; focused?: QueueItem; focusedSection?: "open" | "undelivered" | "auto" | "gone";
+  gPending: boolean; inReplyBox: boolean; focused?: QueueItem; focusedSection?: "open" | "undelivered" | "auto" | "gone" | "backlog";
   voiceEnabled: boolean; voiceActive: boolean; // supported by the browser / a session is running
 };
 
@@ -115,7 +122,8 @@ export function handleKey(e: KeyEventLike, s: KeyState): { action: QueueAction |
     targetIsButton: (t?.tagName ?? "").toUpperCase() === "BUTTON" || !!t?.closest?.("a[href], summary, [role=button]"),
   });
   if (!s.onQueueTab && action?.t !== "goQueue") action = null;
-  if (action?.t === "snooze" && s.focusedSection !== "open") action = null; // snooze applies to Open rows only
+  // Snooze and Move to backlog apply to Open rows only.
+  if ((action?.t === "snooze" || action?.t === "hold") && s.focusedSection !== "open") action = null;
   return { action, preventDefault: action !== null, next: reset };
 }
 

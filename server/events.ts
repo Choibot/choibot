@@ -92,9 +92,16 @@ export type TourEvent = { type: "tour" };
 // The work list of a lead area changed: the page re-fetches GET /api/work/:area.
 export type WorkEvent = { type: "work"; area: string };
 
+// The goals of the user changed (chief/work/goals.ts): the page of all work re-fetches GET /api/work.
+export type WorkGoalsEvent = { type: "work-goals" };
+
 // A lead was removed or brought back (chief/leads/remove.ts). The sidebar reads the leads again
 // (GET /api/leads).
 export type LeadsEvent = { type: "leads-changed" };
+
+// The user's ideas in the Backlog changed (chief/backlog/ideas.ts). The Queue re-fetches
+// GET /api/backlog/ideas. No data: only the user's page reads them.
+export type BacklogEvent = { type: "backlog" };
 
 export type ConsoleEvent =
   | AgentEvent
@@ -111,7 +118,9 @@ export type ConsoleEvent =
   | RemindersEvent
   | TourEvent
   | WorkEvent
-  | LeadsEvent;
+  | WorkGoalsEvent
+  | LeadsEvent
+  | BacklogEvent;
 
 export class EventHub {
   private emitter = new EventEmitter();

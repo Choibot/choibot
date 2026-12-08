@@ -59,6 +59,10 @@ import { useQueue } from "../lib/useQueue";
 import { useReminders } from "../lib/useReminders";
 import { remindersEnabled } from "../lib/reminders";
 import { useQueueKeys } from "../lib/useQueueKeys";
+import { useAllWork } from "../lib/useAllWork";
+import { waitsForYou } from "../lib/allWork";
+import { backlogTickets } from "../lib/queueInbox";
+import { WorkAll } from "../components/WorkAll";
 import { agentsCenter, FLEET_MASTER_ID, onQueueRow, openCounts, phoneScreen, queueRowShown, sideRow } from "../lib/queueRow";
 import { COORDINATOR_ID } from "../lib/coordinator";
 import { CoordinatorPane } from "../components/CoordinatorPane";
@@ -113,13 +117,16 @@ export default function Page() {
   // The reminder badges: only once GET /api/queue answered 200 (flag off: no request).
   const reminders = useReminders(remindersEnabled(queue.view));
   const [queueOpen, setQueueOpen] = useState(false);
+  // The Work page (the tasks of all leads): a row under "Queue", with the same life as that row.
+  const [workOpen, setWorkOpen] = useState(false);
+  const allWork = useAllWork(queueShown);
   // A lead row selected in the Agents list (chief on): its pane fills the center.
   const [leadPick, setLeadSel] = useState<Lead | null>(null);
   // The open lead with its live wait facts (not the snapshot of the row that opened it).
   const leadSel = useLiveLead(leadPick);
   useEffect(() => {
     if (queueShown || queue.view === "loading") return;
-    setQueueOpen(false); setLeadSel(null);
+    setQueueOpen(false); setWorkOpen(false); setLeadSel(null);
   }, [queueShown, queue.view]);
   // A file dropped outside of an agent pane must not open in place of the console.
   useEffect(() => guardFileDrops(window), []);
@@ -179,9 +186,10 @@ export default function Page() {
   };
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [masterOpen, setMasterOpen] = useState(false);
-  const selectAgent = (id: string | null) => { setMasterOpen(false); setQueueOpen(false); setLeadSel(null); setReviewing(false); setDocsOpen(false); setFocusFile(undefined); setAgentId(id); };
+  const selectAgent = (id: string | null) => { setMasterOpen(false); setQueueOpen(false); setWorkOpen(false); setLeadSel(null); setReviewing(false); setDocsOpen(false); setFocusFile(undefined); setAgentId(id); };
   const openMaster = () => { selectAgent(null); setMasterOpen(true); };
   const openQueue = () => { selectAgent(null); setQueueOpen(true); };
+  const openWork = () => { selectAgent(null); setWorkOpen(true); };
   const openLead = (l: Lead) => { selectAgent(null); setLeadSel(l); };
   // The pinned pages (spec item 2): the sidebar's Pages group, and what is open in the "page" tab:
   // the All pages list, a pinned page, or a widget that is not pinned. A page or a widget that
@@ -225,7 +233,8 @@ export default function Page() {
   const masterRow = { selected: masterOpen, onSelect: openMaster };
   const counts = queue.view === "on" ? openCounts(queue.state.items, queue.now()) : null;
   const queueRow = queueShown ? { open: counts ? counts.total : null, byAgent: counts?.byAgent ?? {}, selected: queueOpen, onSelect: openQueue } : undefined;
-  const center = agentsCenter({ agentId, leadId: leadSel?.id ?? null, masterOpen, queueOpen, queueShown });
+  const workRow = queueShown ? { waits: waitsForYou(allWork.all), selected: workOpen, onSelect: openWork } : undefined;
+  const center = agentsCenter({ agentId, leadId: leadSel?.id ?? null, masterOpen, queueOpen, workOpen, queueShown });
   // A lead's pane: its thread, or its terminal (a lead is persistent: no changes rail).
   // `onBack`: the phone screen's back arrow.
   // The Coordinator has no row: its thread opens from Settings (Leads) or from one of its
@@ -250,6 +259,12 @@ export default function Page() {
     else selectAgent(id);
   };
   const queueView = (onExit?: () => void) => <QueueView q={queue} onOpenAgent={openTicketAgent} onExit={onExit} />;
+  // The Work page. A ticket of a task opens in the Queue; a lead opens its thread.
+  const workView = (onBack?: () => void) => (
+    <WorkAll data={allWork} phone={isMobile} onBack={onBack} backlog={queue.view === "on" ? backlogTickets(queue.state.items).length : 0}
+      onOpenTicket={(id) => { queue.dispatch({ t: "focus", id }); openQueue(); }}
+      onOpenLead={(area) => openTicketAgent(`lead-${area}`)} onOpenBacklog={openQueue} />
+  );
   // The Server page: the dot of its sidebar row, and "open its thread" on an agent's row.
   const serverLevel = useServerLevel();
   const openFromServer = (id: string) => { setTab("agents"); openTicketAgent(id); };
@@ -526,6 +541,7 @@ export default function Page() {
             <AgentList
               setup={setupHome ? { ...setupCount, selected: tab === "agents" && center === "empty", onSelect: onAgents(() => selectAgent(null)) } : undefined}
               queue={queueRow && { ...queueRow, selected: side === "queue", onSelect: onAgents(openQueue) }}
+              work={workRow && { ...workRow, selected: side === "work", onSelect: onAgents(openWork) }}
               master={{ selected: side === "master", onSelect: onAgents(openMaster) }}
               github={{ selected: side === "github", onSelect: () => setTab("cockpit") }}
               recurring={{ ...recurringRow, selected: side === "recurring" }}
@@ -588,6 +604,8 @@ export default function Page() {
                 <div className={s.agentCenter}>{leadPane()}</div>
               ) : center === "queue" ? (
                 <div className={s.agentCenter}>{queueView()}</div>
+              ) : center === "work" ? (
+                <div className={s.agentCenter}>{workView()}</div>
               ) : center === "master" ? (
                 <div className={s.agentCenter}><MasterView queue={queue} onSetup={() => { setTab("agents"); selectAgent(null); }} onSettings={openSettings} /></div>
               ) : setupHome ? (
@@ -634,7 +652,7 @@ export default function Page() {
             <div className={s.homeScroll} ref={homeScroll.ref} onScroll={homeScroll.onScroll}>
               <AgentList
                 phone setup={setupHome ? { ...setupCount, selected: false, onSelect: () => setSetupLeft(false), next: nextState.line?.text } : undefined}
-                master={masterRow} queue={queueRow} github={{ selected: false, onSelect: () => setTab("cockpit") }}
+                master={masterRow} queue={queueRow} work={workRow} github={{ selected: false, onSelect: () => setTab("cockpit") }}
                 recurring={{ ...recurringRow, selected: false }}
                 server={{ selected: false, onSelect: () => setTab("server"), level: serverLevel }}
                 leads={leadRows} pages={{ list: pages.list, selected: null, onSelect: selectPage, all: { count: pagesAll, selected: false, onSelect: openAllPages } }} reminders={reminders} selected={null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp} fresh={freshHelper}
@@ -673,6 +691,7 @@ export default function Page() {
         )}
         {screen === "settings" && <div className={s.screen}><SettingsPage phone section={settingsAt} onSection={setSettingsAt} onBack={goHome} chief={queue.view} onOpenAgent={openFromServer} onOpenServer={() => setTab("server")} /></div>}
         {screen === "queue" && <div className={s.screen}>{queueView(goHome)}</div>}
+        {screen === "work" && <div className={s.screen}>{workView(goHome)}</div>}
         {screen === "master" && <div className={s.screen}><MasterView queue={queue} onBack={goHome} onSetup={goHome} onSettings={openSettings} /></div>}
         {screen === "lead" && <div className={s.screen}>{leadPane(goHome)}</div>}
         {screen === "agent" && (

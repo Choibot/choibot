@@ -7,6 +7,8 @@ import { createConsoleClient, msg, defaultIo, readStdinJson, type CliEnv } from 
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import type { WorkView } from "../../server/chief/work/types.js";
+import { onHold } from "../../server/chief/queue/backlog.js";
+import type { QueueItem } from "../../server/chief/queue/types.js";
 import { bgWord, bgWorks, type BgTask } from "../../src/lib/bgWork.js";
 
 const HELP = `${CLI_NAME} fleet — the state of the fleet, short (read-only)
@@ -37,11 +39,12 @@ export type FleetDeps = {
   now?: () => number;
 };
 
-// The parts of the routes' answers that the lines use.
+// The parts of the routes' answers that the lines use. `status` and `backlog` are the ones that
+// onHold (server/chief/queue/backlog.ts) reads: on hold = "snoozed" with the mark and no end.
 export type FleetTicket = {
   id: string; kind: string; agentId: string; repo: string; title: string; createdAt: number;
-  blocking?: boolean; status?: string; recommend?: { value: string };
-};
+  blocking?: boolean; recommend?: { value: string };
+} & Partial<Pick<QueueItem, "status" | "backlog">>;
 export type FleetAgent = { id: string; label?: string; repo?: string; status: string; kind?: string; prNumber?: number; closedAt?: number; spawnedBy?: string; bg?: BgTask[] };
 export type FleetLead = { area: string; repos?: string[]; leadId: string | null; status: string | null; reportAt: number | null; bg?: BgTask[] };
 // lastRun.state: what the console says of the run (server/cron/result.ts); an older console sends none.
@@ -66,13 +69,17 @@ const capped = (lines: string[], cap: number | null, more: string): string[] =>
   (cap === null || lines.length <= cap ? lines : [...lines.slice(0, cap), `  +${lines.length - cap} more: ${more}`]);
 
 // Blocking tickets first, then the oldest first: what waits longest for the user.
+// A ticket on hold counts on its own (", 2 on hold"), never as open, blocking or snoozed, and
+// its line comes after the open ones.
 export function queueLines(items: FleetTicket[], now: number, cap: number | null): string[] {
-  const open = [...items].sort((a, b) => Number(b.blocking === true) - Number(a.blocking === true) || a.createdAt - b.createdAt);
+  const byAge = (a: FleetTicket, b: FleetTicket) => Number(b.blocking === true) - Number(a.blocking === true) || a.createdAt - b.createdAt;
+  const open = items.filter((i) => !onHold(i)).sort(byAge);
+  const held = items.filter(onHold).sort((a, b) => a.createdAt - b.createdAt);
   const blocking = open.filter((i) => i.blocking === true).length;
   const snoozed = open.filter((i) => i.status === "snoozed").length;
-  const head = `Queue: ${open.length} open${blocking ? `, ${blocking} blocking` : ""}${snoozed ? `, ${snoozed} snoozed` : ""}`;
-  const lines = open.map((i) =>
-    `  ${i.id} ${i.kind}${i.blocking ? " blocking" : ""} · ${i.repo || "-"} · ${short(i.agentId)} · ${ago(now - i.createdAt)} · ${clip(flat(i.title), TITLE_MAX)}${i.recommend ? ` · suggested: ${clip(flat(i.recommend.value), 20)}` : ""}`);
+  const head = `Queue: ${open.length} open${blocking ? `, ${blocking} blocking` : ""}${snoozed ? `, ${snoozed} snoozed` : ""}${held.length ? `, ${held.length} on hold` : ""}`;
+  const lines = [...open, ...held].map((i) =>
+    `  ${i.id} ${i.kind}${onHold(i) ? " on hold" : i.blocking ? " blocking" : ""} · ${i.repo || "-"} · ${short(i.agentId)} · ${ago(now - i.createdAt)} · ${clip(flat(i.title), TITLE_MAX)}${i.recommend ? ` · suggested: ${clip(flat(i.recommend.value), 20)}` : ""}`);
   return [head, ...capped(lines, cap, `${CLI_NAME} fleet queue`)];
 }
 

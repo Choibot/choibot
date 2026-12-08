@@ -68,8 +68,8 @@ export async function resolveRunnable(dir: string, rel: string): Promise<string 
 // two, `<cli> secret run` in the script gets the values of the user's secrets.
 // So the pass is a credential: it goes in the env of the script, and it ends
 // after the run (store.ts runWithPass). With strong protection the exec helper
-// starts the script through `env KEY=value …`, so for a short time the pass is
-// also on the argv of that `env` process, as an agent's own pass is.
+// gives the pass to the script through the environment only, never on an argv
+// (env_exec in deploy/choibot-agent-exec), as it gives an agent's own pass.
 export function scriptEnv(
   widgetDir: string, agentId: string, base: Record<string, string | undefined> = process.env, pass?: string,
 ): Record<string, string> {

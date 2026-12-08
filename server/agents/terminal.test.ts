@@ -701,8 +701,8 @@ const ENV_KEEP = [
 
 function testDtachDir(): string {
   const dir = process.env.AGENT_DTACH_DIR ?? "";
-  // Never the live dtach dir: vitest.setup.ts points it at a fresh /tmp/hct- dir.
-  if (!dir.startsWith("/tmp/hct-")) throw new Error(`unexpected AGENT_DTACH_DIR ${dir}`);
+  // Never the live dtach dir: vitest.setup.ts points it at a fresh hct- dir in the temp folder of the run.
+  if (!dir.startsWith(join(tmpdir(), "hct-"))) throw new Error(`unexpected AGENT_DTACH_DIR ${dir}`);
   return dir;
 }
 const sockOf = (id: string): string => join(testDtachDir(), `${agentSessionName(id)}.sock`);

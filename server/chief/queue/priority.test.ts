@@ -49,6 +49,12 @@ describe("sortOpen", () => {
     const due = mk({ id: "qd", status: "snoozed", snoozedUntil: NOW });
     expect(sortOpen([hidden, due], NOW).map((i) => i.id)).toEqual(["qd"]);
   });
+  it("never lists a ticket on hold: it has no end, so no time wakes it", () => {
+    const held = mk({ id: "qh", status: "snoozed", backlog: { at: NOW } });
+    const heldWithEnd = mk({ id: "qe", status: "snoozed", snoozedUntil: NOW - 1, backlog: { at: NOW } });
+    expect(sortOpen([held, heldWithEnd, mk({ id: "qo" })], Number.MAX_SAFE_INTEGER).map((i) => i.id)).toEqual(["qo"]);
+    expect(sortOpen([held], NOW)).toEqual([]);
+  });
   it("does not mutate the input", () => {
     const items = [mk({ id: "qa" }), mk({ id: "qb", kind: "question" })];
     sortOpen(items, NOW);

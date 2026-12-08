@@ -32,7 +32,7 @@ const tokenBefore = tokenState();
 
 const chiefDir = mkdtempSync(join(tmpdir(), "chief-test-"));
 const homeDir = mkdtempSync(join(tmpdir(), "chief-home-"));
-const dtachDir = mkdtempSync("/tmp/hct-");
+const dtachDir = mkdtempSync(join(tmpdir(), "hct-"));
 process.env.CHIEF_DATA_DIR = chiefDir;
 process.env.HOME = homeDir;
 process.env.AGENT_DTACH_DIR = dtachDir;
@@ -59,7 +59,7 @@ globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeo
 const owned: Array<[string, string]> = [
   [chiefDir, join(tmpdir(), "chief-test-")],
   [homeDir, join(tmpdir(), "chief-home-")],
-  [dtachDir, "/tmp/hct-"],
+  [dtachDir, join(tmpdir(), "hct-")],
 ];
 let cleaned = false;
 const cleanup = (): void => {

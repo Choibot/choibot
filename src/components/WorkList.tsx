@@ -15,7 +15,7 @@
 import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactElement, type ReactNode } from "react";
 import type { NotWorkRow, PrMark, SortRow, WorkRow, WorkView } from "../../server/chief/work/types";
 import { addWork, backWork, dropWork, lateWord, makeItem, moveId, orderWork, renameWork, settledOrder, shownIds, sortWord, topWork, type WriteResult } from "../lib/work";
-import { answeredStrips, cardFace, laterOpen, nestPrs, stripLine, waitingStrips, workerWord, type CardFace } from "../lib/workRow";
+import { answeredStrips, cardFace, heldStrips, laterOpen, nestPrs, stripLine, waitingStrips, workerWord, type CardFace } from "../lib/workRow";
 import { ArrowRightIcon, CheckIcon, ChevronIcon, ExternalIcon, GripIcon, MinusIcon, PlusIcon } from "./SideIcons";
 import s from "./WorkList.module.css";
 
@@ -36,9 +36,10 @@ export type DotWord = "turn" | "snoozed" | "runs" | "held" | "idle" | "error" | 
 const DOT_NAME: Record<DotWord, string> = {
   turn: "Waits for you", snoozed: "Snoozed", runs: "Runs", held: "Held", idle: "Idle", error: "Error", done: "Done",
 };
-export function StateDot({ dot }: { dot: DotWord | null }) {
+// `name`: another name for a screen reader (a ticket on hold has the snoozed dot, named "On hold").
+export function StateDot({ dot, name }: { dot: DotWord | null; name?: string }) {
   if (!dot) return <span className={s.dot} aria-hidden />;
-  return <span className={s.dot} data-dot={dot} role="img" aria-label={DOT_NAME[dot]} />;
+  return <span className={s.dot} data-dot={dot} role="img" aria-label={name ?? DOT_NAME[dot]} />;
 }
 
 // The mark of a row in "Done this week": a check for a done item, a grey dash for a dropped one.
@@ -146,7 +147,7 @@ function Face({ face, openTicket }: { face: CardFace; openTicket: (id: string) =
 }
 
 // One open-part line: a dot (or an empty place for one), the text, the icon at the right edge.
-type PartLine = { id: string; text: string; dot: DotWord | null };
+type PartLine = { id: string; text: string; dot: DotWord | null; dotName?: string };
 
 // One item: a card (waits, work) or a row of an open stack (next, done). PURE (no hook): the list
 // owns the state and passes it in. Closed: the title button (its ::after covers the whole item) and,
@@ -161,16 +162,20 @@ export function ItemRow(p: {
   const { row: r, group: g, now, quick, openTicket, openAgent } = p;
   const card = g === "waits" || g === "work";
   const n = r.nest;
-  const note = r.note || (g === "next" ? r.line : "");
+  // A next row with no note shows its line; not the line of a ticket on hold: its ticket line says it.
+  const note = r.note || (g === "next" && !r.links.tickets.some((t) => t.hold) ? r.line : "");
   const late = r.lateDays > 0 ? cap(lateWord(r.lateDays)) : "";
-  // With no nest (always so in Next and Done): a linked ticket that waits (open, snoozed) is a dark
+  // In a nest, a ticket on hold comes after the ones that wait, with the snoozed dot. With no nest
+  // (always so in Next and Done): a linked ticket that waits (open, snoozed, not on hold) is a dark
   // ticket line; any other is a muted line with its state, so it does not look like one that waits.
-  const waits = (t: { status: string }) => t.status === "open" || t.status === "snoozed";
+  const waits = (t: WorkRow["links"]["tickets"][number]) => (t.status === "open" || t.status === "snoozed") && !t.hold;
   const tickets: PartLine[] = n
-    ? waitingStrips(n).map((t) => ({ id: t.id, text: stripLine(t, now), dot: t.kind === "snoozed" ? "snoozed" : "turn" }))
+    ? [...waitingStrips(n), ...heldStrips(n)].map((t) => ({
+      id: t.id, text: stripLine(t, now), dot: t.kind === "turn" ? "turn" : "snoozed", ...(t.kind === "hold" ? { dotName: "On hold" } : {}),
+    }))
     : r.links.tickets.filter(waits).map((t) => ({ id: t.id, text: t.title, dot: t.status === "snoozed" ? "snoozed" : "turn" }));
   const oldTickets: PartLine[] = n ? [] : r.links.tickets.filter((t) => !waits(t))
-    .map((t) => ({ id: t.id, text: `${t.title} · ${t.status === "answered" ? "answered" : "closed"}`, dot: null }));
+    .map((t) => ({ id: t.id, text: `${t.title} · ${t.hold ? "on hold" : t.status === "answered" ? "answered" : "closed"}`, dot: null }));
   const workers: PartLine[] = n
     ? n.workers.map((w) => {
       const word = workerWord(w);
@@ -192,7 +197,7 @@ export function ItemRow(p: {
   );
   const line = (t: PartLine, kind: "ticket" | "answered" | "worker", onClick: () => void): ReactNode => (
     <button key={t.id} type="button" className={s.ln} data-line={kind} onClick={onClick}>
-      <StateDot dot={t.dot} /><span className={s.lt}>{t.text}</span><ChevronIcon dir="right" />
+      <StateDot dot={t.dot} name={t.dotName} /><span className={s.lt}>{t.text}</span><ChevronIcon dir="right" />
     </button>
   );
   return (

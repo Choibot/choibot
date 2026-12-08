@@ -22,9 +22,10 @@ export function isMergedNotice(item: QueueItem): boolean {
   return item.status === "withdrawn" && item.lastError === "merged" && item.delivery?.msgId === mergedMsgId(item);
 }
 // An open or snoozed pr item, closed because its PR is merged: `withdrawn` with `lastError:
-// "merged"` (spec §5.1), a snooze ended, and the merged notice `pending`. Call under the item lock.
+// "merged"` (spec §5.1), a snooze or a hold ended (backlog.ts), and the merged notice `pending`.
+// Call under the item lock.
 export function closedMerged(item: QueueItem, now: number): QueueItem {
-  const { snoozedUntil: _ended, ...rest } = item;
+  const { snoozedUntil: _ended, backlog: _left, ...rest } = item;
   return { ...rest, status: "withdrawn", lastError: "merged", closedAt: now, delivery: { msgId: mergedMsgId(item), state: "pending", attempts: 0 } };
 }
 

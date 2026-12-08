@@ -38,7 +38,7 @@ const USER: Caller = { level: "user", agentHeaders: false, device: "phone" };
 const agent = (agentId: string): Caller => ({ level: "agent", agentHeaders: true, agentId, kind: "worker" });
 
 // The shared harness (actions.fixture.ts) and QueueActions over it.
-function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState>; pin?: QueueActionsDeps["pin"]; site?: QueueActionsDeps["site"]; agents?: QueueActionsDeps["agents"] } = {}) {
+function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean; mergeState?: (item: QueueItem) => Promise<MergeState>; pin?: QueueActionsDeps["pin"]; site?: QueueActionsDeps["site"]; agents?: QueueActionsDeps["agents"]; holdLines?: QueueActionsDeps["holdLines"] } = {}) {
   const h = harness(root, () => clock, o);
   const actions = new QueueActions({
     store: h.store, rules: h.rules, decisions: h.decisions,
@@ -49,6 +49,7 @@ function setup(o: { deliverer?: Pick<Deliverer, "kick">; failDecision?: boolean;
     mergeState: o.mergeState ?? (async () => ({ state: "not-merged", detail: "open" })),
     ...(o.pin ? { pin: o.pin } : {}),
     ...(o.site ? { site: o.site } : {}),
+    ...(o.holdLines ? { holdLines: o.holdLines } : {}),
   });
   return { ...h, actions };
 }
@@ -483,6 +484,217 @@ describe("withdraw", () => {
     expect(raw(f, start)).toBe(before);
     const failed = (await f.store.add(svc("failed"))).id;
     expect(ok(await f.actions.withdraw(failed, USER)).status).toBe("withdrawn");
+  });
+});
+
+// A ticket on hold (backlog.ts): `snoozed` with the backlog mark and no snoozedUntil.
+describe("a ticket on hold", () => {
+  const hold = (it: QueueItem): QueueItem => ({ ...it, status: "snoozed", backlog: { at: clock } });
+
+  it("an answer closes it as usual and drops the backlog mark", async () => {
+    const f = setup();
+    const { id } = await f.store.add(choice);
+    await patch(f, id, hold);
+    const item = ok(await f.actions.answerUser(id, { value: "B" }, "tab"));
+    expect(item).toMatchObject({ status: "answered", answer: { value: "B", by: "user" }, delivery: { msgId: `${id}-1`, state: "pending" } });
+    expect("backlog" in item).toBe(false);
+    expect(item.snoozedUntil).toBeUndefined();
+    expect(await get(f, id)).toEqual(item);
+    expect(f.kicks).toEqual([id]);
+  });
+
+  it("an undo of that answer gives an open ticket with no backlog mark", async () => {
+    const f = setup();
+    const { id } = await f.store.add(choice);
+    await patch(f, id, hold);
+    ok(await f.actions.answerUser(id, { value: "B" }, "tab"));
+    const back = ok(await f.actions.undo(id, USER));
+    expect(back.status).toBe("open");
+    expect("backlog" in back).toBe(false);
+    // An answered file that still has the mark (written by hand): the undo drops it too.
+    const b = (await f.store.add(choice)).id;
+    ok(await f.actions.answerUser(b, { value: "A" }, "tab"));
+    await patch(f, b, (it) => ({ ...it, backlog: { at: clock } }));
+    const undone = ok(await f.actions.undo(b, USER));
+    expect(undone.status).toBe("open");
+    expect("backlog" in undone).toBe(false);
+  });
+
+  it("a snooze is refused: 409 on-hold with the item, the file unchanged", async () => {
+    const f = setup();
+    const { id } = await f.store.add(choice);
+    await patch(f, id, hold);
+    const before = raw(f, id);
+    for (const m of [60, 0, "60"]) {
+      expect(await f.actions.snooze(id, m), String(m)).toEqual({ code: 409, body: { error: "on-hold", item: await get(f, id) } });
+    }
+    expect(raw(f, id)).toBe(before);
+    // A plain snoozed ticket can still be snoozed again.
+    const s = (await f.store.add(choice)).id;
+    await patch(f, s, (it) => ({ ...it, status: "snoozed", snoozedUntil: clock + 60_000 }));
+    expect(ok(await f.actions.snooze(s, 5)).snoozedUntil).toBe(clock + 5 * 60_000);
+  });
+
+  it("its agent's own withdraw takes it out of the backlog; the user's withdraw too", async () => {
+    const f = setup();
+    const a = (await f.store.add(choice)).id;
+    await patch(f, a, hold);
+    clock += 5_000;
+    const wa = ok(await f.actions.withdraw(a, agent(W)));
+    expect(wa).toMatchObject({ status: "withdrawn", closedAt: clock });
+    expect("backlog" in wa).toBe(false);
+    expect(await get(f, a)).toEqual(wa);
+    const b = (await f.store.add(question)).id;
+    await patch(f, b, hold);
+    const wb = ok(await f.actions.withdraw(b, USER));
+    expect(wb.status).toBe("withdrawn");
+    expect("backlog" in wb).toBe(false);
+  });
+});
+
+// Move to backlog, Back to the Queue, and Delete of a row whose agent is gone (backlog.ts).
+describe("hold, back and forget", () => {
+  const NOTICE: NewItem = {
+    kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" },
+    repo: "script/notice", area: "script/notice", title: "Backup failed", body: "The disk is full.", blocking: false,
+  };
+  const SERVICE: NewItem = {
+    kind: "service", agentId: "console", createdBy: { agentId: "console", kind: "console" }, repo: "services", area: "services",
+    title: "web", body: "", blocking: false, service: { what: "failed", name: "web" },
+  };
+  // The agent line sender: what it was asked, and the item lock depth at that time.
+  function lineSetup(o: { fail?: boolean } = {}) {
+    const sent: { id: string; move: string }[] = [];
+    let f!: F;
+    const holdLines = {
+      send: async (id: string, move: "hold" | "back") => {
+        f.steps.push({ what: `line ${move}`, held: f.depth() });
+        sent.push({ id, move });
+        if (o.fail) throw new Error("composer down");
+      },
+    };
+    f = setup({ holdLines });
+    return { f, sent };
+  }
+  const gone = (it: QueueItem): QueueItem => ({ ...it, status: "withdrawn", lastError: "agent-gone", closedAt: clock - 1_000, backlog: { at: clock - 5_000 } });
+
+  it("hold of an open agent ticket → snoozed with the backlog mark and no end; one hold line after the lock; no kick", async () => {
+    const { f, sent } = lineSetup();
+    const { id } = await f.store.add(choice);
+    reset(f);
+    clock += 1_000;
+    const item = ok(await f.actions.hold(id));
+    expect(item).toMatchObject({ status: "snoozed", backlog: { at: clock } });
+    expect(item.snoozedUntil).toBeUndefined();
+    expect(await get(f, id)).toEqual(item);
+    expect(f.changes).toEqual([item]);
+    expect(sent).toEqual([{ id, move: "hold" }]);
+    expect(f.steps).toEqual([{ what: "write", held: 1 }, { what: "line hold", held: 0 }]);
+    expect(f.kicks).toEqual([]);
+  });
+
+  it("hold of a notice or another ticket of the console → 409 not-open, the file unchanged, no line", async () => {
+    const { f, sent } = lineSetup();
+    for (const input of [NOTICE, SERVICE]) {
+      const { id } = await f.store.add(input);
+      const before = raw(f, id);
+      expect(await f.actions.hold(id)).toEqual({ code: 409, body: { error: "not-open", item: await get(f, id) } });
+      expect(raw(f, id)).toBe(before);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  it("hold twice, hold of a snoozed, answered or withdrawn ticket → 409 not-open with the item; unknown id → 404", async () => {
+    const { f, sent } = lineSetup();
+    const a = (await f.store.add(choice)).id;
+    ok(await f.actions.hold(a));
+    sent.length = 0;
+    const s = (await f.store.add(choice)).id;
+    ok(await f.actions.snooze(s, 60));
+    const d = (await f.store.add(choice)).id;
+    ok(await f.actions.answerUser(d, { value: "A" }, "tab"));
+    const w = (await f.store.add(choice)).id;
+    ok(await f.actions.withdraw(w, USER));
+    for (const id of [a, s, d, w]) {
+      const before = raw(f, id);
+      expect(await f.actions.hold(id), id).toEqual({ code: 409, body: { error: "not-open", item: await get(f, id) } });
+      expect(raw(f, id)).toBe(before);
+    }
+    expect(await f.actions.hold("q00000000")).toEqual({ code: 404, body: { error: "not found" } });
+    expect(sent).toEqual([]);
+  });
+
+  it("back of a ticket on hold → open, no mark, no end; one back line after the lock", async () => {
+    const { f, sent } = lineSetup();
+    const { id } = await f.store.add(choice);
+    ok(await f.actions.hold(id));
+    reset(f);
+    sent.length = 0;
+    const item = ok(await f.actions.back(id));
+    expect(item.status).toBe("open");
+    expect("backlog" in item).toBe(false);
+    expect("snoozedUntil" in item).toBe(false);
+    expect(await get(f, id)).toEqual(item);
+    expect(sent).toEqual([{ id, move: "back" }]);
+    expect(f.steps).toEqual([{ what: "write", held: 1 }, { what: "line back", held: 0 }]);
+    // On hold again: a new hold, a new line.
+    ok(await f.actions.hold(id));
+    expect(sent.map((s) => s.move)).toEqual(["back", "hold"]);
+  });
+
+  it("back of an open, snoozed or agent-gone ticket → 409 not-on-hold with the item, no line", async () => {
+    const { f, sent } = lineSetup();
+    const open = (await f.store.add(choice)).id;
+    const s = (await f.store.add(choice)).id;
+    ok(await f.actions.snooze(s, 60));
+    const g = (await f.store.add(choice)).id;
+    await patch(f, g, gone);
+    for (const id of [open, s, g]) {
+      const before = raw(f, id);
+      expect(await f.actions.back(id), id).toEqual({ code: 409, body: { error: "not-on-hold", item: await get(f, id) } });
+      expect(raw(f, id)).toBe(before);
+    }
+    expect((await f.actions.back("q00000000")).code).toBe(404);
+    expect(sent).toEqual([]);
+  });
+
+  it("forget of a row whose agent is gone drops the mark and nothing else; no line", async () => {
+    const { f, sent } = lineSetup();
+    const { id } = await f.store.add(choice);
+    await patch(f, id, gone);
+    const was = await get(f, id);
+    const item = ok(await f.actions.forget(id));
+    expect("backlog" in item).toBe(false);
+    expect(item).toMatchObject({ status: "withdrawn", lastError: "agent-gone", closedAt: was.closedAt });
+    const { backlog: _mark, updatedAt: _u1, ...rest } = was;
+    const { updatedAt: _u2, ...now } = item;
+    expect(now).toEqual(rest);
+    expect(await get(f, id)).toEqual(item);
+    expect(sent).toEqual([]);
+  });
+
+  it("forget of a ticket on hold, an open one or a withdrawn one with no mark → 409 not-gone-held, the file unchanged", async () => {
+    const { f } = lineSetup();
+    const held = (await f.store.add(choice)).id;
+    ok(await f.actions.hold(held));
+    const open = (await f.store.add(choice)).id;
+    const w = (await f.store.add(choice)).id;
+    await patch(f, w, (it) => ({ ...it, status: "withdrawn", lastError: "agent-gone", closedAt: clock }));
+    for (const id of [held, open, w]) {
+      const before = raw(f, id);
+      expect(await f.actions.forget(id), id).toEqual({ code: 409, body: { error: "not-gone-held", item: await get(f, id) } });
+      expect(raw(f, id)).toBe(before);
+    }
+    expect((await f.actions.forget("q00000000")).code).toBe(404);
+  });
+
+  it("a line that fails is logged: the hold stays done", async () => {
+    const { f } = lineSetup({ fail: true });
+    const { id } = await f.store.add(choice);
+    const item = ok(await f.actions.hold(id));
+    await new Promise((r) => setImmediate(r));
+    expect(await get(f, id)).toEqual(item);
+    expect(f.logs.join("\n")).toContain("composer down");
   });
 });
 

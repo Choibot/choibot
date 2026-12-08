@@ -160,6 +160,43 @@ describe("planAction", () => {
   });
 });
 
+describe("planAction: the Backlog (a ticket on hold)", () => {
+  const held = (o: Partial<QueueItem> = {}) => item({ status: "snoozed", backlog: { at: NOW - 1 }, ...o });
+  it("`b` moves an Open ticket of an agent to the backlog", () => {
+    const f = item({});
+    expect(planAction({ t: "hold" }, ctx(f))).toEqual({ t: "hold", item: f });
+    const pr = item({ kind: "pr", blocking: false });
+    expect(planAction({ t: "hold" }, ctx(pr))).toEqual({ t: "hold", item: pr });
+  });
+  it("the console's own tickets and a notice never go to the backlog; read-only never moves", () => {
+    for (const o of [{ kind: "deploy" }, { kind: "limit" }, { kind: "service" }, { agentId: "console" }] as Partial<QueueItem>[]) {
+      expect(planAction({ t: "hold" }, ctx(item(o))), JSON.stringify(o)).toBeNull();
+    }
+    expect(planAction({ t: "hold" }, ctx(item({}), { readOnly: true }))).toBeNull();
+    // A snooze that ended is an Open row, but the server holds only an open ticket ("not-open").
+    expect(planAction({ t: "hold" }, ctx(item({ status: "snoozed", snoozedUntil: NOW - 1 })))).toBeNull();
+  });
+  it("a ticket on hold is not an Open row (it has no snoozedUntil), but its pane answers it as usual", () => {
+    const f = held();
+    expect(planAction({ t: "pick", key: "B" }, ctx(f))).toEqual({ t: "answer", item: f, value: "B" });
+    expect(planAction({ t: "send" }, ctx(f, { draft: "later" }))).toEqual({ t: "answer", item: f, value: "reply", text: "later", sent: true });
+    const pv = held({ kind: "preview" });
+    expect(planAction({ t: "approve" }, ctx(pv))).toEqual({ t: "answer", item: pv, value: "approve" });
+  });
+  it("a ticket on hold is never snoozed or moved again; read-only answers nothing", () => {
+    const f = held();
+    expect(planAction({ t: "snooze" }, ctx(f))).toBeNull();
+    expect(planAction({ t: "hold" }, ctx(f))).toBeNull();
+    expect(planAction({ t: "pick", key: "A" }, ctx(f, { readOnly: true }))).toBeNull();
+  });
+  it("a ticket whose agent is gone answers nothing", () => {
+    const g = item({ status: "withdrawn", lastError: "agent-gone", backlog: { at: NOW - 1 } });
+    for (const a of [{ t: "pick", key: "A" }, { t: "snooze" }, { t: "hold" }, { t: "send" }] as const) {
+      expect(planAction(a, ctx(g, { draft: "x" })), a.t).toBeNull();
+    }
+  });
+});
+
 describe("runAnswer (I2)", () => {
   const plan = { t: "answer" as const, item: item({ kind: "pr" }), value: "changes", text: "fix it", sent: true as const };
   const noPin = async () => { throw new Error("not a pin ticket"); };

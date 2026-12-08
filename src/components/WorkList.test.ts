@@ -76,7 +76,7 @@ const worker = (o: Partial<NestWorker> & { label: string }): NestWorker =>
   ({ id: `agent-${++seq}`, open: true, dot: "run", word: "running", held: false, tickets: [], ...o });
 const nest = (o: Partial<Nest> = {}): Nest => ({ state: "quiet", own: [], workers: [], prs: [], ...o });
 const item = (id: string, group: WorkRow["group"], title: string, o: Partial<WorkRow> = {}): WorkRow => ({
-  id, title, origin: "lead", group, order: 1, line: `line of ${id}`, facts: "", lateDays: 0,
+  id, title, origin: "lead", group, stage: group === "waits" || group === "sort" ? "you" : group === "work" ? "build" : group, stepAt: 0, order: 1, line: `line of ${id}`, facts: "", lateDays: 0,
   links: { tickets: [], agents: [], prs: [] }, openWorkers: 0, ...o,
 });
 const GH = (n: number) => `https://github.com/o/r/pull/${n}`;
@@ -116,9 +116,9 @@ const fixture: WorkView = {
   area: "a1", count: 8,
   waits: [w1, w2], sort: sorts, work: [k1, k2], next: nexts(2),
   done: [item("d1", "done", "Clean the shelf", { line: "Done: shelf is clean" })],
-  notWork: [{ ticket: "q7", title: "Lunch order", line: "not work", at: 1 }],
+  notWork: [{ ticket: "q7", title: "Lunch order", line: "not work", at: 1 }], goalDone: {},
 };
-const EMPTY: WorkView = { area: "a1", count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [] };
+const EMPTY: WorkView = { area: "a1", count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [], goalDone: {} };
 const actions = { area: "a1", openAgent: () => {}, openTicket: () => {} };
 const full = (v: WorkView = fixture) => renderToStaticMarkup(createElement(WorkList, { view: v, refusal: null, actions }));
 const quick = (v: WorkView = fixture) => renderToStaticMarkup(createElement(WorkList, { view: v, refusal: null, actions, quick: { onOpenFull: () => {} } }));
@@ -582,6 +582,37 @@ describe("WorkList open card", () => {
     expect(rh).toContain("&lt;b&gt;old&lt;/b&gt; · answered");
   });
 
+  it("a ticket on hold: in a nest, the snoozed dot and \"· on hold\" after the ones that wait; with no nest, a muted line, said one time", () => {
+    const card = item("w8", "waits", "Fill the shelf", {
+      nest: nest({
+        own: [strip({ id: "q-t", title: "Which box?" })],
+        workers: [worker({ id: "agent-z", label: "Filler", tickets: [strip({ id: "q-h", title: "Which shelf first?", kind: "hold", at: T0 - 2 * DAY })] })],
+      }),
+    });
+    const html = rowMarkup(props(card, { opened: true }));
+    expect(html).toMatch(/<button[^>]*data-line="ticket"[^>]*><span[^>]*data-dot="snoozed"[^>]*><\/span><span[^>]*>Which shelf first\? · on hold<\/span>/);
+    expect(html.indexOf("Which box?")).toBeLessThan(html.indexOf("Which shelf first?"));
+    // The dot looks as a snooze, but a screen reader says "On hold"; the other dots keep their names.
+    expect(html).toMatch(/<span[^>]*data-dot="snoozed"[^>]*aria-label="On hold"[^>]*><\/span><span[^>]*>Which shelf first\? · on hold</);
+    expect(html).toMatch(/<span[^>]*data-dot="turn"[^>]*aria-label="Waits for you"[^>]*><\/span><span[^>]*>Which box\?</);
+    expect(html).not.toContain('aria-label="Snoozed"');
+    const snz = rowMarkup(props(w2, { opened: true }));
+    expect(snz).toMatch(/data-dot="snoozed"[^>]*aria-label="Snoozed"/);
+    // A "Later" row (no nest): a muted line with no dot. The row's line names the same ticket: it does not show again.
+    const later = item("n12", "next", "Fill the shelf", {
+      line: "Ticket “Which shelf first?” · on hold",
+      links: { tickets: [{ id: "q-h", title: "Which shelf first?", status: "snoozed", hold: true }], agents: [], prs: [] },
+    });
+    const p = props(later, { opened: true });
+    const l = rowMarkup(p);
+    expect(l).toMatch(/<button[^>]*data-line="answered"[^>]*><span[^>]*aria-hidden="true"><\/span><span[^>]*>Which shelf first\? · on hold<\/span>/);
+    expect(l).not.toContain('data-line="ticket"');
+    expect(l).not.toContain("data-note");
+    expect(count(visible(l).join("\n"), "Which shelf first?")).toBe(1);
+    press(find(ItemRow(p), (e) => e.props["data-line"] === "answered"));
+    expect(p.openTicket).toHaveBeenCalledWith("q-h");
+  });
+
   it("the answered fold is closed, with its count; open, it shows each title and word", () => {
     const closed = rowMarkup(props(fullRow(), { opened: true }));
     expect(closed).toMatch(/<button[^>]*data-answered-fold=""[^>]*aria-expanded="false"[^>]*>(?:(?!<\/button>).)*2 answered today/);
@@ -629,7 +660,7 @@ describe("WorkList sizes and states", () => {
   // The shape of a real list: 1 item waits, 6 in work (0 to 3 workers, held, error, closed, late,
   // with and without a line), 27 next.
   const big = (): WorkView => ({
-    area: "a1", count: 34, sort: [], done: [], notWork: [],
+    area: "a1", count: 34, sort: [], done: [], notWork: [], goalDone: {},
     waits: [item("b-w1", "waits", "Gift wrap for the window", { nest: nest({ own: [strip({ title: "Pick the ribbon", at: T0 - DAY })] }) })],
     work: [
       item("b-k1", "work", "Count the stock", { nest: nest({ state: "runs", workers: [worker({ label: "Counter" })] }) }),

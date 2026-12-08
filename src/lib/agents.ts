@@ -66,11 +66,16 @@ export async function fetchBranches(repo: string): Promise<{ local: string[]; re
   const r = await chiefFetch(`/api/repos/branches?repo=${encodeURIComponent(repo)}`);
   if (!r.ok) throw new Error("load branches"); return r.json();
 }
-export async function addRepo(input: { url?: string; name?: string }): Promise<{ ok: boolean; repo?: RepoInfo; error?: string }> {
+// `reason` and `app`: why the copy of a GitHub address failed (server/agents/addrepo.ts), and
+// whether the ChoiBot GitHub app gives the login (the page then adds the links to its repos).
+export async function addRepo(input: { url?: string; name?: string }): Promise<{ ok: boolean; repo?: RepoInfo; error?: string; reason?: string; app?: boolean }> {
   const r = await chiefFetch("/api/repos", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
   const body = await r.json().catch(() => ({}));
   // With chief on, adding a repo is a USER action: an unpaired browser gets the pairing sentence.
-  if (!r.ok) return { ok: false, error: refusalSentence(r.status, body, "Adding a repo") ?? body.error ?? `failed (${r.status})` };
+  if (!r.ok) {
+    const error = refusalSentence(r.status, body, "Adding a repo") ?? body.error ?? `failed (${r.status})`;
+    return { ok: false, error, ...(typeof body.reason === "string" ? { reason: body.reason } : {}), ...(body.app === true ? { app: true } : {}) };
+  }
   return { ok: true, repo: body.repo };
 }
 // Named fields rather than positionals: most launches set only some of these,

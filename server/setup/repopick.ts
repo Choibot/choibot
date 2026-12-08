@@ -31,8 +31,9 @@ const CLONE_MS = 30 * 60_000;
 const BIG_KB = 500_000;
 const KEEP_BYTES = 8_192;
 
-// owner/name, as GitHub writes it. Neither part can start with "-".
-const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
+// owner/name, as GitHub writes it. Neither part can start with "-". (Also the check of "Add repo",
+// server/agents/addrepo.ts.)
+export const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
 // The fields of a repo the list keeps (one `gh api` page, cut down with --jq).
 const JQ = "[.[] | {slug: .full_name, private: .private, archived: .archived, language: .language, pushedAt: .pushed_at, sizeKb: .size, push: (.permissions.push == true)}]";
 

@@ -19,6 +19,8 @@ import { pasteOf } from "../issues/reply.js";
 import { endHeadless, initHeadless } from "./headless/wiring.js";
 import { setOneSignIn, type TokenAccount } from "./onesignin.js";
 import { LocalTransport } from "./headless/local.js";
+import { blockedOnUser } from "../chief/leads/close.js";
+import { QueueStore } from "../chief/queue/store.js";
 
 type SpawnCall = { id: string; cwd: string; args: string[]; command?: string; env?: Record<string, string> };
 
@@ -741,6 +743,29 @@ describe("an agent and a Claude login at its limit", () => {
     await hook(a, W, "SessionStart");
     await settle();
     expect(t.typed.length).toBe(n);
+    await a.close();
+  });
+
+  it("a blocking ticket on hold does not stop the go-on after a move (index.ts blockedOnUser); an open one does", async () => {
+    const queue = new QueueStore(join(base, "queue"), { log: () => {} });
+    const { id: q } = await queue.add({
+      kind: "choice", agentId: W, createdBy: { agentId: W, kind: "worker" }, repo: "app", area: "a",
+      title: "Pick", body: "b", blocking: true, choice: { options: [{ key: "A", label: "a" }, { key: "B", label: "b" }] },
+    });
+    const { a, t } = await setUp({ waitsForUser: (id) => blockedOnUser(queue, id) });
+    await worker(W);
+    await cut();
+    t.spawn({ id: W, cwd: "/", args: [] });
+    // Open: the agent waits for the answer, so no go-on.
+    expect(await blockedOnUser(queue, W)).toBe(true);
+    await a.inject({ method: "POST", url: `/api/agents/${W}/account`, payload: { account: "work" } });
+    expect((await store.load(W))?.goOn).toBeUndefined();
+    // On hold: the agent was told not to wait for it, so the move tells it to go on.
+    await queue.withItem(q, async () => { await queue.write({ ...(await queue.get(q))!, status: "snoozed", backlog: { at: Date.now() } }); });
+    expect(await blockedOnUser(queue, W)).toBe(false);
+    // The session still ends with the limit line: the next move reads the cut again.
+    await a.inject({ method: "POST", url: `/api/agents/${W}/account`, payload: { account: "default" } });
+    expect((await store.load(W))?.goOn?.to).toBe("me");
     await a.close();
   });
 

@@ -478,6 +478,22 @@ export const CHIEF_SAFE_PRUNE = [
   'done',
 ].join("\n");
 
+// The access list of a folder that the console account and the agents' accounts both write (the
+// widgets). $1: the folder, $2: the shared group. It runs as the console account. The group gets
+// rwX on each entry of this account, and each folder of this account gets the same entry as its
+// default entry, so a new entry in it takes it. An entry of another account is left out: only its
+// owner (or root) can change its list, and it took the group's entry from the default entry of its
+// folder when it was made. A folder that this account cannot enter is not walked: this account can
+// reach nothing in it. No symbolic link is followed below the folder: find gives each entry by its
+// name in its open folder (-execdir), and setfacl -P leaves out a link that took an entry's place.
+// A setfacl that fails on an entry of this account, or a find that fails, fails the script.
+export const SHARED_ACL_SH = [
+  'a="g:$2:rwX"',
+  'me=$(id -u) && top=$(cd -P -- "$1" && pwd -P) || exit 1',
+  'find "$top" -type d \\( -user "$me" -execdir setfacl -P -m "$a" -m "d:$a" -- {} + , ! \\( -readable -executable \\) -prune \\) || exit 1',
+  'find "$top" -type d ! \\( -readable -executable \\) -prune -o ! -type d ! -type l -user "$me" -execdir setfacl -P -m "$a" -- {} +',
+].join("\n");
+
 // A file of the console user in the second account's homes: readable by that account, not by the
 // workers' account. Its arguments: the homes folder, the console user, the second account, the
 // workers' account. The file is made by mktemp (O_EXCL, a random name), so no entry that the
@@ -606,6 +622,29 @@ const jobsStep = (o: StrongOpts): Step => ({
   }, [wr("/etc/cron.deny", "lines"), wr("/etc/cron.deny.strong-*", "temp"), wr("/etc/at.deny", "lines"), wr("/etc/at.deny.strong-*", "temp")])],
 });
 
+// The two pieces that SSH_DENY and SSHD_FOLDER share: one text, not two copies.
+// sshdFind: the first sshd in the folders of `dirs` (a shell word, split at spaces), into $s.
+// SSHD_ASKED: `sshd -t` before any change. It needs $s (sshd), $p (sshd's folder) and $c (a CR).
+// When sshd asks for its folder (the end of its output, less one CR), the folder is made only when
+// no name is there, a link also (mkdir never goes through a link), root:root 0755, with one line,
+// and `sshd -t` runs again. Each other failure ends the script with one line and no change.
+const sshdFind = (dirs: string): string => `for x in ${dirs}; do if [ -e "$x/sshd" ] || [ -L "$x/sshd" ]; then s=$x/sshd; break; fi; done`;
+const SSHD_ASKED: readonly string[] = [
+  'first() { printf %s "$1" | head -n 1 | tr -d "\\r"; }',
+  'if ! out=$("$s" -t 2>&1); then',
+  '  out=${out%"$c"}',
+  '  case $out in',
+  '    *"Missing privilege separation directory: $p") ;;',
+  '    *) echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1;;',
+  '  esac',
+  '  if [ -e "$p" ] || [ -L "$p" ]; then echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1; fi',
+  '  mkdir -m 0755 -- "$p" || { echo "sshd -t asks for its folder $p, and it cannot be made. This step changed nothing."; exit 1; }',
+  '  chown root:root -- "$p" || { rmdir -- "$p"; echo "sshd -t asks for its folder $p, and it cannot get the owner root. This step changed nothing."; exit 1; }',
+  '  echo "sshd -t asks for its folder $p: made it (root:root 0755)."',
+  '  out=$("$s" -t 2>&1) || { echo "sshd -t still fails, and this step changed nothing else: $(first "$out")"; exit 1; }',
+  'fi',
+];
+
 // The two agent accounts cannot log in by SSH (a login runs outside the console's helper). Its
 // arguments: the workers' account, the second account, the drop-in file of sshd, the folders where
 // sshd may be (SSHD_DIRS of agentjobs.ts: doctor's test), sshd's main config, sshd's privilege
@@ -615,7 +654,9 @@ const jobsStep = (o: StrongOpts): Step => ({
 //   that was stopped); the step removes none.
 // - `sshd -t` before any write: a failure changes nothing. The one exception: the failure ends
 //   with the line that sshd's own privilege separation folder is not there (as with ssh.socket
-//   before a first login); the step makes it, root:root 0755, and runs `sshd -t` once more.
+//   before a first login); the step makes it, root:root 0755, and runs `sshd -t` once more. sshd
+//   ends each line that it writes to stderr with CR LF: the CR at the end is not part of the line,
+//   and no line of this step holds one.
 // - The main config and each file it includes (in place, in sshd's order): a DenyUsers line after
 //   a Match line stops the step with nothing changed (inside a Match block, sshd uses that line in
 //   place of the global list for the logins that match). As in sshd, a Match block ends at the end
@@ -647,22 +688,11 @@ const jobsStep = (o: StrongOpts): Step => ({
 // another file or with -o options (SSHD_OPTS), or a second sshd.
 export const SSH_DENY = [
   'f=$3 d=${3%/*} m=$5 b=${5%/*} p=$6 bk=$7 want="DenyUsers $1 $2" new=0 ok=0 kept="" k="" t="" bt="" s="" om="" c=$(printf "\\r")',
-  'for x in $4; do if [ -e "$x/sshd" ] || [ -L "$x/sshd" ]; then s=$x/sshd; break; fi; done',
+  sshdFind("$4"),
   '[ -n "$s" ] || { echo "No sshd on this server: no change for SSH."; exit 0; }',
   'for x in "$d"/.strong-*; do if [ -e "$x" ] || [ -L "$x" ]; then echo "A file of an earlier run of this step that was stopped: $x. This step leaves it as it is."; fi; done',
   'if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again. This step changed nothing."; exit 1; fi',
-  'first() { printf %s "$1" | head -n 1; }',
-  'if ! out=$("$s" -t 2>&1); then',
-  '  case $out in',
-  '    *"Missing privilege separation directory: $p") ;;',
-  '    *) echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1;;',
-  '  esac',
-  '  if [ -e "$p" ] || [ -L "$p" ]; then echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1; fi',
-  '  mkdir -m 0755 -- "$p" || { echo "sshd -t asks for its folder $p, and it cannot be made. This step changed nothing."; exit 1; }',
-  '  chown root:root -- "$p" || { rmdir -- "$p"; echo "sshd -t asks for its folder $p, and it cannot get the owner root. This step changed nothing."; exit 1; }',
-  '  echo "sshd -t asks for its folder $p: made it (root:root 0755)."',
-  '  out=$("$s" -t 2>&1) || { echo "sshd -t still fails, and this step changed nothing else: $(first "$out")"; exit 1; }',
-  'fi',
+  ...SSHD_ASKED,
   'scan() {',
   '  if [ "$2" -gt 16 ]; then why="$1: Include lines more than 16 levels deep. Look at the sshd config, then run this step again."; return 1; fi',
   '  if [ ! -f "$1" ] || [ ! -r "$1" ]; then why="$1 cannot be read as a file. Look at the sshd config, then run this step again."; return 1; fi',
@@ -774,6 +804,25 @@ export const SSH_DENY = [
   '[ -z "$kept" ] || rm -f -- "$kept"',
   'echo "The result: sshd denies $1 and $2 (sshd -T for each, a login from localhost), and no DenyUsers line comes after a Match line in $m and the files it includes. Not covered: an sshd started with -f and another file or with -o options (SSHD_OPTS), or a second sshd."',
 ].join("\n");
+
+// The first step of a root copy: only the two shared pieces. $1: the folders where sshd may be,
+// $2: sshd's folder. No sshd, or an `sshd -t` that passes: no line and no change.
+export const SSHD_FOLDER = ['p=$2 s="" c=$(printf "\\r")', sshdFind("$1"), '[ -n "$s" ] || exit 0', ...SSHD_ASKED].join("\n");
+
+// systemd makes sshd's folder in /run when the SSH service starts, and that service starts at
+// the first connection. A run before that (at boot, or with no connection since the boot) finds
+// no folder. The ssh step makes it then, but a run that stops before the ssh step leaves none, and
+// the ssh step of an older release cannot make it (it fails on the CR at the end of sshd's line).
+// So a root copy makes it first: a way back in the same boot then finds it. Its row is the ssh
+// step's effect row.
+const sshdFolderStep = (o: StrongOpts): Step => ({
+  id: "sshd-folder",
+  why: `sshd's own folder ${o.sshdPrivsep}, before each other step: when sshd -t asks for it (the SSH service did not start since the boot), it is made (root:root 0755). The ssh step of this run needs it, and so does a later run when this one stops. A name that is there stays as it is; a failure of sshd -t for another cause stops the run with nothing changed.`,
+  actions: [writes({
+    run: ["sh", "-c", SSHD_FOLDER, "sh", o.sshdDirs, o.sshdPrivsep],
+    fail: `sshd's folder ${o.sshdPrivsep} is not ready (the line above says why).`, say: true,
+  }, [wr(o.sshdPrivsep, "effect")])],
+});
 
 const sshStep = (o: StrongOpts): Step => ({
   id: "ssh",
@@ -915,7 +964,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
   };
   const steps: Step[] = [];
   if (copy) {
-    steps.push({
+    steps.push(sshdFolderStep(o), {
       id: "stopped",
       why: `The console does not run: the update stopped it, and starts it after this set-up. An agent that runs keeps its session.`,
       actions: [check({
@@ -1054,7 +1103,7 @@ export function strongPlan(f: StrongFacts, o: StrongOpts = STRONG_DEFAULTS, r: R
         writes(asU(["install", "-d", "-m", "2770", f.widgetsDir]), [wr(f.widgetsDir, "folder", u)]),
         writes(asU(["chgrp", o.group, f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
         writes(asU(["chmod", "2770", f.widgetsDir]), [wr(f.widgetsDir, "meta", u)]),
-        writes(asU(["setfacl", "-R", "-m", `g:${o.group}:rwX`, "-m", `d:g:${o.group}:rwX`, f.widgetsDir]), [wr(f.widgetsDir, "acl", u)]),
+        writes(asU(["sh", "-c", SHARED_ACL_SH, "sh", f.widgetsDir, o.group], `The access list of ${f.widgetsDir} is not set on each entry of ${u}.`), [wr(f.widgetsDir, "acl", u)]),
         asU(["test", "-d", f.workspace, "-a", "-O", f.workspace], `The workspace ${f.workspace} is not a folder of ${u}.`),
         writes(asU(["chgrp", o.group, f.workspace]), [wr(f.workspace, "meta", u)]),
         writes(asU(["chmod", "2750", f.workspace]), [wr(f.workspace, "meta", u)]),

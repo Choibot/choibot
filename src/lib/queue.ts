@@ -7,6 +7,7 @@ import { isNotice } from "../../server/chief/queue/notice";
 import { isGone, isRecentAuto, isUndelivered } from "../../server/chief/queue/sections";
 import type { LocalMergeView, MergeBlock, MergeView } from "../../server/chief/queue/merge"; // type-only
 import { chiefFetch, refusalSentence } from "./chief";
+import { NOT_SAVED } from "./work";
 import { USER_CLI } from "../../server/brand";
 
 export type QueueResponse = {
@@ -115,6 +116,36 @@ export const answer = (id: string, body: { value: string; text?: string; images?
 export const undo = (id: string, deps?: Deps) => post(url(id, "undo"), {}, deps);
 export const snooze = (id: string, minutes: number, deps?: Deps) => post(url(id, "snooze"), { minutes }, deps);
 export const withdraw = (id: string, deps?: Deps) => post(url(id, "withdraw"), {}, deps);
+// The Backlog (server/chief/queue/backlog): put an agent's open ticket on hold, take it back to the
+// Queue, and delete a ticket on hold whose agent is gone. The user only (a paired device).
+export const hold = (id: string, deps?: Deps) => post(url(id, "hold"), {}, deps);
+export const back = (id: string, deps?: Deps) => post(url(id, "back"), {}, deps);
+export const forget = (id: string, deps?: Deps) => post(url(id, "forget"), {}, deps);
+
+// A write of the Backlog routes (server/chief/backlog/api.ts): the answer's body, or the words to
+// show. A refusal with a sentence (400, 404, 429) is said in the server's words; no answer, a 500
+// or a code word is "Not saved — try again".
+export type BacklogWrite = { ok: true; body: unknown } | { ok: false; status: number; text: string };
+export async function backlogWrite(path: string, method: "POST" | "DELETE", body: unknown, deps: Deps = {}): Promise<BacklogWrite> {
+  let res: Response;
+  try {
+    res = await chiefFetch(path, method === "POST" ? { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) } : { method }, deps);
+  } catch {
+    return { ok: false, status: 0, text: NOT_SAVED };
+  }
+  const b = (await res.json().catch(() => null)) as { error?: unknown; userAuth?: string } | null;
+  if (res.ok) return { ok: true, body: b };
+  const error = typeof b?.error === "string" ? b.error : "";
+  const refusal = refusalSentence(res.status, { error, ...(b?.userAuth ? { userAuth: b.userAuth } : {}) }, "Changing the backlog");
+  const said = res.status >= 400 && res.status < 500 && error.includes(" ") ? error.charAt(0).toUpperCase() + error.slice(1) : null;
+  return { ok: false, status: res.status, text: refusal ?? said ?? NOT_SAVED };
+}
+// Give to a lead: the ticket on hold whose agent is gone becomes an item of that lead's work list,
+// and leaves the Backlog.
+export async function giveTicket(id: string, area: string, deps?: Deps): Promise<{ ok: true } | { ok: false; text: string }> {
+  const r = await backlogWrite(`/api/backlog/tickets/${encodeURIComponent(id)}/give`, "POST", { area }, deps);
+  return r.ok ? { ok: true } : { ok: false, text: r.text };
+}
 export const delivery = (id: string, action: "resend" | "mark-delivered", slot: "answer" | "withdrawal" = "answer", deps?: Deps) =>
   post(url(id, "delivery"), { action, slot }, deps);
 

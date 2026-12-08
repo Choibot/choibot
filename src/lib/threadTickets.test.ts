@@ -34,6 +34,12 @@ describe("ticketPhase", () => {
     expect(ticketPhase(ticket("q1", T0, { status: "auto" }), T0)).toBe("answered");
     expect(ticketPhase(ticket("q1", T0, { status: "withdrawn" }), T0)).toBe("withdrawn");
   });
+  it("a ticket on hold is in its own phase: never open, never snoozed (it has no end time)", () => {
+    expect(ticketPhase(ticket("q1", T0, { status: "snoozed", backlog: { at: T0 } }), min(1))).toBe("hold");
+    expect(ticketPhase(ticket("q1", T0, { status: "snoozed", backlog: { at: T0 }, snoozedUntil: min(60) }), min(1))).toBe("hold");
+    // Its agent is gone: it is closed (withdrawn), also while it stays in the Backlog.
+    expect(ticketPhase(ticket("q1", T0, { status: "withdrawn", lastError: "agent-gone", backlog: { at: T0 } }), min(1))).toBe("withdrawn");
+  });
 });
 
 describe("agentTickets", () => {

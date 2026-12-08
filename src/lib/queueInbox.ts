@@ -1,10 +1,11 @@
 // src/lib/queueInbox.ts — pure helpers for the Queue view's "Inbox" layout: the order of the
-// list, its groups (Blocks an agent, For review, Snoozed, Done today), the words of a row and of
+// list, its groups (Blocks an agent, For review, Snoozed, Backlog, Done today), the words of a row and of
 // the reading pane's head. No React, no fetch. All item text is untrusted: callers render it as
 // plain text.
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isNotice, NOTICE_FROM, NOTICE_WORD } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
+import { goneHeld, inBacklog, onHold, snoozeWaits } from "../../server/chief/queue/backlog";
 import { isGone, isUndelivered } from "../../server/chief/queue/sections";
 import { fmtClock, fmtDay } from "./thread";
 import { closedAt, closedMark, closedText } from "./threadTickets";
@@ -40,10 +41,17 @@ export function countsLine(open: QueueItem[]): string {
 }
 
 // Snoozed tickets whose snooze has not ended (an ended snooze is an Open row), the next to wake first.
+// A ticket on hold has no end: it is in the Backlog, not here.
 export function snoozedRows(items: QueueItem[], now: number): QueueItem[] {
   return items
-    .filter((i) => i.status === "snoozed" && (i.snoozedUntil ?? 0) > now)
+    .filter((i) => snoozeWaits(i, now))
     .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.createdAt - b.createdAt);
+}
+
+// The tickets of the Backlog group: on hold, or on hold when their agent went (server/chief/queue/
+// backlog), the newest move first.
+export function backlogTickets(items: QueueItem[]): QueueItem[] {
+  return items.filter(inBacklog).sort((a, b) => (b.backlog?.at ?? 0) - (a.backlog?.at ?? 0) || (a.id < b.id ? -1 : 1));
 }
 
 const startOfLocalDay = (ts: number): number => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
@@ -54,11 +62,12 @@ const undoable = (i: QueueItem, now: number, undoMs: number): boolean =>
 // "Done today": the tickets that closed on this day (answered by the user or the master,
 // withdrawn, PR merged or closed, agent gone), the newest first. Two kinds of older ticket stay:
 // an answer that can still be undone, and an agent-gone ticket in its 24 h window. A ticket with
-// a stuck delivery is not here: it has its own group, with its actions.
+// a stuck delivery is not here: it has its own group, with its actions. Nor is a ticket on hold
+// whose agent went: it stays in the Backlog.
 export function doneToday(items: QueueItem[], now: number, undoMs: number, dayStart: (ts: number) => number = startOfLocalDay): QueueItem[] {
   const start = dayStart(now);
   return items
-    .filter((i) => (i.status === "answered" || i.status === "auto" || i.status === "withdrawn") && !isUndelivered(i))
+    .filter((i) => (i.status === "answered" || i.status === "auto" || i.status === "withdrawn") && !isUndelivered(i) && !goneHeld(i))
     .filter((i) => closedAt(i) >= start || undoable(i, now, undoMs) || isGone(i, now))
     .sort((a, b) => closedAt(b) - closedAt(a) || (a.id < b.id ? -1 : 1));
 }
@@ -115,7 +124,9 @@ export function rowMeta(i: QueueItem, now: number, hasLead = false): MetaPart[] 
   else if (up?.state === "not-started" || up?.state === "unreachable" || up?.state === "not-finished") out.push({ text: UPDATE_ROW_WORD[up.state], warn: true });
   const n = i.kind === "preview" || i.kind === "pr" ? i.preview?.images.length ?? 0 : 0; // a pr ticket may carry screenshots (decision 65)
   if (n > 0) out.push({ text: n === 1 ? "1 image" : `${n} images` });
-  if (i.status === "snoozed" && (i.snoozedUntil ?? 0) > now) out.push({ text: `snoozed until ${clockText(i.snoozedUntil ?? 0, now)}` });
+  if (onHold(i)) out.push({ text: `on hold since ${clockText(i.backlog?.at ?? 0, now)}` });
+  else if (goneHeld(i)) out.push({ text: "agent gone", warn: true });
+  else if (snoozeWaits(i, now)) out.push({ text: `snoozed until ${clockText(i.snoozedUntil ?? 0, now)}` });
   else out.push({ text: ageText(now - i.createdAt) });
   return out;
 }
@@ -124,7 +135,7 @@ export function rowMeta(i: QueueItem, now: number, hasLead = false): MetaPart[] 
 export function kindChip(i: QueueItem, now: number): { text: string; block: boolean } {
   const isOpen = sortOpen([i], now).length === 1;
   if (!isOpen) {
-    const state = i.status === "snoozed" ? "snoozed" : i.status !== "withdrawn" ? "answered"
+    const state = onHold(i) ? "on hold" : i.status === "snoozed" ? "snoozed" : i.status !== "withdrawn" ? "answered"
       : i.kind === "deploy" && (i.lastError === "deployed" || i.lastError === "updated") ? i.lastError
       : i.kind === "deploy" && i.lastError === "update-failed" ? "update failed"
       : i.kind === "service" && closedMark(i) === "✓" ? closedText(i).toLowerCase() : "closed";

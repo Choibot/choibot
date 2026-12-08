@@ -49,6 +49,13 @@ describe("the merged notice of a pr item", () => {
     expect("snoozedUntil" in c).toBe(false);
     expect(isMergedNotice(c)).toBe(true);
   });
+  it("closedMerged of a ticket on hold: closed as merged, out of the backlog", () => {
+    const held = pr({ status: "snoozed", backlog: { at: 7 } });
+    const c = closedMerged(held, 5000);
+    expect(c).toEqual({ ...pr(), status: "withdrawn", lastError: "merged", closedAt: 5000, delivery: { msgId: "q7k2m9x1a-m", state: "pending", attempts: 0 } });
+    expect("backlog" in c).toBe(false);
+    expect(isMergedNotice(c)).toBe(true);
+  });
   it("isMergedNotice only for an item closed as merged that holds that slot", () => {
     const c = closedMerged(pr(), 1);
     expect(isMergedNotice({ ...c, lastError: "closed" })).toBe(false);

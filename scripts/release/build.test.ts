@@ -368,10 +368,11 @@ describe("build.sh: index v2 flags, checked before the build", () => {
     expect(r.all).toContain('the signers file has no "# min-signatures=<M>" line');
   });
 
-  it("--trust: a good signers file passes the early check", () => {
+  it("--trust: the signers file of this tree passes the early check; another good signers file is refused (not byte-equal)", () => {
     const blob = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 7)]).toString("base64");
     const f = signers(`# seq=1\n# min-signatures=1\nk1@choibot namespaces="choibot-release" ssh-ed25519 ${blob}\n`);
-    expect(build("--trust", f).err).toMatch(PAST);
+    expect(build("--trust", f).err).toBe("✖ the --trust file is not byte-equal to deploy/local/release-signers of this tree");
+    expect(build("--trust", join(process.cwd(), "deploy", "local", "release-signers")).err).toMatch(PAST);
   });
 
   it("the updater path must be a plain file of a commit: a folder, or a tree id, is refused", () => {
@@ -738,7 +739,9 @@ describe("build.sh: the chip of the machine", () => {
   it("--trust with --notes-of on aarch64 (the signers text of the x86_64 trust block): checked early as on x86_64", () => {
     const of = file("x86.json", "{}\n");
     const blob = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 7)]).toString("base64");
-    const good = file("trust.txt", `# seq=1\n# min-signatures=1\nk1@choibot namespaces="choibot-release" ssh-ed25519 ${blob}\n`);
+    const other = file("trust.txt", `# seq=1\n# min-signatures=1\nk1@choibot namespaces="choibot-release" ssh-ed25519 ${blob}\n`);
+    expect(build("aarch64", "--expires-days", "90", "--notes-of", of, "--trust", other).err).toBe("✖ the --trust file is not byte-equal to deploy/local/release-signers of this tree");
+    const good = join(process.cwd(), "deploy", "local", "release-signers");
     expect(build("aarch64", "--expires-days", "90", "--notes-of", of, "--trust", good).err).toMatch(PAST);
     const bad = build("aarch64", "--expires-days", "90", "--notes-of", of, "--trust", file("bad.txt", "# seq=1\n"));
     expect(bad.err).toBe("✖ the signers file is refused (the line above says why)");

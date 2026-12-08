@@ -309,20 +309,21 @@ type LineProps = {
 // The word after the kind ("Choice · answered") and the tone of the dot.
 export function phaseOf(i: QueueItem, phase: TicketRow["phase"]): { word: string; tone: string } {
   if (phase === "snoozed") return { word: "snoozed", tone: "idle" };
+  if (phase === "hold") return { word: "on hold", tone: "idle" };
   if (phase === "answered") return { word: "answered", tone: "done" };
   return closedMark(i) === "✓" ? { word: "closed", tone: "done" } : { word: "closed", tone: "idle" };
 }
 
-// How a ticket that is not open ended, in one line.
+// How a ticket that is not open ended, in one line. A ticket on hold has no end time.
 export const endedText = (i: QueueItem, phase: TicketRow["phase"], now: number): string =>
-  (phase === "snoozed" ? `Snoozed until ${when(i.snoozedUntil ?? 0, now)}` : closedText(i));
+  (phase === "snoozed" ? `Snoozed until ${when(i.snoozedUntil ?? 0, now)}` : phase === "hold" ? "On hold" : closedText(i));
 
-// A closed (or snoozed) ticket: one line. A click shows the question again.
+// A closed (or snoozed, or on hold) ticket: one line. A click shows the question again.
 export const TicketLine = memo(function TicketLine({ row, nowTs, readOnly, undoMs, undo, onToggle, onZoom }: LineProps) {
   const i = row.item;
   const [open, setOpen] = useState(false);
   const text = endedText(i, row.phase, nowTs);
-  const at = row.phase === "snoozed" ? 0 : closedAt(i);
+  const at = row.phase === "snoozed" ? 0 : row.phase === "hold" ? i.backlog?.at ?? 0 : closedAt(i);
   const stuck = isUndelivered(i);
   const ph = phaseOf(i, row.phase);
   return (

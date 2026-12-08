@@ -15,6 +15,8 @@
 //   POST /api/queue/:id/recommend           MASTER or COORDINATOR, or LEAD on its workers' items (QueueActions decides)
 //   POST /api/queue/:id/undo                USER, or MASTER on its own auto answer
 //   POST /api/queue/:id/snooze|delivery     USER
+//   POST /api/queue/:id/hold|back|forget    USER only: Move to backlog, Back to the Queue, Delete of
+//                                           a row whose agent is gone (backlog.ts); body {}
 //   POST /api/queue/:id/withdraw            the item's own agent, or USER
 //   GET|POST /api/queue/:id/merge           USER only, never the master (merge.ts): the Merge
 //                                           button of a pr ticket; no other route merges
@@ -395,6 +397,21 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     if (!(await gateUser(gate, req, reply))) return reply;
     const body = bodyOf(req);
     return send(reply, await d.actions.snooze(idOf(req), isObj(body) ? body.minutes : undefined));
+  }));
+
+  // The Backlog (backlog.ts): USER only, as snooze; the body has nothing to read. Each path is
+  // written out, so the route walk of strong protection (access.test.ts) reads it.
+  app.post("/api/queue/:id/hold", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    return send(reply, await d.actions.hold(idOf(req)));
+  }));
+  app.post("/api/queue/:id/back", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    return send(reply, await d.actions.back(idOf(req)));
+  }));
+  app.post("/api/queue/:id/forget", guard(async (req, reply) => {
+    if (!(await gateUser(gate, req, reply))) return reply;
+    return send(reply, await d.actions.forget(idOf(req)));
   }));
 
   // The item's own agent or USER (QueueActions decides); a caller that is

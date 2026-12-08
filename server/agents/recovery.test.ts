@@ -35,6 +35,7 @@ import { CHIEF_PROMPT_REV } from "../chief/paths.js";
 import { bootRelaunch, restartSession, type ChiefRelaunchCtx } from "../chief/relaunch.js";
 import { settingModel } from "./model.js";
 import { roleCharter } from "../chief/leads/charter.js";
+import { leadIssuesPrompt } from "../chief/leads/prompt.js";
 import { LEAD_REMOVED_ERR } from "../chief/leads/areas.js";
 import { ROLE_STRONG_ERR, roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, areaWorkDir, ensureAreaWorkDir } from "../chief/leads/workdir.js";
@@ -1269,7 +1270,9 @@ describe("masterPreset: the prompt of a lead at launch", () => {
   afterEach(() => { vi.unstubAllEnvs(); });
   const opts = { cli: "C", brain: "## Master only\n- m [r_1]" };
   const DEV_WORDS = /\b(repos?|branch(es)?|pull requests?|PRs?|merge[sd]?|merge-pr)\b/i;
-  const golden = readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code.txt"), "utf8");
+  // The issues paragraph of a code lead with repos goes in before the merge rule.
+  const withIssues = (g: string): string => g.replace(`\n\n${NO_MERGE_RULE}`, `\n\n${leadIssuesPrompt("C")}\n\n${NO_MERGE_RULE}`);
+  const golden = withIssues(readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code.txt"), "utf8"));
   async function promptFor(areas: object, area: string, files: Record<string, string>, workspaceDir?: string): Promise<{ p: string; data: string }> {
     const data = await mkdtemp(join(tmpdir(), "chief-preset-"));
     vi.stubEnv("CHIEF_DATA_DIR", data);
@@ -1333,7 +1336,7 @@ describe("masterPreset: the prompt of a lead at launch", () => {
   // The build method (agents/method.ts) is on with no AGENT_SPEC_FIRST key: the code lead gets
   // its text; a role lead does not.
   it("with no AGENT_SPEC_FIRST key: a code lead's prompt is the method golden file; a role lead's has no build method", async () => {
-    const methodGolden = readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code-method.txt"), "utf8");
+    const methodGolden = withIssues(readFileSync(join(__dirname, "..", "chief", "testdata", "golden", "lead-prompt-code-method.txt"), "utf8"));
     const { p, data } = await promptFor({ "app-shop": { repos: ["app-shop", "ui-kit"], leadId: "lead-app-shop" } }, "app-shop", { "charter.md": "Own the app.\n" });
     try {
       expect(p).toBe(methodGolden.replace("/chief/leads/app-shop/memory", join(data, "leads", "app-shop", "memory")));

@@ -33,13 +33,15 @@ export function onQueueRow(tab: string, queueOpen: boolean): boolean {
   return tab === "agents" && queueOpen;
 }
 
-export type AgentsCenter = "agent" | "lead" | "queue" | "master" | "empty";
+export type AgentsCenter = "agent" | "lead" | "queue" | "work" | "master" | "empty";
 
-// What the Agents section's center shows. An agent wins; the queue shows only while its row exists.
-export function agentsCenter(s: { agentId: string | null; leadId: string | null; masterOpen: boolean; queueOpen: boolean; queueShown: boolean }): AgentsCenter {
+// What the Agents section's center shows. An agent wins; the queue and the Work page (the tasks of
+// all leads, the row under "Queue") show only while the Queue row exists.
+export function agentsCenter(s: { agentId: string | null; leadId: string | null; masterOpen: boolean; queueOpen: boolean; queueShown: boolean; workOpen?: boolean }): AgentsCenter {
   if (s.agentId) return "agent";
   if (s.leadId) return "lead";
   if (s.queueOpen && s.queueShown) return "queue";
+  if (s.workOpen && s.queueShown) return "work";
   if (s.masterOpen) return "master";
   return "empty";
 }

@@ -2,9 +2,9 @@
 // repo": clone a git URL or make a new empty repo (POST /api/repos; with chief on, the paired user
 // only). The flow the New agent dialog had; the dialog keeps a "Manage repos" link to here.
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { addRepo, fetchRepos, type RepoInfo } from "../../lib/agents";
-import { reposStatus, type Read } from "../../lib/settings";
+import { fetchAppRepos, reposStatus, type AppReposView, type Read } from "../../lib/settings";
 import { useRemembered, viewMemory } from "../../lib/viewCache";
 import { PlusIcon } from "../SideIcons";
 import { Block, cx as s, Empty, ErrorLine, Field, Form, Note, Row, StatusLine, type SectionProps } from "./kit";
@@ -34,6 +34,23 @@ export function useWorkspaceRepos(): [Read<RepoInfo>, () => Promise<void>] {
 // A value that looks like a clone target (URL, scp style, path): clone; else a new empty repo.
 const looksLikeUrl = (v: string): boolean => /:\/\/|@|:|\//.test(v);
 
+// GitHub refused the copy and the ChoiBot GitHub app gives the login: the links where the person
+// changes its repos, as in Set-up's "Pick a repo" (RepoStep). No links: the server's line only.
+type Link = { url: string; text: string };
+export function manageLinks(reach: AppReposView["reach"]): Link[] {
+  return reach ? [
+    ...reach.manage.map((m) => ({ url: m.url, text: m.account })),
+    ...(reach.appUrl ? [{ url: reach.appUrl, text: "another account" }] : []),
+  ] : [];
+}
+export function RefusedLine({ links }: { links: Link[] }) {
+  return (
+    <p className={s.err} role="alert">GitHub refused the copy. Change the repos on GitHub: {links.map((l, i) => (
+      <Fragment key={l.url}>{i > 0 && " · "}<a href={l.url} target="_blank" rel="noopener noreferrer">{l.text}</a></Fragment>
+    ))}</p>
+  );
+}
+
 export function ReposSettings(_: SectionProps) {
   const [read, reload] = useWorkspaceRepos();
   const rows = read && "rows" in read ? read.rows : [];
@@ -41,20 +58,22 @@ export function ReposSettings(_: SectionProps) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [links, setLinks] = useState<Link[]>([]);
   const [added, setAdded] = useState("");
 
   const submit = async () => {
     const v = value.trim();
     if (!v || busy) return;
-    setBusy(true); setErr(""); setAdded("");
-    const r = await addRepo(looksLikeUrl(v) ? { url: v } : { name: v }).catch(() => ({ ok: false as const, error: "The console did not answer", repo: undefined }));
+    setBusy(true); setErr(""); setLinks([]); setAdded("");
+    const r = await addRepo(looksLikeUrl(v) ? { url: v } : { name: v }).catch(() => ({ ok: false as const, error: "The console did not answer", repo: undefined, reason: undefined, app: undefined }));
+    if (!r.ok && r.reason === "auth" && r.app) setLinks(manageLinks(await fetchAppRepos(true).then((x) => x.reach, () => null)));
     setBusy(false);
     if (!r.ok) { setErr(r.error ?? "failed"); return; }
     setValue(""); setAdding(false);
     await reload();
     setAdded(r.repo?.name ?? v);
   };
-  const cancel = () => { setAdding(false); setErr(""); setValue(""); };
+  const cancel = () => { setAdding(false); setErr(""); setLinks([]); setValue(""); };
 
   return (
     <>
@@ -85,7 +104,7 @@ export function ReposSettings(_: SectionProps) {
           </Form>
         )}
       </Block>
-      <ErrorLine text={err} />
+      {err && links.length > 0 ? <RefusedLine links={links} /> : <ErrorLine text={err} />}
       {added && <Note>Added {added}. New agents and leads can use it now.</Note>}
       <Note>A repo is a folder in the workspace. A URL clones it there; a plain name makes a new empty repo.</Note>
     </>

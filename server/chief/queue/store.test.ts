@@ -351,6 +351,36 @@ describe("QueueStore shape guard (Review Focus 2)", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("qbad00002.json"));
   });
 
+  it("an old snoozed file with no backlog field loads, and wakes when due", async () => {
+    const s = mkStore();
+    const until = clock + 3_600_000;
+    // The file as a console before the backlog wrote it: written by hand, no `backlog` key.
+    mkdirSync(qdir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(qdir, "qold00001.json"), JSON.stringify({
+      id: "qold00001", kind: "choice", status: "snoozed", snoozedUntil: until,
+      agentId: "a2", createdBy: { agentId: "a2", kind: "worker" }, repo: "app-shop", area: "app-shop",
+      title: "Pick", body: "b", createdAt: 1, updatedAt: 1, blocking: true,
+      choice: { options: [{ key: "A", label: "a" }, { key: "B", label: "b" }] }, history: [], answerSeq: 0,
+    }));
+    const [it] = await s.list();
+    expect(it).toMatchObject({ id: "qold00001", status: "snoozed", snoozedUntil: until });
+    expect("backlog" in it!).toBe(false);
+    expect(sortOpen(await s.list(), until - 1)).toEqual([]);
+    expect(sortOpen(await s.list(), until).map((i) => i.id)).toEqual(["qold00001"]);
+  });
+
+  it("a ticket with the backlog mark loads; one whose mark is not { at: number } is skipped like a torn file", async () => {
+    const log = vi.fn();
+    const s = mkStore({ log });
+    await plant(s, "qheld0001", "choice", { status: "snoozed", backlog: { at: 5 } });
+    await plant(s, "qbad00007", "choice", { status: "snoozed", backlog: "x" });
+    await plant(s, "qbad00008", "choice", { status: "snoozed", backlog: { at: "5" } });
+    await plant(s, "qbad00009", "choice", { status: "snoozed", backlog: null });
+    expect((await s.list()).map((i) => [i.id, i.backlog])).toEqual([["qheld0001", { at: 5 }]]);
+    for (const id of ["qbad00007", "qbad00008", "qbad00009"]) expect(log).toHaveBeenCalledWith(expect.stringContaining(`${id}.json`));
+    expect(log).toHaveBeenCalledTimes(3);
+  });
+
   it("a \"pr\": \"x\" file does not break list() + sortOpen", async () => {
     const s = mkStore();
     const a = await s.add(pr());

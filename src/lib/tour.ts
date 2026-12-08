@@ -79,6 +79,8 @@ export function roomAt(side: SideRow, closedAgent: boolean): RoomId | null {
   if (side === null || side === "page") return null;
   if (side === "lead") return "leads";
   if (side === "agent") return closedAgent ? "closed" : "agents";
+  // The Work page is a row of the Queue room.
+  if (side === "work") return "queue";
   return side;
 }
 

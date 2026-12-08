@@ -1,6 +1,6 @@
 // server/chief/work/api.test.ts — the work list routes: real gate, real WorkStore in a temp dir;
 // the agents, the queue and the lead's line are fakes.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -11,9 +11,10 @@ import { LEAD_RULES, MASTER_RULES, WORKER_RULES } from "../access.js";
 import { makeGate } from "../gate.js";
 import type { QueueItem } from "../queue/types.js";
 import { LEAD_GONE, registerWorkApi } from "./api.js";
+import { GOALS_FILE, GOAL_ERR, GOALS_MAX, GoalStore } from "./goals.js";
 import { WorkStore } from "./store.js";
 import { contextText } from "./text.js";
-import type { WorkFile, WorkRow, WorkView } from "./types.js";
+import type { AllWork, Goal, WorkFile, WorkRow, WorkView } from "./types.js";
 import { deriveView } from "./view.js";
 
 // deriveView as it is, with a record of each view it made: the routes that must send no nest are
@@ -51,6 +52,8 @@ let dir: string;
 let app: FastifyInstance;
 let user: Record<string, string>;
 let notify: ReturnType<typeof vi.fn>;
+let goals: GoalStore;
+let logs: string[];
 // The removal of a lead (chief/leads/remove.ts): removedAt on its record, and its area out of the live list.
 let live: string[];
 const removed = new Set<string>();
@@ -68,12 +71,14 @@ beforeEach(async () => {
   };
   const agents = { load, list: async () => Object.values(RECORDS) };
   notify = vi.fn();
+  logs = [];
+  goals = new GoalStore({ file: join(dir, GOALS_FILE), now: () => NOW, log: () => {} });
   app = Fastify();
   registerWorkApi(app, {
     gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices, agents } }),
     store: new WorkStore({ leadsDir: join(dir, "leads"), now: () => NOW }),
     agents, queue: { list: async () => TICKETS, get: async (id) => TICKETS.find((t) => t.id === id) ?? null },
-    areas: async () => live, notify, cli: "tool", now: () => NOW, log: () => {},
+    areas: async () => live, notify, cli: "tool", now: () => NOW, log: (s) => { logs.push(s); }, goals,
   });
 });
 afterEach(async () => { await app.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -153,7 +158,13 @@ describe("the lead's routes", () => {
 
 const USER_ROUTES: [string, unknown][] = [
   ["/api/work/app/items", { title: "X" }],
+  ["/api/work/app/items", { title: "X", kind: "bug", goal: "g1" }],
   ["/api/work/app/items/w1", { title: "X" }],
+  ["/api/work/app/items/w1", { kind: "bug", goal: "g1" }],
+  ["/api/work/app/items/w1", { kind: null, goal: null }],
+  ["/api/work-goals", { name: "New goal" }],
+  ["/api/work-goals/g1", { name: "Other name" }],
+  ["/api/work-goals/g1/remove", {}],
   ["/api/work/app/items/w1/top", {}],
   ["/api/work/app/order", { ids: ["w1"] }],
   ["/api/work/app/items/w1/drop", {}],
@@ -162,15 +173,18 @@ const USER_ROUTES: [string, unknown][] = [
 ];
 
 describe("the user's routes", () => {
-  it("a lead token, a worker token, the master and no caller get 403 on each; the file does not change", async () => {
-    await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
+  it("a lead token, a worker token, the master and no caller get 403 on each; the files do not change", async () => {
+    await post("/api/work-goals", user, { name: "Sign-up in one minute" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", goal: "g1" });
     const before = readFileSync(join(dir, "leads", "app", "work.json"), "utf8");
+    const goalsBefore = readFileSync(join(dir, GOALS_FILE), "utf8");
     for (const [url, body] of USER_ROUTES) {
       for (const h of [hdr("lead-app"), hdr("lead-other"), hdr("agent-1"), hdr("fleet-master"), {}]) {
         expect((await post(url, h, body)).statusCode, url).toBe(403);
       }
     }
     expect(readFileSync(join(dir, "leads", "app", "work.json"), "utf8")).toBe(before);
+    expect(readFileSync(join(dir, GOALS_FILE), "utf8")).toBe(goalsBefore);
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -192,7 +206,11 @@ describe("the user's routes", () => {
     expect(file().items.find((i) => i.id === "w2")!.order).toBeLessThan(file().items.find((i) => i.id === "w1")!.order);
     expect((await post("/api/work/app/order", user, { ids: ["w1", "w2"] })).statusCode).toBe(200);
     expect(file().items.find((i) => i.id === "w1")!.order).toBeLessThan(file().items.find((i) => i.id === "w2")!.order);
-    expect(notify).not.toHaveBeenCalled();
+    expect(notify.mock.calls).toEqual([
+      ["app", "[work] The user moved w2 to the top of your list."],
+      ["app", "[work] The user changed the order of your list: `tool work list` shows it."],
+    ]);
+    notify.mockClear();
     expect((await post("/api/work/app/items/w1/drop", user)).statusCode).toBe(200);
     expect(notify).toHaveBeenLastCalledWith("app", "[work] The user dropped w1.");
     expect((await post("/api/work/app/items/w1/back", user)).statusCode).toBe(200);
@@ -390,13 +408,18 @@ describe("a removed lead (chief/leads/remove.ts)", () => {
   it("GET /api/work leaves out a removed lead and an area with no file, and writes no file", async () => {
     await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
     const names = async (): Promise<string[]> => (await get("/api/work", user)).json().areas.map((a: { area: string }) => a.area);
+    const leads = async (): Promise<string[]> => (await get("/api/work", user)).json().leads;
     expect(await names()).toEqual(["app"]);
+    // A live lead with no file has no view, but the page gets its name for a first task.
+    expect(await leads()).toEqual(["app", "other"]);
     expect(existsSync(join(dir, "leads", "other"))).toBe(false);
     removed.add("lead-app");
     expect(await names()).toEqual([]);
+    expect(await leads()).toEqual(["other"]);
     removed.clear();
     live = ["other"];
     expect(await names()).toEqual([]);
+    expect(await leads()).toEqual(["other"]);
     expect(existsSync(join(dir, "leads", "other"))).toBe(false);
   });
   it("the page's routes answer 404 for it, and no line is sent", async () => {
@@ -410,18 +433,281 @@ describe("a removed lead (chief/leads/remove.ts)", () => {
   });
 });
 
+// The goals of the user, made through the user's route.
+const makeGoals = async (...names: string[]): Promise<Goal[]> => {
+  const out: Goal[] = [];
+  for (const name of names) {
+    const r = await post("/api/work-goals", user, { name });
+    expect(r.statusCode, name).toBe(200);
+    out.push(r.json().goal as Goal);
+  }
+  return out;
+};
+
+describe("labels by a lead", () => {
+  it("add and set take kind and goal; null clears; the labels alone keep stepAt", async () => {
+    await makeGoals("Sign-up in one minute", "Fewer bugs");
+    const a = await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "feature", goal: "g2" });
+    expect(a.statusCode).toBe(200);
+    expect(a.json().item).toMatchObject({ id: "w1", kind: "feature", goal: "g2" });
+    const s = await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: "bug", goal: "g1" });
+    expect(s.json().item).toMatchObject({ kind: "bug", goal: "g1", stepAt: NOW });
+    const c = await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: null, goal: null });
+    expect(c.statusCode).toBe(200);
+    expect("kind" in c.json().item || "goal" in c.json().item).toBe(false);
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("a kind not in the list: the plain line, and no change", async () => {
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
+    const before = file();
+    for (const r of [await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: "epic" }),
+      await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: "Bug" }),
+      await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: 7 }), // not a string: the same line
+      await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: ["bug"] })]) {
+      expect(r.statusCode).toBe(400);
+      expect(r.json().error).toBe("kind must be one of: feature, bug, infra, chore");
+    }
+    expect(file()).toEqual(before);
+  });
+  it("a goal not in the list: the line names the goals, or says that only the user makes one", async () => {
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
+    const none = await post("/api/lead-work/items/w1", hdr("lead-app"), { goal: "g1" });
+    expect(none.statusCode).toBe(400);
+    expect(none.json().error).toBe("there is no goal yet: only the user makes one");
+    await makeGoals("Sign-up in one minute", "Fewer bugs");
+    for (const r of [await post("/api/lead-work/items/w1", hdr("lead-app"), { goal: "g7" }),
+      await post("/api/lead-work/items", hdr("lead-app"), { title: "B", goal: "Fewer bugs" })]) {
+      expect(r.statusCode).toBe(400);
+      expect(r.json().error).toBe('goal must be one of: g1 "Sign-up in one minute", g2 "Fewer bugs"');
+    }
+    expect(file().items.map((i) => i.id)).toEqual(["w1"]);
+    expect(file().items[0]!.goal).toBeUndefined();
+  });
+  it("a lead route changes only the caller's own list", async () => {
+    await makeGoals("Fewer bugs");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "App item" });
+    await post("/api/lead-work/items", hdr("lead-other"), { title: "Other item" });
+    const before = file("app");
+    expect((await post("/api/lead-work/items/w1", hdr("lead-other"), { kind: "bug", goal: "g1" })).statusCode).toBe(200);
+    expect(file("other").items[0]).toMatchObject({ title: "Other item", kind: "bug", goal: "g1" });
+    expect(file("app")).toEqual(before);
+    expect((await post("/api/lead-work/items", hdr("lead-other"), { title: "Two", kind: "chore" })).statusCode).toBe(200);
+    expect(file("app")).toEqual(before);
+  });
+  it("a worker, the master, the user and no caller are refused on each lead write with labels and on the goals read", async () => {
+    await makeGoals("Fewer bugs");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
+    const before = file();
+    for (const h of [hdr("agent-1"), hdr("fleet-master"), user, {}]) {
+      expect((await post("/api/lead-work/items", h, { title: "X", kind: "bug", goal: "g1" })).statusCode).toBe(403);
+      expect((await post("/api/lead-work/items/w1", h, { kind: "bug", goal: "g1" })).statusCode).toBe(403);
+      expect((await post("/api/lead-work/items/w1", h, { kind: null, goal: null })).statusCode).toBe(403);
+      expect((await get("/api/lead-work/goals", h)).statusCode).toBe(403);
+    }
+    expect(file()).toEqual(before);
+  });
+  it("GET /api/lead-work/goals: the goals for a lead; a removed lead gets 403", async () => {
+    const made = await makeGoals("Sign-up in one minute", "Fewer bugs");
+    const r = await get("/api/lead-work/goals", hdr("lead-app"));
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toEqual({ goals: made });
+    removed.add("lead-app");
+    expect((await get("/api/lead-work/goals", hdr("lead-app"))).json().error).toBe(LEAD_GONE);
+  });
+  it("the lead's text shows the labels and the goals line", async () => {
+    await makeGoals("Sign-up in one minute");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "bug", goal: "g1" });
+    const t = (await get("/api/lead-work", hdr("lead-app"))).json().text as string;
+    expect(t).toContain("- w1 [bug, g1] A");
+    expect(t.split("\n").at(-1)).toBe('Goals of the user: g1 "Sign-up in one minute"');
+    const c = await app.inject({ method: "POST", url: "/api/agents/lead-app/work-context",
+      headers: { [AGENT_TOKEN_HEADER]: RECORDS["lead-app"]!.hookToken }, payload: {} });
+    expect(c.body).toBe(t);
+  });
+});
+
+describe("labels by the user", () => {
+  it("add takes note, kind and goal, and sends only the add line", async () => {
+    await makeGoals("Sign-up in one minute");
+    const r = await post("/api/work/app/items", user, { title: "Do it", note: "soon", kind: "infra", goal: "g1" });
+    expect(r.statusCode).toBe(200);
+    expect(r.json().item).toMatchObject({ origin: "user", note: "soon", kind: "infra", goal: "g1" });
+    expect(notify.mock.calls).toEqual([["app", '[work] The user added w1: "Do it". It is an order.']]);
+  });
+  it("a label change sends one line with the labels that changed", async () => {
+    await makeGoals("Fewer bugs", "Sign-up in one minute");
+    await post("/api/work/app/items", user, { title: "A" });
+    notify.mockClear();
+    expect((await post("/api/work/app/items/w1", user, { kind: "bug", goal: "g2" })).statusCode).toBe(200);
+    expect(notify).toHaveBeenLastCalledWith("app", '[work] The user set w1: kind bug, goal g2 "Sign-up in one minute".');
+    expect((await post("/api/work/app/items/w1", user, { kind: "bug", goal: "g1" })).statusCode).toBe(200);
+    expect(notify).toHaveBeenLastCalledWith("app", '[work] The user set w1: goal g1 "Fewer bugs".');
+    expect((await post("/api/work/app/items/w1", user, { kind: null })).statusCode).toBe(200);
+    expect(notify).toHaveBeenLastCalledWith("app", "[work] The user set w1: no kind.");
+    expect((await post("/api/work/app/items/w1", user, { kind: "chore", goal: null })).statusCode).toBe(200);
+    expect(notify).toHaveBeenLastCalledWith("app", "[work] The user set w1: kind chore, no goal.");
+    notify.mockClear();
+    // The same labels again: no line.
+    expect((await post("/api/work/app/items/w1", user, { kind: "chore", goal: null })).statusCode).toBe(200);
+    expect(notify).not.toHaveBeenCalled();
+    expect(file().items[0]).toMatchObject({ kind: "chore", stepAt: NOW });
+    expect(file().items[0]!.goal).toBeUndefined();
+  });
+  it("a title and a label: the change line, then the label line", async () => {
+    await makeGoals("Fewer bugs");
+    await post("/api/work/app/items", user, { title: "A" });
+    notify.mockClear();
+    await post("/api/work/app/items/w1", user, { title: "A2", goal: "g1" });
+    expect(notify.mock.calls).toEqual([
+      ["app", '[work] The user changed w1: "A2".'],
+      ["app", '[work] The user set w1: goal g1 "Fewer bugs".'],
+    ]);
+  });
+  it("an empty body, a bad kind and a bad goal are 400 with no line and no change", async () => {
+    await makeGoals("Fewer bugs");
+    await post("/api/work/app/items", user, { title: "A" });
+    notify.mockClear();
+    const before = file();
+    expect((await post("/api/work/app/items/w1", user, {})).statusCode).toBe(400);
+    const k = await post("/api/work/app/items/w1", user, { kind: "epic" });
+    expect([k.statusCode, k.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore"]);
+    const g = await post("/api/work/app/items", user, { title: "B", goal: "g5" });
+    expect([g.statusCode, g.json().error]).toEqual([400, 'goal must be one of: g1 "Fewer bugs"']);
+    // Not a string: the same lines. Two faults, or a fault of another key: the general line.
+    const g7 = await post("/api/work/app/items/w1", user, { goal: 7 });
+    expect([g7.statusCode, g7.json().error]).toEqual([400, 'goal must be one of: g1 "Fewer bugs"']);
+    const k7 = await post("/api/work/app/items", user, { title: "B", kind: 7 });
+    expect([k7.statusCode, k7.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore"]);
+    expect((await post("/api/work/app/items/w1", user, { kind: 7, goal: 7 })).json().error).toBe("the body is not valid");
+    expect((await post("/api/work/app/items", user, { title: 7, kind: 7 })).json().error).toBe("the body is not valid");
+    expect(notify).not.toHaveBeenCalled();
+    expect(file()).toEqual(before);
+  });
+});
+
+describe("the goals of the user", () => {
+  it("makes, renames and removes a goal; ids are never used again", async () => {
+    const [a, b] = await makeGoals("Sign-up in one minute", "Fewer bugs");
+    expect([a!.id, b!.id]).toEqual(["g1", "g2"]);
+    const r = await post("/api/work-goals/g1", user, { name: "Sign-up in 30 seconds" });
+    expect(r.json().goal).toEqual({ id: "g1", name: "Sign-up in 30 seconds", madeAt: NOW });
+    expect((await post("/api/work-goals/g2/remove", user, {})).json()).toEqual({ ok: true });
+    const [c] = await makeGoals("Fewer bugs");
+    expect(c!.id).toBe("g3");
+    expect((await goals.list()).map((g) => g.id)).toEqual(["g1", "g3"]);
+  });
+  it("the refusals: a bad name, a taken name, a full list, no goal", async () => {
+    await makeGoals("Fewer bugs");
+    const bad = async (url: string, body: unknown, code: number, error: string) => {
+      const r = await post(url, user, body);
+      expect([r.statusCode, r.json().error], url).toEqual([code, error]);
+    };
+    await bad("/api/work-goals", { name: "" }, 400, GOAL_ERR.name);
+    await bad("/api/work-goals", { name: "x".repeat(61) }, 400, GOAL_ERR.name);
+    await bad("/api/work-goals", {}, 400, GOAL_ERR.name);
+    await bad("/api/work-goals", { name: "FEWER bugs" }, 400, GOAL_ERR.taken);
+    await bad("/api/work-goals/g9", { name: "New" }, 404, GOAL_ERR.none);
+    await bad("/api/work-goals/g9/remove", {}, 404, GOAL_ERR.none);
+    for (let k = 2; k <= GOALS_MAX; k++) await post("/api/work-goals", user, { name: `Goal ${k}` });
+    await bad("/api/work-goals", { name: "One more" }, 400, GOAL_ERR.full);
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("a removal clears the goal on the items of every live lead, then the goal goes; other files are not written", async () => {
+    await makeGoals("Sign-up in one minute", "Fewer bugs");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "bug", goal: "g1" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "B", goal: "g2" });
+    await post("/api/lead-work/items/w1/done", hdr("lead-app"), {});
+    await post("/api/lead-work/items", hdr("lead-other"), { title: "C", goal: "g1" });
+    await post("/api/lead-work/items", hdr("lead-other"), { title: "D" });
+    const r = await post("/api/work-goals/g1/remove", user, {});
+    expect(r.json()).toEqual({ ok: true });
+    expect(file("app").items.map((i) => [i.id, i.kind ?? "-", i.goal ?? "-"])).toEqual([["w1", "bug", "-"], ["w2", "-", "g2"]]);
+    expect(file("other").items.map((i) => i.goal ?? "-")).toEqual(["-", "-"]);
+    expect((await goals.list()).map((g) => g.id)).toEqual(["g2"]);
+    // No item of g2 in "other": that file is not written.
+    const other = readFileSync(join(dir, "leads", "other", "work.json"), "utf8");
+    await post("/api/work-goals/g2/remove", user, {});
+    expect(readFileSync(join(dir, "leads", "other", "work.json"), "utf8")).toBe(other);
+    expect(file("app").items[1]!.goal).toBeUndefined();
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("an old done item of a goal leaves the file and the count stays; a removal takes the count too", async () => {
+    await makeGoals("Sign-up in one minute");
+    const old = NOW - 61 * 24 * 3600_000;
+    mkdirSync(join(dir, "leads", "app"), { recursive: true });
+    writeFileSync(join(dir, "leads", "app", "work.json"), JSON.stringify({
+      v: 1, since: old, nextId: 3, sorted: {}, marked: {}, seenMerged: [],
+      items: [
+        { id: "w1", title: "Old", origin: "lead", goal: "g1", madeAt: old, stepAt: old, order: 1, links: { tickets: [], agents: [], prs: [] }, done: { at: old, line: "", by: "lead" } },
+        { id: "w2", title: "Open", origin: "lead", goal: "g1", madeAt: old, stepAt: old, order: 2, links: { tickets: [], agents: [], prs: [] } },
+      ],
+    }));
+    const sum = async (): Promise<unknown> => ((await get("/api/work", user)).json() as AllWork).areas.find((a) => a.area === "app")!.goalDone;
+    expect(await sum()).toEqual({ g1: 1 });
+    await post("/api/lead-work/items/w2/done", hdr("lead-app"), {}); // a write: the old item goes
+    expect(file("app").items.map((i) => i.id)).toEqual(["w2"]);
+    expect(file("app").goalDone).toEqual({ g1: 1 });
+    expect(await sum()).toEqual({ g1: 2 });
+    expect((await post("/api/work-goals/g1/remove", user, {})).json()).toEqual({ ok: true });
+    expect("goalDone" in file("app")).toBe(false);
+    expect(file("app").items[0]!.goal).toBeUndefined();
+    expect(await sum()).toEqual({});
+  });
+  it("a removal: a bad file costs only itself and is logged; a removed lead is not written", async () => {
+    await makeGoals("Fewer bugs");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", goal: "g1" });
+    await post("/api/lead-work/items", hdr("lead-other"), { title: "B", goal: "g1" });
+    const other = readFileSync(join(dir, "leads", "other", "work.json"), "utf8");
+    removed.add("lead-other");
+    rmSync(join(dir, "leads", "app", "work.json"));
+    mkdirSync(join(dir, "leads", "app", "work.json")); // a folder: the read fails
+    expect((await post("/api/work-goals/g1/remove", user, {})).json()).toEqual({ ok: true });
+    expect(logs.some((l) => l.includes("g1") && l.includes("app"))).toBe(true);
+    expect(readFileSync(join(dir, "leads", "other", "work.json"), "utf8")).toBe(other);
+    expect(await goals.list()).toEqual([]);
+  });
+});
+
+describe("GET /api/work with labels", () => {
+  it("returns { areas, goals }: a row has a goal only when it exists, and goalDone counts done items", async () => {
+    await makeGoals("Sign-up in one minute", "Fewer bugs");
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "feature", goal: "g1" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "B", goal: "g2" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "C", goal: "g1" });
+    await post("/api/lead-work/items/w1/done", hdr("lead-app"), {});
+    await post("/api/lead-work/items/w3/drop", hdr("lead-app"), { line: "no need" });
+    // A goal that is gone stays on an item when its file could not be cleared: the view hides it.
+    await goals.remove("g2");
+    const r = await get("/api/work", user);
+    expect(r.statusCode).toBe(200);
+    const all = r.json() as AllWork;
+    expect(Object.keys(all)).toEqual(["areas", "goals", "leads"]);
+    expect(all.leads).toContain("app");
+    expect(all.goals).toEqual([{ id: "g1", name: "Sign-up in one minute", madeAt: NOW }]);
+    const v = all.areas.find((a) => a.area === "app")!;
+    expect(v.goalDone).toEqual({ g1: 1 });
+    expect(v.done.find((x) => x.id === "w1")).toMatchObject({ kind: "feature", goal: "g1", stage: "done" });
+    expect(v.next[0]).toMatchObject({ id: "w2", stage: "next", stepAt: NOW });
+    expect("goal" in v.next[0]!).toBe(false);
+    expect(file().items[1]!.goal).toBe("g2"); // a read does not change the stored value
+    const one = (await get("/api/work/app", hdr("fleet-master"))).json() as WorkView;
+    expect(one.goalDone).toEqual({ g1: 1 });
+    expect((await get("/api/work", hdr("fleet-master"))).json().goals).toEqual(all.goals);
+  });
+});
+
 describe("the access lists", () => {
   const keys = (r: readonly { route: string }[]) => r.map((x) => x.route);
   it("each new route is on the right list, with no target", () => {
-    const leadRoutes = ["GET /api/lead-work", "POST /api/lead-work/items", "POST /api/lead-work/items/:id", "POST /api/lead-work/items/:id/link",
+    const leadRoutes = ["GET /api/lead-work", "GET /api/lead-work/goals", "POST /api/lead-work/items", "POST /api/lead-work/items/:id", "POST /api/lead-work/items/:id/link",
       "POST /api/lead-work/items/:id/done", "POST /api/lead-work/items/:id/drop", "POST /api/lead-work/dismiss/:ticket"];
     for (const k of leadRoutes) expect(LEAD_RULES.find((r) => r.route === k), k).toEqual({ route: k });
     for (const k of ["GET /api/work", "GET /api/work/:area"]) expect(keys(MASTER_RULES)).toContain(k);
   });
   it("no USER route is on the lead, master or worker list", () => {
-    const user = USER_ROUTES.map(([u]) => u.replace("/app/", "/:area/").replace("/w1", "/:id").replace("/q1a2b3c4d", "/:ticket"));
+    const user = USER_ROUTES.map(([u]) => u.replace("/app/", "/:area/").replace("/w1", "/:id").replace("/g1", "/:id").replace("/q1a2b3c4d", "/:ticket"));
     const all = new Set([...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(WORKER_RULES)]);
     for (const u of user) expect(all.has(`POST ${u}`), u).toBe(false);
-    expect([...all].filter((k) => k.startsWith("POST /api/work/"))).toEqual([]);
+    expect([...all].filter((k) => k.startsWith("POST /api/work/") || k.startsWith("POST /api/work-goals"))).toEqual([]);
   });
 });

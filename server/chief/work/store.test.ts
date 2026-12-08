@@ -85,6 +85,48 @@ describe("WorkStore", () => {
     spy.mockRestore();
     expect("error" in out).toBe(false);
   });
+  it("a bad kind or a bad goal is left out and the item stays; good labels and labelAsk read as they are", async () => {
+    const base = { origin: "lead", madeAt: 1, stepAt: 1, links: { tickets: [], agents: [], prs: [] } };
+    const items = [
+      { ...base, id: "w1", title: "good", order: 1, kind: "bug", goal: "g2" },
+      { ...base, id: "w2", title: "bad kind", order: 2, kind: "epic", goal: "g1" },
+      { ...base, id: "w3", title: "bad goal", order: 3, kind: "chore", goal: "Fewer bugs" },
+      { ...base, id: "w4", title: "both bad", order: 4, kind: 7, goal: null },
+    ];
+    await mkdir(join(dir, "console"));
+    await writeFile(join(dir, "console", WORK_FILE), JSON.stringify({ v: 1, since: 1, nextId: 5, items, sorted: {}, marked: {}, seenMerged: [], labelAsk: 9 }));
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const f = await new WorkStore({ leadsDir: dir }).read("console");
+    expect(f.items.map((i) => [i.id, i.kind ?? "-", i.goal ?? "-"])).toEqual([["w1", "bug", "g2"], ["w2", "-", "g1"], ["w3", "chore", "-"], ["w4", "-", "-"]]);
+    expect(f.labelAsk).toBe(9);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(String(spy.mock.calls[0]![0])).toContain("3 bad entries left out");
+    spy.mockRestore();
+  });
+  it("goalDone: a good count reads as it is; a bad key or a bad count is left out", async () => {
+    await mkdir(join(dir, "console"));
+    const base = { v: 1, since: 1, nextId: 1, items: [], sorted: {}, marked: {}, seenMerged: [] };
+    await writeFile(join(dir, "console", WORK_FILE), JSON.stringify({ ...base, goalDone: { g1: 3, g2: 0, goal: 2, g4: "5", g5: 1.5 } }));
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await new WorkStore({ leadsDir: dir }).read("console")).goalDone).toEqual({ g1: 3 });
+    expect(String(spy.mock.calls[0]![0])).toContain("4 bad entries left out");
+    await writeFile(join(dir, "console", WORK_FILE), JSON.stringify({ ...base, goalDone: [1] }));
+    expect("goalDone" in (await new WorkStore({ leadsDir: dir }).read("console"))).toBe(false);
+    await writeFile(join(dir, "console", WORK_FILE), JSON.stringify({ ...base, goalDone: { g1: 2 } }));
+    spy.mockClear();
+    expect((await new WorkStore({ leadsDir: dir }).read("console")).goalDone).toEqual({ g1: 2 });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+  it("a labelAsk that is not a number is left out", async () => {
+    await mkdir(join(dir, "console"));
+    await writeFile(join(dir, "console", WORK_FILE), JSON.stringify({ v: 1, since: 1, nextId: 1, items: [], sorted: {}, marked: {}, seenMerged: [], labelAsk: "soon" }));
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const f = await new WorkStore({ leadsDir: dir }).read("console");
+    expect("labelAsk" in f).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+  });
   it("peek never writes; an update with `existing` makes no file for a missing area", async () => {
     const s = new WorkStore({ leadsDir: dir });
     expect(await s.peek("gone")).toBeNull();

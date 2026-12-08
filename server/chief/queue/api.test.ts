@@ -878,6 +878,72 @@ describe("undo, snooze, withdraw, delivery", () => {
   });
 });
 
+describe("hold, back and forget: POST /api/queue/:id/hold, /back, /forget", () => {
+  let id: string;
+  // A Coordinator token (gate.ts: the record of id and kind "coordinator").
+  const COORD = agentHdr("coordinator");
+  beforeEach(async () => {
+    RECORDS.coordinator = rec("coordinator", { kind: "coordinator" as AgentRecord["kind"], repo: "" });
+    id = (await store.add(choice)).id;
+  });
+  afterEach(() => { delete RECORDS.coordinator; });
+  const callers: [string, H][] = [
+    ["worker", A1], ["lead", agentHdr("lead-app")], ["Coordinator", COORD], ["fleet master", MASTER],
+    ["no header", {}], ["worker + user", { ...A1, ...userHdr }],
+  ];
+
+  for (const strong of [false, true]) {
+    it(`every caller but the user → 403, and the ticket does not change${strong ? " (strong protection)" : ""}`, async () => {
+      if (strong) {
+        await rebuild({ strong: true });
+        id = (await store.add(choice)).id;
+      }
+      const goneRow = (await store.add(choice)).id;
+      await patch(goneRow, (i) => ({ ...i, status: "withdrawn", lastError: "agent-gone", closedAt: NOW, backlog: { at: NOW - 1 } }));
+      const heldRow = (await store.add(choice)).id;
+      await patch(heldRow, (i) => ({ ...i, status: "snoozed", backlog: { at: NOW - 1 } }));
+      const before = await store.list();
+      for (const [who, h] of callers) {
+        for (const [route, target] of [["hold", id], ["back", heldRow], ["forget", goneRow]] as const) {
+          const res = await post(`/api/queue/${target}/${route}`, h, {});
+          expect(res.statusCode, `${who} ${route}`).toBe(403);
+          if (!strong) expect(res.json(), `${who} ${route}`).toEqual(pairRequired);
+        }
+      }
+      expect(await store.list()).toEqual(before);
+    });
+  }
+
+  it("USER: hold → 200 on hold; hold again → 409; back → 200 open; back again → 409", async () => {
+    const res = await post(`/api/queue/${id}/hold`, userHdr, {});
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: "snoozed", backlog: { at: NOW } });
+    expect((res.json() as QueueItem).snoozedUntil).toBeUndefined();
+    expect(await item(id)).toEqual(res.json());
+    const again = await post(`/api/queue/${id}/hold`, userHdr);
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toMatchObject({ error: "not-open" });
+    const back = await post(`/api/queue/${id}/back`, userHdr, {});
+    expect(back.statusCode).toBe(200);
+    expect((back.json() as QueueItem).status).toBe("open");
+    expect("backlog" in (back.json() as QueueItem)).toBe(false);
+    const backAgain = await post(`/api/queue/${id}/back`, userHdr, {});
+    expect(backAgain.statusCode).toBe(409);
+    expect(backAgain.json()).toMatchObject({ error: "not-on-hold" });
+    expect((await post("/api/queue/q00000000/hold", userHdr, {})).statusCode).toBe(404);
+  });
+
+  it("USER: forget of a row whose agent is gone → 200 with no mark; an open ticket → 409", async () => {
+    await patch(id, (i) => ({ ...i, status: "withdrawn", lastError: "agent-gone", closedAt: NOW, backlog: { at: NOW - 1 } }));
+    const res = await post(`/api/queue/${id}/forget`, userHdr, {});
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: "withdrawn", lastError: "agent-gone" });
+    expect("backlog" in (res.json() as QueueItem)).toBe(false);
+    const open = (await store.add(choice)).id;
+    expect((await post(`/api/queue/${open}/forget`, userHdr, {})).statusCode).toBe(409);
+  });
+});
+
 describe("misconfigured", () => {
   it("answers 503 on every route, for every caller, and does nothing", async () => {
     await rebuild({ misconfigured: "CHIEF_CONSOLE_URL is not set" });
@@ -887,6 +953,7 @@ describe("misconfigured", () => {
       ["POST", `/api/queue/${id}/answer`, { value: "A" }], ["POST", `/api/queue/${id}/recommend`, { value: "A", why: "w", ruleIds: ["r_ab12c"] }],
       ["POST", `/api/queue/${id}/undo`, undefined], ["POST", `/api/queue/${id}/snooze`, { minutes: 5 }],
       ["POST", `/api/queue/${id}/withdraw`, undefined], ["POST", `/api/queue/${id}/delivery`, { action: "resend" }],
+      ["POST", `/api/queue/${id}/hold`, {}], ["POST", `/api/queue/${id}/back`, {}], ["POST", `/api/queue/${id}/forget`, {}],
     ];
     for (const [method, url, payload] of routes) {
       for (const headers of [{}, userHdr, A1, MASTER]) {

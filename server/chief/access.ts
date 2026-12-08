@@ -76,7 +76,7 @@ export type Target = "self" | "worker" | "self-or-worker" | "spawned" | "self-or
 export type Rule = { route: RouteKey; target?: Target };
 
 // A worker: what its CLI calls (bin/lib/queue.ts, remind.ts, agents.ts `pr` and `fetch-base`,
-// cron.ts `list`), on itself or its own items. No list of agents, no events stream, no other
+// issues.ts `issues`, cron.ts `list`), on itself or its own items. No list of agents, no events stream, no other
 // agent's thread, screen, terminal or input, no spawn, stop or resume.
 export const WORKER_RULES: readonly Rule[] = [
   { route: "POST /api/queue" },
@@ -93,6 +93,12 @@ export const WORKER_RULES: readonly Rule[] = [
   { route: "GET /api/agents/:id/pr", target: "self" },
   { route: "POST /api/agents/:id/pr", target: "self" },
   { route: "POST /api/agents/:id/fetch-base", target: "self" },
+  // `issues`: the GitHub issues of its own repo only (gh/issues.ts: the repo comes from the
+  // record, never from the caller; the route checks the caller again).
+  { route: "GET /api/agents/:id/issues", target: "self" },
+  { route: "GET /api/agents/:id/issues/:number", target: "self" },
+  { route: "POST /api/agents/:id/issues/:number/comments", target: "self" },
+  { route: "POST /api/agents/:id/issues", target: "self" },
   { route: "GET /api/cron/jobs" },
   { route: "GET /api/cron/jobs/:name/runs" },
   // `msg`: the route takes the sender from the credential and checks messageMay; a list shows only
@@ -143,6 +149,8 @@ export const LEAD_RULES: readonly Rule[] = [
   // The work list of the lead's own area (work/api.ts leadArea: the record's area, never a name
   // in the request). No target: the `:id` of an item is not an agent.
   { route: "GET /api/lead-work" },
+  // `work goals`: the goals of the user, read only (the user alone makes, renames and removes one).
+  { route: "GET /api/lead-work/goals" },
   { route: "POST /api/lead-work/items" },
   { route: "POST /api/lead-work/items/:id" },
   { route: "POST /api/lead-work/items/:id/link" },

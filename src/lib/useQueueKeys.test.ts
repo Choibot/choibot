@@ -12,6 +12,51 @@ const ev = (key: string, o: Partial<KeyEventLike> = {}): KeyEventLike => ({
 const act = (key: string, s: Partial<KeyState> = {}, o: Partial<KeyEventLike> = {}) => handleKey(ev(key, o), { ...base, ...s }).action;
 const rec = { value: "A", why: "", ruleIds: [], by: "x", at: 1 };
 
+describe("b: move to backlog", () => {
+  it("b moves the selected Open ticket of an agent; the s key still snoozes", () => {
+    expect(act("b", { focused: item({ status: "open" }) })).toEqual({ t: "hold" });
+    expect(act("s", { focused: item({ status: "open" }) })).toEqual({ t: "snooze" });
+    // A snooze that ended is an Open row, but the server holds only an open ticket.
+    expect(act("b", { focused: item({ status: "snoozed", snoozedUntil: 1 }) })).toBeNull();
+  });
+  it("b does nothing on the console's own tickets, a notice, or with no ticket", () => {
+    expect(act("b", { focused: item({ status: "open", kind: "deploy" }) })).toBeNull();
+    expect(act("b", { focused: item({ status: "open", kind: "limit" }) })).toBeNull();
+    expect(act("b", { focused: item({ status: "open", kind: "question", agentId: "console", createdBy: { agentId: "console", kind: "script" } }) })).toBeNull();
+    expect(act("b", { focused: undefined })).toBeNull();
+  });
+  it("a ticket on hold on screen (the Backlog section): its answer keys act, s and b do not", () => {
+    const h = item({ status: "snoozed", backlog: { at: 1 } });
+    expect(act("b", { focused: h, focusedSection: "backlog" })).toBeNull();
+    expect(act("s", { focused: h, focusedSection: "backlog" })).toBeNull();
+    expect(act("2", { focused: h, focusedSection: "backlog" })).toEqual({ t: "pick", key: "B" });
+  });
+});
+
+describe("i: add an idea", () => {
+  it("i goes to the add field, with or without a selected ticket, on any section", () => {
+    expect(act("i")).toEqual({ t: "idea" });
+    expect(act("i", { focused: undefined })).toEqual({ t: "idea" });
+    expect(act("i", { focused: item({ status: "snoozed", backlog: { at: 1 } }), focusedSection: "backlog" })).toEqual({ t: "idea" });
+  });
+  it("the key is held back, so the field it focuses gets no i", () => {
+    expect(handleKey(ev("i"), base).preventDefault).toBe(true);
+  });
+  it("n still says no on a pin or site ticket; i is never no", () => {
+    const pin = item({ kind: "question", choice: undefined, pin: { widget: "w" } });
+    expect(act("n", { focused: pin })).toEqual({ t: "no" });
+    expect(act("i", { focused: pin })).toEqual({ t: "idea" });
+  });
+  it("does nothing in a field, in the reply box, off the Queue, or with a modifier", () => {
+    expect(act("i", {}, { target: { tagName: "INPUT", closest: () => null } })).toBeNull();
+    const box = { tagName: "TEXTAREA", closest: (q: string) => (q === "[data-queue-reply]" ? {} : null) };
+    expect(act("i", { inReplyBox: true }, { target: box })).toBeNull();
+    expect(act("i", { onQueueTab: false })).toBeNull();
+    expect(act("I", {}, { shiftKey: true })).toBeNull();
+    expect(act("i", {}, { ctrlKey: true })).toBeNull();
+  });
+});
+
 describe("key table", () => {
   it("moves", () => {
     expect(act("j")).toEqual({ t: "move", by: 1 });

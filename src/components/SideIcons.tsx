@@ -13,6 +13,7 @@ function Icon({ size = 16, children }: { size?: number; children: ReactNode }) {
 }
 
 export const InboxIcon = () => <Icon><path d="M2 9.5V13h12V9.5M2 9.5 3.8 3h8.4L14 9.5M2 9.5h3.5l1 1.5h3l1-1.5H14" /></Icon>;
+export const WorkIcon = () => <Icon><rect x="2" y="2.5" width="12" height="11" rx="2" /><path d="M5 6h6M5 8.5h4M5 11h5" /></Icon>;
 export const DiamondIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M8 2.5 13.5 8 8 13.5 2.5 8z" /></Icon>;
 export const GitHubIcon = () => (
   <Icon><circle cx="4.5" cy="4" r="1.5" /><circle cx="4.5" cy="12" r="1.5" /><circle cx="11.5" cy="6" r="1.5" /><path d="M4.5 5.5v5M11.5 7.5c0 2-2 2.5-5 3.5" /></Icon>

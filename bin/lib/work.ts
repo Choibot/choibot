@@ -5,17 +5,21 @@ import { createConsoleClient, msg, CliError, defaultIo, readStdinJson, type CliE
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import { contextText } from "../../server/chief/work/text.js";
-import type { WorkView } from "../../server/chief/work/types.js";
+import type { Goal, WorkView } from "../../server/chief/work/types.js";
+import { oneLine } from "../../server/text.js";
 
 const HELP = `${CLI_NAME} work — the lead's work list
 
   list [--area <a>] [--json]   your list; --area: the list of one lead (the fleet master); --json: with --area, the view
-  add                          add an item; JSON on stdin {"title", "note"?, "from"?, "after"?}; prints its id
-  set <id>                     change an item; JSON on stdin {"title"?, "note"?, "after"?, "open"?}
+  add                          add an item; JSON on stdin {"title", "note"?, "from"?, "after"?, "kind"?, "goal"?}; prints its id
+  set <id>                     change an item; JSON on stdin {"title"?, "note"?, "after"?, "open"?, "kind"?, "goal"?}; null clears
+  goals                        the goals of the user, one per line (id and name); only the user makes a goal
   link <id> <ref>              link a ticket, a worker or a pull request url to an item
   done <id> [line]             mark an item done
   drop <id> <line>             drop an item; the line says why
-  dismiss <ticket> <line>      an answered ticket that is no work; the line says why`;
+  dismiss <ticket> <line>      an answered ticket that is no work; the line says why
+
+  kind: feature, bug, infra or chore. goal: the id of a goal of the user (g1, g2, ...).`;
 
 export type WorkDeps = {
   fetch: typeof fetch;
@@ -58,6 +62,11 @@ export async function runWork(sub: string | undefined, rest: string[], overrides
         const w = id("<id>");
         const r = await call("POST", `/api/lead-work/items/${enc(w)}`, await readStdinJson(d, sub));
         d.out(String(r.item.id));
+        return 0;
+      }
+      case "goals": {
+        const { goals } = (await call("GET", "/api/lead-work/goals")) as { goals: Goal[] };
+        d.out(goals.length > 0 ? goals.map((g) => `${g.id}  ${oneLine(g.name)}`).join("\n") : "There is no goal yet: only the user makes one.");
         return 0;
       }
       case "link": {

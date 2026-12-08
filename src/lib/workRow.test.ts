@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Nest, NestWorker, Strip, WorkRow, WorkView } from "../../server/chief/work/types";
 import { clockText } from "./accounts";
-import { answeredStrips, cardFace, laterOpen, nestPrs, stripLine, waitCount, waitingStrips, workerWord } from "./workRow";
+import { answeredStrips, cardFace, heldStrips, laterOpen, nestPrs, stripLine, waitCount, waitingStrips, workerWord } from "./workRow";
 
 const DAY = 86_400_000;
 const NOW = new Date(2026, 10, 29, 12, 0, 0).getTime();
@@ -11,7 +11,7 @@ const worker = (o: Partial<NestWorker> & { id: string }): NestWorker =>
   ({ label: "w", open: true, dot: "run", word: "running", held: false, tickets: [], ...o });
 const nest = (o: Partial<Nest> = {}): Nest => ({ state: "quiet", own: [], workers: [], prs: [], ...o });
 const row = (o: Partial<WorkRow> = {}): WorkRow => ({
-  id: "w1", title: "Item", origin: "lead", group: "waits", order: 0, line: "the line", facts: "f", lateDays: 0,
+  id: "w1", title: "Item", origin: "lead", group: "waits", stage: "you", stepAt: 0, order: 0, line: "the line", facts: "f", lateDays: 0,
   links: { tickets: [], agents: [], prs: [] }, openWorkers: 0, ...o,
 });
 
@@ -23,6 +23,15 @@ describe("waitingStrips", () => {
     });
     expect(waitingStrips(n).map((s) => s.id)).toEqual(["t1", "t2", "s1", "s2"]);
     expect(waitingStrips(undefined)).toEqual([]);
+  });
+  it("a ticket on hold does not wait: it is in heldStrips (oldest first), never in waitingStrips", () => {
+    const n = nest({
+      own: [strip({ id: "h2", kind: "hold", at: NOW - 2 }), strip({ id: "t" })],
+      workers: [worker({ id: "x", tickets: [strip({ id: "h1", kind: "hold", at: NOW - 7 }), strip({ id: "s", kind: "snoozed", until: NOW + 1 })] })],
+    });
+    expect(waitingStrips(n).map((s) => s.id)).toEqual(["t", "s"]);
+    expect(heldStrips(n).map((s) => s.id)).toEqual(["h1", "h2"]);
+    expect(heldStrips(undefined)).toEqual([]);
   });
 });
 
@@ -69,6 +78,9 @@ describe("stripLine", () => {
   });
   it("snoozed with no until: title · snoozed", () => {
     expect(stripLine(strip({ id: "a", kind: "snoozed" }), NOW)).toBe("Pick the paper size · snoozed");
+  });
+  it("on hold: title · on hold, no age", () => {
+    expect(stripLine(strip({ id: "a", kind: "hold", at: NOW - 3 * DAY }), NOW)).toBe("Pick the paper size · on hold");
   });
 });
 
@@ -179,16 +191,26 @@ describe("waitCount", () => {
     const turn = row({ id: "a", nest: nest({ own: [strip({ id: "t" })] }) });
     const snz = row({ id: "b", nest: nest({ own: [strip({ id: "s", kind: "snoozed", until: NOW + 3600_000 })] }) });
     const bare = row({ id: "c", line: "" });
-    const v = { area: "a", count: 3, waits: [turn, snz, bare], sort: [], work: [], next: [], done: [], notWork: [] } as WorkView;
+    const v = { area: "a", count: 3, waits: [turn, snz, bare], sort: [], work: [], next: [], done: [], notWork: [], goalDone: {} } as WorkView;
     // The list passes its own clock (one read per render); with none, waitCount reads Date.now().
     expect(waitCount(v, NOW)).toBe(2);
     expect(waitCount(v)).toBe(2);
     expect(waitCount(null, NOW)).toBe(0);
   });
+  it("a ticket on hold is no ticket that waits: not in the card, not in more, not in the count", () => {
+    const until = NOW + 3600_000;
+    const turn = row({ id: "a", nest: nest({ own: [strip({ id: "h", kind: "hold", at: NOW - 9 }), strip({ id: "t", title: "Turn" })] }) });
+    const snz = row({ id: "b", nest: nest({ own: [strip({ id: "h2", kind: "hold" }), strip({ id: "s", kind: "snoozed", until })] }) });
+    expect(cardFace(turn, NOW)).toEqual({ kind: "ticket", ticket: "t", text: "Turn" });
+    expect(cardFace(snz, NOW)).toEqual({ kind: "snoozed", text: `Snoozed until ${clockText(until, NOW)}` });
+    const held = row({ id: "c", group: "work", nest: nest({ own: [strip({ id: "h3", kind: "hold" })] }) });
+    const v = { area: "a", count: 3, waits: [turn, snz], sort: [], work: [held], next: [], done: [], notWork: [], goalDone: {} } as WorkView;
+    expect(waitCount(v, NOW)).toBe(1);
+  });
 });
 
 describe("laterOpen", () => {
-  const view = (waits: WorkRow[], work: WorkRow[]) => ({ area: "a", count: 0, waits, sort: [], work, next: [row({ id: "n" })], done: [], notWork: [] }) as WorkView;
+  const view = (waits: WorkRow[], work: WorkRow[]) => ({ area: "a", count: 0, waits, sort: [], work, next: [row({ id: "n" })], done: [], notWork: [], goalDone: {} }) as WorkView;
   it("before a press: closed under a card, open when no card stands above it", () => {
     expect(laterOpen(null, view([row({ id: "a" })], []))).toBe(false);
     expect(laterOpen(null, view([], [row({ id: "b" })]))).toBe(false);

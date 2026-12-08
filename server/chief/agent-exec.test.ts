@@ -50,6 +50,9 @@ let homes = "";
 const sockets: string[] = [];
 const tracked: { pid: number; start: string }[] = [];
 const extraDirs: string[] = [];
+// The prefix of the short test folders (dtach sockets): in the temp folder of the run
+// (scripts/run-tmp.mjs), so a stopped run leaves none.
+const HCT = join(tmpdir(), "hct-");
 
 // Start time (clock ticks since boot) of a live process, "" when gone.
 function startOf(pid: number): string {
@@ -185,7 +188,7 @@ const SECRETS = {
 // The conf keys of the second account's temp folder (a new one in /tmp), its tsconfig.json and the
 // workers' account.
 function chiefKeys(): string[] {
-  const t = mkdtempSync("/tmp/hct-");
+  const t = mkdtempSync(HCT);
   extraDirs.push(t);
   return [`CHIEF_TMP_DIR=${t}`, `CHIEF_TSCONFIG=${ROOT_FILE}`, `AGENT_UID=${NOBODY}`];
 }
@@ -204,7 +207,7 @@ async function spawnedEnv(
 }
 
 beforeEach(() => {
-  dtachDir = mkdtempSync("/tmp/hct-");
+  dtachDir = mkdtempSync(HCT);
   root = realpathSync(mkdtempSync(join(tmpdir(), "agent-exec-")));
   wt = join(root, "worktrees");
   ws = join(root, "workspace");
@@ -227,7 +230,7 @@ afterEach(() => {
     }
   }
   for (const d of [dtachDir, ...extraDirs.splice(0)]) {
-    if (d.startsWith("/tmp/hct-")) rmSync(d, { recursive: true, force: true });
+    if (d.startsWith(HCT)) rmSync(d, { recursive: true, force: true });
   }
   if (root.includes("agent-exec-")) rmSync(root, { recursive: true, force: true });
 });
@@ -306,7 +309,7 @@ describe("choibot-agent-exec: refusals (Review Focus 2)", () => {
   }
 
   it("refuses a socket outside DTACH_DIR, misnamed, a service socket, nested, unnormalized or a symlink", async () => {
-    const other = mkdtempSync("/tmp/hct-");
+    const other = mkdtempSync(HCT);
     extraDirs.push(other);
     mkdirSync(join(dtachDir, "sub"));
     symlinkSync(join(other, "choibot-link.sock"), join(dtachDir, "choibot-link.sock"));
@@ -1569,7 +1572,7 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
   let chiefDtach = "";
   const chiefConf = (uid = ME.uid, keys = chiefKeys()): void => writeConf([`CHIEF_UID=${uid}`, `CHIEF_DTACH_DIR=${chiefDtach}`, ...keys]);
   beforeEach(() => {
-    chiefDtach = mkdtempSync("/tmp/hct-");
+    chiefDtach = mkdtempSync(HCT);
     extraDirs.push(chiefDtach);
     mkdirSync(join(homes, "chief", "fleet-master"), { recursive: true });
   });
@@ -1684,7 +1687,7 @@ describe("choibot-agent-exec: the persistent agents' account", () => {
     const keys = chiefKeys();
     const [tmpKey, tsKey, uidKey] = keys;
     const tmp = keyOf(keys, "CHIEF_TMP_DIR");
-    const box = mkdtempSync("/tmp/hct-");
+    const box = mkdtempSync(HCT);
     extraDirs.push(box);
     const at = (...p: string[]) => join(box, ...p);
     // A 0700 folder in a folder that every account can write; the same in a sticky folder is taken.
@@ -1807,7 +1810,7 @@ describe.skipIf(OLD_HELPER === null)("choibot-agent-exec: the old helper and the
     mkdirSync(join(root, "old"));
     old = join(root, "old", "choibot-agent-exec");
     writeFileSync(old, OLD_HELPER!, { mode: 0o755 });
-    chiefDtach = mkdtempSync("/tmp/hct-");
+    chiefDtach = mkdtempSync(HCT);
     extraDirs.push(chiefDtach);
     mkdirSync(join(homes, "chief", "fleet-master"), { recursive: true });
   });
@@ -1895,7 +1898,7 @@ describe("read-thread", () => {
     writeFileSync(join(cfg, ".credentials.json"), "not a real login", { mode: 0o600 });
     symlinkSync(join(proj, "p", "gone.jsonl"), join(proj, "p", "dangling.jsonl"));
     execFileSync("mkfifo", [join(proj, "p", "fifo.jsonl")]);
-    const other = mkdtempSync("/tmp/hct-other-");
+    const other = mkdtempSync(`${HCT}other-`);
     extraDirs.push(other);
     mkdirSync(join(other, "projects", "p"), { recursive: true });
     writeFileSync(join(other, "projects", "p", "s.jsonl"), "x\n");
@@ -2024,7 +2027,7 @@ describe("session-ensure", () => {
     expect(existsSync(join(cfg, `${SID}.jsonl`))).toBe(false);
     // A session file only in a linked project folder, or one that is a fifo: not taken.
     rmSync(join(proj, "-old", `${SID}.jsonl`));
-    const elsewhere = realpathSync(mkdtempSync("/tmp/hct-sess-"));
+    const elsewhere = realpathSync(mkdtempSync(`${HCT}sess-`));
     extraDirs.push(elsewhere);
     writeFileSync(join(elsewhere, `${SID}.jsonl`), "x\n");
     symlinkSync(elsewhere, join(proj, "-linked"));
@@ -2239,7 +2242,7 @@ describe("git-safe", () => {
     ...(o.agentUid === null ? [] : [`AGENT_UID=${o.agentUid ?? NOBODY}`]),
   ]);
   beforeEach(() => {
-    chiefDtach = mkdtempSync("/tmp/hct-");
+    chiefDtach = mkdtempSync(HCT);
     extraDirs.push(chiefDtach);
     store = join(root, "gitsafe.store");
     log = join(root, "gitsafe.log");
@@ -2285,7 +2288,7 @@ describe("git-safe", () => {
 
   it("refuses every other path: a link in it, not normal, outside the homes, another shape, not a folder, no real .git, a folder of the workers' account, and no AGENT_UID", async () => {
     conf();
-    const elsewhere = mkdtempSync("/tmp/hct-gs-");
+    const elsewhere = mkdtempSync(`${HCT}gs-`);
     extraDirs.push(elsewhere);
     mkdirSync(join(elsewhere, "agent", ".git"), { recursive: true });
     mkdirSync(join(homes, "chief", "leads"), { recursive: true });
@@ -2347,7 +2350,7 @@ describe("home-remove", () => {
     expect(r.stderr, JSON.stringify(area)).toMatch(why);
   };
   beforeEach(() => {
-    outside = mkdtempSync("/tmp/hct-");
+    outside = mkdtempSync(HCT);
     extraDirs.push(outside);
   });
 
@@ -2993,7 +2996,7 @@ describe("choibot-agent-exec: spawn-claude", () => {
     expect(nulList(join(t.h, "node.args"))).toEqual(["-e", ONBOARD_JS, "--", "", ""]);
     a.p.kill();
     rmSync(join(t.h, "node.args"));
-    const cdt = mkdtempSync("/tmp/hct-");
+    const cdt = mkdtempSync(HCT);
     extraDirs.push(cdt);
     writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `CHIEF_UID=${ME.uid + 1}`, `CHIEF_DTACH_DIR=${cdt}`, ...chiefKeys()]);
     const home = join(homes, "chief", "leads", "console", "agent");
@@ -3007,7 +3010,7 @@ describe("choibot-agent-exec: spawn-claude", () => {
     let chiefDtach = "";
     let keys: string[] = [];
     beforeEach(() => {
-      chiefDtach = mkdtempSync("/tmp/hct-");
+      chiefDtach = mkdtempSync(HCT);
       extraDirs.push(chiefDtach);
       mkdirSync(join(homes, "chief", "fleet-master"), { recursive: true });
       keys = chiefKeys();
@@ -3085,7 +3088,7 @@ describe("choibot-agent-exec: spawn-claude", () => {
     it("--settings of a lead: each entry up to / is checked (not of the workers' account, no access list, not writable by every account); a good file goes on to the next flag", async () => {
       putToken(t, `${t.mark}\n`);
       const cwd = join(homes, "chief", "fleet-master");
-      const box = mkdtempSync("/tmp/hct-");
+      const box = mkdtempSync(HCT);
       extraDirs.push(box);
       const at = (...p: string[]) => join(box, ...p);
       writeFileSync(at("s.json"), "{}");
@@ -4075,7 +4078,7 @@ describe("choibot-agent-exec: headless sessions (caps and the h-verbs)", () => {
       const cwd = join(homes, "chief", "fleet-master", "agent");
       mkdirSync(cwd, { recursive: true });
       mkdirSync(chd, { mode: 0o700 });
-      const cdt = mkdtempSync("/tmp/hct-");
+      const cdt = mkdtempSync(HCT);
       extraDirs.push(cdt);
       writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`, `CHIEF_HEADLESS_DIR=${chd}`, `CHIEF_UID=${ME.uid}`, `CHIEF_DTACH_DIR=${cdt}`, ...chiefKeys()]);
       expect(await run(["caps"], { helper: t.helper })).toMatchObject({ code: 0, stdout: "hverbs=1 tools=claude\n", stderr: "" });
@@ -4151,4 +4154,228 @@ describe("deploy/choibot-agent-exec: the embedded copies (scripts/embed-helper.t
     expect(() => replaceBlock("# BEGIN X\n", "X", "")).toThrow(/end mark/);
     expect(replaceBlock("a\n# BEGIN X\nold\n# END X\nb\n", "X", "new\n")).toBe("a\n# BEGIN X\nnew\n# END X\nb\n");
   });
+});
+
+// w139: each account can read /proc/<pid>/cmdline, so a start with a pass key or TOKEN_ENV in its
+// list gives the env through the environment only (env_exec; the holder for hspawn).
+const PASS_LISTS = /\b(AGENT_ENV|LAUNCH_ENV|RUN_ENV_KEEP|ENV_KEEP|TOKEN_ENV|H_ENV|agent_env|claude_launch_env|token_env|h_env)\b/;
+// The functions with such a list, and their lines with an array after `env -i`.
+function passStarts(text: string): { fns: string[]; bad: string[] } {
+  const fns: string[] = [];
+  const bad: string[] = [];
+  for (const [, name, body] of text.matchAll(/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{\n([\s\S]*?)^\}$/gm)) {
+    if (!PASS_LISTS.test(body!)) continue;
+    fns.push(name!);
+    for (const line of body!.split("\n")) {
+      if (line.trim().startsWith("#")) continue;
+      if (/\benv -i\b/.test(line) && /\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}/.test(line)) bad.push(`${name}: ${line.trim()}`);
+    }
+  }
+  return { fns, bad };
+}
+const holderBlock = (text: string): string => text.slice(text.indexOf("# BEGIN HOLDER_SH\n"), text.indexOf("# END HOLDER_SH\n"));
+// The holder start now, and before (the env file on env's argv).
+const HOLDER_NOW = ((): string => {
+  const h = readFileSync(HOLDER_SRC, "utf8");
+  const a = h.indexOf('(umask "$um" || exit\n');
+  const end = 'exec env -- "${words[@]}" "$@")';
+  return h.slice(a, h.indexOf(end, a) + end.length);
+})();
+const HOLDER_OLD = '(umask "$um" && exec env -i -- "${envs[@]}" "$@")';
+// A helper copy with the starts as before w139.
+function oldStarts(from: string): string {
+  if (existsSync(`${from}-old`)) return `${from}-old`;
+  return helperCopy(from, `${from}-old`, [
+    ["env_exec() {\n", 'env_exec() {\n  local -a w=()\n  while [[ $1 != -- ]]; do w+=("$1"); shift; done\n  shift\n  exec /usr/bin/env -i -- "${w[@]}" "$@"\n}\nenv_exec_now() {\n'],
+    [HOLDER_NOW, HOLDER_OLD],
+  ]);
+}
+// A helper copy whose env, timeout and sh keep each argv in a file: env's argv lives only until
+// env execs, so a read of /proc after the start cannot see it.
+function recording(from: string): { helper: string; argvs: () => string[][] } {
+  const dir = `${from}-rec.d`;
+  mkdirSync(dir);
+  for (const [name, real] of [["env", "/usr/bin/env"], ["timeout", "/usr/bin/timeout"], ["sh", "/bin/sh"]]) {
+    writeFileSync(join(dir, name), `#!/bin/bash\nprintf '%s\\0' "$0" "$@" > "${dir}/argv.$$.$RANDOM"\nexec ${real} "$@"\n`, { mode: 0o755 });
+  }
+  const text = readFileSync(from, "utf8")
+    .replaceAll("/usr/bin/env ", `${dir}/env `).replaceAll("/usr/bin/timeout ", `${dir}/timeout `)
+    .replaceAll("/bin/sh -c ", `${dir}/sh -c `).replaceAll("exec env -", `exec ${dir}/env -`)
+    .replaceAll(`${dir}/env -0`, "/usr/bin/env -0").replaceAll(`_=${dir}/env `, "_=/usr/bin/env "); // the env checks
+  writeFileSync(`${from}-rec`, text, { mode: 0o755 });
+  return {
+    helper: `${from}-rec`,
+    argvs: () => readdirSync(dir).filter((f) => f.startsWith("argv.")).map((f) => readFileSync(join(dir, f), "latin1").split("\0").slice(0, -1)),
+  };
+}
+// The made-up program: its environ to <out>/env, the cmdlines up to pid 1 to <out>/up, then cat.
+const PROBE = (out: string): string => `#!/bin/sh
+o='${out}'
+cat /proc/$$/environ > "$o/env.part"
+p=$$
+: > "$o/up.part"
+while [ "$p" -gt 1 ]; do
+  cat /proc/$p/cmdline >> "$o/up.part" 2>/dev/null
+  printf '\\n' >> "$o/up.part"
+  p=$(sed -n 's/^.*) [A-Za-z] \\([0-9][0-9]*\\) .*$/\\1/p' /proc/$p/stat 2>/dev/null)
+  [ -n "$p" ] || break
+done
+mv "$o/up.part" "$o/up"
+mv "$o/env.part" "$o/env"
+exec cat
+`;
+// The cmdlines from pid up to pid 1.
+function chainUp(pid: number): string[] {
+  const out: string[] = [];
+  for (let p = pid; p > 1;) {
+    try { out.push(readFileSync(`/proc/${p}/cmdline`, "latin1")); } catch { break; }
+    p = Number(fieldsOf(p)[1]);
+  }
+  return out;
+}
+const allArgvs = (): string[] => readdirSync("/proc").filter((d) => /^\d+$/.test(d)).map((d) => {
+  try { return readFileSync(`/proc/${d}/cmdline`, "latin1"); } catch { return ""; }
+});
+
+describe("choibot-agent-exec: no pass and no token on an argv (w139)", () => {
+  const PASS = `pass-${randomBytes(12).toString("hex")}`;
+  let t: TokenHome;
+  let bin = "";
+  let hd = "";
+  let n = 0;
+  beforeEach(() => {
+    t = tokenHome();
+    putToken(t, `${t.mark}\n`);
+    bin = join(root, "pbin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "node"), "#!/bin/sh\n", { mode: 0o755 });
+    hd = join(homes, ".headless");
+    mkdirSync(hd, { mode: 0o700 });
+    chmodSync(hd, 0o700);
+    writeConf([`AGENT_PATH=${bin}:/usr/bin:/bin`, `HEADLESS_DIR=${hd}`]);
+  });
+  const caller = (more: Record<string, string> = {}): Record<string, string> => ({
+    ...SECRETS, CHOIBOT_AGENT_ID: "w1", CHOIBOT_AGENT_PASS: PASS, CHOIBOT_AGENT_PASS: `${PASS}-c`, PORT: "3999", LANG: "C.UTF-8", ...more,
+  });
+  const probe = (file: string): string => {
+    const out = mkdtempSync(join(root, "probe-"));
+    writeFileSync(file, PROBE(out), { mode: 0o755 });
+    return out;
+  };
+  const ready = async (out: string): Promise<{ env: Record<string, string>; up: string[] }> => {
+    await waitFor(() => existsSync(join(out, "env")), 8000);
+    return { env: parseEnviron(readFileSync(join(out, "env"), "latin1")), up: readFileSync(join(out, "up"), "latin1").split("\n").filter(Boolean) };
+  };
+  // Each changed start with a given helper. The flag: its list keeps the pass keys.
+  type Got = { env: Record<string, string>; up: string[]; end: () => Promise<void> };
+  const claudeRun = (args: string[], input = ""): ((helper: string) => Promise<Got>) => async (helper) => {
+    const out = probe(join(bin, "claude"));
+    await run(args, { env: caller({ CLAUDE_CONFIG_DIR: `${t.h}/.claude` }), helper, input });
+    const got = await ready(out);
+    // claude-print's folder is new each time (mktemp).
+    if (got.env.PWD?.startsWith("/tmp/choibot-print.")) got.env.PWD = got.env.PWD.replace(/\.[A-Za-z0-9]{6}$/, ".XXXXXX");
+    return { ...got, end: async () => {} };
+  };
+  const STARTS: [string, boolean, (helper: string) => Promise<Got>][] = [
+    ["spawn", true, async (helper) => {
+      const out = probe(join(bin, "probe"));
+      const a = ptyRun(["spawn", sock(`choibot-p${++n}.sock`), ws, "--", join(bin, "probe")], caller(), helper);
+      return { ...await ready(out), end: async () => { a.p.kill(); } };
+    }],
+    ["attach", true, async (helper) => {
+      const s = sock(`choibot-p${++n}.sock`);
+      const a = ptyRun(["spawn", s, ws, "--", "/bin/cat"]);
+      await waitFor(() => existsSync(s) && clientsOf(s).length === 1, 6000);
+      const b = ptyRun(["attach", s], caller({ TERM: "xterm-256color" }), helper);
+      await waitFor(() => clientsOf(s).length === 2, 6000);
+      const env = parseEnviron(readFileSync(`/proc/${b.p.pid}/environ`, "latin1"));
+      return { env, up: chainUp(b.p.pid), end: async () => { b.p.kill(); a.p.kill(); } };
+    }],
+    ["run", true, async (helper) => {
+      const f = join(root, "scripts", `p${++n}.sh`);
+      mkdirSync(join(root, "scripts"), { recursive: true });
+      const out = probe(f);
+      const r = await run(["run", f, ws], { env: caller(), helper });
+      expect([r.code, r.stderr]).toEqual([0, ""]);
+      return { ...await ready(out), end: async () => {} };
+    }],
+    ["claude-task", true, async (helper) => {
+      const out = probe(join(bin, "claude"));
+      const r = await run(["claude-task", ws, "5", "--", "-p", "x"], { env: caller({ CLAUDE_CONFIG_DIR: `${t.h}/.claude` }), helper });
+      expect([r.code, r.stderr]).toEqual([0, ""]);
+      return { ...await ready(out), end: async () => {} };
+    }],
+    ["claude-task --token", true, async (helper) => {
+      const out = probe(join(bin, "claude"));
+      const r = await run(["claude-task", "--token", ws, "5", "--", "-p", "x"], { env: caller({ CLAUDE_CONFIG_DIR: `${t.h}/.claude` }), helper });
+      expect([r.code, r.stderr]).toEqual([0, ""]);
+      return { ...await ready(out), end: async () => {} };
+    }],
+    ["spawn-claude", true, async (helper) => {
+      const out = probe(join(bin, "claude"));
+      const a = ptyRun(["spawn-claude", sock(`choibot-p${++n}.sock`), ws, "-", "--", "--", "hi there"], caller({ CLAUDE_CONFIG_DIR: `${t.h}/.claude` }), helper);
+      return { ...await ready(out), end: async () => { a.p.kill(); } };
+    }],
+    ["hspawn", true, async (helper) => {
+      const id = `p${++n}`;
+      const out = probe(join(bin, "probe"));
+      const r = await run(["hspawn", id, ws, "stream", "--", "probe"], { env: caller(), helper });
+      expect([r.code, r.stdout, r.stderr]).toEqual([0, "", ""]);
+      track(Number(readFileSync(join(hd, id, "holder"), "utf8").split(" ")[0]));
+      return { ...await ready(out), end: async () => { await run(["hkill", id]); } };
+    }],
+    ["hspawn-claude", true, async (helper) => {
+      const id = `p${++n}`;
+      const out = probe(join(bin, "claude"));
+      const r = await run(["hspawn-claude", id, ws, "-", "--"], { env: caller({ CLAUDE_CONFIG_DIR: `${t.h}/.claude` }), helper });
+      expect([r.code, r.stdout, r.stderr]).toEqual([0, "", ""]);
+      track(Number(readFileSync(join(hd, id, "holder"), "utf8").split(" ")[0]));
+      return { ...await ready(out), end: async () => { await run(["hkill", id]); } };
+    }],
+    ["claude-auth --token status", false, claudeRun(["claude-auth", "--token", "status"])],
+    ["claude-auth status", false, claudeRun(["claude-auth", "status"])],
+    ["claude-auth logout", false, claudeRun(["claude-auth", "logout"])],
+    ["claude-print --token", false, claudeRun(["claude-print", "--token", "haiku"], "the prompt\n")],
+    ["claude-print", false, claudeRun(["claude-print", "haiku"], "the prompt\n")],
+  ];
+
+  it("the text: no start in a function with a pass list or TOKEN_ENV puts an array after `env -i`, and the holder has no `env -i` (the rule finds each old start)", () => {
+    const now = passStarts(readFileSync(HELPER, "utf8"));
+    expect(now.bad).toEqual([]);
+    for (const fn of ["cmd_spawn", "cmd_attach", "cmd_run", "cmd_claude_auth", "cmd_claude_print", "cmd_claude_task", "cmd_spawn_claude", "cmd_hspawn", "cmd_hspawn_claude"]) {
+      expect(now.fns, fn).toContain(fn);
+    }
+    expect(holderBlock(readFileSync(HELPER, "utf8"))).not.toMatch(/\benv -i\b/);
+    expect(readFileSync(HOLDER_SRC, "utf8")).not.toMatch(/\benv -i\b/);
+    // The rule finds each old start.
+    const text = readFileSync(HELPER, "utf8");
+    expect(text.split(HOLDER_NOW)).toHaveLength(2);
+    const old = text.replaceAll('env_exec "${', '/usr/bin/env -i -- "${').replace(HOLDER_NOW, () => HOLDER_OLD);
+    expect(passStarts(old).bad).toHaveLength(11);
+    expect(holderBlock(old)).toMatch(/\benv -i\b/);
+  });
+
+  it.each(STARTS)("%s: the program gets the env of the old start, and no argv holds the pass or the token: not in its chain, not in env, timeout or sh, not in any process", async (_name, keeps, go) => {
+    const old = await go(oldStarts(t.helper));
+    await old.end();
+    const now = await go(t.helper);
+    expect(now.env).toEqual(old.env);
+    expect(now.env.CHOIBOT_AGENT_PASS).toBe(keeps ? PASS : undefined);
+    expect(now.env.CHOIBOT_AGENT_PASS).toBe(keeps ? `${PASS}-c` : undefined);
+    expect(now.up.length).toBeGreaterThan(1);
+    for (const c of now.up) expect(c.includes(PASS), c.replaceAll("\0", " ")).toBe(false);
+    for (const c of allArgvs()) expect(c.includes(PASS) || c.includes(t.mark), c.replaceAll("\0", " ")).toBe(false);
+    await now.end();
+    const rec = recording(t.helper);
+    const r = await go(rec.helper);
+    await r.end();
+    const argvs = rec.argvs();
+    expect(argvs.some((a) => a[0]!.endsWith("/env")), JSON.stringify(argvs)).toBe(true);
+    for (const a of argvs) expect(a.some((w) => w.includes(PASS) || w.includes(t.mark)), a.join(" ")).toBe(false);
+    for (const c of r.up) expect(c.includes(PASS)).toBe(false);
+    if (!keeps) return;
+    const recOld = recording(oldStarts(t.helper));
+    await (await go(recOld.helper)).end();
+    expect(recOld.argvs().some((a) => a.some((w) => w.includes(PASS)))).toBe(true);
+  }, 60_000);
 });

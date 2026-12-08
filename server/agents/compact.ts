@@ -11,7 +11,10 @@ import { isPersistentKind } from "./store.js";
 
 // A worker's or an issue agent's window.
 export const COMPACT_WINDOW_WORKER = 200_000;
-// The long-lived kinds (a lead, the fleet master, the Coordinator): their facts live in more
+// A lead's window. Measured 4 to 8 Dec: a lead's thread kept 173 K of context on average and 57% of
+// its units were the read of it at each turn; at 200000 the average is near a worker's (about 120 K).
+export const COMPACT_WINDOW_LEAD = 200_000;
+// The other long-lived kinds (the fleet master, the Coordinator): their facts live in more
 // turns; their memory folder carries what a compaction drops.
 export const COMPACT_WINDOW_LONG = 300_000;
 // Claude Code's minimum.
@@ -26,6 +29,7 @@ export function compactWindow(kind: string | undefined, env: Record<string, stri
   if (raw === "off") return null;
   const n = Number(raw?.replace(/k$/, "000"));
   if (raw && Number.isSafeInteger(n) && n > 0) return Math.max(COMPACT_WINDOW_MIN, n);
+  if (kind === "lead") return COMPACT_WINDOW_LEAD;
   return isPersistentKind(kind) ? COMPACT_WINDOW_LONG : COMPACT_WINDOW_WORKER;
 }
 

@@ -2,6 +2,7 @@
 import { parseCli, type Cli } from "./lib/cli.js";
 import { runCron } from "./lib/cron.js";
 import { runAgents } from "./lib/agents.js";
+import { runIssues } from "./lib/issues.js";
 import { runBrain } from "./lib/brain.js";
 import { runLeads } from "./lib/leads.js";
 import { runWork } from "./lib/work.js";
@@ -101,6 +102,7 @@ const commands: Record<string, Handler> = {
   update: () => runUpdate(process.cwd()),
   cron: (target, rest, flags) => runCron(target, rest, undefined, flags),
   agents: (target, rest, flags) => runAgents(target, rest, { flags }),
+  issues: (target, rest, flags) => runIssues(target, rest, { flags }),
   brain: (target, rest, flags) => runBrain(target, rest, { flags }),
   queue: (target, rest, flags) => runQueue(target, rest, { flags }),
   remind: (target, rest, flags) => runRemind(target, rest, { flags }),

@@ -23,6 +23,7 @@ import { PIN_IN_CONSOLE, QueueActions, withAnswer } from "./queue/actions.js";
 import { AuditLog } from "./queue/auto.js";
 import { ok } from "./queue/actions.fixture.js";
 import { cardIdsOf } from "./queue/cards.js";
+import { CardPoster } from "./queue/poster.js";
 import type { MergeState } from "./queue/prgate.js";
 import type { Caller } from "./auth.js";
 
@@ -1169,6 +1170,35 @@ describe("/queue", () => {
     await vi.waitFor(() => expect(fake.sent.some((s) => s.chatId === CFG.userId)).toBe(true));
   });
 
+  it("a ticket on hold is not in the list: one line with the count at the end", async () => {
+    const hold = { status: "snoozed" as const, backlog: { at: NOW } };
+    const q = withQueue([
+      item("q00000001", "question", { title: "Which?" }),
+      item("q00000002", "choice", hold),
+      item("q00000003", "pr", hold),
+      item("q00000004", "preview", { status: "snoozed", snoozedUntil: NOW + 60_000 }),
+    ]);
+    q.chief.route(topic("/queue"));
+    await q.chief.idle();
+    expect(q.fake.sent.map((s) => s.text)).toEqual(["? · app-shop · q00000001 · 3m — Which?\n2 on hold"]);
+  });
+
+  it("only tickets on hold: Nothing waits on you., then the count; a long list keeps the count line", async () => {
+    const hold = { status: "snoozed" as const, backlog: { at: NOW } };
+    const q = withQueue([item("q00000001", "choice", hold)]);
+    q.chief.route(topic("/queue"));
+    await q.chief.idle();
+    expect(q.fake.sent.map((s) => s.text)).toEqual(["Nothing waits on you.\n1 on hold"]);
+    const many = Array.from({ length: 60 }, (_, n) => item(`q${String(n).padStart(8, "0")}`, "choice", { title: "y".repeat(120) }));
+    const l = withQueue([...many, item("q99999999", "choice", hold)]);
+    l.chief.route(topic("/queue"));
+    await l.chief.idle();
+    const text = l.fake.sent[0].text;
+    expect(text.length).toBeLessThanOrEqual(TG_TEXT_MAX);
+    expect(text.endsWith("\n1 on hold")).toBe(true);
+    expect(text).not.toContain("q99999999");
+  });
+
   it("empty queue says Nothing waits on you.", async () => {
     const q = withQueue([]);
     q.chief.route(topic("/queue@acmebot"));
@@ -1876,6 +1906,47 @@ describe("item callbacks and awaited replies", () => {
     expect(t.replies()).toEqual([]);
   });
 
+  it("q:h puts an agent's ticket on hold (no end); q:b brings it back to the Queue", async () => {
+    const t = await itemSetup();
+    const { id, card } = await t.add(QUESTION);
+    t.chief.route(tap(`q:h:${id}`, card));
+    await t.chief.idle();
+    const held = await t.get(id);
+    expect(held).toMatchObject({ status: "snoozed", backlog: { at: t.clock.now } });
+    expect(held.snoozedUntil).toBeUndefined();
+    t.chief.route(tap(`q:b:${id}`, card));
+    await t.chief.idle();
+    const back = await t.get(id);
+    expect(back.status).toBe("open");
+    expect(back.backlog).toBeUndefined();
+    expect(t.replies()).toEqual([]);
+  });
+
+  it("a card on hold keeps its answer buttons: an option tap answers the ticket", async () => {
+    const t = await itemSetup();
+    const { id, card } = await t.add(CHOICE);
+    ok(await t.actions.hold(id));
+    t.chief.route(tap(`q:o:${id}:1`, card));
+    await t.chief.idle();
+    const it = await t.get(id);
+    expect(it).toMatchObject({ status: "answered", answer: { value: "B", by: "user", via: "telegram" } });
+    expect(it.backlog).toBeUndefined();
+  });
+
+  it("a stale tap changes nothing and answers Already answered: q:b on an open ticket, q:h or Snooze on a ticket on hold", async () => {
+    const t = await itemSetup();
+    const o = await t.add(QUESTION);
+    const h = await t.add(PR);
+    ok(await t.actions.hold(h.id));
+    const before = [await t.file(o.id), await t.file(h.id)];
+    t.chief.route(tap(`q:b:${o.id}`, o.card));
+    t.chief.route(tap(`q:h:${h.id}`, h.card));
+    t.chief.route(tap(`q:s:${h.id}`, h.card));
+    await t.chief.idle();
+    expect([await t.file(o.id), await t.file(h.id)]).toEqual(before);
+    expect(t.replies()).toEqual([CHIEF_TG_TEXT.alreadyAnswered, CHIEF_TG_TEXT.alreadyAnswered, CHIEF_TG_TEXT.alreadyAnswered]);
+  });
+
   it("a 400 changes nothing and gets a short reply: an option the item does not have, a reply with no text", async () => {
     const t = await itemSetup();
     const c = await t.add(CHOICE);
@@ -2051,5 +2122,50 @@ describe("item callbacks and awaited replies", () => {
     } finally {
       process.off("unhandledRejection", unhandled);
     }
+  });
+});
+
+// The card after a q:h or q:b tap: the action writes the ticket, the write is the hub `queue`
+// event, and the CardPoster edits the card in place, as after a q:s tap.
+describe("the card of a ticket on hold, edited after the tap", () => {
+  it("q:h: the card says On hold. and has Back to the Queue; q:b: the open card again", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chief-tg-hold-"));
+    roots.push(root);
+    const paths = chiefPaths(root);
+    let poster: CardPoster | undefined;
+    const store = new QueueStore(join(root, "queue"), { log: () => {}, onChange: (i) => poster?.onItem(i) });
+    const actions = new QueueActions({
+      store, rules: new RuleStore(paths.rules), decisions: new DecisionLog(paths.decisions), deliverer: { kick() {} },
+      agents: { load: async () => null }, inbox: { cancel: () => "absent" }, audit: new AuditLog(paths.auditAuto), undoMs: 600_000,
+      mergeState: async () => ({ state: "not-merged", detail: "open" }), log: () => {},
+    });
+    const cards = new CardIndex(paths.cards);
+    const fake = fakeTg();
+    const unused = vi.fn(async () => { throw new Error("not sent in this test"); });
+    poster = new CardPoster({
+      tg: { ...fake.tg, sendPhoto: unused, sendMediaGroup: unused, editMessageReplyMarkup: unused }, cfg: CFG, consoleUrl: CONSOLE,
+      store, cards, readMedia: async () => Buffer.alloc(0), telegramAuto: false, log: () => {},
+    });
+    const chief = new ChiefTelegram({
+      tg: fake.tg, cfg: CFG, consoleUrl: CONSOLE, misconfigured: null, pairing: new PairingCodes({ setTimer: () => ({ clear() {} }) }),
+      devices: { revoke: vi.fn(async () => false) }, log: () => {}, cards, actions, queueStore: store, queue: store,
+    });
+    const { id } = await store.add({
+      kind: "question", agentId: "a1", createdBy: { agentId: "a1", kind: "worker" }, repo: "app-shop", area: "app-shop", title: "How?", body: "b", blocking: true,
+    });
+    await poster.idle();
+    const card = (await store.get(id))!.telegram!.cardMessageId!;
+    const texts = (kb?: InlineKeyboard) => (kb?.inline_keyboard ?? []).map((r) => r.map((b) => b.text));
+    const last = () => fake.edits.filter((e) => e.messageId === card).at(-1);
+    chief.route(tap(`q:h:${id}`, card));
+    await chief.idle();
+    await poster.idle();
+    expect(last()!.text.split("\n").at(-1)).toBe("On hold.");
+    expect(texts(last()!.keyboard)).toEqual([["Reply…"], ["Back to the Queue"]]);
+    chief.route(tap(`q:b:${id}`, card));
+    await chief.idle();
+    await poster.idle();
+    expect(last()!.text).not.toContain("On hold.");
+    expect(texts(last()!.keyboard)).toEqual([["Reply…"], ["Snooze 1h", "Backlog"]]);
   });
 });

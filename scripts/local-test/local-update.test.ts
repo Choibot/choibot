@@ -418,6 +418,13 @@ describe("choibot-local-update --set-up", () => {
     expect(r.err).toMatch(/guest-setup\.sh can be changed by an account other than root/);
   });
 
+  it("the service stands many quick asks: a burst limit well above what a person can press, and the path unit names it", () => {
+    const unit = (u: string) => readFileSync(join(LOCAL, u), "utf8");
+    expect(unit("choibot-local-update.service")).toMatch(/^StartLimitIntervalSec=10s$/m);
+    expect(unit("choibot-local-update.service")).toMatch(/^StartLimitBurst=60$/m);
+    expect(unit("choibot-local-update.path")).toMatch(/^Unit=choibot-local-update\.service$/m);
+  });
+
   it("the units: the ask starts the update, the timer starts the check, the boot unit comes before the console's services", () => {
     const unit = (u: string) => readFileSync(join(LOCAL, u), "utf8");
     expect(unit("choibot-local-update.path")).toContain("PathExists=/run/choibot-update/ask\nUnit=choibot-local-update.service");

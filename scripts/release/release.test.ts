@@ -10,6 +10,22 @@ import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ARCHES, COPY_LIST, EXPIRES_DAYS_MAX, NOTES_SHOWN, ROOT_PARTS, WORK_PREFIX, buildPathProblems, checkFacts, checkIndex, checkIndexV2, checkNotes, checkRelease, checkTree, cleanNote, cleanStage, copyManifest, expiresAt, expiresRefusal, indexJson, indexV2, joinSigs, notesOf, parseSigners, releaseJson, rootCopyHash, rootCopyOf, tarName, workNameIn } from "./release.mjs";
 
+// A copy of the tool in a temp tree (scripts/release/release.mjs + deploy/local/release-signers): the
+// tool finds the signers file of ITS OWN tree, so a made-up fixture text needs a tree that holds it.
+const treeDirs: string[] = [];
+const treeTool = (signersText: string | null) => {
+  const dir = mkdtempSync(join(tmpdir(), "release-tree-tool-"));
+  treeDirs.push(dir);
+  mkdirSync(join(dir, "scripts", "release"), { recursive: true });
+  writeFileSync(join(dir, "scripts", "release", "release.mjs"), readFileSync(join(process.cwd(), "scripts", "release", "release.mjs")));
+  if (signersText !== null) {
+    mkdirSync(join(dir, "deploy", "local"), { recursive: true });
+    writeFileSync(join(dir, "deploy", "local", "release-signers"), signersText);
+  }
+  return join(dir, "scripts", "release", "release.mjs");
+};
+afterAll(() => { for (const d of treeDirs) rmSync(d, { recursive: true, force: true }); });
+
 const COMMIT = "33c531a" + "1".repeat(33);
 const facts = { version: 840, commit: COMMIT, channel: "test", builtAt: "2026-11-26T19:00:00Z", node: "24.22.3", pnpm: "10.34.9", gh: "2.105.0" };
 
@@ -49,6 +65,15 @@ describe("the release tree", () => {
       "app/abs: a link to an absolute path",
       "app/node_modules/up: a link out of app/ (../../../../etc)",
       "app/out: a link out of app/ (../node/bin/node)",
+    ]);
+  });
+
+  it("refuses a link whose target goes up after a name", () => {
+    symlinkSync("a/../../node/x", join(stage, "app/after"));
+    symlinkSync("x/..", join(stage, "app/end"));
+    expect(checkTree(stage)).toEqual([
+      "app/after: a link that goes up after a name (a/../../node/x)",
+      "app/end: a link that goes up after a name (x/..)",
     ]);
   });
 
@@ -1099,7 +1124,7 @@ describe("the join of several signatures", () => {
   });
 
   it("the commands: index-v2, join-sigs, signers, root-copy", () => {
-    const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+    let tool = join(process.cwd(), "scripts", "release", "release.mjs");
     const run = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { encoding: "utf8", timeout: 60_000 });
     const stage = mkdtempSync(join(tmpdir(), "release-cli-stage-"));
     const out = mkdtempSync(join(tmpdir(), "release-cli-out-"));
@@ -1115,6 +1140,7 @@ describe("the join of several signatures", () => {
       writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, file: name, sudoers: "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n" }));
       const trust = join(keys, "trust");
       writeFileSync(trust, signers(["k1", "k2"], 1, 2));
+      tool = treeTool(readFileSync(trust, "utf8"));
       const now = join(keys, "now");
       writeFileSync(now, signers(["k1"], 0, 1));
 
@@ -1183,9 +1209,40 @@ describe("the join of several signatures", () => {
     }
   });
 
+  it("index-v2 --trust: a file that is not byte-equal to the signers file of the tool's own tree is refused, before anything is written", () => {
+    const stage = mkdtempSync(join(tmpdir(), "release-trust-stage-"));
+    const out = mkdtempSync(join(tmpdir(), "release-trust-out-"));
+    try {
+      const put = (p: string, b: string, mode = 0o644) => { mkdirSync(join(stage, p, ".."), { recursive: true }); writeFileSync(join(stage, p), b); chmodSync(join(stage, p), mode); };
+      for (const { from } of ROOT_PARTS) if (from) put(from, `text of ${from}`);
+      put("node/bin/node", "elf", 0o755);
+      put("gh/bin/gh", "elf", 0o755);
+      put("app/bin/lib/strong-root.ts", "// strong root");
+      put("app/package.json", '{"type":"module"}');
+      const name = tarName(840, COMMIT);
+      writeFileSync(join(out, name), "the tar's bytes");
+      writeFileSync(join(out, "facts.json"), JSON.stringify({ ...facts, file: name, sudoers: "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n" }));
+      const own = signers(["k1", "k2"], 1, 2);
+      const other = join(keys, "trust-other");
+      writeFileSync(other, signers(["k1", "k2"], 2, 2));
+      const same = join(keys, "trust-same");
+      writeFileSync(same, own);
+      const index = (tool: string, trust: string) => spawnSync(process.execPath, [tool, "index-v2", out, join(out, "facts.json"), stage, "--trust", trust], { encoding: "utf8", timeout: 60_000 });
+      const refusal = { status: 1, stderr: "✖ the --trust file is not byte-equal to deploy/local/release-signers of this tree\n" };
+      expect(index(treeTool(own), other)).toMatchObject(refusal);
+      expect(index(treeTool(null), same)).toMatchObject(refusal); // a tree without the file
+      expect(index(treeTool(`${own}# more\n`), same)).toMatchObject(refusal);
+      expect(readdirSync(out)).toEqual(["facts.json", name].sort());
+      expect(index(treeTool(own), same)).toMatchObject({ status: 0 });
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   // The second chip (aarch64): its own tar name and index names; the files of x86_64 keep theirs.
   describe("two chips: the commands", () => {
-    const tool = join(process.cwd(), "scripts", "release", "release.mjs");
+    let tool = join(process.cwd(), "scripts", "release", "release.mjs");
     const run = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { encoding: "utf8", timeout: 60_000 });
     const sudoers = "choibot ALL=(choibot-agent) NOPASSWD: /usr/local/bin/choibot-agent-exec\n";
     let stage: string, out: string;
@@ -1244,6 +1301,7 @@ describe("the join of several signatures", () => {
     it("aarch64 with the trust block of the x86_64 index: the same block, byte for byte; joined as today", () => {
       const trust = join(keys, "trust-chip");
       writeFileSync(trust, signers(["k1", "k2"], 1, 2));
+      tool = treeTool(readFileSync(trust, "utf8"));
       const x = tarName(840, COMMIT);
       writeFileSync(join(out, x), "the x86_64 tar's bytes");
       writeFileSync(join(out, "facts-x.json"), JSON.stringify({ ...facts, file: x, sudoers }));

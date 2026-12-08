@@ -20,6 +20,9 @@ import { subsWork, type BgTask } from "../../src/lib/bgWork.js";
 import { claudeHooksPath } from "./runtimes/claude.js";
 import { diffPatch, merge, discard } from "./reconcile.js";
 import { listRepos, listBranches, defaultBranch, normalizeCloneUrl, cloneArgv, safeRepoName } from "./repos.js";
+import { ADD_CLONE_MS, addRepoProblem, cloneGithub, githubSlug } from "./addrepo.js";
+import { githubAppConfig } from "../gh/appconfig.js";
+import { githubEnv } from "../gh/handoff.js";
 import { workspaceChangedFiles, workspaceDiff, workspaceDiscardFile } from "./workspace.js";
 import { readUploadPicture, saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, FILE_EXTS, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER, TYPE_BY_EXT, type UploadPicture } from "./upload.js";
 import { sniffImage } from "../chief/queue/media.js";
@@ -393,12 +396,27 @@ export function registerAgentApi(
     try {
       // execFile via runGit (NO shell): `url` is an argv element, so no shell-injection risk.
       // Rewrite bare GitHub HTTPS URLs to SSH so private-repo clones use the SSH
-      // key rather than failing on a missing username prompt.
+      // key rather than failing on a missing username prompt (with no SSH key: the
+      // HTTPS try below).
       // A hardened deployment clones a network url only, after "--" (cloneArgv).
       if (url && url.trim()) {
-        const argv = cloneArgv(normalizeCloneUrl(url), dest);
+        const first = normalizeCloneUrl(url);
+        const argv = cloneArgv(first, dest);
         if (!argv) return reply.code(400).send({ error: "clone url must be https://, ssh:// or user@host:path" });
-        await runGit(dest, argv, { timeout: 180000 });
+        // A GitHub address: today's clone, then over HTTPS with the GitHub login when the SSH
+        // clone fails (addrepo.ts). A refusal is one line with the set-up's words, not git's text.
+        const slug = githubSlug(url);
+        if (slug) {
+          const reason = await cloneGithub(slug, first, argv, dest, ADD_CLONE_MS);
+          if (reason) {
+            // The app's words only when the app's token went to git (runGit, server/gh/handoff.ts).
+            const app = githubAppConfig() !== null && (await githubEnv(process.env)) !== null;
+            console.warn(`[repos] add of ${slug} failed: ${reason}`);
+            return reply.code(400).send({ error: addRepoProblem(reason, app), reason, ...(app ? { app: true } : {}) });
+          }
+        } else {
+          await runGit(dest, argv, { timeout: ADD_CLONE_MS });
+        }
       } else {
         // console account, the new repo in the work folder: main with one empty commit. No
         // neutral pair in the global config here: the commit gets it with -c only when needed.

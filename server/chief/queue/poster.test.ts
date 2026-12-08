@@ -128,7 +128,7 @@ describe("CardPoster posts", () => {
     expect(card.chat_id).toBe(CFG.chatId);
     expect(card.message_thread_id).toBe(CFG.threadId);
     expect(card.text.split("\n")[0]).toBe("▸ choice · app-shop · agent-3ee90a02 · now");
-    expect(buttons(card.reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h"]);
+    expect(buttons(card.reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h", "Backlog"]);
     const it = await get(h, id);
     expect(it.telegram?.cardMessageId).toBe(1000);
     expect(it.telegram?.renderHash).toBe(cardRenderHash(it, CONSOLE));
@@ -339,7 +339,7 @@ describe("CardPoster edits in place", () => {
     const [e] = edits(h);
     expect(e.message_id).toBe(1000);
     expect(e.text.split("\n").pop()).toBe('★ Master suggests B — rule r_8f3k2: "app-shop token lists are explicit"');
-    expect(buttons(e.reply_markup)).toEqual(["Explicit list", "★ Indexer registry", "Other…", "Snooze 1h"]);
+    expect(buttons(e.reply_markup)).toEqual(["Explicit list", "★ Indexer registry", "Other…", "Snooze 1h", "Backlog"]);
   });
 
   it("an undo that reopens the item restores the buttons", async () => {
@@ -352,7 +352,7 @@ describe("CardPoster edits in place", () => {
     expect(edits(h)).toHaveLength(2);
     const back = edits(h)[1];
     expect(back.text).not.toContain("✓");
-    expect(buttons(back.reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h"]);
+    expect(buttons(back.reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h", "Backlog"]);
   });
 
   it("an unchanged item is not edited twice, and an item that only aged is not edited at all", async () => {
@@ -373,12 +373,32 @@ describe("CardPoster edits in place", () => {
     expect(count(h, "sendMessage")).toBe(2);
   });
 
-  it("a snooze changes nothing on the card", async () => {
+  it("a snooze only takes the Backlog button off the card (a snoozed ticket cannot go on hold); the wake puts it back", async () => {
     const h = setup();
     const id = await posted(h);
+    const text = h.bot.sent("sendMessage")[0].text;
     await patch(h, id, (i) => ({ ...i, status: "snoozed", snoozedUntil: clock + 3_600_000 }));
     await h.poster.idle();
-    expect(h.attempts).toEqual(["sendMessage"]);
+    expect(h.attempts).toEqual(["sendMessage", "editMessageText"]);
+    expect(edits(h)[0].text).toBe(text);
+    expect(buttons(edits(h)[0].reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h"]);
+    await patch(h, id, (i) => { const { snoozedUntil: _woken, ...rest } = i; return { ...rest, status: "open" }; });
+    await h.poster.idle();
+    expect(buttons(edits(h)[1].reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h", "Backlog"]);
+  });
+
+  it("a ticket on hold: the card says On hold. and has Back to the Queue; back in the Queue, the open card again", async () => {
+    const h = setup();
+    const id = await posted(h);
+    await patch(h, id, (i) => ({ ...i, status: "snoozed", backlog: { at: clock } }));
+    await h.poster.idle();
+    expect(edits(h)).toHaveLength(1);
+    expect(edits(h)[0].text.split("\n").at(-1)).toBe("On hold.");
+    expect(buttons(edits(h)[0].reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Back to the Queue"]);
+    await patch(h, id, (i) => { const { backlog: _left, ...rest } = i; return { ...rest, status: "open" }; });
+    await h.poster.idle();
+    expect(edits(h)[1].text).toBe(h.bot.sent("sendMessage")[0].text);
+    expect(buttons(edits(h)[1].reply_markup)).toEqual(["Explicit list", "Indexer registry", "Other…", "Snooze 1h", "Backlog"]);
   });
 
   it("a new poster over the same items (a restart) edits nothing when telegram.renderHash matches", async () => {
@@ -600,10 +620,10 @@ describe("CardPoster permanent refusals, backoff and the per-tick cap", () => {
     await h.poster.idle();
     const [first, second] = h.bot.sent("sendMessage");
     expect(h.bot.sent("sendMessage")).toHaveLength(2);
-    expect(buttons(first.reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h"]);
+    expect(buttons(first.reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h", "Backlog"]);
     expect(second.reply_markup).toEqual({ inline_keyboard: [
       [{ text: "Changes…", callback_data: `q:c:${id}` }],
-      [{ text: "Snooze 1h", callback_data: `q:s:${id}` }],
+      [{ text: "Snooze 1h", callback_data: `q:s:${id}` }, { text: "Backlog", callback_data: `q:h:${id}` }],
     ] });
     expect(second.text).toBe(first.text);
     const it = await get(h, id);
@@ -798,10 +818,10 @@ describe("CardPoster 2b carry-overs: message budget, age order, media refusals, 
     await h.poster.idle();
     expect(edits(h)).toHaveLength(2);
     const [first, second] = edits(h);
-    expect(buttons(first.reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h"]);
+    expect(buttons(first.reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h", "Backlog"]);
     expect(second.reply_markup).toEqual({ inline_keyboard: [
       [{ text: "Changes…", callback_data: `q:c:${id}` }],
-      [{ text: "Snooze 1h", callback_data: `q:s:${id}` }],
+      [{ text: "Snooze 1h", callback_data: `q:s:${id}` }, { text: "Backlog", callback_data: `q:h:${id}` }],
     ] });
     expect(second.text).toBe(first.text);
     const it = await get(h, id);
@@ -848,7 +868,7 @@ describe("CardPoster 2b carry-overs: message budget, age order, media refusals, 
     expect(h.logs).toEqual([expect.stringContaining("Unauthorized")]);
     await tickAfter(h, 30_000);
     expect(edits(h)).toHaveLength(3);
-    expect(buttons(edits(h)[2].reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h"]);
+    expect(buttons(edits(h)[2].reply_markup)).toEqual(["Changes…", "Open PR", "Snooze 1h", "Backlog"]);
     const it = await get(h, id);
     expect(it.telegram?.renderHash).toBe(cardRenderHash(it, CONSOLE, RULE));
   });
@@ -977,11 +997,14 @@ describe("cardRenderHash", () => {
     expect(h1).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it("changes with what the card shows: a recommend, an answer, a new keyboard URL; not with a snooze", () => {
+  it("changes with what the card shows: a recommend, an answer, a new keyboard URL, a snooze (no Backlog button), a hold; not with the snooze's end", () => {
     const open = cardRenderHash(base(), CONSOLE);
     expect(cardRenderHash(base({ recommend: RECOMMEND }), CONSOLE)).not.toBe(open);
     expect(cardRenderHash(answered(base()), CONSOLE)).not.toBe(open);
-    expect(cardRenderHash(base({ status: "snoozed", snoozedUntil: clock + 1 }), CONSOLE)).toBe(open);
+    const snoozed = cardRenderHash(base({ status: "snoozed", snoozedUntil: clock + 1 }), CONSOLE);
+    expect(snoozed).not.toBe(open);
+    expect(cardRenderHash(base({ status: "snoozed", snoozedUntil: clock + 7_200_000 }), CONSOLE)).toBe(snoozed);
+    expect(cardRenderHash(base({ status: "snoozed", backlog: { at: clock } }), CONSOLE)).not.toBe(open);
     const pr = base({ kind: "pr", choice: undefined, pr: { local: { repo: "r", branch: "b" } } });
     expect(cardRenderHash(pr, CONSOLE)).not.toBe(cardRenderHash(pr, "https://other.test"));
     expect(cardRenderHash(base({ telegram: { cardMessageId: 5, renderHash: "x" }, updatedAt: 9 }), CONSOLE)).toBe(open);

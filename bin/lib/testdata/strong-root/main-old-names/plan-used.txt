@@ -79,7 +79,10 @@ folder /srv/choibot/services (choibot:choibot-shared 2750): mkdir, or a real fol
 runuser -u choibot -- install -d -m 2770 /opt/choibot/widgets
 runuser -u choibot -- chgrp choibot-shared /opt/choibot/widgets
 runuser -u choibot -- chmod 2770 /opt/choibot/widgets
-runuser -u choibot -- setfacl -R -m g:choibot-shared:rwX -m d:g:choibot-shared:rwX /opt/choibot/widgets
+runuser -u choibot -- sh -c 'a="g:$2:rwX"
+me=$(id -u) && top=$(cd -P -- "$1" && pwd -P) || exit 1
+find "$top" -type d \( -user "$me" -execdir setfacl -P -m "$a" -m "d:$a" -- {} + , ! \( -readable -executable \) -prune \) || exit 1
+find "$top" -type d ! \( -readable -executable \) -prune -o ! -type d ! -type l -user "$me" -execdir setfacl -P -m "$a" -- {} +' sh /opt/choibot/widgets choibot-shared
 runuser -u choibot -- test -d /srv/choibot/workspace -a -O /srv/choibot/workspace
 runuser -u choibot -- chgrp choibot-shared /srv/choibot/workspace
 runuser -u choibot -- chmod 2750 /srv/choibot/workspace
@@ -211,8 +214,9 @@ for x in $4; do if [ -e "$x/sshd" ] || [ -L "$x/sshd" ]; then s=$x/sshd; break; 
 [ -n "$s" ] || { echo "No sshd on this server: no change for SSH."; exit 0; }
 for x in "$d"/.strong-*; do if [ -e "$x" ] || [ -L "$x" ]; then echo "A file of an earlier run of this step that was stopped: $x. This step leaves it as it is."; fi; done
 if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file. Look at it, then run the set-up again. This step changed nothing."; exit 1; fi
-first() { printf %s "$1" | head -n 1; }
+first() { printf %s "$1" | head -n 1 | tr -d "\r"; }
 if ! out=$("$s" -t 2>&1); then
+  out=${out%"$c"}
   case $out in
     *"Missing privilege separation directory: $p") ;;
     *) echo "sshd -t fails before any change, and this step changed nothing: $(first "$out")"; exit 1;;

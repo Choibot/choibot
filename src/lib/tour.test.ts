@@ -94,6 +94,8 @@ describe("roomAt: the room of what the page shows", () => {
     expect(roomAt("recurring", false)).toBe("recurring");
     expect(roomAt("server", false)).toBe("server");
     expect(roomAt("queue", false)).toBe("queue");
+    // The Work page is a row of the Queue room.
+    expect(roomAt("work", false)).toBe("queue");
     expect(roomAt("master", false)).toBe("master");
     expect(roomAt("lead", false)).toBe("leads");
   });

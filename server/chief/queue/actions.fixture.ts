@@ -62,6 +62,8 @@ export function harness(root: string, now: () => number, o: { failDecision?: boo
   return {
     root, store, rules, decisions, audit, rulesFile, decisionsFile, auditFile, changes, steps, kicks, logs,
     queued: () => queued,
+    // Item locks held right now (for a fake dep that records its own step).
+    depth: () => held,
     // The QueueActions deps `deliverer` and `log`.
     kicker: { kick: (id: string) => { step(`kick ${id}`); kicks.push(id); } },
     log: (s: string) => { logs.push(s); },

@@ -11,8 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as Console from "../../server/chief/homeslayout.js";
 import { SSHD_DIRS, SSHD_DROPIN } from "./agentjobs.js";
 import {
-  COPY_DIRS, COPY_FILES, FIXED_PATH, HELPER_SESSIONS_LINE, HELPER_SESSIONS_SH, HOMES_DONE, HOMES_ENTRIES, HOMES_FILE_CHECK, JOBS_DENY, LOADED_NAMES, SSH_DENY,
-  RESTART_SESSIONS_LINE, SESSIONS_MARK, STRONG_DEFAULTS, USER_RE,
+  COPY_DIRS, COPY_FILES, FIXED_PATH, HELPER_SESSIONS_LINE, HELPER_SESSIONS_SH, HOMES_DONE, HOMES_ENTRIES, HOMES_FILE_CHECK, JOBS_DENY, LOADED_NAMES, SSH_DENY, SSHD_FOLDER,
+  RESTART_SESSIONS_LINE, SESSIONS_MARK, SHARED_ACL_SH, STRONG_DEFAULTS, USER_RE,
   CORE_COMMENT, CORE_KNOWN_SH, CORE_SOCKET_SH, applyPlan, chiefGroupProblem, chiefHomes, chiefTmpDir, confWithKeys, helperConfText, findOldHomes, findStrays, homesLayoutProblem, homesPlan, homesRefusal,
   homesRootMode, homesRootWant, layoutNow, movedDir, moveStrays, noTrailingSlash, planText, runRootCopy, strongPlan, sudoersWithCore,
   type Action, type CopyFs, type DirAction, type Exec, type HomesFs, type LayoutAction, type LayoutFs, type LayoutStat, type Proc, type Step,
@@ -161,6 +161,9 @@ function chainProblems(steps: Step[], chain: string[], group: string): { problem
         set(target, undefined, /^[0-7]+$/.test(m) ? parseInt(m, 8) : NaN, what);
       } else if (cmd === "setfacl" && chain.includes(target)) {
         problems.push(`${what}: an ACL on ${target}`);
+      } else if (cmd === "sh" && a.run[2] === SHARED_ACL_SH && chain.includes(a.run[4])) {
+        // The access list of a shared folder ($1 of the script).
+        problems.push(`an ACL on ${a.run[4]}`);
       }
     }
   }
@@ -774,15 +777,17 @@ describe("SSH_DENY, with a fake sshd and a fake systemctl", () => {
   // sshd -t: fails with $SSHD_T_FAIL; with SSHD_T_PRIVSEP while $P is not a folder ("always":
   // each time; SSHD_T_PRIVSEP_TAIL goes after the folder's name; SSHD_T_WARN: a line before); with SSHD_T_FAIL_NEW while the drop-in holds the wanted line. sshd -T as a login
   // of one account: the names of the drop-in's line when it is "included" (SSHD_INCLUDE=1), and
-  // those of the main config (SSHD_MAIN).
+  // those of the main config (SSHD_MAIN). SSHD_CR=1: each line on stderr ends with CR LF, as the
+  // real sshd writes it (its log to stderr).
   const SSHD = [
     "#!/bin/sh",
     'printf "%s\\n" "$*" >> "$T/sshd.log"',
+    'e() { if [ -n "$SSHD_CR" ]; then printf "%s\\r\\n" "$1" >&2; else printf "%s\\n" "$1" >&2; fi; }',
     'case "$1" in',
-    '  -t) [ -n "$SSHD_T_WARN" ] && echo "$SSHD_T_WARN" >&2',
-    '      if [ -n "$SSHD_T_PRIVSEP" ] && { [ "$SSHD_T_PRIVSEP" = always ] || [ ! -d "$P" ]; }; then echo "Missing privilege separation directory: $P$SSHD_T_PRIVSEP_TAIL" >&2; exit 255; fi',
-    '      if [ -n "$SSHD_T_FAIL" ]; then echo "$SSHD_T_FAIL" >&2; echo "a second line" >&2; exit 255; fi',
-    '      if [ -n "$SSHD_T_FAIL_NEW" ] && grep -qx "DenyUsers choibot-agent choibot-chief" "$DROP" 2>/dev/null; then echo "$SSHD_T_FAIL_NEW" >&2; exit 255; fi',
+    '  -t) [ -n "$SSHD_T_WARN" ] && e "$SSHD_T_WARN"',
+    '      if [ -n "$SSHD_T_PRIVSEP" ] && { [ "$SSHD_T_PRIVSEP" = always ] || [ ! -d "$P" ]; }; then e "Missing privilege separation directory: $P$SSHD_T_PRIVSEP_TAIL"; exit 255; fi',
+    '      if [ -n "$SSHD_T_FAIL" ]; then e "$SSHD_T_FAIL"; e "a second line"; exit 255; fi',
+    '      if [ -n "$SSHD_T_FAIL_NEW" ] && grep -qx "DenyUsers choibot-agent choibot-chief" "$DROP" 2>/dev/null; then e "$SSHD_T_FAIL_NEW"; exit 255; fi',
     '      exit 0;;',
     '  -T) [ "$2" = -C ] || exit 1',
     '      if [ "$SSHD_INCLUDE" = 1 ] && [ -f "$DROP" ]; then read -r k rest < "$DROP"; for n in $rest; do echo "denyusers $n"; done; fi',
@@ -985,6 +990,29 @@ describe("SSH_DENY, with a fake sshd and a fake systemctl", () => {
     // Only a line that ends with the folder's name counts: another folder is a failure.
     expect(run({ SSHD_T_PRIVSEP: "1", SSHD_T_PRIVSEP_TAIL: "-other" })).toEqual({ code: 1, lines: [firstFail(`Missing privilege separation directory: ${privsep}-other`)] });
     expect(existsSync(privsep)).toBe(false);
+  });
+
+  it("sshd ends each line of its stderr with CR LF (the real sshd does): the step makes the folder in the same way, and no line of the step holds a CR", () => {
+    const made = `sshd -t asks for its folder ${privsep}: made it (root:root 0755).`;
+    expect(run({ SSHD_T_PRIVSEP: "1", SSHD_CR: "1" })).toEqual({ code: 0, lines: [made, changeLine(), reloaded, result()] });
+    expect(statSync(privsep).isDirectory()).toBe(true);
+    expect(statSync(privsep).mode & 0o7777).toBe(0o755);
+    expect(log("sshd.log").slice(0, 3)).toEqual(["-t", "-t", "-t"]);
+    // A warning line before it (also with CR LF) does not count.
+    rmSync(privsep, { recursive: true });
+    rmSync(drop);
+    expect(run({ SSHD_T_PRIVSEP: "1", SSHD_CR: "1", SSHD_T_WARN: "line 9: Deprecated option UsePrivilegeSeparation" }).lines[0]).toBe(made);
+    // Another folder is still a failure, and its line has no CR.
+    rmSync(privsep, { recursive: true });
+    rmSync(drop);
+    expect(run({ SSHD_T_PRIVSEP: "1", SSHD_CR: "1", SSHD_T_PRIVSEP_TAIL: "-other" })).toEqual({ code: 1, lines: [firstFail(`Missing privilege separation directory: ${privsep}-other`)] });
+    expect(existsSync(privsep)).toBe(false);
+    // The three lines that quote sshd: no CR in them.
+    expect(run({ SSHD_T_PRIVSEP: "always", SSHD_CR: "1" })).toEqual({ code: 1, lines: [made, `sshd -t still fails, and this step changed nothing else: Missing privilege separation directory: ${privsep}`] });
+    rmSync(privsep, { recursive: true });
+    expect(run({ SSHD_T_FAIL: "line 1: Bad configuration option", SSHD_CR: "1" })).toEqual({ code: 1, lines: [firstFail("line 1: Bad configuration option")] });
+    expect(run({ SSHD_T_FAIL_NEW: "line 1: Bad configuration option", SSHD_CR: "1" })).toEqual({ code: 1, lines: [changeLine(), `sshd -t fails with the new file (line 1: Bad configuration option).${removed()}`] });
+    expect(entries()).toEqual([]);
   });
 
   it("the file has no effect (no Include of its folder, or one inside a Match block): a new file is removed, an old file gets its old text again, a file that was there with the line stays; the line names what to add; no reload", () => {
@@ -1245,6 +1273,143 @@ describe("SSH_DENY, with a fake sshd and a fake systemctl", () => {
       rmSync(main);
       expect(run()).toEqual({ code: 1, lines: [`${main} cannot be read as a file. Look at the sshd config, then run this step again.${NOTHING}`] });
       expect(entries()).toEqual([]);
+    });
+  });
+
+  describe("SSHD_FOLDER, the first step of a root copy", () => {
+    const folder = (env: Record<string, string> = {}, dirs = bin): { code: number | null; lines: string[] } => {
+      const r = spawnSync("/bin/sh", ["-c", SSHD_FOLDER, "sh", dirs, privsep], {
+        encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, T: t, DROP: drop, P: privsep, ...env } as unknown as NodeJS.ProcessEnv,
+      });
+      return { code: r.status, lines: `${r.stdout}${r.stderr}`.split("\n").filter(Boolean) };
+    };
+    const made = () => `sshd -t asks for its folder ${privsep}: made it (root:root 0755).`;
+    const asks = () => `Missing privilege separation directory: ${privsep}`;
+
+    it("the same text as the ssh step for the two shared pieces: no second copy", () => {
+      const [head, find, none, ...asked] = SSHD_FOLDER.split("\n");
+      expect(head).toBe('p=$2 s="" c=$(printf "\\r")');
+      expect(none).toBe('[ -n "$s" ] || exit 0');
+      const deny = SSH_DENY.split("\n");
+      expect(deny).toContain(find.replace('"$1"', '"$4"').replace("$1;", "$4;"));
+      const at = deny.indexOf(asked[0]);
+      expect(at).toBeGreaterThan(0);
+      expect(deny.slice(at, at + asked.length)).toEqual(asked);
+      expect(asked.at(-1)).toBe("fi");
+    });
+
+    it("sshd -t asks for its folder: made (root:root 0755) with one line, and sshd -t runs again; the same with CR LF and with a warning line before", () => {
+      const envs: Record<string, string>[] = [{}, { SSHD_CR: "1" }, { SSHD_CR: "1", SSHD_T_WARN: "line 9: Deprecated option UsePrivilegeSeparation" }];
+      for (const env of envs) {
+        expect(folder({ SSHD_T_PRIVSEP: "1", ...env })).toEqual({ code: 0, lines: [made()] });
+        expect(lstatSync(privsep).isDirectory()).toBe(true);
+        expect(lstatSync(privsep).mode & 0o7777).toBe(0o755);
+        expect(log("chown.log")).toEqual([`root:root -- ${privsep}`]);
+        expect(log("sshd.log")).toEqual(["-t", "-t"]);
+        // A second run: the folder is there, sshd -t passes, no line and no change.
+        expect(folder({ SSHD_T_PRIVSEP: "1", ...env })).toEqual({ code: 0, lines: [] });
+        expect(log("chown.log")).toHaveLength(1);
+        rmSync(privsep, { recursive: true });
+        rmSync(join(t, "chown.log"));
+        rmSync(join(t, "sshd.log"));
+      }
+    });
+
+    it("sshd -t passes, or no sshd in the folders: no line and no change", () => {
+      expect(folder()).toEqual({ code: 0, lines: [] });
+      expect(log("sshd.log")).toEqual(["-t"]);
+      mkdirSync(join(t, "empty"));
+      // The sshd on PATH does not count: only the folders of the step.
+      expect(folder({ SSHD_T_PRIVSEP: "always" }, join(t, "empty"))).toEqual({ code: 0, lines: [] });
+      expect(log("sshd.log")).toEqual(["-t"]);
+      expect(existsSync(privsep)).toBe(false);
+      expect(log("chown.log")).toEqual([]);
+    });
+
+    it("a name of another type at the folder's path: said, the step fails, and the name and what a link names stay as they are", () => {
+      // A file.
+      writeFileSync(privsep, "x\n");
+      expect(folder({ SSHD_T_PRIVSEP: "always" })).toEqual({ code: 1, lines: [firstFail(asks())] });
+      expect(readFileSync(privsep, "utf8")).toBe("x\n");
+      rmSync(privsep);
+      // A link to a folder: nothing is made in it, and its mode stays.
+      const other = join(t, "other");
+      mkdirSync(other, { mode: 0o700 });
+      symlinkSync(other, privsep);
+      expect(folder({ SSHD_T_PRIVSEP: "always", SSHD_CR: "1" })).toEqual({ code: 1, lines: [firstFail(asks())] });
+      expect(lstatSync(privsep).isSymbolicLink()).toBe(true);
+      expect(statSync(other).mode & 0o7777).toBe(0o700);
+      expect(readdirSync(other)).toEqual([]);
+      rmSync(privsep);
+      // A link to a name that is not there: the name is not made.
+      symlinkSync(join(t, "gone"), privsep);
+      expect(folder({ SSHD_T_PRIVSEP: "1" })).toEqual({ code: 1, lines: [firstFail(asks())] });
+      expect(lstatSync(privsep).isSymbolicLink()).toBe(true);
+      expect(existsSync(join(t, "gone"))).toBe(false);
+      expect(log("chown.log")).toEqual([]);
+    });
+
+    it("sshd -t fails for another cause, or still fails with the folder: said with the ssh step's words, and the step fails", () => {
+      expect(folder({ SSHD_T_FAIL: "line 1: Bad configuration option", SSHD_CR: "1" })).toEqual({ code: 1, lines: [firstFail("line 1: Bad configuration option")] });
+      expect(folder({ SSHD_T_PRIVSEP: "1", SSHD_T_PRIVSEP_TAIL: "-other" })).toEqual({ code: 1, lines: [firstFail(`${asks()}-other`)] });
+      expect(existsSync(privsep)).toBe(false);
+      expect(log("chown.log")).toEqual([]);
+      expect(folder({ SSHD_T_PRIVSEP: "always" })).toEqual({ code: 1, lines: [made(), `sshd -t still fails, and this step changed nothing else: ${asks()}`] });
+      rmSync(privsep, { recursive: true });
+      // The folder cannot get its owner: it is removed again.
+      expect(folder({ SSHD_T_PRIVSEP: "1", CHOWN_FAIL: privsep })).toEqual({ code: 1, lines: [`sshd -t asks for its folder ${privsep}, and it cannot get the owner root. This step changed nothing.`] });
+      expect(existsSync(privsep)).toBe(false);
+    });
+
+    // The plan of a root copy, run with sshd's folder missing. The folder's command runs for real
+    // (with the stand-in sshd); each other command is a fake that passes, but for `failAt`.
+    const runCopy = (failAt: (argv: string[]) => boolean): { code: number; log: string[]; calls: string[] } => {
+      const envFile = join(t, "console.env");
+      writeFileSync(envFile, "PORT=1\n");
+      const calls: string[] = [];
+      const exec: Exec = (argv, x = {}) => {
+        calls.push(argv[2] === SSHD_FOLDER ? "sshd-folder" : argv.join(" "));
+        if (argv[2] === SSHD_FOLDER) {
+          const r = spawnSync("/bin/sh", argv.slice(1), { encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, T: t, DROP: drop, P: privsep, SSHD_T_PRIVSEP: "1", SSHD_CR: "1" } as unknown as NodeJS.ProcessEnv });
+          return { code: r.status ?? 1, out: `${r.stdout}${r.stderr}` };
+        }
+        if (failAt(argv)) return { code: 1, out: "setfacl: data.json: Operation not permitted\n" };
+        if (argv[0] === "id" && argv[1] === "-u") return { code: 0, out: argv.at(-1) === "choibot-chief" ? "1002\n" : "1001\n" };
+        if (argv[0] === "timeout" && x.as) return { code: 0, out: readFileSync(argv.at(-1)!, "utf8") };
+        return { code: 0, out: "" };
+      };
+      const out: string[] = [];
+      const code = applyPlan(strongPlan({ ...FACTS, envFile }, { ...STRONG_DEFAULTS, sshdDirs: bin, sshdPrivsep: privsep }, undefined, { copy: COPY }), {
+        exec, envFile, log: (s) => out.push(s), writeFile: () => {}, dir: () => null,
+        strays: () => ({ lines: [], stuck: [], why: null }), layout: () => null,
+      });
+      return { code, log: out, calls };
+    };
+
+    it("a root copy whose shared step fails: sshd's folder is there after the run, for the ssh step of a later run in the same boot", () => {
+      expect(existsSync(privsep)).toBe(false);
+      const r = runCopy((argv) => argv[2] === SHARED_ACL_SH);
+      expect(r.code).toBe(1);
+      const steps = r.log.filter((l) => l.startsWith("→ ")).map((l) => l.slice(2, l.indexOf(":")));
+      expect(steps[0]).toBe("sshd-folder");
+      expect(steps.at(-1)).toBe("shared");
+      expect(steps).not.toContain("ssh");
+      expect(r.log.at(-1)).toMatch(/^✖ shared: The access list of \/opt\/choibot\/widgets is not set on each entry of choibot\./);
+      // The folder was made by the first command of the run, and the run says it.
+      expect(r.calls[0]).toBe("sshd-folder");
+      expect(r.log[1]).toBe(`    ${made()}`);
+      expect(lstatSync(privsep).isDirectory()).toBe(true);
+      expect(lstatSync(privsep).mode & 0o7777).toBe(0o755);
+      expect(log("chown.log")).toEqual([`root:root -- ${privsep}`]);
+    });
+
+    it("a root copy whose stopped check fails: the folder is there too; a first set-up has no such step", () => {
+      const r = runCopy((argv) => argv[0] === "bash" && (argv[2] ?? "").startsWith("systemctl is-active --quiet"));
+      expect(r.code).toBe(1);
+      expect(r.log.at(-1)).toMatch(/^✖ stopped: /);
+      expect(r.calls).toHaveLength(2);
+      expect(lstatSync(privsep).isDirectory()).toBe(true);
+      expect(strongPlan(FACTS).map((s) => s.id)).not.toContain("sshd-folder");
     });
   });
 });

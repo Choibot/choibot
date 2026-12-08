@@ -141,6 +141,20 @@ describe("Deliverer.tick", () => {
     expect(f.changes.slice(seen)).toEqual([expect.objectContaining({ id, status: "open" })]);
   });
 
+  it("a ticket on hold (no snoozedUntil) is never woken by the scan, however late", async () => {
+    const f = await setup();
+    const { id } = await f.store.add(choice(W));
+    await patch(f.store, id, (it) => ({ ...it, status: "snoozed", backlog: { at: clock } }));
+    const before = await get(f.store, id);
+    const seen = f.changes.length;
+    for (const t of [clock + 1, clock + 30 * DAY, Number.MAX_SAFE_INTEGER]) {
+      clock = t;
+      await f.deliverer.tick();
+    }
+    expect(await get(f.store, id)).toEqual(before);
+    expect(f.changes.slice(seen)).toEqual([]);
+  });
+
   it("a delivered user answer gets closedAt only once the undo window has passed", async () => {
     const f = await setup();
     const { id } = await f.store.add(choice(W));
@@ -183,6 +197,16 @@ describe("Deliverer.tick", () => {
     await f.sessions.delete(W);
     await f.deliverer.tick();
     expect(await get(f.store, id)).toMatchObject({ status: "withdrawn", lastError: "agent-gone", closedAt: clock });
+  });
+
+  it("a ticket on hold whose agent is gone is withdrawn agent-gone and keeps its backlog mark", async () => {
+    const f = await setup();
+    const { id } = await f.store.add(choice(W));
+    await patch(f.store, id, (it) => ({ ...it, status: "snoozed", backlog: { at: clock - DAY } }));
+    await f.sessions.delete(W);
+    await f.deliverer.tick();
+    expect(await get(f.store, id)).toMatchObject({ status: "withdrawn", lastError: "agent-gone", closedAt: clock, backlog: { at: clock - DAY } });
+    expect(sortOpen(await f.store.list(), Number.MAX_SAFE_INTEGER)).toEqual([]);
   });
 
   it("a half-written record file (`{\"id\":`: load null, exists true) → the item stays open", async () => {
@@ -334,6 +358,21 @@ describe("Deliverer.tick", () => {
     }
     await f.deliverer.tick();
     for (const id of [open, shut]) expect(readdirSync(join(f.store.mediaDir, id)).sort()).toEqual(["a1-1.png", "d-00000000000000bb.png"]);
+  });
+
+  it("retention: a ticket on hold whose agent is gone stays in the backlog past 30 days; a plain one goes", async () => {
+    const f = await setup();
+    const held = (await f.store.add(choice(W))).id;
+    const plain = (await f.store.add(choice(W))).id;
+    await patch(f.store, held, (it) => ({ ...it, status: "withdrawn", lastError: "agent-gone", closedAt: clock - 31 * DAY, backlog: { at: clock - 40 * DAY } }));
+    await patch(f.store, plain, (it) => ({ ...it, status: "withdrawn", lastError: "agent-gone", closedAt: clock - 31 * DAY }));
+    // Closed another way (its PR closed) with the mark left on it: not in the backlog, so it goes.
+    const closed = (await f.store.add(choice(W))).id;
+    await patch(f.store, closed, (it) => ({ ...it, status: "withdrawn", lastError: "closed", closedAt: clock - 31 * DAY, backlog: { at: clock - 40 * DAY } }));
+    await f.deliverer.tick();
+    expect(await f.store.get(held)).toMatchObject({ status: "withdrawn", lastError: "agent-gone", backlog: { at: clock - 40 * DAY } });
+    expect(await f.store.get(plain)).toBeNull();
+    expect(await f.store.get(closed)).toBeNull();
   });
 
   it("retention: a ticket shared outside stays until the user stops sharing it", async () => {

@@ -24,11 +24,17 @@ const ageText = (t: Strip, now: number): string => { const a = ageOf(t, now); re
 const allStrips = (n: Nest | undefined): Strip[] => (n ? [...n.own, ...n.workers.flatMap((w) => w.tickets)] : []);
 
 // Own and workers' strips that wait: "turn" by age (oldest first), then "snoozed" (first to end first).
+// A ticket on hold ("hold") does not wait: heldStrips.
 export function waitingStrips(n: Nest | undefined): Strip[] {
   const all = allStrips(n);
   const turn = all.filter((t) => t.kind === "turn").sort((a, b) => a.at - b.at);
   const snoozed = all.filter((t) => t.kind === "snoozed").sort((a, b) => (a.until ?? 0) - (b.until ?? 0));
   return [...turn, ...snoozed];
+}
+
+// Own and workers' strips of tickets on hold, by age (oldest first).
+export function heldStrips(n: Nest | undefined): Strip[] {
+  return allStrips(n).filter((t) => t.kind === "hold").sort((a, b) => a.at - b.at);
 }
 
 export function answeredStrips(n: Nest | undefined): Strip[] {
@@ -59,6 +65,7 @@ function openWord(w: NestWorker): Exclude<WorkerWord, "closed"> {
 export function stripLine(t: Strip, now: number): string {
   if (t.kind === "turn") return t.title + ageText(t, now);
   if (t.kind === "snoozed") return t.until ? `${t.title} · snoozed until ${clockText(t.until, now)}` : `${t.title} · snoozed`;
+  if (t.kind === "hold") return `${t.title} · on hold`;
   return t.title;
 }
 

@@ -24,6 +24,8 @@ import { isAgentGone, isPinKept } from "./sections.js";
 import type { QueueStore } from "./store.js";
 import { isAgentItem, isRuleSuggestion, type AgentItem, type Answer, type AnswerImage, type Delivery, type QueueItem } from "./types.js";
 import { pruneDrafts, saveDraft, takeDrafts, type TakeDeps } from "./answerImages.js";
+import { goneHeld, holdable, onHold, withoutBacklog } from "./backlog.js";
+import type { HoldLines, HoldMove } from "./holdline.js";
 
 export type ActionResult = { code: 200; item: QueueItem } | { code: 400 | 403 | 404 | 409 | 503; body: Record<string, unknown> };
 
@@ -48,6 +50,8 @@ export type QueueActionsDeps = {
     replace: (siteId: string, targetId: string, device: string) => Promise<{ ok: true } | { ok: false; code: number; error: string }>;
     done?: (siteId: string, targetId?: string) => Promise<"kept" | "replaced" | null>;
   };
+  // The one line to the ticket's agent after a hold or a back (holdline.ts). Absent: no line.
+  holdLines?: Pick<HoldLines, "send">;
   now?: () => number; log?: (s: string) => void;
 };
 
@@ -118,14 +122,14 @@ export function correctionOf(item: QueueItem, a: Pick<Answer, "value" | "text">)
 }
 
 // The answer commit (spec §5.1, decision 50): the next answerSeq, the answer,
-// and a fresh `delivery` slot whose msgId names that seq. A snooze ends here,
-// whatever the path (tab, Telegram, auto). A user answer also ends a wait for
-// a Telegram reply in this same write; an auto answer keeps it, so the awaited
-// reply still reaches answerUser, where it beats a held auto (spec §5.6). An
-// item with no `telegram` gets none.
+// and a fresh `delivery` slot whose msgId names that seq. A snooze or a hold
+// (backlog.ts) ends here, whatever the path (tab, Telegram, auto). A user
+// answer also ends a wait for a Telegram reply in this same write; an auto
+// answer keeps it, so the awaited reply still reaches answerUser, where it
+// beats a held auto (spec §5.6). An item with no `telegram` gets none.
 export function withAnswer(item: QueueItem, a: Answer, slot: Omit<Delivery, "msgId">): QueueItem {
   const seq = nextAnswerSeq(item);
-  const { snoozedUntil: _ended, ...rest } = item;
+  const { snoozedUntil: _ended, backlog: _left, ...rest } = item;
   const next: QueueItem = { ...rest, status: a.by === "master" ? "auto" : "answered", answer: a, answerSeq: seq,
     delivery: { msgId: answerMsgId(item, seq), ...slot } };
   if (a.by === "user" && item.telegram?.awaiting !== undefined) {
@@ -301,7 +305,7 @@ export class QueueActions {
     if (v.images) return refuse(400, "a rule suggestion takes no images");
     const ruleId = item.rule!.id;
     const changed = async (why: string): Promise<ActionResult> => {
-      const { snoozedUntil: _ended, ...rest } = item;
+      const { snoozedUntil: _ended, backlog: _left, ...rest } = item;
       const next: QueueItem = { ...rest, status: "withdrawn", lastError: RULE_CHANGED, closedAt: this.now() };
       await this.d.store.write(next);
       return refuse(409, why, next);
@@ -396,7 +400,8 @@ export class QueueActions {
       if (opts.expectSeq !== undefined && opts.expectSeq !== item.answerSeq) return refuse(409, "stale undo", item);
       // The scanner closes an answer only once its window passed (§5.1).
       if (this.now() - a.at > this.d.undoMs || item.closedAt !== undefined) return refuse(409, "undo window passed", item);
-      const { answer: _undone, delivery, recommend: _cleared, ...rest } = item;
+      // It reopens in the Queue, not on hold: an answer already dropped the mark (withAnswer).
+      const { answer: _undone, delivery, recommend: _cleared, backlog: _left, ...rest } = item;
       const next: QueueItem = { ...rest, status: "open", history: [...item.history, a] };
       const plan = this.cancelOrWithdraw(item, delivery);
       // No new withdrawal keeps the slot as it is: one not yet delivered still
@@ -462,6 +467,8 @@ export class QueueActions {
       // An answered item would reopen with its answer still set (decision 50).
       // Checked first, so an answered item always gets 409 with the item.
       if (!isOpen(item)) return alreadyAnswered(item);
+      // A ticket on hold has no end: Back to the Queue first (backlog.ts).
+      if (onHold(item)) return refuse(409, "on-hold", item);
       if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > SNOOZE_MAX_MINUTES) {
         return refuse(400, `minutes must be a whole number from 1 to ${SNOOZE_MAX_MINUTES}`);
       }
@@ -469,6 +476,50 @@ export class QueueActions {
       await this.d.store.write(next);
       return done(next);
     });
+  }
+
+  // Move to backlog (backlog.ts): only an agent's open ticket. It is snoozed with the mark and
+  // no end, so no time wakes it. No kick: a ticket that waits for its answer owes no line.
+  async hold(id: string): Promise<ActionResult> {
+    const r = await this.locked(id, async (item) => {
+      if (!holdable(item)) return refuse(409, "not-open", item);
+      const { snoozedUntil: _none, ...rest } = item;
+      const next: QueueItem = { ...rest, status: "snoozed", backlog: { at: this.now() } };
+      await this.d.store.write(next);
+      return done(next);
+    });
+    return this.tell(r, id, "hold");
+  }
+
+  // Back to the Queue: only a ticket on hold; it is open again.
+  async back(id: string): Promise<ActionResult> {
+    const r = await this.locked(id, async (item) => {
+      if (!onHold(item)) return refuse(409, "not-on-hold", item);
+      const { snoozedUntil: _none, backlog: _left, ...rest } = item;
+      const next: QueueItem = { ...rest, status: "open" };
+      await this.d.store.write(next);
+      return done(next);
+    });
+    return this.tell(r, id, "back");
+  }
+
+  // Delete of a Backlog row whose agent is gone: only the mark goes, and the 30-day purge takes
+  // the closed row later (deliver.ts, the scan). No line: there is no agent to tell.
+  async forget(id: string): Promise<ActionResult> {
+    return this.locked(id, async (item) => {
+      if (!goneHeld(item)) return refuse(409, "not-gone-held", item);
+      const next = withoutBacklog(item);
+      await this.d.store.write(next);
+      return done(next);
+    });
+  }
+
+  // After a hold or a back that was done, outside the lock: the agent's line (holdline.ts), not
+  // awaited. A line that fails is logged, and the move stays done.
+  private tell(r: ActionResult, id: string, move: HoldMove): ActionResult {
+    const lines = this.d.holdLines;
+    if (r.code === 200 && lines) void this.attempt(id, `${move} line`, () => lines.send(id, move));
+    return r;
   }
 
   // The master's or the Coordinator's suggestion on a worker's item (spec §5.3,
@@ -510,7 +561,8 @@ export class QueueActions {
       if (!isOpen(item)) return refuse(409, "item is not open", item);
       // The start of a service: only its own buttons close it (svc/manager.ts), with its proposal.
       if (item.kind === "service" && item.service?.what === "start") return refuse(409, "use Start or Not now on this ticket", item);
-      const { snoozedUntil: _ended, ...rest } = item;
+      // A ticket on hold leaves the Backlog too.
+      const { snoozedUntil: _ended, backlog: _left, ...rest } = item;
       const next: QueueItem = { ...rest, status: "withdrawn", closedAt: this.now() };
       await this.d.store.write(next);
       return done(next);

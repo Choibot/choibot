@@ -47,6 +47,11 @@
   --warn: #e5a23a;
   --add: #4fbf6a;
   --del: #f06a6a;
+  /* The kind of a task on the Work page: a pill in a row, a dot in a menu. */
+  --k-feature: #a995ff;
+  --k-bug: #fb7388;
+  --k-infra: #2cc4d6;
+  --k-chore: #d2a35c;
 
   /* Terminal chrome (xterm canvas bg + attach/search controls). The xterm ANSI
      palette itself lives in XtermTerminal.tsx and switches in JS; keep its
@@ -122,6 +127,10 @@
   --warn: #b06d00;
   --add: #1d8a3d;
   --del: #cf2c2c;
+  --k-feature: #6a4bd6;
+  --k-bug: #d2325a;
+  --k-infra: #0a8091;
+  --k-chore: #93661a;
 
   --term-bg: var(--bg-1);
   --term-chrome: var(--bg-2);

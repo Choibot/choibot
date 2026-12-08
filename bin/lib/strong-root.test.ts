@@ -18,7 +18,7 @@ import {
   CONSOLE_GROUP_CHECK, CONSOLE_STOPPED_CHECK, COPY_DIRS, COPY_FILES, FIXED_PATH, NAMES, NODE_FROM_COPY, PRODUCT, RESTART_STEP, SUDO_KEEP,
   STDERR_MAX, STRONG_DEFAULTS, applyPlan, checkFacts, chiefId, copyRefusal, ensureSharedDir, helperConfText, servicesDirOf, sudoersText, factRefusal, factsArgv, pipeRun, planText,
   CGROUP_NAMES_MAX, COPY_ENTRIES_MAX, chiefHomes, chiefTmpDir, printable, procOf, processRefusal, readFacts, readSystemdEnv, realExec, runRootCopy, settingsRefusal, settingsText, strongPlan, systemdValues,
-  COPY_KINDS, CORE_COMMENT, CORE_KNOWN_SH, CORE_SOCKET_SH, READ_ONLY_RUNS, coreLine, homesPlan, planWrites, sudoersWithCore,
+  COPY_KINDS, CORE_COMMENT, CORE_KNOWN_SH, CORE_SOCKET_SH, READ_ONLY_RUNS, SHARED_ACL_SH, SSHD_FOLDER, coreLine, homesPlan, planWrites, sudoersWithCore,
   type Action, type CopyFs, type StrongOpts, type DirFs, type Exec, type Pipe, type Proc, type Step, type StrongFacts, type Write,
 } from "./strong-root.js";
 
@@ -295,9 +295,18 @@ describe("the plan of a root copy (H4: the update of the root parts)", () => {
     }
   });
 
-  it("the console stopped first; no fresh check, no restart; then the same steps as a first set-up", () => {
-    expect(fromCopy().map((s) => s.id)).toEqual(["stopped", "settings-check", "packages", "accounts", "tools", "private", "shared", "helper", "agent-git", "chief-git", "jobs", "ssh", "settings", "check", "sessions"]);
-    const stopped = fromCopy()[0].actions[0] as Run;
+  it("sshd's folder first, then the console stopped; no fresh check, no restart; then the same steps as a first set-up", () => {
+    expect(fromCopy().map((s) => s.id)).toEqual(["sshd-folder", "stopped", "settings-check", "packages", "accounts", "tools", "private", "shared", "helper", "agent-git", "chief-git", "jobs", "ssh", "settings", "check", "sessions"]);
+    // The first step: one command of root, the shared script with the folders of sshd and its
+    // folder. A first set-up has no such step (it has no way back).
+    expect(fromCopy()[0].actions).toHaveLength(1);
+    const folder = fromCopy()[0].actions[0] as Run;
+    expect(folder.run).toEqual(["sh", "-c", SSHD_FOLDER, "sh", STRONG_DEFAULTS.sshdDirs, "/run/sshd"]);
+    expect([folder.as, folder.unless, folder.changes, folder.say]).toEqual([undefined, undefined, undefined, true]);
+    expect(folder.writes).toEqual([{ path: "/run/sshd", kind: "effect", as: "root" }]);
+    expect(folder.fail).toBe("sshd's folder /run/sshd is not ready (the line above says why).");
+    for (const plan of [strongPlan(FACTS), strongPlan(FACTS, { ...STRONG_DEFAULTS, acceptUsed: true })]) expect(plan.some((s) => s.id === "sshd-folder")).toBe(false);
+    const stopped = fromCopy()[1].actions[0] as Run;
     expect(stopped.run).toEqual(["bash", "-c", CONSOLE_STOPPED_CHECK, "bash", "1000", NAMES.unit, "/sys/fs/cgroup"]);
     expect(stopped.fail).toBe("The console (choibot.service) runs. The update stops it before this set-up.");
   });
@@ -384,7 +393,8 @@ describe("the run of a root copy plan, with a fake exec", () => {
     const { exec, calls } = fakeExec();
     const log: string[] = [];
     expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(0);
-    expect(calls[0]).toMatch(/^bash -c systemctl is-active --quiet "user@\$1\.service" \|\| \{ echo "The user manager does not run/);
+    expect(calls[0]).toBe(`sh -c ${SSHD_FOLDER} sh ${STRONG_DEFAULTS.sshdDirs} /run/sshd`);
+    expect(calls[1]).toMatch(/^bash -c systemctl is-active --quiet "user@\$1\.service" \|\| \{ echo "The user manager does not run/);
     const text = readFileSync(join(dir, "console.env"), "utf8");
     expect(text.split("\n").slice(0, 4)).toEqual(["# mine", "PORT=3100", "AGENT_EXEC_HELPER=/usr/local/bin/choibot-agent-exec", "CHIEF_ENABLED=1"]);
     expect(Object.fromEntries(systemdValues(text))).toMatchObject({ CHIEF_AGENT_UID: "1001", CHIEF_PERSISTENT_UID: "1002", AGENT_DTACH_DIR: "/run/choibot-dtach" });
@@ -400,7 +410,7 @@ describe("the run of a root copy plan, with a fake exec", () => {
   };
   const NEW = { AGENT_EXEC_HELPER: "/usr/local/bin/choibot-agent-exec", CHIEF_AGENT_UID: "1001", AGENT_DTACH_DIR: "/run/choibot-dtach" };
 
-  it("the settings check is the second step: a file that root cannot write so that systemd reads it stops the run before any change", () => {
+  it("the settings check comes after sshd's folder and the stopped check: a file that root cannot write so that systemd reads it stops the run before any other change", () => {
     const cases: [string, string][] = [
       // U+00A0 is no white space for systemd: `#x="` is a key whose quote swallows the rest.
       ["\u00a0#x=\"\nAGENT_EXEC_HELPER=/old\n", "the quoted value of line 1 does not end"],
@@ -418,8 +428,8 @@ describe("the run of a root copy plan, with a fake exec", () => {
       const r = run(text, (argv, x) => { calls.push(argv.join(" ")); return f.exec(argv, x); });
       expect([why, r.code]).toEqual([why, 1]);
       expect(r.log).toContain(`✖ settings-check: ${join(dir, "console.env")}: ${why}. Change that, then run the set-up again.`);
-      // Only the stopped check and the read ran: no change.
-      expect(calls).toHaveLength(2);
+      // Only the step of sshd's folder, the stopped check and the read ran: no other change.
+      expect(calls).toHaveLength(3);
       expect(r.text).toBe(text);
     }
   });
@@ -552,11 +562,11 @@ describe("the run of a root copy plan, with a fake exec", () => {
     expect(log.join("\n")).toContain("the uid of choibot-agent");
   });
 
-  it("the console runs: it stops at the first step, before any change", () => {
+  it("the console runs: it stops at the stopped check, before any change but sshd's folder", () => {
     const { exec, calls } = fakeExec({ stopped: false });
     const log: string[] = [];
     expect(applyPlan(fromCopy(facts()), { exec, dir: () => null, ...NO_FS, envFile: join(dir, "console.env"), writeFile: () => {}, log: (s) => log.push(s) })).toBe(1);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect(log.join("\n")).toContain("✖ stopped: The console (choibot.service) runs. The update stops it before this set-up.");
   });
 
@@ -870,11 +880,13 @@ describe("the pinned write list, by path, kind and account", () => {
   const checkRow = (): Write => row(`${chiefHomes(O)}/.strong-check.*`, "temp", U);
   // The rows of the plan of a root copy, in plan order.
   const copyRows = (): Write[] => [
+    // The first step (sshd's folder): the effect row that the ssh step has too. Each row once.
+    row(O.sshdPrivsep, "effect", "root"),
     row(O.toolsDir, "folder", "root"),
     row(`${O.toolsDir}/bin`, "folder", "root"),
     row(`${O.toolsDir}/node`, "tree", "root"), row(`${O.toolsDir}/node.new`, "temp", "root"), row(`${O.toolsDir}/node.old`, "temp", "root"),
     row(`${O.toolsDir}/bin/gh`, "tree", "root"), row(`${O.toolsDir}/bin/gh.new`, "temp", "root"),
-    ...restRows(),
+    ...restRows().filter((w) => w.path !== O.sshdPrivsep),
     checkRow(),
   ];
 
@@ -1777,5 +1789,143 @@ describe("ensureSharedDir: an exact folder (.headless) with an access list stops
     expect(applyPlan(steps, { exec, envFile: "/opt/choibot/app/.env", log: (t) => log.push(t), dir: (x) => ensureSharedDir(x, IDS, f) })).toBe(1);
     expect(log).toEqual(["→ shared: ", `✖ shared: folder ${H.dir}\n    ${ACL_WHY}`]);
     expect(ran).toEqual([]);
+  });
+});
+
+// ---- the access list of the widgets folder (the "shared" step)
+
+// The widgets folder is the one tree that the console account and the agents' accounts both write.
+// An agent's entry there belongs to the agent's account: only that account (or root) can change its
+// access list. The command of the step runs as the console account, so it must not need a change
+// of such an entry.
+describe("the access list of the widgets folder", () => {
+  const O = STRONG_DEFAULTS;
+  const U = FACTS.user;
+  type Run = Extract<Action, { run: string[] }>;
+  const runs = (steps: Step[]): Run[] => steps.flatMap((s) => s.actions).filter((a): a is Run => "run" in a);
+  const aclRuns = (steps: Step[]): Run[] => runs(steps).filter((a) => (a.writes ?? []).some((w) => w.kind === "acl"));
+  const plans = (): [string, Step[]][] => [
+    ["set-up", strongPlan(FACTS)], ["set-up, used server", strongPlan(FACTS, { ...O, acceptUsed: true })],
+    ["copy", fromCopy()], ["homes", homesPlan(O, FACTS.app, U, COPY, "", "")],
+  ];
+
+  it("one action sets it, as the console account, with the script and the same write row", () => {
+    for (const [name, steps] of plans().slice(0, 3)) {
+      const a = aclRuns(steps);
+      expect(a.map((x) => [x.as, ...x.run]), name).toEqual([[U, "sh", "-c", SHARED_ACL_SH, "sh", FACTS.widgetsDir, O.group]]);
+      expect(a[0].writes, name).toEqual([{ path: FACTS.widgetsDir, kind: "acl", as: U }]);
+      expect(a[0].fail, name).toBe(`The access list of ${FACTS.widgetsDir} is not set on each entry of ${U}.`);
+    }
+    expect(aclRuns(plans()[3][1])).toEqual([]);
+  });
+
+  it("no account but root runs a recursive change of an owner, a group, a mode or an access list (an entry of another account in the tree makes such a command fail)", () => {
+    for (const [name, steps] of plans()) {
+      for (const a of runs(steps)) {
+        if (!a.as || a.as === "root" || !["setfacl", "chown", "chgrp", "chmod"].includes(a.run[0])) continue;
+        expect(a.run.slice(1).some((x) => x === "--recursive" || /^-[A-Za-z]*R/.test(x)), `${name}: ${a.as}: ${a.run.join(" ")}`).toBe(false);
+      }
+    }
+  });
+
+  // The real command of the plan, on real folders, as this test's own account (it plays the console
+  // account). The test machines have no second account and no user namespace, so no test has ONE
+  // tree with entries of two accounts: the entries of this account and the entries of another
+  // account (root's /etc/skel) are in two trees.
+  const ENV = { PATH: FIXED_PATH, LANG: "C.UTF-8" } as unknown as NodeJS.ProcessEnv;
+  const SETFACL = spawnSync("sh", ["-c", "command -v setfacl && command -v getfacl"], { encoding: "utf8", env: ENV }).status === 0;
+  const ME = process.getuid?.() ?? 0;
+  const G = String(process.getgid?.() ?? 0);
+  describe.skipIf(!SETFACL || ME === 0)("on real folders", () => {
+    let dir: string;
+    beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "strong-shared-acl-")); });
+    afterEach(() => {
+      spawnSync("chmod", ["-R", "u+rwx", dir]);
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const sh = (argv: string[], cwd = "/") => {
+      const r = spawnSync(argv[0], argv.slice(1), { encoding: "utf8", cwd, env: ENV });
+      return { code: r.status ?? 1, out: `${r.stdout}${r.stderr}` };
+    };
+    // The plan's action, with the folder and the group of this test.
+    const setAcl = (top: string) => {
+      const [a] = aclRuns(fromCopy());
+      return sh(a.run.map((x) => (x === FACTS.widgetsDir ? top : x.split(O.group).join(G))));
+    };
+    const lists = (top: string): string => sh(["getfacl", "-R", "-P", "-n", "."], top).out;
+    const tree = (top: string) => {
+      mkdirSync(join(top, "rate/deep"), { recursive: true });
+      mkdirSync(join(top, "empty"));
+      writeFileSync(join(top, "rate/data.json"), "{}", { mode: 0o660 });
+      writeFileSync(join(top, "rate/own-only"), "x", { mode: 0o600 });
+      writeFileSync(join(top, "rate/refresh"), "#!/bin/sh\n", { mode: 0o750 });
+      writeFileSync(join(top, "rate/deep/history.jsonl"), "", { mode: 0o644 });
+      for (const [p, m] of [["rate/data.json", 0o660], ["rate/own-only", 0o600], ["rate/refresh", 0o750], ["rate/deep/history.jsonl", 0o644], ["rate", 0o2770], ["rate/deep", 0o700], ["empty", 0o755], [".", 0o2770]] as const) chmodSync(join(top, p), m);
+    };
+
+    it("the entries of the account get the lists that the recursive setfacl gave them (the meaning of the step stays)", () => {
+      const [a, b] = [join(dir, "a"), join(dir, "b")];
+      for (const t of [a, b]) { mkdirSync(t); tree(t); }
+      expect(setAcl(a)).toEqual({ code: 0, out: "" });
+      expect(sh(["setfacl", "-R", "-m", `g:${G}:rwX`, "-m", `d:g:${G}:rwX`, b])).toEqual({ code: 0, out: "" });
+      expect(lists(a)).toBe(lists(b));
+      // The group reads and writes each entry, enters each folder, and a new entry takes the same.
+      expect(sh(["getfacl", "-c", "-n", "rate", "rate/own-only", "rate/refresh"], a).out.split("\n\n").map((t) => t.split("\n").filter((l) => l.includes(`group:${G}:`)))).toEqual([
+        [`group:${G}:rwx`, `default:group:${G}:rwx`], [`group:${G}:rw-`], [`group:${G}:rwx`], [],
+      ]);
+      // A second run changes nothing.
+      const before = lists(a);
+      expect(setAcl(a)).toEqual({ code: 0, out: "" });
+      expect(lists(a)).toBe(before);
+    });
+
+    it("a symbolic link in the tree is not followed (a file and a folder outside keep their lists); a link as the folder's own name is", () => {
+      const [top, out] = [join(dir, "top"), join(dir, "out")];
+      mkdirSync(top); tree(top);
+      mkdirSync(join(out, "folder"), { recursive: true });
+      writeFileSync(join(out, "file"), "x");
+      symlinkSync(join(out, "file"), join(top, "rate/link-file"));
+      symlinkSync(join(out, "folder"), join(top, "rate/link-folder"));
+      symlinkSync(top, join(dir, "name"));
+      const outside = lists(out);
+      expect(setAcl(join(dir, "name"))).toEqual({ code: 0, out: "" });
+      expect(lists(out)).toBe(outside);
+      expect(outside).not.toContain(`group:${G}:`);
+      expect(sh(["getfacl", "-c", "-n", "."], top).out).toContain(`default:group:${G}:rwx`);
+    });
+
+    it("a folder that the account cannot enter is not walked; the run passes, and the folder itself has the entry", () => {
+      const top = join(dir, "top");
+      mkdirSync(top); tree(top);
+      chmodSync(join(top, "rate/deep"), 0o000);
+      expect(setAcl(top)).toEqual({ code: 0, out: "" });
+      const groupLines = (p: string) => sh(["getfacl", "-c", "-n", p], top).out.split("\n").filter((l) => l.includes(`group:${G}:`));
+      expect(groupLines("rate/deep")).toEqual([`group:${G}:rwx`, `default:group:${G}:rwx`]);
+      chmodSync(join(top, "rate/deep"), 0o700);
+      expect(groupLines("rate/deep/history.jsonl")).toEqual([]);
+    });
+
+    it("a folder that is not there, or a failure of setfacl on an entry of the account: the run fails", () => {
+      expect(setAcl(join(dir, "none")).code).not.toBe(0);
+      const top = join(dir, "top");
+      mkdirSync(top); tree(top);
+      const [a] = aclRuns(fromCopy());
+      const r = sh(a.run.map((x) => (x === FACTS.widgetsDir ? top : x.split(O.group).join("no-such-group-of-this-test"))));
+      expect(r.code).not.toBe(0);
+      expect(r.out).toMatch(/setfacl/);
+    });
+
+    // Entries of another account, whose lists would need a change: root's /etc/skel. This account
+    // cannot change them (so the test cannot change the folder); the recursive setfacl fails there
+    // with "Operation not permitted", and that failure is the fault that this test keeps away.
+    const SKEL = "/etc/skel";
+    const rootsOnly = existsSync(SKEL) && sh(["find", SKEL, "-user", String(ME)]).out === "" && sh(["find", SKEL, "-maxdepth", "0", "-type", "d", "-user", "0", "-readable", "-executable"]).out !== "";
+    it.skipIf(!rootsOnly)("a folder with entries of another account only: the run passes and changes nothing", () => {
+      const before = lists(SKEL);
+      expect(before).toMatch(/^# owner: 0$/m);
+      expect(before).not.toContain(`group:${G}:`);
+      expect(setAcl(SKEL)).toEqual({ code: 0, out: "" });
+      expect(lists(SKEL)).toBe(before);
+    });
   });
 });

@@ -5,6 +5,7 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isStuckAnswer } from "../../server/chief/queue/sections";
 import { isNotice } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
+import { holdable, onHold } from "../../server/chief/queue/backlog";
 import type { QueueAction } from "./useQueueKeys";
 import { canAccept, githubUrl, isPin, isSite, localPrHref, replyValue, siteMain } from "./queueDetail";
 
@@ -17,6 +18,8 @@ export type ActionPlan =
   // closes the item when the PR is merged, else it gives the reason, which the view shows.
   | { t: "checkPr"; item: QueueItem }
   | { t: "snooze"; item: QueueItem; minutes: number }
+  // `b` or the Later menu's "Move to backlog": the ticket goes on hold (server/chief/queue/backlog).
+  | { t: "hold"; item: QueueItem }
   | { t: "open"; url: string }
   // `o` on a branch ticket: its Reconcile panel, in this tab (an in-app link, as the menu's link).
   | { t: "go"; href: string }
@@ -29,12 +32,18 @@ export type ActionPlan =
 type Ctx = { focused?: QueueItem; readOnly: boolean; draft: string; snoozeMin: number; now: number; images?: string[]; imagesWait?: boolean };
 
 // An Open row by the list's own rule (sortOpen): open, or snoozed with the snooze ended
-// (snoozedUntil <= now; the server answers both). A snoozed item that is not due yet is not.
-const isOpen = (i: QueueItem | undefined, now: number): i is QueueItem => !!i && sortOpen([i], now).length === 1;
+// (snoozeDue; the server answers both). A snoozed item that is not due yet is not. Nor is a
+// ticket on hold, but its pane answers it as usual (the server takes an answer of a snoozed
+// ticket and drops the hold).
+const answerable = (i: QueueItem | undefined, now: number): i is QueueItem => !!i && (sortOpen([i], now).length === 1 || onHold(i));
 
 export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   const f = c.focused;
-  if (c.readOnly || !isOpen(f, c.now)) return null;
+  if (c.readOnly || !answerable(f, c.now)) return null;
+  // Only an agent's open ticket goes on hold (the server's rule: "not-open" for a snooze that ended).
+  if (a.t === "hold") return holdable(f) ? { t: "hold", item: f } : null;
+  // A ticket on hold is never snoozed: "Back to the Queue" is its way out.
+  if (a.t === "snooze" && onHold(f)) return null;
   // The console's own deploy ticket (chief spec §5.7): no key and no reply box ever answers or
   // starts it. Deploy is a button of its own (DeployPanel); here it can only be snoozed.
   if (f.kind === "deploy") return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;

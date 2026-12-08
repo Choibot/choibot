@@ -6,6 +6,9 @@
 Description=ChoiBot: the update that a person asked for in the console
 After=network-online.target choibot-data-disk.service
 Wants=network-online.target
+# A run that refuses ends in a second: many quick asks must not hit the default limit (5 in 10 s) and fail the path unit.
+StartLimitIntervalSec=10s
+StartLimitBurst=60
 
 [Service]
 Type=oneshot

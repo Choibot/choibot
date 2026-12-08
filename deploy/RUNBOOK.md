@@ -2,7 +2,7 @@
 
 > The names below are those of a new install. An install made before the rename keeps
 > `choibot` (unit, data dir) and `.choibot`: see "Upgrading an install that still uses the
-> old names" in the README. `pnpm choibot names` prints the names of your install.
+> old names" in docs/operations.md. `pnpm choibot names` prints the names of your install.
 
 The console runs as a **systemd user service** named `choibot`, supervised
 (auto-restart on crash, starts on boot — linger is enabled). It serves a
@@ -364,7 +364,8 @@ merges on the user's order and gives the auto answer of a brain rule.
 **Known limit: one Linux account for all agents.** Each agent can read the token of every other
 agent, the fleet master's, a lead's and the Coordinator's too: all agents run as `choibot-agent`, the
 console writes each agent's hook settings (with its token) with mode 0644, and each agent's
-`CHOIBOT_AGENT_PASS` is in its process environment (`/proc/<pid>/environ` of the same account). So
+`CHOIBOT_AGENT_PASS` is in its process environment (`/proc/<pid>/environ` of the same account; never
+on an argv, `/proc/<pid>/cmdline`, which each account can read). So
 an agent that takes another agent's token can act as that agent, within that agent's list. A
 stolen token gives NO merge and NO answer of a ticket (above: the user's alone). With the fleet
 master's token an agent can still spawn a worker; stop, resume or delete any worker (a delete
@@ -480,7 +481,7 @@ diff`): add `--accept-used-server`. Stop every agent first.
 8. With the login made: on the Set-up page ask the guide "What comes next?". It answers. While it thinks, `ps -u choibot-agent -o args` lists one `claude -p … --tools  --restricted …`; after it, `ls -d /tmp/choibot-print.*` finds nothing. As root, `journalctl _SYSTEMD_USER_UNIT=choibot.service` has no "[guide] the model did not run" (`journalctl --user -M choibot@` needs the package `systemd-container`, and Ubuntu 24.04 does not have it: "org.freedesktop.machine1 was not provided").
 9. As `choibot-agent`: `git config --global user.name` and `user.email` print the user's name and e-mail (after the Set-up step "commit name").
 10. A Recurring task: make one ("Run now"). While it runs, `ps -u choibot-agent -o args` lists its `claude -p`; `ps -u choibot -o args` lists no `claude`. The task page shows its result. A task that runs `git status` in its repo reports "dubious ownership" (the known limit above).
-11. With the agents' Claude login made: start an agent in the console. `ps -u choibot-agent -o pid,args` lists its dtach and claude; `ps -eo args | grep -c 'AGENT_PASS='` prints 1 (the grep itself).
+11. With the agents' Claude login made: start an agent in the console. `ps -u choibot-agent -o pid,args` lists its dtach and claude; `ps -eo args | grep -c 'AGENT_PASS='` prints 1 (the grep itself): the helper never puts a pass on an argv, also not for the short time of a start (of an agent, a widget script or a Recurring task).
    Start an agent of a repo: `ls -ld /srv/choibot/agent-homes/clones/<id>` shows owner `choibot-agent`; in it, `git remote -v` shows `console` and the console's repo, and the agent's branch is checked out; `git -C <the console's repo> branch` and `worktree list` show nothing of the agent. The agent starts with no "trust this folder" question. Let it change a file: the Changes rail lists it, and its diff shows. Give it a screenshot: the file is in `agent-homes/uploads/<id>/`. Delete the agent: its clone is gone.
    Push and PR: in that agent, commit a change and run `choibot agents pr`. While it fetches, `ps -u choibot-agent -o args` lists one `git upload-pack --strict … /clones/<id>/.git`; then the pull request is on GitHub, `git -C <the console's repo> for-each-ref refs/agents/` lists the agent's branch, and `git -C <the console's repo> branch` lists no agent branch. A second commit and `choibot agents pr` again: the same pull request gets the commit. `choibot agents fetch-base`, then in the clone `git fetch console && git merge console/main`: no "dubious ownership".
 12. Run `strong-setup` again: it ends with ✔, says "no restart" (no agent stops), and `/etc/sudoers.d/choibot-agent-exec` and `.env` are the same as before (`sha256sum`); as `choibot-chief`, `git config --global --get-all safe.directory` lists the same entries as before.

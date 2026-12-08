@@ -16,7 +16,7 @@ import { useEvents } from "../lib/useEvents";
 import { useBgClock } from "../lib/useBgClock";
 import { bgOfEvent, type BgTask } from "../lib/bgWork";
 import type { RoomId, TourView } from "../lib/tour";
-import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon } from "./SideIcons";
+import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon, WorkIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { StatusDot } from "./StatusDot";
 import s from "./AgentSidebar.module.css";
@@ -33,6 +33,9 @@ import { startWarmUp } from "./warmPlan";
 // next: the text of the next-step line (the phone's home list names the next step under the row).
 export type SetupRowProps = { selected: boolean; done: number; total: number; onSelect: () => void; next?: string };
 export type QueueRowProps = { open: number | null; byAgent: Record<string, number>; selected: boolean; onSelect: () => void };
+// The Work row under "Queue" (the tasks of all leads). `waits`: the tasks that wait for the user.
+export type WorkRowProps = { waits: number; selected: boolean; onSelect: () => void };
+const waitsWord = (n: number): string => (n === 1 ? "1 task waits for you" : `${n} tasks wait for you`);
 // The pinned pages (lib/usePages): one row each, in their order. `selected`: the id of the open page.
 // `all`: the last row, "All pages" with the count of the pinned pages and the other widgets.
 export type PagesRowProps = {
@@ -139,7 +142,7 @@ function RemindBadge({ r, id, armed, onCancel }: { r: RemindersProp | undefined;
 // Resume, Close, Reopen, Delete, the drag grip) behind the Agents heading's Edit button.
 // `fresh`: the id of the tour's new helper: its row grows in with a quiet "New" until it is opened.
 // `settled` false: the page does not know yet whether the chief queue is on (its row may come).
-export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, github, recurring, server, pages, leads, reminders, setup, rooms, phone = false, settled = true, fresh = null }: { fresh?: string | null; setup?: SetupRowProps; pages?: PagesRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
+export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, work, github, recurring, server, pages, leads, reminders, setup, rooms, phone = false, settled = true, fresh = null }: { fresh?: string | null; setup?: SetupRowProps; pages?: PagesRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; work?: WorkRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
   const [sessions, setSessions] = useRemembered(sessionsSeen, LIST, NO_SESSIONS);
   const [unread, setUnread] = useRemembered(unreadSeen, LIST, NO_UNREAD);
   // Inline double-confirm for delete: first click arms (id), second deletes.
@@ -479,6 +482,15 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
         </div>
       )}
       {queue && isOpen("queue") && hintOf("queue")}
+      {queue && work && isOpen("queue") && (
+        <div className={`${s.row} ${work.selected ? s.rowSel : ""} ${grow("queue")}`} data-work-row="">
+          <button onClick={work.onSelect} className={s.pick} aria-current={work.selected || undefined} title="The tasks of all leads">
+            <span className={s.dotw}><WorkIcon /></span>
+            <span className={s.nm}>Work</span>
+            {work.waits > 0 && <span className={s.pill} title={waitsWord(work.waits)} aria-label={waitsWord(work.waits)}>{work.waits}</span>}
+          </button>
+        </div>
+      )}
       {master && isOpen("master") && (
         <div className={`${s.row} ${master.selected ? s.rowSel : ""} ${grow("master")}`}>
           <button onClick={master.onSelect} {...intent(FLEET_MASTER_ID, false)} className={s.pick} aria-current={master.selected || undefined} title="Runs every agent and recurring task">

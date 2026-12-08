@@ -36,7 +36,11 @@ export type ConsoleEvent =
   // Mirrors TourEvent in server/events.ts: the rooms of the tour changed (lib/useRooms reads them).
   | { type: "tour" }
   // Mirrors LeadsEvent in server/events.ts: a lead was removed or brought back.
-  | { type: "leads-changed" };
+  | { type: "leads-changed" }
+  // Mirrors BacklogEvent in server/events.ts: the user's ideas in the Backlog changed.
+  | { type: "backlog" }
+  // Mirrors WorkGoalsEvent in server/events.ts: the goals of the user changed (the Work page).
+  | { type: "work-goals" };
 
 export type EventListener = { event: (e: ConsoleEvent) => void; open: () => void };
 

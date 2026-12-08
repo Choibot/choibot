@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
 import {
   ageText, agentWord, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, notMerged, openOrder, rowMeta, serviceFrom, whereParts,
-  sizeWords, snoozedRows,
+  backlogTickets, sizeWords, snoozedRows,
 } from "./queueInbox";
 
 const MIN = 60_000, HOUR = 60 * MIN;
@@ -241,5 +241,43 @@ describe("pr fact words", () => {
   it("size", () => {
     expect(sizeWords([{ additions: 1000, deletions: 20 }, { additions: 170, deletions: 30 }])).toEqual({ files: "2 files", plus: "+1,170", minus: "−50" });
     expect(sizeWords([{ additions: 1, deletions: 0 }])).toEqual({ files: "1 file", plus: "+1", minus: "−0" });
+  });
+});
+
+describe("the Backlog: a ticket on hold, a ticket whose agent is gone", () => {
+  const U = 10 * MIN;
+  const held = (id: string, at: number, p: Partial<QueueItem> = {}) => item({ id, status: "snoozed", backlog: { at }, ...p });
+  const gone = (id: string, at: number) => item({ id, status: "withdrawn", lastError: "agent-gone", closedAt: NOW - HOUR, backlog: { at } });
+  it("a ticket on hold has no end time: it is not in Snoozed", () => {
+    const sn = item({ id: "q-sn", status: "snoozed", snoozedUntil: NOW + HOUR });
+    expect(ids(snoozedRows([held("q-h", NOW - HOUR), sn], NOW))).toEqual(["q-sn"]);
+    // An old snoozedUntil left on a held ticket does not bring it back either.
+    expect(snoozedRows([held("q-h2", NOW - HOUR, { snoozedUntil: NOW + HOUR })], NOW)).toEqual([]);
+  });
+  it("backlogTickets: the tickets on hold and the ones whose agent is gone, the newest move first", () => {
+    const a = held("q-a", NOW - 3 * HOUR), b = held("q-b", NOW - HOUR), g = gone("q-g", NOW - 2 * HOUR);
+    const plainGone = item({ id: "q-pg", status: "withdrawn", lastError: "agent-gone", closedAt: NOW - HOUR });
+    const sn = item({ id: "q-sn", status: "snoozed", snoozedUntil: NOW + HOUR });
+    expect(ids(backlogTickets([a, item({ id: "q-open" }), b, sn, g, plainGone]))).toEqual(["q-b", "q-g", "q-a"]);
+  });
+  it("a ticket whose agent is gone in the Backlog is not in Done today; without the mark it is", () => {
+    const g = gone("q-g", NOW - 2 * HOUR);
+    const { backlog: _b, ...forgotten } = g;
+    expect(doneToday([g], NOW, U)).toEqual([]);
+    expect(ids(doneToday([forgotten], NOW, U))).toEqual(["q-g"]);
+  });
+  it("row meta: a ticket on hold says since when, in place of its age", () => {
+    const today = held("q1", NOW - HOUR, { repo: "app-shop", createdAt: NOW - 3 * HOUR });
+    const parts = rowMeta(today, NOW).map((p) => p.text);
+    expect(parts).toEqual(["choice", "app-shop", `on hold since ${clockText(NOW - HOUR, NOW)}`]);
+    expect(rowMeta(held("q2", NOW - 30 * HOUR), NOW).at(-1)?.text).toBe(`on hold since ${clockText(NOW - 30 * HOUR, NOW)}`);
+    expect(parts.join(" ")).not.toMatch(/snoozed/);
+  });
+  it("row meta: a ticket whose agent is gone says so, in amber", () => {
+    expect(rowMeta(gone("q1", NOW - HOUR), NOW).at(-1)).toEqual({ text: "agent gone", warn: true });
+  });
+  it("chip: a ticket on hold says on hold, never snoozed", () => {
+    expect(kindChip(held("q1", NOW - HOUR), NOW)).toEqual({ text: "choice · on hold", block: false });
+    expect(kindChip(held("q2", NOW - HOUR, { kind: "pr", blocking: false }), NOW).text).toBe("pr · on hold");
   });
 });

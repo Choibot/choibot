@@ -73,6 +73,23 @@ describe("the sidebar rows and the rooms of the tour", () => {
     expect(html).toMatch(/data-queue-row[\s\S]*data-hint="queue"[^>]*>You decide here\.</);
   });
 
+  it("the Work row: under the Queue row, in its room, with the count of the tasks that wait for the user", () => {
+    const work = (waits: number, rooms?: RoomsProp) => renderToStaticMarkup(createElement(AgentList, {
+      selected: null, onSelect: () => {}, queue: { ...row, open: 0, byAgent: {} }, work: { ...row, waits },
+      master: row, github: row, recurring: { ...row, needs: null }, server: { ...row, level: null }, rooms,
+    }));
+    const html = work(2);
+    expect(html).toMatch(/data-queue-row[\s\S]*data-work-row[\s\S]*>Work</);
+    expect(html).toMatch(/data-work-row[\s\S]*aria-label="2 tasks wait for you"[^>]*>2</);
+    expect(work(1)).toContain('aria-label="1 task waits for you"');
+    // Nothing waits: no number.
+    expect(work(0)).not.toContain("for you");
+    // No row with no data, and none before the Queue room opens.
+    expect(draw()).not.toContain("data-work-row");
+    expect(work(2, at({ tour: true, allOpen: false, rooms: ["setup", "github"], hints: {} }))).not.toContain("data-work-row");
+    expect(work(2, at({ tour: true, allOpen: false, rooms: ["setup", "queue"], hints: {} }))).toContain("data-work-row");
+  });
+
   it("the Agents room: its heading, and its line under the heading when no worker row shows", () => {
     const closed = draw(at({ tour: true, allOpen: false, rooms: ["setup"], hints: {} }));
     expect(closed).not.toContain("No agents yet.");

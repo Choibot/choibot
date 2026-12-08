@@ -69,7 +69,7 @@ describe("quick view layout and rules", () => {
 });
 
 describe("the panel opens by itself", () => {
-  const view = (o: Partial<WorkView> = {}): WorkView => ({ area: "a", count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [], ...o });
+  const view = (o: Partial<WorkView> = {}): WorkView => ({ area: "a", count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [], goalDone: {}, ...o });
   const row = {} as WorkView["next"][number];
   it("has work with one item that waits, is in work or is next", () => {
     expect(hasOpenWork(view({ waits: [row] }))).toBe(true);

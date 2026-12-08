@@ -9,6 +9,7 @@ import {
   type LimitPress,
 } from "../limit/ticket.js";
 import { COORDINATOR_ID } from "../../coordinator/paths.js";
+import { holdable, onHold } from "./backlog.js";
 import { isNotice, NOTICE_DONE, NOTICE_FROM, NOTICE_WORD } from "./notice.js";
 import { hasImages, type QueueItem } from "./types.js";
 
@@ -74,6 +75,9 @@ function waitNote(item: QueueItem): string {
   return item.pr && "local" in item.pr ? PR_WAIT_NOTE_LOCAL : PR_WAIT_NOTE;
 }
 
+// A ticket on hold (backlog.ts): the first line of its note. It has no end: the card shows no time.
+export const HOLD_NOTE = "On hold.";
+
 // The console's own deploy ticket (spec §5.7): what Deploy would hit, then the run's state
 // (progress, or the error and the end of the failed command's output).
 const DEPLOY_TAIL_MAX = 600;
@@ -119,7 +123,7 @@ function parts(item: QueueItem, o: TextOpts): Parts {
       ? `★ ${by} suggests ${flat(rec.value)} — rule ${ids.join(", ")}${text !== undefined ? `: "${flat(text)}"` : ""}`
       : `★ ${by} suggests ${flat(rec.value)} — ${flat(rec.why)}`;
   }
-  const note = [[waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl), pinNote(item)].filter(Boolean).join("\n");
+  const note = [onHold(item) ? HOLD_NOTE : "", [waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl), pinNote(item)].filter(Boolean).join("\n");
   return { head, body: unmark(item.body), note, star };
 }
 
@@ -222,7 +226,10 @@ export function queueCardKeyboard(item: QueueItem, consoleUrl: string): InlineKe
       break;
     case "limit": return { inline_keyboard: limitKeyboard(item) };
   }
-  rows.push([cb("Snooze 1h", `q:s:${id}`)]);
+  // A ticket on hold keeps its answer buttons; it has no end, so no Snooze: only the way back.
+  // Backlog only on an agent's open ticket (backlog.ts holdable).
+  if (onHold(item)) rows.push([cb("Back to the Queue", `q:b:${id}`)]);
+  else rows.push([cb("Snooze 1h", `q:s:${id}`), ...(holdable(item) ? [cb("Backlog", `q:h:${id}`)] : [])]);
   return { inline_keyboard: rows };
 }
 
@@ -259,11 +266,11 @@ export function autoKeyboard(item: QueueItem): InlineKeyboard {
 }
 
 // `y`: Deploy, on the console's own deploy ticket only (spec §5.7). `l`: a button of the
-// usage-limit ticket, with its press (chief/limit).
-export type ItemCallback = { action: "a" | "c" | "o" | "r" | "s" | "u" | "x" | "y" | "l"; itemId: string; idx?: number; seq?: number; limit?: LimitPress };
+// usage-limit ticket, with its press (chief/limit). `h`: Backlog (on hold), `b`: Back to the Queue.
+export type ItemCallback = { action: "a" | "b" | "c" | "h" | "o" | "r" | "s" | "u" | "x" | "y" | "l"; itemId: string; idx?: number; seq?: number; limit?: LimitPress };
 
 const NUM = "(0|[1-9]\\d{0,5})";
-const PLAIN = /^q:([acrsxy]):(q[0-9a-z]{8})$/;
+const PLAIN = /^q:([abchrsxy]):(q[0-9a-z]{8})$/;
 const OPTION = new RegExp(`^q:o:(q[0-9a-z]{8}):${NUM}$`);
 const UNDO = new RegExp(`^q:u:(q[0-9a-z]{8}):${NUM}$`);
 // q:l:<item>:m:<tag>:<login>  Move one     q:l:<item>:M:<login>  Move all

@@ -38,6 +38,7 @@ const storedItem = obj({
   repo: z.string(), area: z.string(), title: z.string(), body: z.string(),
   createdAt: z.number(), updatedAt: z.number(), closedAt: z.number().optional(),
   snoozedUntil: z.number().optional(), blocking: z.boolean(),
+  backlog: obj({ at: z.number() }).optional(),
   pr: z.union([
     obj({ url: z.string(), number: z.number() }),
     obj({ local: obj({ repo: z.string(), branch: z.string(), aheadAtAdd: z.boolean().optional() }) }),

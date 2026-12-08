@@ -1,6 +1,6 @@
 // server/chief/queue/shareTool.ts — the contract between the console and a share tool: an add-on
 // program of the server's owner that puts one HTML file on the internet behind a password
-// (README, "Share outside"). The console never shares by itself: only the paired user's confirm
+// (docs/features.md, "Share outside"). The console never shares by itself: only the paired user's confirm
 // in a ticket runs `add` (share.ts). The tool is set in Settings and kept as SHARE_TOOL.
 //
 //   <tool> scan <file.html>                     exit 0 or 1. Each stdout line "BLOCKED <text>" or

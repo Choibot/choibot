@@ -8,6 +8,8 @@ ONE test root. It never opens a network connection.
   <root>/gh/login                        the account that is logged in (no file = not logged in)
   <root>/gh/repos.json                   the repo list of the account, in the shape of the console's query
   <root>/gh/prs/<owner>__<name>/<n>.json the pull requests
+  <root>/gh/issues/<owner>__<name>/<n>.json the issues: number, title, state (OPEN | CLOSED), body, author, labels, createdAt,
+                                         updatedAt, url, comments [{author, createdAt, body}]. The test writes them.
   <root>/gh/approve                      the test makes it: the person approved the code on github.com
   <root>/state/gh-login                  ok | expire | deny     what the next code login does
   <root>/state/gh-clone                  ok | network           what the next repo copy does
@@ -288,6 +290,81 @@ def pr():
     die("fake gh: pr %s is not a part of the test" % sub, 2)
 
 
+def issue_dir(slug):
+    return os.path.join(GH, "issues", slug.replace("/", "__"))
+
+
+def issue_path(slug, n):
+    return os.path.join(issue_dir(slug), "%s.json" % n)
+
+
+def issue_rows(slug):
+    d = issue_dir(slug)
+    names = sorted((x for x in os.listdir(d) if x.endswith(".json")), key=lambda x: int(x[:-5])) if os.path.isdir(d) else []
+    rows = []
+    for n in names:
+        with open(os.path.join(d, n)) as f:
+            rows.append(json.load(f))
+    return rows
+
+
+def write_issue(slug, row):
+    os.makedirs(issue_dir(slug), exist_ok=True)
+    path = issue_path(slug, row["number"])
+    with open(path + ".tmp", "w") as f:
+        json.dump(row, f)
+    os.replace(path + ".tmp", path)
+
+
+def only(row):
+    want = flag("--json")
+    return row if not want else {k: row.get(k) for k in want.split(",")}
+
+
+def issue():
+    need_login()
+    sub = ARGS[1] if len(ARGS) > 1 else ""
+    slug = flag("--repo")
+    if not slug:
+        slug = slug_here()
+    if sub == "list":
+        state = flag("--state", "open").upper()
+        rows = [r for r in issue_rows(slug) if state == "ALL" or r["state"] == state]
+        label = flag("--label")
+        if label:
+            rows = [r for r in rows if label in [x["name"] for x in r.get("labels", [])]]
+        word = flag("--search")
+        if word:
+            rows = [r for r in rows if word.lower() in (r["title"] + " " + r.get("body", "")).lower()]
+        out([only(r) for r in rows[:int(flag("--limit", "30"))]])
+        return
+    if sub == "create":
+        body = sys.stdin.read() if flag("--body-file") == "-" else flag("--body", "")
+        number = 1 + max([r["number"] for r in issue_rows(slug)] or [0])
+        url = "https://github.com/%s/issues/%d" % (slug, number)
+        write_issue(slug, {"number": number, "title": flag("--title", ""), "state": "OPEN", "body": body,
+                           "author": {"login": ACCOUNT["login"]}, "labels": [], "createdAt": now(), "updatedAt": now(),
+                           "url": url, "comments": []})
+        print(url)
+        return
+    n = next((a for a in ARGS[2:] if a.isdigit()), "")
+    if sub in ("view", "comment"):
+        if not n or not os.path.isfile(issue_path(slug, n)):
+            die("GraphQL: Could not resolve to an issue or pull request with the number of %s. (repository.issue)" % (n or "0"))
+        with open(issue_path(slug, n)) as f:
+            row = json.load(f)
+        if sub == "view":
+            out(only(row))
+            return
+        body = sys.stdin.read() if flag("--body-file") == "-" else flag("--body", "")
+        row["comments"].append({"author": {"login": ACCOUNT["login"]}, "createdAt": now(), "body": body})
+        row["updatedAt"] = now()
+        write_issue(slug, row)
+        print("%s#issuecomment-%d" % (row["url"], 4000 + len(row["comments"])))
+        return
+    die("fake gh: issue %s is not a part of the test" % sub, 2)
+
+
 def main():
     os.makedirs(GH, exist_ok=True)
     cmd = ARGS[0] if ARGS else ""
@@ -301,6 +378,8 @@ def main():
         repo()
     elif cmd == "pr":
         pr()
+    elif cmd == "issue":
+        issue()
     else:
         die("fake gh: `%s` is not a part of the test" % " ".join(ARGS[:2]), 2)
 

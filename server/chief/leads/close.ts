@@ -13,6 +13,7 @@
 import { isMasterKind, type AgentRecord } from "../../agents/store.js";
 import type { Caller } from "../auth.js";
 import { subsWork } from "../../../src/lib/bgWork.js";
+import { onHold } from "../queue/backlog.js";
 import type { QueueItem } from "../queue/types.js";
 
 export type CloseRefusal = { code: 403 | 404 | 409; error: string };
@@ -24,9 +25,20 @@ export const LEAD_DELETE_REFUSAL = "refused: a lead does not delete agents; clos
 // An item that still waits for the user (the store's dedup rule: open or snoozed).
 export const waitsForUser = (i: Pick<QueueItem, "status">): boolean => i.status === "open" || i.status === "snoozed";
 
-// The id of one item of `agentId` that still waits for the user, or null.
+// An item that the agent waits on: one that waits for the user, not one on hold (backlog.ts). The
+// agent of a ticket on hold was told not to wait for it and to go on or finish.
+const agentWaitsOn = (i: QueueItem): boolean => waitsForUser(i) && !onHold(i);
+
+// The id of one item of `agentId` that it still waits on, or null. A ticket on hold does not
+// hold a lead's close of its worker: the user's answer resumes a closed agent (deliver.ts).
 export async function openItemOf(queue: { list(): Promise<QueueItem[]> }, agentId: string): Promise<string | null> {
-  return (await queue.list()).find((i) => i.agentId === agentId && waitsForUser(i))?.id ?? null;
+  return (await queue.list()).find((i) => i.agentId === agentId && agentWaitsOn(i))?.id ?? null;
+}
+
+// Does `agentId` wait for the user's answer now: an item of it that blocks and that it waits on?
+// Then the console does not tell it to go on after a move to another login (index.ts).
+export async function blockedOnUser(queue: { list(): Promise<QueueItem[]> }, agentId: string): Promise<boolean> {
+  return (await queue.list()).some((i) => i.agentId === agentId && i.blocking === true && agentWaitsOn(i));
 }
 
 const what = (rec: AgentRecord): string | null => {

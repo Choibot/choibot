@@ -462,6 +462,38 @@ if [ ! -d "$dir" ] || [ -L "$dir/in.fifo" ] || [ ! -p "$dir/in.fifo" ] || [ ! -f
 fi
 envs=()
 mapfile -d '' -t envs < "$dir/env" || exit 70
+# The agent's pass (CHOIBOT_AGENT_PASS, CHOIBOT_AGENT_PASS) is never on an argv (each account of the
+# server can read /proc/<pid>/cmdline): the program's subshell drops the export of each of its
+# variables (pass_only), exports only the pass words, and env adds the other words of the file as
+# before. Only the pass: a file of the basic mode can hold any name, also names that bash sets itself
+# (_, SHLVL, RANDOM). A subshell's exec adds no variable.
+pass=() words=() n=0
+declare -A want=()
+for kv in "${envs[@]}"; do
+  case $kv in
+    CHOIBOT_AGENT_PASS=* | CHOIBOT_AGENT_PASS=*) pass+=("$kv"); want[${kv%%=*}]=$kv ;;
+    *) words+=("$kv") ;;
+  esac
+done
+pass_only() {
+  local v kv
+  for v in $(compgen -e); do export -n "$v" || return 70; done
+  for kv in "${pass[@]}"; do export -- "$kv" || return 70; done
+}
+# bash keeps an entry of the holder's own environment whose name is not a shell name, and no unset
+# removes it: so a child (env -0: no value on an argv) of a subshell that did pass_only must get the
+# pass words and nothing more (bash adds _ and SHLVL to that child only), else exit 70. Here, before
+# the program's fork: a refused start writes no pid file, and the time from the pid file to the end
+# of a program that cannot start stays as before (the console's first send then finds it ended).
+while IFS= read -r -d '' kv; do
+  [[ $kv == _=/usr/bin/env || $kv == SHLVL=* ]] && continue
+  [[ $kv =~ ^[A-Za-z_][A-Za-z0-9_]*= && ${want[${kv%%=*}]-} == "$kv" ]] || n=-1
+  [ "$n" -lt 0 ] || n=$((n + 1))
+done < <(pass_only && /usr/bin/env -0)
+if ! wait "$!" || [ "$n" -ne "${#want[@]}" ]; then
+  echo "holder: the environment of the program is not its env file" >&2
+  exit 70
+fi
 # Read-write: the open never waits for a writer, and the FIFO keeps its bytes while this holder
 # lives (a FIFO drops its buffer when its last fd closes).
 exec 3<> "$dir/in.fifo" || exit 70
@@ -469,7 +501,9 @@ exec 3<> "$dir/in.fifo" || exit 70
 printf '\n' >> "$dir/out.jsonl"
 # Not a pipeline: `wait` on a pipe's last pid waits for the relay too, and the relay waits on the
 # FIFO for ever. The program gets only the env file's environment, and the console's umask.
-(umask "$um" && exec env -i -- "${envs[@]}" "$@") < <(relay <&3 2>> "$dir/err.log") 3<&- >> "$dir/out.jsonl" 2>> "$dir/err.log" & # 3<&- after <(…)
+(umask "$um" || exit
+  pass_only || exit 70
+  exec env -- "${words[@]}" "$@") < <(relay <&3 2>> "$dir/err.log") 3<&- >> "$dir/out.jsonl" 2>> "$dir/err.log" & # 3<&- after <(…)
 pid=$!
 # Start time 0: the program ended before this read (the console then waits for the exit file).
 stat=
@@ -670,6 +704,58 @@ agent_env() {
   if (( IS_CHIEF )); then chief_env; AGENT_ENV+=("${CHIEF_ENV[@]}"); fi
 }
 
+# A start with exactly the NAME=VALUE words in front of -- as the environment of the program, as
+# `/usr/bin/env -i -- <words> <program> [args...]` gives, but with no value on an argv: each account
+# of the server can read the argv of a process (/proc/<pid>/cmdline), and these lists hold an
+# agent's pass, the run pass of a widget script or of a Recurring task (CHOIBOT_AGENT_PASS,
+# CHOIBOT_AGENT_PASS). Each exported variable of this shell goes (PWD, OLDPWD, SHLVL, LC_ALL and the
+# keys of the call too), the words become its only exported variables, and the exec builtin starts
+# `/usr/bin/env -u SHLVL -- <program> [args...]` with them. bash's exec adds no _, but outside a
+# subshell it adds SHLVL=0: -u SHLVL removes it, so the words may not hold SHLVL, _ or a name of
+# this function (ee_…). env looks up the program and ends as before. It ends this process (exec):
+# run it in a subshell for a start in the background. A word with another name than a shell name
+# ends the helper (exit 2): the lists have fixed names only. bash -p takes no function from the
+# helper's own environment, but it keeps each entry whose name is not a shell name (LC_a.b, which
+# sudo's env_check lets through): no unset removes it, and bash gives it to each program. So the
+# last step compares what a child of this shell gets (env -0: no value on an argv) with the words,
+# and any other entry, or a word that bash changes or drops (RANDOM, FUNCNAME), or a shell with no
+# compgen, refuses the start. In `( env_exec … ) &` the program does not ignore SIGINT and SIGQUIT
+# as the program of a plain `cmd &` does: each such start goes through timeout.
+#   env_exec <NAME=VALUE>... -- <program> [args...]
+env_exec() {
+  local -a ee_set=()
+  local -A ee_want=()
+  local ee_n ee_c=0
+  while (( $# )) && [[ $1 != -- ]]; do
+    [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*= && $1 != _=* && $1 != SHLVL=* && $1 != ee_* ]] \
+      || die "a name of the environment of a start is refused: ${1%%=*}"
+    ee_set+=("$1")
+    ee_want[${1%%=*}]=$1
+    shift
+  done
+  (( $# >= 2 )) || die "a start with no program"
+  shift
+  for ee_n in $(compgen -e); do
+    unset -v "$ee_n" 2>/dev/null || export -n "$ee_n" 2>/dev/null || :
+  done
+  [[ -z $(compgen -e) && -z $(declare -Fx) ]] || die "the environment of a start cannot be cleared"
+  # An export of a read-only name ends the shell under set -e (no || runs): try it in a subshell.
+  ( for ee_n in "${ee_set[@]}"; do export -- "$ee_n" || exit 1; done ) 2>/dev/null \
+    || die "a key of the environment of a start cannot be set (a read-only name)"
+  for ee_n in "${ee_set[@]}"; do export -- "$ee_n"; done
+  # A child gets _ and SHLVL from bash (env -u SHLVL drops SHLVL), and no other entry than the
+  # words, the last one of a name.
+  while IFS= read -r -d '' ee_n; do
+    [[ $ee_n == _=/usr/bin/env || $ee_n == SHLVL=* ]] && continue
+    [[ $ee_n =~ ^[A-Za-z_][A-Za-z0-9_]*= && ${ee_want[${ee_n%%=*}]-} == "$ee_n" ]] \
+      || die "the environment of a start is not its list (an entry that is not a key of the list)"
+    (( ++ee_c ))
+  done < <(/usr/bin/env -0)
+  wait "$!" || die "the environment of a start cannot be read"
+  (( ee_c == ${#ee_want[@]} )) || die "the environment of a start is not its list (a key that is missing)"
+  exec /usr/bin/env -u SHLVL -- "$@"
+}
+
 # The second account's own temp folder and the console's tsconfig.json, from the config only
 # (never from the caller): each process of that account that the helper starts gets them as
 # TMPDIR and TSX_TSCONFIG_PATH (CHIEF_ENV). Checked at each start (probe, spawn, attach,
@@ -828,7 +914,7 @@ cmd_spawn() {
   agent_identity
   agent_env
   cd -P -- "$CWD_REAL" 2>/dev/null || die "cannot enter cwd: $cwd"
-  exec /usr/bin/env -i -- "${AGENT_ENV[@]}" "$cf_dtach_bin" -A "$sock" "${DTACH_OPTS[@]}" "$@"
+  env_exec "${AGENT_ENV[@]}" -- "$cf_dtach_bin" -A "$sock" "${DTACH_OPTS[@]}" "$@"
 }
 
 cmd_attach() {
@@ -837,7 +923,7 @@ cmd_attach() {
   need_dtach
   agent_identity
   agent_env
-  exec /usr/bin/env -i -- "${AGENT_ENV[@]}" "$cf_dtach_bin" -a "$1" "${DTACH_OPTS[@]}"
+  env_exec "${AGENT_ENV[@]}" -- "$cf_dtach_bin" -a "$1" "${DTACH_OPTS[@]}"
 }
 
 # Whether the dtach master of <socket> runs, for the console's reattach and hasSession
@@ -1051,7 +1137,7 @@ cmd_run() {
   trap 'run_forward HUP' HUP
   trap 'run_forward INT' INT
   # 0<&0: without job control bash gives a background job /dev/null as stdin.
-  /usr/bin/env -i -- "${env[@]}" /usr/bin/timeout -s KILL "$RUN_TIMEOUT" "$file" 0<&0 &
+  ( env_exec "${env[@]}" -- /usr/bin/timeout -s KILL "$RUN_TIMEOUT" "$file" ) 0<&0 &
   RUN_PID=$!
   if [[ -n $RUN_SIG ]]; then kill -s "$RUN_SIG" "$RUN_PID" 2>/dev/null || :; fi
   # A trapped signal ends `wait` early (status > 128): wait again. bash keeps
@@ -1099,7 +1185,7 @@ cmd_claude_auth() {
     runtime_dir
     token_env
     cd -P -- "$AGENT_HOME_REAL" 2>/dev/null || die "cannot enter the agent's home"
-    exec /usr/bin/env -i -- "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$CLAUDE_STATUS_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" auth status
+    env_exec "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" -- /usr/bin/timeout -s TERM -k 5 "$CLAUDE_STATUS_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" auth status
   fi
   [[ $# -eq 1 ]] || die "usage: claude-auth login|status|logout"
   local limit
@@ -1112,9 +1198,9 @@ cmd_claude_auth() {
   if (( IS_CHIEF )); then chief_env; CLAUDE_ENV+=("${CHIEF_ENV[@]}"); fi
   cd -P -- "$AGENT_HOME_REAL" 2>/dev/null || die "cannot enter the agent's home"
   if [[ $1 == logout ]]; then
-    exec /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$limit" claude auth logout < /dev/null
+    env_exec "${CLAUDE_ENV[@]}" -- /usr/bin/timeout -s TERM -k 5 "$limit" claude auth logout < /dev/null
   fi
-  exec /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$limit" claude auth "$1"
+  env_exec "${CLAUDE_ENV[@]}" -- /usr/bin/timeout -s TERM -k 5 "$limit" claude auth "$1"
 }
 
 # The agent's identity and the env of its Claude program (claude-auth, claude-print): the config
@@ -1163,9 +1249,9 @@ cmd_claude_print() {
   trap 'run_forward HUP' HUP
   trap 'run_forward INT' INT
   if (( token )); then
-    /usr/bin/env -i -- "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" API_TIMEOUT_MS=120000 /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}" 0<&0 &
+    ( env_exec "${CLAUDE_ENV[@]}" "${TOKEN_ENV[@]}" API_TIMEOUT_MS=120000 -- /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}" ) 0<&0 &
   else
-    /usr/bin/env -i -- "${CLAUDE_ENV[@]}" /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" claude "${args[@]}" 0<&0 &
+    ( env_exec "${CLAUDE_ENV[@]}" -- /usr/bin/timeout -s TERM -k 5 "$CLAUDE_PRINT_LIMIT" claude "${args[@]}" ) 0<&0 &
   fi
   RUN_PID=$!
   if [[ -n $RUN_SIG ]]; then kill -s "$RUN_SIG" "$RUN_PID" 2>/dev/null || :; fi
@@ -1252,9 +1338,9 @@ cmd_claude_task() {
   [[ $(pwd -P) == "$CWD_REAL" ]] || die "cwd changed: $cwd"
   if (( token )); then
     local limit=$(( minutes * 60 + CLAUDE_TASK_MARGIN ))
-    exec /usr/bin/env -i -- "${env[@]}" "${TOKEN_ENV[@]}" /usr/bin/timeout -s TERM -k 30 "$limit" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}"
+    env_exec "${env[@]}" "${TOKEN_ENV[@]}" -- /usr/bin/timeout -s TERM -k 30 "$limit" /bin/sh -c "$LAUNCH_SH" sh "$CLAUDE_BIN" "${args[@]}"
   fi
-  exec /usr/bin/env -i -- "${env[@]}" /usr/bin/timeout -s TERM -k 30 "$(( minutes * 60 + CLAUDE_TASK_MARGIN ))" claude "${args[@]}"
+  env_exec "${env[@]}" -- /usr/bin/timeout -s TERM -k 30 "$(( minutes * 60 + CLAUDE_TASK_MARGIN ))" claude "${args[@]}"
 }
 
 # The commit name of the agent user (strong protection): the user's own name and e-mail, the same
@@ -2118,7 +2204,7 @@ cmd_spawn_claude() {
   # The folder that the clone and home words name is the folder Claude starts in (a link put in
   # place of a folder after check_cwd: no start, so no trust mark on its target).
   [[ $(pwd -P) == "$CWD_REAL" ]] || die "cwd changed: $cwd"
-  exec /usr/bin/env -i -- "${LAUNCH_ENV[@]}" "$cf_dtach_bin" -A "$sock" "${DTACH_OPTS[@]}" /bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS" "$CLONE_ARG" "$HOME_ARG" "$CLAUDE_BIN" "${CLAUDE_ARGS[@]}"
+  env_exec "${LAUNCH_ENV[@]}" -- "$cf_dtach_bin" -A "$sock" "${DTACH_OPTS[@]}" /bin/sh -c "$CLAUDE_SH" "$ONBOARD_JS" "$CLONE_ARG" "$HOME_ARG" "$CLAUDE_BIN" "${CLAUDE_ARGS[@]}"
 }
 
 # ---- headless sessions (no terminal): the h-verbs ------------------------------------------------

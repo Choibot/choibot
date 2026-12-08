@@ -1,14 +1,15 @@
 // server/chief/work/view.ts — what a work file means now: the group of each item is derived at read
 // time from the tickets and workers it links (never stored), and the answered tickets that no item
-// covers come as "To sort".
+// covers come as "To sort". The stage of an item (the page of all work) is derived the same way.
 import { limitWord } from "../../../src/lib/accounts.js";
 import { agentDot, closedDot } from "../../../src/lib/agentGroups.js";
 import { closedText } from "../../../src/lib/threadTickets.js";
 import type { AgentRecord } from "../../agents/store.js";
+import { onHold, snoozeDue } from "../queue/backlog.js";
 import type { QueueItem } from "../queue/types.js";
 import { DAY_MS } from "./text.js";
 import type {
-  Facts, Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkFile, WorkGroup, WorkItem, WorkRow, WorkView,
+  Facts, Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkFile, WorkGroup, WorkItem, WorkRow, WorkStage, WorkView,
 } from "./types.js";
 
 const DONE_SHOW_MS = 7 * DAY_MS;
@@ -79,7 +80,9 @@ export function ownTickets(facts: Facts): QueueItem[] {
 const itemOpen = (i: WorkItem): boolean => !i.done && !i.dropped;
 const endAt = (i: WorkItem): number => i.done?.at ?? i.dropped?.at ?? 0;
 const ticketOpen = (t: QueueItem): boolean => t.status === "open" || t.status === "snoozed";
-const agentOpen = (a: AgentRecord): boolean => a.closedAt === undefined;
+// An open ticket that waits for the user: not one on hold (the user keeps it for later).
+const waitsForUser = (t: QueueItem): boolean => ticketOpen(t) && !onHold(t);
+export const agentOpen = (a: AgentRecord): boolean => a.closedAt === undefined;
 
 // Pull request url as a mark, from ALL pr tickets of the url (one PR can have an answered ticket and
 // a newer one; the list order is arbitrary): open while any is open or snoozed, else merged or closed
@@ -91,21 +94,19 @@ function prMark(url: string, facts: Facts): PrMark {
   return { url, number: prNumberOf(url), state };
 }
 
-// The strip of ticket t: open or a due snooze (sortOpen's rule) is the user's turn; a snooze that
-// is not due yet; an answer of the last 24 h in the queue's words. Any other ticket has none.
+// The strip of ticket t: open or a due snooze (sortOpen's rule) is the user's turn; a ticket on
+// hold (no end); a snooze that is not due yet; an answer of the last 24 h in the queue's words. Any
+// other ticket has none.
 function stripOf(t: QueueItem, now: number): Strip | null {
   const base = { id: t.id, title: t.title, at: t.createdAt, ...(t.kind === "pr" ? { prNumber: prNumberOf(prUrlOf(t)) } : {}) };
-  const turn: Strip = { ...base, kind: "turn" };
-  if (t.status === "open") return turn;
-  if (t.status === "snoozed") {
-    const until = t.snoozedUntil ?? 0;
-    return until <= now ? turn : { ...base, kind: "snoozed", until };
-  }
+  if (t.status === "open" || snoozeDue(t, now)) return { ...base, kind: "turn" };
+  if (onHold(t)) return { ...base, kind: "hold" };
+  if (t.status === "snoozed") return { ...base, kind: "snoozed", until: t.snoozedUntil ?? 0 };
   if (t.status === "answered" && t.answer && now - t.answer.at < DAY_MS) return { ...base, kind: "answered", word: closedText(t) };
   return null;
 }
 
-const STRIP_RANK: Record<Strip["kind"], number> = { turn: 0, snoozed: 1, answered: 2 };
+const STRIP_RANK: Record<Strip["kind"], number> = { turn: 0, snoozed: 1, hold: 1, answered: 2 };
 
 // The workers of an item with their tickets under them. A ticket goes under the linked worker of
 // its agentId, else in own. An open worker always shows; a closed one only with a strip. A worker
@@ -139,10 +140,25 @@ function nestOf(item: WorkItem, facts: Facts): Nest {
 
 export function groupOf(item: WorkItem, facts: Facts): WorkGroup {
   if (!itemOpen(item)) return "done";
-  if (linkedTickets(item, facts).some(ticketOpen)) return "waits";
+  if (linkedTickets(item, facts).some(waitsForUser)) return "waits";
   if (linkedAgents(item, facts).some(agentOpen)) return "work";
   return "next";
 }
+
+// The stage of an item on the page of all work: done, a ticket waits for the user, a linked pull
+// request is not merged and not closed (open, or no ticket tells), a worker is open, or next.
+export function stageOf(item: WorkItem, facts: Facts): WorkStage {
+  if (!itemOpen(item)) return "done";
+  if (linkedTickets(item, facts).some(waitsForUser)) return "you";
+  const inReview = (url: string): boolean => { const s = prMark(url, facts).state; return s === "open" || s === "unknown"; };
+  if (linkedPrUrls(item, facts).some(inReview)) return "review";
+  if (linkedAgents(item, facts).some(agentOpen)) return "build";
+  return "next";
+}
+
+// The goal of an item, only when it is a goal that exists.
+const goalOf = (item: WorkItem, facts: Facts): string | undefined =>
+  item.goal !== undefined && facts.goals?.includes(item.goal) ? item.goal : undefined;
 
 export function unsorted(f: WorkFile, facts: Facts): QueueItem[] {
   const covered = new Set<string>();
@@ -170,11 +186,17 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
   const openAgents = agents.filter(agentOpen);
   const prs = linkedPrUrls(item, facts).map((url) => prMark(url, facts));
   const afterItem = item.after ? f.items.find((i) => i.id === item.after) : undefined;
-  const late = (group === "work" || group === "next") && !(afterItem && itemOpen(afterItem))
+  const byAge = (a: QueueItem, b: QueueItem): number => a.createdAt - b.createdAt;
+  const openTicket = tickets.filter(waitsForUser).sort(byAge)[0];
+  const heldTicket = tickets.filter(onHold).sort(byAge)[0];
+  // Never late: an item that waits for the user, for another open item, or on a ticket on hold.
+  const late = (group === "work" || group === "next") && !(afterItem && itemOpen(afterItem)) && !heldTicket
     ? Math.floor((now - item.stepAt) / DAY_MS) : 0;
   const lateDays = late >= 1 ? late : 0;
-
-  const openTicket = tickets.filter(ticketOpen).sort((a, b) => a.createdAt - b.createdAt)[0];
+  // Held: an open item whose open workers (one at least) are all at a limit or wait for a login
+  // (the test of nestOf).
+  const held = itemOpen(item) && openAgents.length > 0 && openAgents.every((a) => limitWord(a) !== null);
+  const goal = goalOf(item, facts);
   const prNo = prs.find((p) => p.number !== null)?.number ?? null;
   let line = "";
   const facts_: string[] = [];
@@ -186,6 +208,9 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
     line = `${plural(openAgents.length, "worker")} at work · ${prNo !== null ? `pull request #${prNo}` : "no pull request yet"}`;
     facts_.push(`${plural(openAgents.length, "worker")} at work`);
     if (prNo !== null) facts_.push(`pull request #${prNo}`);
+  } else if (group === "next" && heldTicket) {
+    line = `Ticket “${heldTicket.title}” · on hold`;
+    facts_.push(`on hold: ticket ${heldTicket.id}`);
   } else if (group === "next") {
     line = item.note ?? (item.decidedAt !== undefined ? `You decided it on ${dateText(item.decidedAt)}`
       : item.origin === "user" ? `You added it on ${dateText(item.madeAt)}` : `Added on ${dateText(item.madeAt)}`);
@@ -203,9 +228,13 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
 
   return {
     id: item.id, title: item.title, ...(item.note ? { note: item.note } : {}), origin: item.origin, group,
+    ...(item.kind ? { kind: item.kind } : {}), ...(goal ? { goal } : {}),
+    stage: stageOf(item, facts), stepAt: item.stepAt,
+    ...(held ? { held: true as const } : {}),
+    ...(openTicket ? { ticket: { id: openTicket.id, title: openTicket.title } } : {}),
     order: item.order, line, facts: facts_.join(" · "), lateDays,
     links: {
-      tickets: tickets.map((t) => ({ id: t.id, title: t.title, status: t.status })),
+      tickets: tickets.map((t) => ({ id: t.id, title: t.title, status: t.status, ...(onHold(t) ? { hold: true as const } : {}) })),
       agents: agents.map((a) => ({ id: a.id, label: a.label, open: agentOpen(a) })),
       prs,
     },
@@ -218,8 +247,13 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
 
 // o.nest: the waits and work rows carry their workers and tickets (the user's page only).
 export function deriveView(area: string, f: WorkFile, facts: Facts, o?: { nest?: boolean }): WorkView {
-  const v: WorkView = { area, count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [] };
+  const v: WorkView = { area, count: 0, waits: [], sort: [], work: [], next: [], done: [], notWork: [], goalDone: {} };
+  // Done of all time: the old done items that left the file (f.goalDone, of a goal that exists)...
+  for (const [goal, n] of Object.entries(f.goalDone ?? {})) if (facts.goals?.includes(goal)) v.goalDone[goal] = n;
   for (const item of f.items) {
+    // ...and the done items of the file; a dropped item does not count.
+    const goal = item.done && !item.dropped ? goalOf(item, facts) : undefined;
+    if (goal) v.goalDone[goal] = (v.goalDone[goal] ?? 0) + 1;
     const g = groupOf(item, facts);
     if (g === "done" && facts.now - endAt(item) > DONE_SHOW_MS) continue;
     const r = row(item, g, f, facts, o?.nest === true);

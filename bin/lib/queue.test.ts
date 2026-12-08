@@ -165,6 +165,35 @@ describe("choibot queue list", () => {
   });
 });
 
+describe("choibot queue: a ticket on hold (the Backlog)", () => {
+  const HOLD_NOTE = "This ticket is on hold: the user keeps it for later. Do not wait for it. Keep it open: the user answers it later.";
+  const held = { id: "qaaaaaaa1", agentId: "a1", status: "snoozed", backlog: { at: 5 } };
+  const snoozed = { id: "qaaaaaaa2", agentId: "a1", status: "snoozed", snoozedUntil: 9 };
+  const open = { id: "qaaaaaaa3", agentId: "a1", status: "open" };
+  it("show: the JSON stays whole and the note goes to stderr", async () => {
+    const w = world({ "GET /api/queue/qaaaaaaa1": () => ({ body: held }) });
+    expect(await runQueue("show", ["qaaaaaaa1"], w.deps)).toBe(0);
+    expect(JSON.parse(w.out.join(""))).toEqual(held);
+    expect(w.err).toEqual([HOLD_NOTE]);
+  });
+  it("show: no note for a snoozed ticket with an end, an open one, or one whose agent is gone", async () => {
+    const gone = { id: "qaaaaaaa4", agentId: "a1", status: "withdrawn", lastError: "agent-gone", backlog: { at: 5 } };
+    for (const it of [snoozed, open, gone]) {
+      const w = world({ [`GET /api/queue/${it.id}`]: () => ({ body: it }) });
+      expect(await runQueue("show", [it.id], w.deps)).toBe(0);
+      expect(w.err, it.id).toEqual([]);
+    }
+  });
+  it("list: a ticket on hold has the status word \"on hold\", never \"snoozed\"; the others stay as they are", async () => {
+    const w = world({ "GET /api/queue": () => ({ body: { items: [held, snoozed, open] } }) });
+    expect(await runQueue("list", [], w.deps)).toBe(0);
+    expect(JSON.parse(w.out.join(""))).toEqual([{ ...held, status: "on hold" }, snoozed, open]);
+    const mine = world({ "GET /api/queue": () => ({ body: { items: [held, { ...open, agentId: "a2" }] } }) }, { flags: { mine: true } });
+    await runQueue("list", [], mine.deps);
+    expect(JSON.parse(mine.out.join(""))).toEqual([{ ...held, status: "on hold" }]);
+  });
+});
+
 describe("choibot queue list flags", () => {
   const items = [{ id: "qaaaaaaa1", agentId: "X" }, { id: "qaaaaaaa2", agentId: "Y" }];
   const route = { "GET /api/queue": () => ({ body: { items } }) };

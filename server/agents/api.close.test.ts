@@ -199,6 +199,21 @@ describe("a lead closes a worker it spawned (chief on)", () => {
     expect((await t.close("wa", agent("lead-a"))).statusCode).toBe(202);
   });
 
+  it("a ticket on hold does not hold the close (its agent was told to go on or finish); an open one still does", async () => {
+    const t = await setup();
+    const { id: held } = await t.queue.add(choice("wa"));
+    await t.setItem(held, { status: "snoozed", backlog: { at: Date.now() } });
+    const { id: open } = await t.queue.add({ ...choice("wa2"), title: "Pick again" });
+    expect(await openItemOf(t.queue, "wa")).toBeNull();
+    const res = await t.close("wa2", agent("lead-a"));
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: `refused: wa2 has an open queue item (${open}); close it after the user answers the item` });
+    expect((await t.close("wa", agent("lead-a"))).statusCode).toBe(202);
+    expect((await t.store.load("wa"))?.closedAt).toBeTypeOf("number");
+    // The ticket stays on hold: the user answers it later.
+    expect(await t.queue.get(held)).toMatchObject({ status: "snoozed", backlog: expect.any(Object) });
+  });
+
   it("another agent's open item does not hold the worker", async () => {
     const t = await setup();
     await t.queue.add(choice("wa2"));

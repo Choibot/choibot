@@ -77,6 +77,13 @@ export async function fetchLeadsState(deps?: FetchDeps): Promise<{ rows: LeadRow
   return { rows, missing: false };
 }
 
+// The leads that an idea or a ticket of the Backlog can go to (Give to a lead): each area with a
+// lead, in the list order, by its area: the name of the lead in the sidebar and on every other screen.
+// Two leads can have one role, so the role's name is not a label.
+export type LeadChoice = { area: string; label: string };
+export const leadChoices = (rows: LeadRow[]): LeadChoice[] =>
+  rows.filter((r) => r.leadId).map((r) => ({ area: r.area, label: r.area }));
+
 export async function fetchLeads(deps?: FetchDeps): Promise<LeadRow[]> {
   return (await fetchLeadsState(deps)).rows;
 }

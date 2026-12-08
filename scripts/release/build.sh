@@ -51,7 +51,8 @@
 #   --revoke      index-v2.json rootRevoked: release numbers, 1 or more, strictly rising, no
 #                 duplicate (default none).
 #   --trust       a signers file for the trust block of index-v2.json; it is checked at once
-#                 (release.mjs signers) before anything is downloaded or built.
+#                 (release.mjs signers, and byte-equal to deploy/local/release-signers of this tree)
+#                 before anything is downloaded or built.
 #   --security    a release that fixes a security problem: index-v2.json security is true (default
 #                 false). index.json always has false.
 #   --print-version  only the version that the commit gets, and its commit, on one line
@@ -218,6 +219,8 @@ if [ "$PRINT" = 0 ]; then
     [ -f "$TRUST" ] || die "--trust $TRUST is not a file"
     command -v node > /dev/null || die "node is needed to check the signers file"
     node "$HERE/release.mjs" signers "$TRUST" > /dev/null || die "the signers file is refused (the line above says why)"
+    cmp -s -- "$TRUST" "$HERE/../../deploy/local/release-signers" \
+      || die "the --trust file is not byte-equal to deploy/local/release-signers of this tree"
   fi
 fi
 

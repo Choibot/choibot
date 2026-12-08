@@ -8,6 +8,7 @@ import { CLI_NAME } from "../../server/brand.js";
 import { envKey, envRead } from "../../server/names.mjs";
 import { oneLine } from "../../server/text.js";
 import { SITE_MAX_FILES } from "../../server/sites/check.js";
+import { onHold } from "../../server/chief/queue/backlog.js";
 
 const HELP = `${CLI_NAME} queue — the decision queue
 
@@ -27,6 +28,8 @@ const HELP = `${CLI_NAME} queue — the decision queue
 
 // Same rule as the store: q + 8 base36. Keeps dot segments out of the URL path.
 const ITEM_ID_RE = /^q[0-9a-z]{8}$/;
+// The note of `queue show` for a ticket on hold (backlog.ts).
+export const HOLD_NOTE = "This ticket is on hold: the user keeps it for later. Do not wait for it. Keep it open: the user answers it later.";
 
 export type QueueDeps = {
   fetch: typeof fetch;
@@ -120,6 +123,8 @@ export async function runQueue(sub: string | undefined, rest: string[], override
         if (item?.html) d.err(`This item has a page (${item.html.bytes} bytes): the user sees it in the Queue. The body is the text of the ticket. The copy of the page: ${item.html.copy ?? "in the queue's store"}`);
         if (Array.isArray(item?.files) && item.files.length > 0) d.err(`This item has ${item.files.length} file(s) for the user to download: they are the copies of your files at the add.`);
         if (typeof item?.doc?.bytes === "number") d.err(`This item has a document (${item.doc.name}, ${item.doc.bytes} bytes): the user sees it in the Queue. It is the copy of your file at the add.`);
+        // On hold (backlog.ts): the JSON says "snoozed" with the mark; the note says what it means.
+        if (item && onHold(item)) d.err(HOLD_NOTE);
         return 0;
       }
       case "list": {
@@ -130,7 +135,9 @@ export async function runQueue(sub: string | undefined, rest: string[], override
         const q = `status=${d.flags.open === true ? "open" : "all"}${area ? `&area=${encodeURIComponent(area)}` : ""}`;
         const r = await createConsoleClient(d).call("GET", `/api/queue?${q}`);
         const items: any[] = Array.isArray(r?.items) ? r.items : [];
-        print(mine ? items.filter((i) => i?.agentId === me) : items);
+        // A ticket on hold is never "snoozed" here: it has no end, and it waits for the user.
+        const shown = items.map((i) => (i && onHold(i) ? { ...i, status: "on hold" } : i));
+        print(mine ? shown.filter((i) => i?.agentId === me) : shown);
         return 0;
       }
       case "withdraw": {

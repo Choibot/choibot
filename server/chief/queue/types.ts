@@ -42,6 +42,9 @@ export type QueueItem = {
   createdAt: number; updatedAt: number; closedAt?: number;
   status: "open" | "answered" | "auto" | "undone" | "withdrawn" | "snoozed";
   snoozedUntil?: number; blocking: boolean;
+  /** On hold (backlog.ts): the user keeps this ticket for later, since `at`. Only with status
+   *  `snoozed` and no `snoozedUntil`, or `withdrawn` with `agent-gone` (its agent is gone). */
+  backlog?: { at: number };
   pr?: { url: string; number: number; checks?: CheckRollup; mergeable?: PrStatus["mergeable"] }
      | { local: { repo: string; branch: string; /** Branch had commits not in the base at add time. Absent = unknown (git failed at add); PrWatch auto-closes only when `=== true`. */ aheadAtAdd?: boolean } };
   choice?: { options: { key: string; label: string; detail?: string }[] };

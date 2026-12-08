@@ -1,5 +1,6 @@
 // server/chief/work/sweep.test.ts — the late line: one line for each lead, an id named once in 24 h.
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+// And the one label order: once for each lead, ever, only to an open lead.
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,7 +24,10 @@ const rec = (id: string, o: Partial<AgentRecord> = {}): AgentRecord => ({
   id, label: id, repo: "/ws/app", worktree: `/ws/wt-${id}`, branch: `agent/${id}`, baseBranch: "main",
   sessionId: null, hookToken: `tok-${id}`, status: "running", createdAt: 1, ...o,
 });
-const RECORDS: AgentRecord[] = [rec("lead-app", { kind: "lead", area: "app" }), rec("agent-1", { spawnedBy: "lead-app" })];
+const RECORDS: AgentRecord[] = [
+  rec("lead-app", { kind: "lead", area: "app" }), rec("agent-1", { spawnedBy: "lead-app" }),
+  rec("lead-done", { kind: "lead", area: "done", closedAt: T0, status: "done" }),
+];
 // The removal of a lead (chief/leads/remove.ts): removedAt on its record, and its area out of the live list.
 const removed = new Set<string>();
 let live: string[];
@@ -43,8 +47,13 @@ let now: number;
 const deps = () => ({
   store, agents, queue: { list: async () => tickets, get: async () => null }, areas: async () => live, notify, cli: "tool", now: () => now, log: () => {},
 });
-const add = (f: WorkFile, title: string, o: { after?: string } = {}): WorkFile =>
-  (addItem(f, { title, origin: "lead", now: T0, ...o }) as { file: WorkFile }).file;
+// An item has a kind by default: with no kind, the label order would come with the late line.
+const add = (f: WorkFile, title: string, o: { after?: string; kind?: string } = {}): WorkFile =>
+  (addItem(f, { title, origin: "lead", now: T0, kind: "chore", ...o }) as { file: WorkFile }).file;
+// An item with no kind.
+const bare = (f: WorkFile, title: string): WorkFile => (addItem(f, { title, origin: "lead", now: T0 }) as { file: WorkFile }).file;
+const ASK1 = "[work] 1 open item has no kind. Give each one a kind, and a goal where one fits: `tool work set <id>` with "
+  + '{"kind": "bug", "goal": "g2"} on stdin (kinds: feature, bug, infra, chore; `tool work goals` lists the goals).';
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "work-sweep-"));
@@ -153,6 +162,84 @@ describe("sweepOnce", () => {
       expect((await store.peek("app"))!.marked).toEqual({});
     });
   }
+});
+
+describe("the label order", () => {
+  beforeEach(() => { now = T0 + H; live = ["app", "zzz", "done"]; });
+  it("goes once, with the count of open items with no kind; labelAsk is in the file first", async () => {
+    await store.update("app", (f) => {
+      const g = bare(bare(bare(add(f, "A"), "B"), "C"), "D");
+      // A done item and a dropped item with no kind do not count.
+      return { ...g, items: g.items.map((i) => (i.id === "w2" ? { ...i, done: { at: T0, line: "", by: "lead" as const } } : i.id === "w3" ? { ...i, dropped: { at: T0, line: "x", by: "lead" as const } } : i)) };
+    });
+    let seen: unknown = "not read";
+    notify.mockImplementation(() => { seen = JSON.parse(readFileSync(join(dir, "leads", "app", "work.json"), "utf8")).labelAsk; });
+    await sweepOnce(deps());
+    expect(notify.mock.calls).toEqual([["app", ASK1]]);
+    expect(seen).toBe(now);
+    expect((await store.peek("app"))!.labelAsk).toBe(now);
+  });
+  it("names the count of more items", async () => {
+    await store.update("app", (f) => bare(bare(f, "A"), "B"));
+    await sweepOnce(deps());
+    expect(notify.mock.calls).toEqual([["app", ASK1.replace("1 open item has", "2 open items have")]]);
+  });
+  it("never goes again: a second sweep, a new store on the same files, a new item with no kind", async () => {
+    await store.update("app", (f) => bare(f, "A"));
+    await sweepOnce(deps());
+    expect(notify).toHaveBeenCalledTimes(1);
+    now += H;
+    await sweepOnce(deps());
+    store = new WorkStore({ leadsDir: join(dir, "leads"), now: () => T0 });
+    await store.update("app", (f) => bare(f, "B"));
+    await sweepOnce(deps());
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+  it("does not go when each open item has a kind, or the list is empty", async () => {
+    await store.update("app", (f) => add(add(f, "A"), "B", { kind: "bug" }));
+    await store.update("zzz", (f) => f);
+    await sweepOnce(deps());
+    expect(notify).not.toHaveBeenCalled();
+    expect((await store.peek("app"))!.labelAsk).toBeUndefined();
+  });
+  it("does not go to a closed lead or a removed lead, and sets no mark there", async () => {
+    await store.update("done", (f) => bare(f, "A"));
+    await store.update("app", (f) => bare(f, "A"));
+    removed.add("lead-app");
+    await sweepOnce(deps());
+    live = ["done"];
+    removed.clear();
+    await sweepOnce(deps());
+    expect(notify).not.toHaveBeenCalled();
+    expect((await store.peek("done"))!.labelAsk).toBeUndefined();
+    expect((await store.peek("app"))!.labelAsk).toBeUndefined();
+  });
+  it("a lead area with no record gets no order", async () => {
+    await store.update("zzz", (f) => bare(f, "A"));
+    await sweepOnce(deps());
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("a failed write sends no order, and the late line still goes", async () => {
+    await store.update("app", (f) => bare(f, "A"));
+    now = T0 + 25 * H;
+    const real = store.update.bind(store);
+    let first = true;
+    vi.spyOn(store, "update").mockImplementation(async (area, fn, o) => {
+      if (first) { first = false; throw new Error("disk"); }
+      return real(area, fn, o);
+    });
+    await sweepOnce(deps());
+    expect(notify.mock.calls).toEqual([["app", "[work] No step for 1 day: w1. Move them, or write a note (tool work set)."]]);
+    expect((await store.peek("app"))!.labelAsk).toBeUndefined();
+  });
+  it("the order and the late line in one sweep: the order first, the mark kept", async () => {
+    await store.update("app", (f) => bare(f, "A"));
+    now = T0 + 25 * H;
+    await sweepOnce(deps());
+    expect(notify.mock.calls.map((c) => c[1])).toEqual([ASK1, "[work] No step for 1 day: w1. Move them, or write a note (tool work set)."]);
+    const f = (await store.peek("app"))!;
+    expect([f.labelAsk, f.marked]).toEqual([now, { w1: now }]);
+  });
 });
 
 describe("startWorkSweep", () => {

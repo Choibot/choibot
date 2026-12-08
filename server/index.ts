@@ -68,6 +68,7 @@ import { registerServiceApi } from "./services/api.js";
 import { retirePriceServices } from "./services/retire.js";
 import { registerPrApi } from "./pr/api.js";
 import { registerGhPrApi } from "./gh/pr.js";
+import { registerGhIssuesApi } from "./gh/issues.js";
 import { registerGhStatusApi } from "./gh/status.js";
 import { registerGhCockpitApi } from "./gh/cockpit.js";
 import { mergePullRequest, registerGhActionsApi } from "./gh/actions.js";
@@ -156,11 +157,14 @@ import {
 import { AreaStore, leadId } from "./chief/leads/areas.js";
 import { registerLeadsApi } from "./chief/leads/api.js";
 import { registerWorkApi } from "./chief/work/api.js";
+import { registerBacklogApi } from "./chief/backlog/api.js";
+import { IDEAS_FILE, IdeaStore } from "./chief/backlog/ideas.js";
 import { startWorkSweep } from "./chief/work/sweep.js";
+import { GOALS_FILE, GoalStore } from "./chief/work/goals.js";
 import { checkItemOfLead, linkOnCreate, startWorkWatch } from "./chief/work/watch.js";
 import { WorkStore } from "./chief/work/store.js";
 import { oneLineTitle } from "./chief/messages/lines.js";
-import { openItemOf } from "./chief/leads/close.js";
+import { blockedOnUser, openItemOf } from "./chief/leads/close.js";
 import { bootLeads, ensureLead, ensureLeadRuntimes, holdOnRelaunch, leadMaking, LeadRuntimes, masterAccept, moveAtBoot, type LeadDeps } from "./chief/leads/lead.js";
 import { purgeRemovedLeads } from "./chief/leads/purge.js";
 import { registerChiefApi } from "./chief/api.js";
@@ -203,6 +207,7 @@ import { configureMask } from "./secrets/mask.js";
 import { RunPassStore } from "./secrets/pass.js";
 import { SecretStore, secretsDirOf } from "./secrets/store.js";
 import { Deliverer } from "./chief/queue/deliver.js";
+import { HoldLines } from "./chief/queue/holdline.js";
 import { resumeClosedFor, resumeFor } from "./chief/remind/deliver.js";
 import { setupReminders } from "./chief/remind/setup.js";
 import { setupMessages, startMessagePurge } from "./chief/messages/setup.js";
@@ -668,9 +673,8 @@ async function main() {
     usageNow: () => usageWithin(4_000),
     checkReady: chief?.active,
     // An agent with an open ticket that blocks it waits for the user's answer: after a move
-    // to another login the console does not tell it to go on.
-    waitsForUser: async (agentId) => !!chief?.active
-      && (await chief.queue.list()).some((i) => i.agentId === agentId && i.blocking === true && (i.status === "open" || i.status === "snoozed")),
+    // to another login the console does not tell it to go on. A ticket on hold does not count.
+    waitsForUser: async (agentId) => !!chief?.active && (await blockedOnUser(chief.queue, agentId)),
     // A lead or the fleet master moves to another login through the relaunch of the chief of
     // staff, forced (a move is the user's order). Busy now: the retry moves it when it is quiet.
     relaunchPersistent: async (id) => {
@@ -861,6 +865,11 @@ async function main() {
   // The PR route: the chief gate (the user, or the agent itself); gh of an agent with its own
   // clone runs in a folder of the console's app data dir (in its home, never in a repo).
   registerGhPrApi(app, { store, chief: chief?.gate, ghCwd: join(resolveAppDataDir(), "gh-work") });
+  // The GitHub issues of an agent's own repo (or a lead's area repo): the same gate and gh folder.
+  registerGhIssuesApi(app, {
+    store, chief: chief?.gate, ghCwd: join(resolveAppDataDir(), "gh-work"),
+    workspaceDir: resolveWorkspaceDir(), areas, githubApp: githubAppConfig(process.env),
+  });
   registerGhStatusApi(app, { store });
   registerGhCockpitApi(app, {});
   // The same gate as the agent merge route: both merge routes are gated together.
@@ -1330,6 +1339,8 @@ async function main() {
     const queueActions = new QueueActions({
       store: chief.queue, rules: chief.rules, decisions: chief.decisions, agents: store,
       deliverer, inbox, audit, undoMs: chief.tunables.undoMs,
+      // The one line to a ticket's agent after Move to backlog or Back to the Queue.
+      holdLines: new HoldLines({ store: chief.queue, agents: store, composer: composerGate, inbox }),
       mergeState: (item) => prMergeState(addDeps, item),
       onRuleAnswered: suggestNow,
       pin: pinAnswer(pinDeps),
@@ -1567,9 +1578,22 @@ async function main() {
     // The live lead areas: areas.ts read() hides a removed lead, so its list is not read or written
     // and it gets no [work] line (work/api.ts liveArea).
     const workAreas = async (): Promise<string[]> => (leadDeps ? Object.keys(await leadDeps.areas.read()) : []);
+    const workApiStore = workStore ?? new WorkStore({ leadsDir: chief.paths.leadsDir, onChange: (area) => hub.emitEvent({ type: "work", area }) });
+    // The goals of the user (one file in the chief root): ONE store for the routes and the sweep.
+    const workGoals = new GoalStore({ file: join(chief.paths.root, GOALS_FILE), onChange: () => hub.emitEvent({ type: "work-goals" }) });
     registerWorkApi(app, {
       gate: chief.gate, agents: store, queue: chief.queue, cli: CLI_NAME,
-      store: workStore ?? new WorkStore({ leadsDir: chief.paths.leadsDir, onChange: (area) => hub.emitEvent({ type: "work", area }) }),
+      store: workApiStore,
+      areas: workAreas,
+      notify: notifyLead,
+      goals: workGoals,
+    });
+    // The Backlog's ideas (the user's alone) and Give to a lead: an idea, or the ticket on hold of an
+    // agent that is gone, becomes one item of a lead's work list.
+    registerBacklogApi(app, {
+      gate: chief.gate, agents: store, queue: chief.queue, actions: queueActions,
+      ideas: new IdeaStore({ file: join(chief.paths.root, IDEAS_FILE), onChange: () => hub.emitEvent({ type: "backlog" }) }),
+      store: workApiStore,
       areas: workAreas,
       notify: notifyLead,
     });
@@ -1587,7 +1611,7 @@ async function main() {
       // The work lists: steps and the auto done from the hub's events, and the late line every 30 min.
       if (workStore) {
         stopWorkWatch = startWorkWatch({ hub, store: workStore, agents: store, queue: chief.queue, areas: workAreas, notify: notifyLead });
-        stopWorkSweep = startWorkSweep({ store: workStore, agents: store, queue: chief.queue, areas: workAreas, notify: notifyLead, cli: CLI_NAME, now: Date.now });
+        stopWorkSweep = startWorkSweep({ store: workStore, agents: store, queue: chief.queue, areas: workAreas, notify: notifyLead, cli: CLI_NAME, now: Date.now, goals: workGoals });
       }
       onPrChange = () => prWatch.checkNow();
     }

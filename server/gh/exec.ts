@@ -12,7 +12,8 @@ export type ErrorKind =
   | "rate_limited" | "not_found" | "already_exists" | "unknown";
 
 export class GhError extends Error {
-  constructor(public kind: ErrorKind, message: string, public url?: string) {
+  // stderr: gh's error stream alone (the message may hold its stdout).
+  constructor(public kind: ErrorKind, message: string, public url?: string, public stderr?: string) {
     super(message);
     this.name = "GhError";
   }
@@ -62,7 +63,7 @@ export async function gh(args: string[], opts: { cwd?: string; input?: string } 
   } catch (e) {
     const err = e as { stderr?: string; stdout?: string; message?: string };
     const text = String(err.stderr || err.stdout || err.message || e);
-    throw new GhError(classifyError(text), text.trim().slice(0, 600), extractPrUrl(text));
+    throw new GhError(classifyError(text), text.trim().slice(0, 600), extractPrUrl(text), typeof err.stderr === "string" ? err.stderr : undefined);
   }
 }
 

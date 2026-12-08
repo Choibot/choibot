@@ -79,6 +79,38 @@ if [ ! -d "$dir" ] || [ -L "$dir/in.fifo" ] || [ ! -p "$dir/in.fifo" ] || [ ! -f
 fi
 envs=()
 mapfile -d '' -t envs < "$dir/env" || exit 70
+# The agent's pass (CHOIBOT_AGENT_PASS, CHOIBOT_AGENT_PASS) is never on an argv (each account of the
+# server can read /proc/<pid>/cmdline): the program's subshell drops the export of each of its
+# variables (pass_only), exports only the pass words, and env adds the other words of the file as
+# before. Only the pass: a file of the basic mode can hold any name, also names that bash sets itself
+# (_, SHLVL, RANDOM). A subshell's exec adds no variable.
+pass=() words=() n=0
+declare -A want=()
+for kv in "${envs[@]}"; do
+  case $kv in
+    CHOIBOT_AGENT_PASS=* | CHOIBOT_AGENT_PASS=*) pass+=("$kv"); want[${kv%%=*}]=$kv ;;
+    *) words+=("$kv") ;;
+  esac
+done
+pass_only() {
+  local v kv
+  for v in $(compgen -e); do export -n "$v" || return 70; done
+  for kv in "${pass[@]}"; do export -- "$kv" || return 70; done
+}
+# bash keeps an entry of the holder's own environment whose name is not a shell name, and no unset
+# removes it: so a child (env -0: no value on an argv) of a subshell that did pass_only must get the
+# pass words and nothing more (bash adds _ and SHLVL to that child only), else exit 70. Here, before
+# the program's fork: a refused start writes no pid file, and the time from the pid file to the end
+# of a program that cannot start stays as before (the console's first send then finds it ended).
+while IFS= read -r -d '' kv; do
+  [[ $kv == _=/usr/bin/env || $kv == SHLVL=* ]] && continue
+  [[ $kv =~ ^[A-Za-z_][A-Za-z0-9_]*= && ${want[${kv%%=*}]-} == "$kv" ]] || n=-1
+  [ "$n" -lt 0 ] || n=$((n + 1))
+done < <(pass_only && /usr/bin/env -0)
+if ! wait "$!" || [ "$n" -ne "${#want[@]}" ]; then
+  echo "holder: the environment of the program is not its env file" >&2
+  exit 70
+fi
 # Read-write: the open never waits for a writer, and the FIFO keeps its bytes while this holder
 # lives (a FIFO drops its buffer when its last fd closes).
 exec 3<> "$dir/in.fifo" || exit 70
@@ -86,7 +118,9 @@ exec 3<> "$dir/in.fifo" || exit 70
 printf '\n' >> "$dir/out.jsonl"
 # Not a pipeline: `wait` on a pipe's last pid waits for the relay too, and the relay waits on the
 # FIFO for ever. The program gets only the env file's environment, and the console's umask.
-(umask "$um" && exec env -i -- "${envs[@]}" "$@") < <(relay <&3 2>> "$dir/err.log") 3<&- >> "$dir/out.jsonl" 2>> "$dir/err.log" & # 3<&- after <(…)
+(umask "$um" || exit
+  pass_only || exit 70
+  exec env -- "${words[@]}" "$@") < <(relay <&3 2>> "$dir/err.log") 3<&- >> "$dir/out.jsonl" 2>> "$dir/err.log" & # 3<&- after <(…)
 pid=$!
 # Start time 0: the program ended before this read (the console then waits for the exit file).
 stat=

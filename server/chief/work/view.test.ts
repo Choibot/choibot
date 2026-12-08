@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { closedText } from "../../../src/lib/threadTickets.js";
+import { waitCount } from "../../../src/lib/workRow.js";
 import type { AgentRecord } from "../../agents/store.js";
 import { closedMerged } from "../queue/lines.js";
 import type { QueueItem } from "../queue/types.js";
-import { addItem, doneItem, dropItem, emptyFile, linkRef, setItem } from "./ops.js";
-import { DAY_MS } from "./text.js";
+import { addItem, doneItem, dropItem, emptyFile, linkRef, prune, setItem } from "./ops.js";
+import { contextText, DAY_MS } from "./text.js";
 import type { Facts, WorkFile, WorkRow, WorkView } from "./types.js";
-import { deriveView, groupOf, linkedPrUrls, linkedTickets, ownTickets, unsorted } from "./view.js";
+import { deriveView, groupOf, linkedPrUrls, linkedTickets, ownTickets, stageOf, unsorted } from "./view.js";
 
 const LEAD = "lead-console";
 // 29 Nov 2026, noon local time.
@@ -44,6 +45,17 @@ describe("groupOf", () => {
   it("puts waits before work", () => {
     const f = link(link(withItem(), "agent-1"), "q1a2b3c4d");
     expect(groupOf(f.items[0]!, facts({ agents: [agent({ id: "agent-1" })], tickets: [ticket({ id: "q1a2b3c4d" })] }))).toBe("waits");
+  });
+  it("a ticket on hold does not make an item wait: next with no open worker, work with one", () => {
+    const held = ticket({ id: "q1a2b3c4d", status: "snoozed", backlog: { at: NOW - 5 } });
+    const f = link(withItem(), "q1a2b3c4d");
+    expect(groupOf(f.items[0]!, facts({ tickets: [held] }))).toBe("next");
+    const w = link(f, "agent-1");
+    expect(groupOf(w.items[0]!, facts({ tickets: [held], agents: [agent({ id: "agent-1" })] }))).toBe("work");
+    expect(groupOf(w.items[0]!, facts({ tickets: [held], agents: [agent({ id: "agent-1", closedAt: 5 })] }))).toBe("next");
+    // Another ticket that waits still makes the item wait.
+    const two = link(f, "q2a2b3c4d");
+    expect(groupOf(two.items[0]!, facts({ tickets: [held, ticket({ id: "q2a2b3c4d" })] }))).toBe("waits");
   });
   it("is done for a done or dropped item", () => {
     const f = ok(doneItem(withItem(), "w1", { by: "user", now: NOW }));
@@ -187,6 +199,18 @@ describe("deriveView", () => {
     const w = link(withItem({ now: NOW - 5 * DAY_MS }), "q1a2b3c4d");
     expect(deriveView("c", w, facts({ tickets: [ticket({ id: "q1a2b3c4d" })] })).waits[0]!.lateDays).toBe(0);
   });
+  it("an item whose open ticket is on hold is never late, in next and in work; answered, it is late again", () => {
+    const old = NOW - 3 * DAY_MS;
+    const held = ticket({ id: "q1a2b3c4d", status: "snoozed", backlog: { at: NOW - 5 } });
+    const f = ok(linkRef(withItem({ now: old }), "w1", "q1a2b3c4d", old));
+    const next = deriveView("c", f, facts({ tickets: [held] })).next[0]!;
+    expect([next.lateDays, next.facts]).toEqual([0, "on hold: ticket q1a2b3c4d"]);
+    const fw = ok(linkRef(f, "w1", "agent-1", old));
+    const work = deriveView("c", fw, facts({ tickets: [held], agents: [agent({ id: "agent-1" })] })).work[0]!;
+    expect([work.lateDays, work.facts]).toEqual([0, "1 worker at work"]);
+    const answered = ticket({ id: "q1a2b3c4d", status: "answered" });
+    expect(deriveView("c", f, facts({ tickets: [answered] })).next[0]!.lateDays).toBe(3);
+  });
   it("an item that waits for an open item is not late; for a done item it is", () => {
     let f = withItem({ now: NOW - 3 * DAY_MS });
     f = ok(addItem(f, { title: "b", origin: "lead", after: "w1", now: NOW - 3 * DAY_MS }));
@@ -208,6 +232,23 @@ describe("deriveView", () => {
     expect(v.sort.map((s) => s.line)).toEqual(["You picked Option A on 29 Nov", "You answered on 29 Nov"]);
     expect(v.count).toBe(1 + 2);
     expect(v.notWork).toEqual([{ ticket: "q0000000c", title: "Dismissed one", line: "chat only", at: NOW }]);
+  });
+  it("a ticket on hold: in next its line and facts name it, the lead reads its id only; a waits line names the ticket that waits", () => {
+    const held = ticket({ id: "q0000000a", title: "Which shelf?", status: "snoozed", backlog: { at: NOW - 5 }, createdAt: NOW - 2 * DAY_MS });
+    const f = link(withItem(), "q0000000a");
+    const v = deriveView("c", f, facts({ tickets: [held] }));
+    expect(v.waits).toEqual([]);
+    const r = v.next[0]!;
+    expect([r.line, r.facts]).toEqual(["Ticket “Which shelf?” · on hold", "on hold: ticket q0000000a"]);
+    expect(r.links.tickets).toEqual([{ id: "q0000000a", title: "Which shelf?", status: "snoozed", hold: true }]);
+    const text = contextText(v, { cli: "choibot" });
+    expect(text).toContain("Next:\n- w1 Item · on hold: ticket q0000000a");
+    expect(text).not.toContain("Which shelf?");
+    // An older ticket on hold and a newer one that waits: the waits line names the one that waits.
+    const open = ticket({ id: "q0000000b", title: "Which colour?" });
+    const both = deriveView("c", link(f, "q0000000b"), facts({ tickets: [held, open] })).waits[0]!;
+    expect([both.line, both.facts]).toEqual(["Ticket “Which colour?” · asked today", "waits for you: ticket q0000000b"]);
+    expect(both.links.tickets.map((t) => t.hold)).toEqual([true, undefined]);
   });
   it("sort late days come from the answer time", () => {
     const t = ticket({ id: "q0000000a", status: "answered", answer: { value: "x", by: "user", via: "tab", at: NOW - 2 * DAY_MS } });
@@ -355,6 +396,28 @@ describe("nest", () => {
     expect(n.state).toBe("quiet");
   });
 
+  it("a ticket on hold is a hold strip with no until, ranked with snoozed; its pull request stays open; no row waits", () => {
+    const held = ticket({ id: "q0000000a", kind: "pr", agentId: "agent-1", status: "snoozed", backlog: { at: NOW - 5 }, pr: { url: PR, number: 201 }, createdAt: NOW - 9 });
+    const fa = facts({ agents: [agent({ id: "agent-1", prUrl: PR })], tickets: [held] });
+    const v = view(link(withItem(), "agent-1"), fa);
+    expect(v.waits).toEqual([]);
+    const w = nestOf(v).workers[0]!;
+    expect(w.tickets).toEqual([{ id: "q0000000a", title: "Plan and spec", kind: "hold", at: NOW - 9, prNumber: 201 }]);
+    expect(w.pr).toEqual({ url: PR, number: 201, state: "open" });
+    expect(waitCount(v, NOW)).toBe(0);
+    // With a turn, a snooze and an answer: turn first, then hold and snoozed by createdAt, then answered.
+    const tickets = [
+      held,
+      ticket({ id: "q0000000b", agentId: "agent-1", status: "snoozed", snoozedUntil: NOW + 3600_000, createdAt: NOW - 8 }),
+      ticket({ id: "q0000000c", agentId: "agent-1", createdAt: NOW - 1 }),
+      ticket({ id: "q0000000d", agentId: "agent-1", status: "answered", createdAt: NOW - 20, answer: answer(NOW - 1000, "yes") }),
+    ];
+    const all = nestOf(view(link(withItem(), "agent-1"), facts({ agents: [agent({ id: "agent-1" })], tickets })));
+    expect(all.workers[0]!.tickets.map((s) => [s.id, s.kind])).toEqual([
+      ["q0000000c", "turn"], ["q0000000a", "hold"], ["q0000000b", "snoozed"], ["q0000000d", "answered"],
+    ]);
+  });
+
   it("auto, undone and withdrawn tickets show no strip", () => {
     const tickets = [
       ticket({ id: "q0000000a", agentId: "agent-1", status: "auto", answer: { value: "yes", by: "master", via: "tab", at: NOW - 1000 } }),
@@ -453,5 +516,132 @@ describe("nest", () => {
     // The option adds the key and changes nothing else.
     const drop = (rows: WorkRow[]): WorkRow[] => rows.map(({ nest: _n, ...r }) => r);
     expect({ ...v, waits: drop(v.waits), work: drop(v.work) }).toEqual(plain);
+  });
+});
+
+describe("stage, labels and goals", () => {
+  const PR3 = "https://github.com/o/r/pull/203";
+  const prT = (o: Partial<QueueItem> = {}): QueueItem =>
+    ticket({ id: "q0000000p", kind: "pr", agentId: "agent-1", pr: { url: PR3, number: 203 }, ...o });
+  const merged = closedMerged(prT(), NOW - 5);
+  const closed: QueueItem = { ...prT(), status: "withdrawn", lastError: "closed", closedAt: NOW - 5 };
+  const onHoldT = (o: Partial<QueueItem> = {}): QueueItem => ticket({ status: "snoozed", backlog: { at: NOW - 5 }, ...o } as QueueItem & { id: string });
+  const stage = (f: WorkFile, fa: Facts = facts()): string => stageOf(f.items[0]!, fa);
+  const rowOf = (v: WorkView, id = "w1"): WorkRow => [...v.waits, ...v.work, ...v.next, ...v.done].find((r) => r.id === id)!;
+
+  it("done for a done or a dropped item, also with an open ticket", () => {
+    const f = link(withItem(), "q1a2b3c4d");
+    const fa = facts({ tickets: [ticket({ id: "q1a2b3c4d" })] });
+    expect(stage(ok(doneItem(f, "w1", { by: "user", now: NOW })), fa)).toBe("done");
+    expect(stage(ok(dropItem(f, "w1", { by: "user", now: NOW })), fa)).toBe("done");
+  });
+  it("you: a ticket waits for the user; a ticket on hold does not", () => {
+    const f = link(withItem(), "q1a2b3c4d");
+    expect(stage(f, facts({ tickets: [ticket({ id: "q1a2b3c4d" })] }))).toBe("you");
+    expect(stage(f, facts({ tickets: [onHoldT({ id: "q1a2b3c4d" })] }))).toBe("next");
+  });
+  it("an open pr ticket waits for the user: you, before review", () => {
+    const f = link(link(withItem(), "agent-1"), PR3);
+    expect(stage(f, facts({ agents: [agent({ id: "agent-1" })], tickets: [prT()] }))).toBe("you");
+  });
+  it("review: a linked pull request that is not merged and not closed (on hold, or no ticket tells)", () => {
+    const f = link(link(withItem(), "agent-1"), PR3);
+    const a = [agent({ id: "agent-1" })];
+    expect(stage(f, facts({ agents: a, tickets: [prT({ status: "snoozed", backlog: { at: NOW - 5 } } as Partial<QueueItem>)] }))).toBe("review");
+    expect(stage(f, facts({ agents: a }))).toBe("review");
+    // The PR of a linked worker counts too.
+    const w = link(withItem(), "agent-1");
+    expect(stage(w, facts({ agents: [agent({ id: "agent-1", prUrl: PR3, closedAt: 5, status: "done" })] }))).toBe("review");
+  });
+  it("a merged or closed pull request: build with an open worker, else next", () => {
+    const f = link(link(withItem(), "agent-1"), PR3);
+    for (const t of [merged, closed]) {
+      expect(stage(f, facts({ agents: [agent({ id: "agent-1" })], tickets: [t] })), t.status).toBe("build");
+      expect(stage(f, facts({ agents: [agent({ id: "agent-1", closedAt: 5 })], tickets: [t] })), t.status).toBe("next");
+    }
+  });
+  it("build: an open worker and no pull request; next: nothing of these", () => {
+    const f = link(withItem(), "agent-1");
+    expect(stage(f, facts({ agents: [agent({ id: "agent-1" })] }))).toBe("build");
+    expect(stage(f, facts({ agents: [agent({ id: "agent-1", closedAt: 5 })] }))).toBe("next");
+    expect(stage(withItem())).toBe("next");
+  });
+  it("the row carries stage and stepAt; kind always, goal only when the goal exists", () => {
+    const f = withItem({ kind: "bug", goal: "g2" });
+    let r = rowOf(deriveView("c", f, facts({ goals: ["g1", "g2"] })));
+    expect(r).toMatchObject({ kind: "bug", goal: "g2", stage: "next", stepAt: NOW });
+    r = rowOf(deriveView("c", f, facts({ goals: ["g1"] })));
+    expect([r.kind, "goal" in r]).toEqual(["bug", false]);
+    r = rowOf(deriveView("c", f, facts()));
+    expect("goal" in r).toBe(false);
+    r = rowOf(deriveView("c", withItem(), facts({ goals: ["g1"] })));
+    expect(["kind" in r, "goal" in r, "held" in r, "ticket" in r]).toEqual([false, false, false, false]);
+  });
+  it("held: an open item whose open workers are all at a limit; not with one that runs, not a done item", () => {
+    const limit = (id: string): AgentRecord => agent({ id, status: "idle", stop: { why: "limit", text: "x", at: NOW } });
+    let f = link(withItem(), "agent-1");
+    expect(rowOf(deriveView("c", f, facts({ agents: [limit("agent-1")] }))).held).toBe(true);
+    f = link(f, "agent-2");
+    expect("held" in rowOf(deriveView("c", f, facts({ agents: [limit("agent-1"), agent({ id: "agent-2" })] })))).toBe(false);
+    // A closed worker does not count.
+    expect(rowOf(deriveView("c", f, facts({ agents: [limit("agent-1"), agent({ id: "agent-2", closedAt: 5 })] }))).held).toBe(true);
+    expect("held" in rowOf(deriveView("c", withItem(), facts()))).toBe(false);
+    const done = ok(doneItem(link(withItem(), "agent-1"), "w1", { by: "user", now: NOW }));
+    expect("held" in rowOf(deriveView("c", done, facts({ agents: [limit("agent-1")] })))).toBe(false);
+  });
+  it("ticket: the oldest ticket that waits for the user, with its id and title; none for a ticket on hold", () => {
+    let f = link(link(withItem(), "q0000000b"), "q0000000a");
+    f = link(f, "q0000000c");
+    const fa = facts({ tickets: [
+      ticket({ id: "q0000000a", title: "Newer", createdAt: NOW - 10 }),
+      ticket({ id: "q0000000b", title: "Older", createdAt: NOW - 20 }),
+      onHoldT({ id: "q0000000c", title: "On hold", createdAt: NOW - 30 }),
+    ] });
+    expect(rowOf(deriveView("c", f, fa)).ticket).toEqual({ id: "q0000000b", title: "Older" });
+    const held = facts({ tickets: [onHoldT({ id: "q0000000c" })] });
+    expect("ticket" in rowOf(deriveView("c", link(withItem(), "q0000000c"), held))).toBe(false);
+  });
+  it("goalDone: done items of each goal that exists, of all time; a dropped or open item does not count", () => {
+    let f = base();
+    for (const goal of ["g1", "g1", "g2", "g1", "g9", "g1"]) f = ok(addItem(f, { title: "t", goal, origin: "lead", now: NOW }));
+    f = ok(addItem(f, { title: "no goal", origin: "lead", now: NOW }));
+    f = ok(doneItem(f, "w1", { by: "lead", now: NOW - 400 * DAY_MS }));
+    f = ok(doneItem(f, "w2", { by: "lead", now: NOW }));
+    f = ok(doneItem(f, "w3", { by: "lead", now: NOW }));
+    f = ok(dropItem(f, "w4", { by: "user", now: NOW }));
+    f = ok(doneItem(f, "w5", { by: "lead", now: NOW }));
+    f = ok(doneItem(f, "w7", { by: "lead", now: NOW }));
+    const v = deriveView("c", f, facts({ goals: ["g1", "g2"] }));
+    expect(v.goalDone).toEqual({ g1: 2, g2: 1 });
+    // The item of 400 days ago is not in "Done this week", but it counts.
+    expect(v.done.map((r) => r.id).sort()).toEqual(["w2", "w3", "w4", "w5", "w7"]);
+    expect(deriveView("c", f, facts()).goalDone).toEqual({});
+  });
+  it("goalDone adds the count of the old done items that left the file, only for a goal that exists", () => {
+    let f = base();
+    f = ok(addItem(f, { title: "t", goal: "g1", origin: "lead", now: NOW }));
+    f = ok(doneItem(f, "w1", { by: "lead", now: NOW }));
+    f = { ...f, goalDone: { g1: 7, g2: 3, g9: 5 } };
+    expect(deriveView("c", f, facts({ goals: ["g1", "g2"] })).goalDone).toEqual({ g1: 8, g2: 3 });
+    expect(deriveView("c", f, facts()).goalDone).toEqual({});
+    // The same sum before and after the old item goes.
+    let g = base();
+    g = ok(addItem(g, { title: "old", goal: "g1", origin: "lead", now: NOW }));
+    g = ok(doneItem(g, "w1", { by: "lead", now: NOW - 61 * DAY_MS }));
+    const pruned = prune(g, NOW);
+    expect(pruned.items).toEqual([]);
+    expect(deriveView("c", g, facts({ goals: ["g1"] })).goalDone).toEqual({ g1: 1 });
+    expect(deriveView("c", pruned, facts({ goals: ["g1"] })).goalDone).toEqual({ g1: 1 });
+  });
+  it("a view leaves the file as it is", () => {
+    const f = withItem({ kind: "bug", goal: "g9" });
+    const copy = structuredClone(f);
+    deriveView("c", f, facts({ goals: ["g1"] }), { nest: true });
+    expect(f).toEqual(copy);
+  });
+  it("the stage does not change the group", () => {
+    const f = link(link(withItem(), "agent-1"), PR3);
+    const v = deriveView("c", f, facts({ agents: [agent({ id: "agent-1" })] }));
+    expect(v.work.map((r) => [r.id, r.stage])).toEqual([["w1", "review"]]);
   });
 });

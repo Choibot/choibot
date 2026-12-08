@@ -80,6 +80,13 @@ describe("agentsCenter", () => {
   it("shows the master when its row is selected", () => {
     expect(agentsCenter({ ...base, masterOpen: true })).toBe("master");
   });
+  it("shows the Work page when its row is selected and the Queue row exists", () => {
+    expect(agentsCenter({ ...base, workOpen: true })).toBe("work");
+    expect(agentsCenter({ ...base, workOpen: true, queueShown: false })).toBe("empty");
+    expect(agentsCenter({ ...base, workOpen: true, agentId: "a1" })).toBe("agent");
+    expect(sideRow("agents", "work")).toBe("work");
+    expect(phoneScreen("agents", "work")).toBe("work");
+  });
   it("is empty when nothing is selected", () => {
     expect(agentsCenter(base)).toBe("empty");
   });

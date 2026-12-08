@@ -24,6 +24,10 @@
 #            the mask), and one with --raw, as a model that reads a value. With no terminal its
 #            reply in the session file (the transcript) holds that value: the console's thread
 #            must show `[secret NAME]`. agent.log and its last message get only the masked output.
+#     pr, after its ticket: it reads issue #1 of its repo and writes a comment, with the command of
+#            its instructions (`<cli> issues show <n>`, `<cli> issues comment <n>`). agent.log gets
+#            each line of the output ("issue 1: <line>") and "issue 1 comment <url>". No such
+#            command in the instructions: one line, and the job goes on. A failed command: one line.
 # The lead: each message of the user is a task for ONE helper. The mission ("Spawn ONE worker …")
 # gives the helper the text after its line "… Do not make the page yourself." with no change,
 # with the title "Last changes page". A paste in the terminal (ESC[200~ … ESC[201~) is one message.
@@ -233,7 +237,31 @@ job() {
   ticket=$(printf '{"kind":"pr","title":"Add a \\"Run it locally\\" section to the README","body":"The README has a new section **Run it locally**. The start command comes from `package.json`. No app code changed.","pr":{"url":"%s"}}' "$pr")
   # shellcheck disable=SC2086
   printf '%s' "$ticket" | $add || { said="the ticket was not added"; return; }
+  issues_job
   said=done
+}
+
+# The GitHub issue of the repo: the command of the console's own instructions, "`<cli> issues show
+# <n>`". The text of GitHub comes in a frame; the agent only reads it and writes a comment.
+issues_job() {
+  local icli out err line url
+  icli=$(printf '%s' "$instructions" | grep -oE '`[^`]+ issues show <n>`' | head -n 1 | sed 's/^`//; s/ show <n>`$//')
+  [ -n "$icli" ] || { say "the instructions name no issues command"; return 0; }
+  err=$(mktemp)
+  # shellcheck disable=SC2086
+  if out=$($icli show 1 2>"$err"); then
+    while IFS= read -r line; do say "issue 1: $line"; done <<<"$out"
+  else
+    say "issues show failed: $(head -n 1 "$err")"
+  fi
+  # shellcheck disable=SC2086
+  if url=$(printf '{"body":"The README now has a Run it locally section."}' | $icli comment 1 2>"$err"); then
+    say "issue 1 comment $url"
+  else
+    say "issues comment failed: $(head -n 1 "$err")"
+  fi
+  rm -f -- "$err"
+  return 0
 }
 
 # ------------------------------------------------------------------ with no terminal

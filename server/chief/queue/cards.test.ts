@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  DOC_NOTE, PAGE_NOTE, PIN_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
+  DOC_NOTE, HOLD_NOTE, PAGE_NOTE, PIN_NOTE, PR_WAIT_NOTE, PR_WAIT_NOTE_LOCAL, QUEUE_GLYPH, answeredCardText, autoKeyboard, autoLineText, cardIdsOf, parseItemCallback, queueCardKeyboard,
   queueCardText,
 } from "./cards.js";
 import type { QueueItem } from "./types.js";
@@ -171,10 +171,10 @@ describe("a document ticket", () => {
   });
   it("never puts the document text on the card", () => {
   });
-  it("has Looks good, Changes… and Snooze", () => {
+  it("has Looks good, Changes…, Snooze and Backlog", () => {
     expect(queueCardKeyboard(doc(), URL).inline_keyboard).toEqual([
       [{ text: "Looks good", callback_data: `q:a:${ID}` }, { text: "Changes…", callback_data: `q:c:${ID}` }],
-      [{ text: "Snooze 1h", callback_data: `q:s:${ID}` }],
+      [{ text: "Snooze 1h", callback_data: `q:s:${ID}` }, { text: "Backlog", callback_data: `q:h:${ID}` }],
     ]);
   });
   it.each([["approve", "✓ looks good"], ["changes", "✓ changes"]] as const)("answered %s reads %s", (value, word) => {
@@ -245,13 +245,13 @@ describe("queueCardKeyboard", () => {
     }
   });
 
-  it("pr: no Approve (decision 60); Changes…, Open PR as a url button, and a Snooze row", () => {
+  it("pr: no Approve (decision 60); Changes…, Open PR as a url button, and a Snooze row with Backlog", () => {
     const kb = queueCardKeyboard(pr(), URL);
     expect(find(kb, "Approve")).toBeUndefined();
     expect(kb.inline_keyboard.flat().some((b) => "callback_data" in b && b.callback_data.startsWith("q:a:"))).toBe(false);
     expect(find(kb, "Changes…")).toEqual({ text: "Changes…", callback_data: `q:c:${ID}` });
     expect(find(kb, "Open PR")).toEqual({ text: "Open PR", url: "https://github.com/o/r/pull/3" });
-    expect(kb.inline_keyboard.at(-1)).toEqual([{ text: "Snooze 1h", callback_data: `q:s:${ID}` }]);
+    expect(kb.inline_keyboard.at(-1)).toEqual([{ text: "Snooze 1h", callback_data: `q:s:${ID}` }, { text: "Backlog", callback_data: `q:h:${ID}` }]);
   });
 
   it("pr: no Open PR for a non-https url", () => {
@@ -295,7 +295,7 @@ describe("queueCardKeyboard", () => {
     expect(kb.inline_keyboard.slice(0, 3).map((r) => r.map((b) => ("callback_data" in b ? b.callback_data : "")))).toEqual([
       [`q:o:${ID}:0`], [`q:o:${ID}:1`], [`q:o:${ID}:2`],
     ]);
-    expect(buttons(kb).map((b) => b.text)).toEqual(["Explicit list", "★ Indexer registry", "Both", "Other…", "Snooze 1h"]);
+    expect(buttons(kb).map((b) => b.text)).toEqual(["Explicit list", "★ Indexer registry", "Both", "Other…", "Snooze 1h", "Backlog"]);
     expect(find(kb, "Other…")).toEqual({ text: "Other…", callback_data: `q:r:${ID}` });
   });
 
@@ -366,12 +366,12 @@ describe("the Update ticket on a card (the release variant of the console's own 
 // console shows it. Telegram has no answer button for it.
 describe("a pin ticket on a card", () => {
   const pin = (over: Partial<QueueItem> = {}) => item({ kind: "question", choice: undefined, recommend: undefined, pin: { widget: "sales" }, ...over });
-  it("has no answer button, only Snooze", () => {
+  it("has no answer button, only Snooze and Backlog", () => {
     const kb = queueCardKeyboard(pin(), "https://console.example");
-    expect(buttons(kb).map((b) => b.text)).toEqual(["Snooze 1h"]);
+    expect(buttons(kb).map((b) => b.text)).toEqual(["Snooze 1h", "Backlog"]);
     expect(buttons(kb).some((b) => "callback_data" in b && b.callback_data.startsWith("q:r:"))).toBe(false);
     // A question with no pin keeps its Reply….
-    expect(buttons(queueCardKeyboard(item({ kind: "question", choice: undefined, recommend: undefined }), "")).map((b) => b.text)).toEqual(["Reply…", "Snooze 1h"]);
+    expect(buttons(queueCardKeyboard(item({ kind: "question", choice: undefined, recommend: undefined }), "")).map((b) => b.text)).toEqual(["Reply…", "Snooze 1h", "Backlog"]);
   });
   it("its text ends with the line that sends the person to the console", () => {
     expect(PIN_NOTE).toBe("Answer in the console.");
@@ -391,8 +391,8 @@ describe("a pin ticket on a card", () => {
 describe("a site ticket on a card", () => {
   const site = (over: Partial<QueueItem> = {}) => item({ kind: "site", choice: undefined, recommend: undefined, blocking: false,
     site: { id: "s00000001", files: 1, bytes: 10, names: ["index.html"], pictures: 0, fonts: 0, warnings: [], checks: 0, topLinks: 0 }, ...over });
-  it("has no answer button, only Snooze; its text sends the person to the console", () => {
-    expect(buttons(queueCardKeyboard(site(), "https://console.example")).map((b) => b.text)).toEqual(["Snooze 1h"]);
+  it("has no answer button, only Snooze and Backlog; its text sends the person to the console", () => {
+    expect(buttons(queueCardKeyboard(site(), "https://console.example")).map((b) => b.text)).toEqual(["Snooze 1h", "Backlog"]);
     expect(queueCardText(site(), { now: NOW }).endsWith("\nAnswer in the console.")).toBe(true);
   });
   it("the answered card says kept, replaced or no", () => {
@@ -436,5 +436,68 @@ describe("a notice on a card", () => {
     expect(end({ status: "answered", answer: { value: "approve", by: "user", via: "telegram", at: NOW } })).toBe("✓ done · you · 14:02");
     expect(end({ status: "answered", answer: { value: "reply", text: "ok", by: "user", via: "tab", at: NOW } })).toBe("✓ replied · you · 14:02");
     expect(end({ status: "withdrawn" })).toBe("withdrawn");
+  });
+});
+
+// The Backlog (backlog.ts): an agent's open ticket goes on hold from its card, and a ticket on hold
+// comes back to the Queue from its card. A ticket on hold keeps its answer buttons.
+describe("the Backlog on a card", () => {
+  const URL = "https://console.example";
+  const held = (over: Partial<QueueItem> = {}) => item({ status: "snoozed", backlog: { at: NOW }, ...over });
+  const texts = (kb: ReturnType<typeof queueCardKeyboard>) => kb.inline_keyboard.map((r) => r.map((b) => b.text));
+
+  it("an agent's open card has Backlog next to Snooze 1h", () => {
+    expect(HOLD_NOTE).toBe("On hold.");
+    expect(queueCardKeyboard(item(), URL).inline_keyboard.at(-1)).toEqual([
+      { text: "Snooze 1h", callback_data: `q:s:${ID}` }, { text: "Backlog", callback_data: `q:h:${ID}` },
+    ]);
+    expect(queueCardText(item(), { now: NOW })).not.toContain(HOLD_NOTE);
+  });
+
+  it("no Backlog on a ticket that cannot go on hold: a snoozed one, a notice, a rule suggestion, the console's own", () => {
+    const console = { agentId: "console", createdBy: { agentId: "console", kind: "console" as const }, recommend: undefined };
+    const cases: Array<[string, QueueItem]> = [
+      ["snoozed", item({ status: "snoozed", snoozedUntil: NOW + 60_000 })],
+      ["notice", item({ ...console, kind: "question", createdBy: { agentId: "console", kind: "script" }, choice: undefined })],
+      ["rule suggestion", item({ ...console, rule: { id: "r_8f3k2" } })],
+      ["deploy", update()],
+    ];
+    for (const [name, i] of cases) {
+      const kb = queueCardKeyboard(i, URL);
+      expect(find(kb, "Backlog"), name).toBeUndefined();
+      expect(find(kb, "Snooze 1h"), name).toBeDefined();
+    }
+  });
+
+  it("a card on hold: its note starts with On hold.; it keeps its answer buttons; one Back to the Queue in place of Snooze and Backlog", () => {
+    const kb = queueCardKeyboard(held(), URL);
+    expect(texts(kb)).toEqual([["Explicit list"], ["★ Indexer registry"], ["Both"], ["Other…"], ["Back to the Queue"]]);
+    expect(find(kb, "Back to the Queue")).toEqual({ text: "Back to the Queue", callback_data: `q:b:${ID}` });
+    expect(queueCardText(held(), { now: NOW, ruleText: RULE })).toBe(
+      "▸ choice · app-shop · agent-3ee90a02 · 12 min\n" +
+      "Stats page: token list source\n" +
+      "Option A keeps the explicit list. Option B reads the indexer registry.\n" +
+      "On hold.\n" +
+      '★ Master suggests B — rule r_8f3k2: "app-shop token lists are explicit"',
+    );
+    const p = pr({ status: "snoozed", backlog: { at: NOW }, body: "The diff." });
+    expect(queueCardText(p, { now: NOW })).toBe(`⇄ pr · app-shop · agent-3ee90a02 · 12 min\nStats page: token list source\nThe diff.\nOn hold.\n${PR_WAIT_NOTE}`);
+    expect(texts(queueCardKeyboard(p, URL))).toEqual([["Changes…", "Open PR"], ["Back to the Queue"]]);
+    expect(queueCardText(held(), { now: NOW })).not.toMatch(/snooze/i);
+  });
+
+  it("a pin ticket on hold: only Back to the Queue, and On hold. before the line that sends the person to the console", () => {
+    const pin = held({ kind: "question", choice: undefined, recommend: undefined, pin: { widget: "sales" } });
+    expect(texts(queueCardKeyboard(pin, URL))).toEqual([["Back to the Queue"]]);
+    expect(queueCardText(pin, { now: NOW }).endsWith(`\n${HOLD_NOTE}\n${PIN_NOTE}`)).toBe(true);
+  });
+
+  it("parses q:h and q:b; each callback is under 24 bytes", () => {
+    expect(parseItemCallback(`q:h:${ID}`)).toEqual({ action: "h", itemId: ID });
+    expect(parseItemCallback(`q:b:${ID}`)).toEqual({ action: "b", itemId: ID });
+    expect(parseItemCallback(`q:h:${ID}:1`)).toBeNull();
+    for (const i of [item(), held()]) for (const b of buttons(queueCardKeyboard(i, URL))) {
+      if ("callback_data" in b) expect(Buffer.byteLength(b.callback_data)).toBeLessThan(24);
+    }
   });
 });

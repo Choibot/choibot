@@ -1,7 +1,25 @@
 import { describe, it, expect, vi } from "vitest";
-import { fetchLeads, fetchLeadsState, leadLooks, noTerminalLeads, removeLead, reportAge, restoreLead } from "./leads";
+import { fetchLeads, fetchLeadsState, leadChoices, leadLooks, noTerminalLeads, removeLead, reportAge, restoreLead, type LeadRow } from "./leads";
 
 const deps = (res: Response) => ({ fetch: vi.fn(async () => res) as unknown as typeof fetch, storage: null });
+
+describe("leadChoices: the leads of Give to a lead", () => {
+  it("each area with a lead, in the list order; the label is the area, as in the sidebar", () => {
+    const rows: LeadRow[] = [
+      { area: "app", repos: ["app"], leadId: "lead-app", status: "idle" },
+      { area: "notes", repos: [], leadId: "lead-notes", status: "idle", role: { id: "writer", name: "Writer" } },
+      { area: "spare", repos: ["spare"], leadId: null, status: null },
+    ];
+    expect(leadChoices(rows)).toEqual([{ area: "app", label: "app" }, { area: "notes", label: "notes" }]);
+  });
+  it("two leads with one role give two different rows", () => {
+    const role = { id: "research", name: "Research" };
+    expect(leadChoices([
+      { area: "notes", repos: [], leadId: "lead-notes", role },
+      { area: "docs", repos: [], leadId: "lead-docs", role },
+    ])).toEqual([{ area: "notes", label: "notes" }, { area: "docs", label: "docs" }]);
+  });
+});
 
 describe("fetchLeads", () => {
   it("maps 404 to []", async () => {

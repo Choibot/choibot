@@ -4,7 +4,7 @@ import { readFile, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWrite, onChain } from "../files.js";
 import { AREA_RE } from "../leads/areas.js";
-import { ITEM_RE, emptyFile, prune } from "./ops.js";
+import { GOAL_ID_RE, ITEM_RE, emptyFile, isKind, prune } from "./ops.js";
 import type { WorkFile, WorkItem } from "./types.js";
 
 export const WORK_FILE = "work.json";
@@ -35,6 +35,18 @@ function goodItem(v: unknown): boolean {
     && (i.dropped === undefined || (!!i.dropped && num(i.dropped.at)));
 }
 
+// The labels of a good item: a kind not in the list or a goal that is no goal id is left out; the
+// item stays. null when both are good.
+function badLabels(i: WorkItem): WorkItem | null {
+  const kind = i.kind === undefined || isKind(i.kind);
+  const goal = i.goal === undefined || (typeof i.goal === "string" && GOAL_ID_RE.test(i.goal));
+  if (kind && goal) return null;
+  const next = { ...i };
+  if (!kind) delete next.kind;
+  if (!goal) delete next.goal;
+  return next;
+}
+
 // A sorted entry: { item: "w3" } or { dismissed: { line, at } }.
 function goodSort(v: unknown): boolean {
   const e = v as Record<string, unknown> | null;
@@ -47,15 +59,31 @@ function goodSort(v: unknown): boolean {
 // Each entry of the file, as every reader opens it: a bad entry (a null, a wrong type) is left out,
 // so it cannot throw later in prune() or in the view. The count is logged.
 function clean(v: WorkFile, path: string): WorkFile {
-  const items = v.items.filter(goodItem) as WorkItem[];
+  let relabeled = 0;
+  const items = (v.items.filter(goodItem) as WorkItem[]).map((i) => {
+    const fixed = badLabels(i);
+    if (!fixed) return i;
+    relabeled++;
+    return fixed;
+  });
+  const labelAsk = v.labelAsk === undefined || num(v.labelAsk);
   const sorted = Object.fromEntries(Object.entries(v.sorted).filter(([, e]) => goodSort(e))) as WorkFile["sorted"];
   const marked = Object.fromEntries(Object.entries(v.marked).filter(([, at]) => num(at))) as WorkFile["marked"];
   const seenMerged = v.seenMerged.filter((x) => typeof x === "string");
+  const counts = v.goalDone as unknown;
+  const countsOk = counts === undefined || (!!counts && typeof counts === "object" && !Array.isArray(counts));
+  const goalDone = Object.fromEntries(Object.entries(countsOk && counts ? counts as Record<string, unknown> : {})
+    .filter(([k, n]) => GOAL_ID_RE.test(k) && Number.isSafeInteger(n) && (n as number) > 0)) as Record<string, number>;
+  const badCounts = countsOk ? Object.keys(counts ?? {}).length - Object.keys(goalDone).length : 1;
   const left = (v.items.length - items.length) + (Object.keys(v.sorted).length - Object.keys(sorted).length)
-    + (Object.keys(v.marked).length - Object.keys(marked).length) + (v.seenMerged.length - seenMerged.length);
+    + (Object.keys(v.marked).length - Object.keys(marked).length) + (v.seenMerged.length - seenMerged.length)
+    + relabeled + (labelAsk ? 0 : 1) + badCounts;
   if (left === 0) return v;
   console.error(`[work] ${path}: ${left} bad entr${left === 1 ? "y" : "ies"} left out`);
-  return { ...v, items, sorted, marked, seenMerged };
+  const out: WorkFile = { ...v, items, sorted, marked, seenMerged };
+  if (!labelAsk) delete out.labelAsk;
+  if (Object.keys(goalDone).length) out.goalDone = goalDone; else delete out.goalDone;
+  return out;
 }
 
 export class WorkStore {

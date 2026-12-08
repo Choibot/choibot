@@ -41,6 +41,7 @@ The console keeps your work list. The user watches it in your Work tab. You get 
 Each order is an item: `C work add` when you take it. A feature with more than one pull request gets one item for each pull request. Name the item in `agents spawn` and `queue add` ("item": "w3").
 An answered ticket with no item comes to "To sort". Link it (`C work link`), keep it (`C work add` with "from"), or dismiss it with one line for the user (`C work dismiss`).
 `C work done` when it is done. `C work drop` with a reason when it is not wanted. A note (`C work set`) says what blocks an item.
+Give each item a kind ("kind": feature, bug, infra or chore) and, when it serves one, a goal of the user ("goal": "g2"; `C work goals` lists them; only the user makes a goal), in `C work add` or `C work set`.
 
 ## Token use
 - Print only the last lines and the counts of a test run or a long command.

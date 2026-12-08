@@ -95,6 +95,23 @@ describe("fleet", () => {
     expect(w.out.join("\n")).toContain("Queue: not read (chief-misconfigured)\nAgents: 3");
   });
 
+  it("a ticket on hold counts as on hold, not open, not blocking, not snoozed; its line comes after the open ones", () => {
+    const items = [
+      ticket("q_held", { createdAt: NOW - 5 * HOUR, blocking: true, status: "snoozed", backlog: { at: NOW - HOUR } }),
+      ticket("q_open", { createdAt: NOW - HOUR }),
+      ticket("q_block", { createdAt: NOW - 2 * HOUR, blocking: true }),
+    ];
+    expect(queueLines(items, NOW, null)).toEqual([
+      "Queue: 2 open, 1 blocking, 1 on hold",
+      "  q_block choice blocking · app-shop · agent-3ee90a02 · 2h · Ticket q_block",
+      "  q_open choice · app-shop · agent-3ee90a02 · 1h · Ticket q_open",
+      "  q_held choice on hold · app-shop · agent-3ee90a02 · 5h · Ticket q_held",
+    ]);
+    const two = [ticket("q_a"), ticket("q_b", { status: "snoozed", snoozedUntil: NOW + HOUR } as Partial<FleetTicket>), ticket("q_c", { status: "snoozed", backlog: { at: NOW } })];
+    expect(queueLines(two, NOW, null)[0]).toBe("Queue: 2 open, 1 snoozed, 1 on hold");
+    expect(queueLines([ticket("q_a"), ticket("q_b"), ticket("q_c", { status: "snoozed", backlog: { at: NOW } })], NOW, null)[0]).toBe("Queue: 2 open, 1 on hold");
+  });
+
   it("the summary caps the tickets; an unknown section prints the help", async () => {
     const many = Array.from({ length: SUMMARY_CAP + 4 }, (_, i) => ticket(`q${i}`, { createdAt: NOW - (i + 1) * HOUR, title: "x".repeat(200) + "\nsecond line" }));
     const lines = queueLines(many, NOW, SUMMARY_CAP);
