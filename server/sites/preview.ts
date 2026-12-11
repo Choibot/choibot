@@ -6,6 +6,11 @@
 // ends every key). At most PREVIEW_MAX_KEYS live keys: a new key past the cap ends the oldest. A key
 // is never in a log line, a ticket or an answer other than the press's own.
 //
+// A tab key ("Open in a new tab", POST /api/sites/:id/tab) is shorter: 5 minutes, and its pages
+// (an HTML file, or any file the browser opens as the page of a tab) open one time only; the other
+// files of the copy load while the key lives. Its answers carry serve.ts SITE_TAB_CSP: the limits
+// of the frame, and no fetch and no outside file.
+//
 // No import of the console's gates here: server/auth.ts and server/frontproxy.ts import this file.
 import { randomBytes } from "node:crypto";
 import { findKey } from "./serve.js";
@@ -13,11 +18,13 @@ import { findKey } from "./serve.js";
 export const PREVIEW_KEY_HEX = 64;
 export const PREVIEW_TTL_MS = 60 * 60 * 1000;
 export const PREVIEW_MAX_KEYS = 20;
+export const SITE_TAB_TTL_MS = 5 * 60 * 1000;
 // The route of the files (Fastify's pattern), and the start of its addresses.
 export const SITE_PREVIEW_ROUTE = "/site-preview/:key/*";
 export const SITE_PREVIEW_PREFIX = "/site-preview/";
 
-export type PreviewEntry = { key: string; siteId: string; until: number };
+// `tab`: a key of a tab of its own; `opened` once its page was sent.
+export type PreviewEntry = { key: string; siteId: string; until: number; tab?: { opened: boolean } };
 
 export class PreviewKeys {
   // In the order of making: the first is the oldest.
@@ -28,7 +35,7 @@ export class PreviewKeys {
     this.now = o.now ?? (() => Date.now());
   }
 
-  mint(siteId: string): string {
+  mint(siteId: string, o: { tab?: boolean } = {}): string {
     const t = this.now();
     this.sweep(t);
     while (this.keys.size >= PREVIEW_MAX_KEYS) {
@@ -37,7 +44,7 @@ export class PreviewKeys {
       this.keys.delete(oldest);
     }
     const key = randomBytes(PREVIEW_KEY_HEX / 2).toString("hex");
-    this.keys.set(key, { key, siteId, until: t + PREVIEW_TTL_MS });
+    this.keys.set(key, o.tab ? { key, siteId, until: t + SITE_TAB_TTL_MS, tab: { opened: false } } : { key, siteId, until: t + PREVIEW_TTL_MS });
     return key;
   }
 

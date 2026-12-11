@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAgentApi } from "./api.js";
+import { CODEX_MODEL_REFUSAL } from "./model.js";
 import { addHost, type AgentHost, type SetModelResult } from "./host.js";
 import { claudeRuntime } from "./runtimes/claude.js";
 import { SessionStore, type AgentRecord } from "./store.js";
@@ -109,8 +110,8 @@ describe("POST /api/agents/:id/model: who", () => {
 });
 
 describe("POST /api/agents/:id/model: what", () => {
-  it("refuses a word that is no model, an unknown agent, a Codex agent and the Coordinator", async () => {
-    const t = await setup([rec({ id: "w1" }), rec({ id: "cx", runtime: "codex", model: undefined, runModel: undefined }), rec({ id: "coordinator", kind: "coordinator", model: undefined, runModel: "sonnet" })],
+  it("refuses a word that is no model, an unknown agent and the Coordinator", async () => {
+    const t = await setup([rec({ id: "w1" }), rec({ id: "coordinator", kind: "coordinator", model: undefined, runModel: "sonnet" })],
       { headless: { w1: { ok: true }, coordinator: { ok: true } } });
     for (const m of ["gpt", "", "OPUS", "opus; x", null, 3, undefined, ["opus"]]) {
       const r = await t.set("w1", m);
@@ -118,11 +119,51 @@ describe("POST /api/agents/:id/model: what", () => {
     }
     expect((await t.set("ghost", "opus")).statusCode).toBe(404);
     expect((await t.set("..%2Fx", "opus")).statusCode).toBe(404);
-    const cx = await t.set("cx", "opus");
-    expect([cx.statusCode, cx.json().error]).toEqual([400, "This agent has no Claude model."]);
     const co = await t.set("coordinator", "opus");
     expect([co.statusCode, co.json().error]).toEqual([400, "The Coordinator has a fixed model."]);
     expect([t.asked, t.told(), await t.models("w1"), await t.models("coordinator")]).toEqual([[], [], ["opus", "opus"], [undefined, "sonnet"]]);
+  });
+
+  // A Codex worker: a Codex model name, or "default" (its sign-in's own model). Its pick is runModel;
+  // "default" is no runModel. One that runs is asked first (set_model of the runner).
+  it("a Codex worker: a Codex name is stored as runModel, \"default\" stores none, a bad name is refused", async () => {
+    const t = await setup([rec({ id: "cx", runtime: "codex", model: undefined, runModel: undefined })]);
+    for (const m of ["gpt 6", "", "../x", "-x", 3, null, "a".repeat(80)]) {
+      const r = await t.set("cx", m);
+      expect([m, r.statusCode, r.json().error]).toEqual([m, 400, CODEX_MODEL_REFUSAL]);
+    }
+    expect(await t.models("cx")).toEqual([undefined, undefined]);
+    const a = await t.set("cx", "gpt-6.2-astra");
+    expect([a.statusCode, a.json()]).toEqual([200, { id: "cx", model: "gpt-6.2-astra" }]);
+    expect(await t.models("cx")).toEqual([undefined, "gpt-6.2-astra"]);
+    const d = await t.set("cx", "default");
+    expect([d.statusCode, d.json()]).toEqual([200, { id: "cx", model: "default" }]);
+    expect(await t.models("cx")).toEqual([undefined, undefined]);
+    expect(t.asked).toEqual([]);
+    expect(t.told()).toEqual([
+      { type: "agent-model", agentId: "cx", model: "gpt-6.2-astra" },
+      { type: "agent-model", agentId: "cx", model: "default" },
+    ]);
+  });
+
+  it("a Codex worker that runs: the runner is asked; its refusal writes nothing", async () => {
+    const t = await setup([
+      rec({ id: "cx", runtime: "codex", model: undefined, runModel: undefined }),
+      rec({ id: "cy", runtime: "codex", model: undefined, runModel: "gpt-6-luna" }),
+      rec({ id: "cz", runtime: "codex", model: undefined, runModel: undefined, status: "done", closedAt: 5 }),
+    ], { headless: { cx: { ok: true }, cy: { ok: false, why: "refused", text: "unknown model" } } });
+    expect((await t.set("cx", "gpt-6.1-sol")).statusCode).toBe(200);
+    expect(await t.models("cx")).toEqual([undefined, "gpt-6.1-sol"]);
+    const no = await t.set("cy", "gpt-6.2-sol");
+    expect([no.statusCode, no.json().error]).toEqual([409, "Codex refused the model: unknown model"]);
+    expect(await t.models("cy")).toEqual([undefined, "gpt-6-luna"]);
+    t.answers.cy = { ok: false, why: "no-answer" };
+    const late = await t.set("cy", "gpt-6.2-sol");
+    expect([late.statusCode, late.json().error]).toEqual([409, "The agent did not answer. Try again."]);
+    const closed = await t.set("cz", "gpt-6.2-sol");
+    expect([closed.statusCode, closed.json().error]).toEqual([409, "This agent is closed. Reopen it first."]);
+    expect(t.asked).toEqual([["cx", "gpt-6.1-sol"], ["cy", "gpt-6.2-sol"], ["cy", "gpt-6.2-sol"]]);
+    expect(t.told()).toEqual([{ type: "agent-model", agentId: "cx", model: "gpt-6.1-sol" }]);
   });
 
   it("refuses a closed agent and a removed lead", async () => {

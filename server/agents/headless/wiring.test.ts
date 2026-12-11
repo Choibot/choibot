@@ -54,7 +54,7 @@ function userSystemd(): boolean {
   try { execFileSync(SYSTEMCTL, ["--user", "list-units", "--type=scope", "--no-legend"], { stdio: "ignore" }); return true; } catch { return false; }
 }
 function ourUnits(): string[] {
-  const out = execFileSync(SYSTEMCTL, ["--user", "list-units", "--type=scope", "--all", "--plain", "--no-legend"], { encoding: "utf8" });
+  const out = execFileSync(SYSTEMCTL, ["--user", "list-units", "--type=scope", "--all", "--plain", "--no-legend"], { encoding: "utf8", maxBuffer: 64 << 20 });
   return out.split("\n").map((l) => l.split(/\s+/).find((t) => t.startsWith(PREFIX))).filter((u): u is string => !!u);
 }
 function stopOurUnits(): void {
@@ -237,7 +237,7 @@ describe("args, settings and env", () => {
       .toEqual({ env: { PATH: "/bin", HOME: "/h" }, dropped: ["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "BASH_FUNC_f%%"] });
   });
 
-  it("eligible: Claude only; never terminal:true; a worker with the workers switch, a lead with the leads switch; a clone with a helper only", () => {
+  it("eligible: Claude and a Codex worker; never terminal:true; a worker with the workers switch, a lead with the leads switch; a Claude clone with a helper only", () => {
     type Rec = Pick<AgentRecord, "runtime" | "kind" | "clone" | "terminal">;
     const NONE = { workers: false, leads: false }, W = { workers: true, leads: false }, L = { workers: false, leads: true }, BOTH = { workers: true, leads: true };
     // [record, switches, the agent account's transport is the helper, eligible]
@@ -251,17 +251,36 @@ describe("args, settings and env", () => {
       [{ kind: "lead", clone: true }, L, false, false], [{ kind: "lead", clone: true }, L, true, true],
       [{ terminal: true }, BOTH, false, false], [{ kind: "lead", terminal: true }, BOTH, true, false],
       [{ kind: "issue", clone: true, terminal: true }, BOTH, true, false],
-      [{ runtime: "codex" }, BOTH, true, false], [{ runtime: "codex", kind: "lead" }, BOTH, true, false],
+      // A Codex worker runs with no terminal only: the workers switch; any clone, on both transports.
+      [{ runtime: "codex" }, W, false, true], [{ runtime: "codex" }, BOTH, true, true], [{ runtime: "codex", kind: "issue" }, W, false, true],
+      [{ runtime: "codex", clone: true }, W, false, true], [{ runtime: "codex", clone: true }, W, true, true],
+      [{ runtime: "codex" }, NONE, false, false], [{ runtime: "codex" }, L, true, false],
+      [{ runtime: "codex", terminal: true }, BOTH, true, false],
+      [{ runtime: "codex", kind: "lead" }, BOTH, true, false], [{ runtime: "codex", kind: "coordinator" }, BOTH, true, false],
       [{ runtime: "grok" as never }, BOTH, true, false],
     ];
     for (const [rec, sw, helper, want] of rows) {
       const accounts = { agent: helper ? helperOf(join(tmp, "hstate")) : new LocalTransport({ runDir: join(tmp, "run"), unitPrefix: PREFIX }) };
       const { w } = rig({ accounts, ...sw });
       expect([rec, sw, helper, w.eligible(rec)]).toEqual([rec, sw, helper, want]);
-      // After a failed stream check: nothing more starts headless (until a restart).
+      // After a failed stream check: no more Claude agent starts headless (until a restart). The
+      // turn runner of Codex is not Claude: the check does not count for it.
       (w as unknown as { fail: (id: string, x: { init: boolean; ack: boolean }) => void }).fail("w1", { init: false, ack: false });
-      expect(w.eligible(rec)).toBe(false);
+      expect(w.eligible(rec)).toBe(rec.runtime === "codex" ? want : false);
     }
+  });
+
+  it("whyTerminal of a Codex agent: workers only, never terminal:true, Codex on in AGENT_RUNTIMES, the workers switch", () => {
+    const agent = () => new LocalTransport({ runDir: join(tmp, "run"), unitPrefix: PREFIX });
+    const on = rig({ accounts: { agent: agent() }, workers: true, leads: true, chief: true }).w;
+    expect(on.whyTerminal({ runtime: "codex" })).toBeNull();
+    for (const kind of ["lead", "fleet-master", "coordinator"] as const) expect(on.whyTerminal({ runtime: "codex", kind })).toBe(WHY_TERMINAL.codexKind);
+    expect(on.whyTerminal({ runtime: "codex", terminal: true })).toBe(WHY_TERMINAL.codexTerminal);
+    expect(rig({ accounts: { agent: agent() }, workers: false, leads: true }).w.whyTerminal({ runtime: "codex" })).toBe(WHY_TERMINAL.codexWorkersOff);
+    const claudeOnly = rig({ accounts: { agent: agent() }, workers: true, env: { ...process.env, AGENT_RUNTIMES: "claude" } }).w;
+    expect(claudeOnly.whyTerminal({ runtime: "codex" })).toBe(WHY_TERMINAL.codexOff);
+    // A Claude agent on the same wiring: as before.
+    expect(claudeOnly.whyTerminal({})).toBeNull();
   });
 
   it("leadNeedsOneSignIn, the one sign-in not active: a lead of the second account on its helper keeps its terminal, with main's reason when no sign-in can be offered and the sign-in reason when it can", () => {

@@ -15,6 +15,9 @@ const HELP = `${CLI_NAME} queue — the decision queue
   add               add an item; JSON on stdin; prints {id}
                     a site: {"kind": "site", "title", "body", "site": {"dir": "<folder>"}}: the
                     files of the folder are listed here (no link); prints {id, site}
+                    a live example on another kind: "live": {"dir": "<folder>"}, listed the same way
+                    a secret: {"kind": "question", "title", "body", "secret": {"name": "NAME",
+                    "note"?}}: the user types the value in the ticket; you get "Saved NAME" or "No"
   show <id>         show one item
   list [--open] [--area a] [--mine]   list items (--open: open only; --mine: your own)
   withdraw <id>     withdraw one of your items
@@ -47,45 +50,49 @@ export type QueueDeps = {
 
 const code = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?.code ?? "error";
 
-// A site ticket (server/sites): this CLI runs as the agent and lists the files of the site's
-// folder, as relative paths with forward slashes. No link is followed: a link is refused. The
-// console is the authority: it checks each name and reads each file itself.
-export function walkSite(cwd: string, dir: string): string[] {
+// A site ticket (server/sites), or a live example (`part` "live"): this CLI runs as the agent and
+// lists the files of the folder, as relative paths with forward slashes. No link is followed: a
+// link is refused. The console is the authority: it checks each name and reads each file itself.
+export function walkSite(cwd: string, dir: string, part: "site" | "live" = "site"): string[] {
   const top = resolve(cwd, dir);
   const shown = (rel: string) => (rel ? `${dir.replace(/\/+$/, "")}/${rel}` : dir);
   const stat = (rel: string) => {
     try {
       return lstatSync(rel ? `${top}/${rel}` : top);
     } catch (e) {
-      throw new CliError(code(e) === "ENOENT" ? `site: ${shown(rel)} is not found` : `site: ${shown(rel)}: ${code(e)}`);
+      throw new CliError(code(e) === "ENOENT" ? `${part}: ${shown(rel)} is not found` : `${part}: ${shown(rel)}: ${code(e)}`);
     }
   };
   const first = stat("");
-  if (first.isSymbolicLink()) throw new CliError(`site: ${dir} is a link`);
-  if (!first.isDirectory()) throw new CliError(`site: ${dir} is not a folder`);
+  if (first.isSymbolicLink()) throw new CliError(`${part}: ${dir} is a link`);
+  if (!first.isDirectory()) throw new CliError(`${part}: ${dir} is not a folder`);
   const files: string[] = [];
   const walk = (rel: string) => {
     for (const name of readdirSync(rel ? `${top}/${rel}` : top).sort()) {
       const sub = rel ? `${rel}/${name}` : name;
       const st = stat(sub);
-      if (st.isSymbolicLink()) throw new CliError(`site: ${shown(sub)} is a link`);
+      if (st.isSymbolicLink()) throw new CliError(`${part}: ${shown(sub)} is a link`);
       if (st.isDirectory()) walk(sub);
       else if (st.isFile()) files.push(sub);
-      else throw new CliError(`site: ${shown(sub)} is not a file or a folder`);
-      if (files.length > SITE_MAX_FILES) throw new CliError(`site: ${dir} has more than ${SITE_MAX_FILES} files. The limit is ${SITE_MAX_FILES}.`);
+      else throw new CliError(`${part}: ${shown(sub)} is not a file or a folder`);
+      if (files.length > SITE_MAX_FILES) throw new CliError(`${part}: ${dir} has more than ${SITE_MAX_FILES} files. The limit is ${SITE_MAX_FILES}.`);
     }
   };
   walk("");
   return files.sort();
 }
 
-// The body of `queue add`: for a site, the walk's own file list (a list that the agent sent is
-// replaced). Any other kind goes unchanged.
+// The body of `queue add`: for a site, and for a live example on any kind, the walk's own file
+// list (a list that the agent sent is replaced). Any other body goes unchanged.
 function withSiteFiles(body: any, cwd: string): any {
-  if (body?.kind !== "site" || body.site === null || typeof body.site !== "object" || Array.isArray(body.site)) return body;
-  const dir = body.site.dir;
-  if (typeof dir !== "string" || dir === "") throw new CliError('site: needs "dir", the folder of the site');
-  return { ...body, site: { ...body.site, files: walkSite(cwd, dir) } };
+  const listed = (b: any, part: "site" | "live"): any => {
+    const p = b?.[part];
+    if (p === null || typeof p !== "object" || Array.isArray(p)) return b;
+    const dir = p.dir;
+    if (typeof dir !== "string" || dir === "") throw new CliError(`${part}: needs "dir", the folder of the ${part === "site" ? "site" : "live example"}`);
+    return { ...b, [part]: { ...p, files: walkSite(cwd, dir, part) } };
+  };
+  return listed(body?.kind === "site" ? listed(body, "site") : body, "live");
 }
 
 function defaultDeps(): QueueDeps {

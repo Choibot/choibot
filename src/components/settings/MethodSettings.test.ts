@@ -18,7 +18,7 @@ const noop = () => {};
 
 describe("Settings > Build method status line", () => {
   it("says on or off, and says when it cannot read", () => {
-    expect(methodStatus(read(true))).toEqual({ tone: "ok", text: "On: spec and plan first, one pull request" });
+    expect(methodStatus(read(true))).toEqual({ tone: "ok", text: "On: spec for a product decision, one pull request" });
     expect(methodStatus(read(false))).toEqual({ tone: "off", text: "Off: workers start on the code at once" });
     expect(methodStatus({ error: "the console did not answer" })).toEqual({ tone: "err", text: "Cannot read the setting: the console did not answer" });
     expect(methodStatus(null).tone).toBe("load");
@@ -32,7 +32,7 @@ describe("Settings > Build method switch", () => {
     const html = draw(true);
     expect(html).toMatch(/<button[^>]*type="button"[^>]*role="switch"[^>]*aria-checked="true"/);
     expect(html).toContain("Spec first");
-    expect(html).toContain("Code workers write a spec and a plan before a feature, then make one pull request. Applies from an agent&#x27;s next start.");
+    expect(html).toContain("Code workers write a spec for a product decision, then make one pull request. Applies from an agent&#x27;s next start.");
     expect(html).not.toContain("Save");
     expect(html).not.toContain("type=\"checkbox\"");
     expect(html.match(/<button/g)).toHaveLength(1);

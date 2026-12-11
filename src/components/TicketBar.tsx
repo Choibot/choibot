@@ -127,7 +127,7 @@ function TicketPanel({ id, bar, tix, cards, nowTs }: BarProps & { id: string }) 
         <TicketCard
           item={i} bare sticks={sticks} nowTs={nowTs} readOnly={tix.readOnly} draft={tix.draft(i.id)}
           error={tix.error?.id === i.id ? tix.error.text : null}
-          act={tix.act} setDraft={tix.setDraft} dismissError={tix.dismissError}
+          act={tix.act} setDraft={tix.setDraft} dismissError={tix.dismissError} saveSecret={tix.saveSecret}
           movedAt={cards.movedAt} onZoom={cards.onZoom} onToggle={noop}
         />
       );

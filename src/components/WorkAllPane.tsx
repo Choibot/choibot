@@ -5,7 +5,7 @@
 import { ArrowRightIcon, ChevronIcon, CloseIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { KindDot, PrIcon, Ring, ToTopIcon, UpIcon } from "./WorkAllParts";
-import { KIND_NAME, WORK_KINDS, goalOf, nextLine, prOf, webUrl, whyText, type Goal, type Task, type WorkKind, type WorkStage } from "../lib/allWork";
+import { allKinds, goalOf, kindLook, nextLine, prOf, webUrl, whyText, type Goal, type KindRef, type OwnKind, type Task, type WorkStage } from "../lib/allWork";
 import s from "./WorkAll.module.css";
 
 // The acts of the pane. Each one is a write of the page; `busy`: a write runs now.
@@ -16,7 +16,7 @@ export type PaneActs = {
   openLead(area: string): void;
   up(t: Task): void;
   top(t: Task): void;
-  kind(t: Task, kind: WorkKind | null): void;
+  kind(t: Task, kind: KindRef | null): void;
   goal(t: Task, goal: string | null): void;
   drop(t: Task): void;
   back(t: Task): void;
@@ -27,8 +27,8 @@ const STEPS: readonly (readonly [WorkStage, string])[] = [["next", "Next"], ["bu
 // The pane shows 7 tasks of a long line: the ones around this task.
 const LINE_ROWS = 7;
 
-export function TaskPane({ t, tasks, goals, place, frac, now, phone, a }: {
-  t: Task; tasks: Task[]; goals: Goal[]; place: number; frac(id: string): number; now: number; phone: boolean; a: PaneActs;
+export function TaskPane({ t, tasks, goals, kinds, place, frac, now, phone, a }: {
+  t: Task; tasks: Task[]; goals: Goal[]; kinds: readonly OwnKind[]; place: number; frac(id: string): number; now: number; phone: boolean; a: PaneActs;
 }) {
   const r = t.row;
   const open = r.stage !== "done";
@@ -94,16 +94,16 @@ export function TaskPane({ t, tasks, goals, place, frac, now, phone, a }: {
           <label className={s.prop}>
             <span className={s.l}>Kind</span>
             <span className={s.pv}>
-              {r.kind && <KindDot kind={r.kind} />}
-              <select value={r.kind ?? ""} disabled={a.busy} onChange={(e) => a.kind(t, (WORK_KINDS as readonly string[]).includes(e.target.value) ? (e.target.value as WorkKind) : null)}>
+              {r.kind && <KindDot kind={r.kind} kinds={kinds} />}
+              <select value={r.kind ?? ""} disabled={a.busy} onChange={(e) => a.kind(t, allKinds(kinds).find((k) => k === e.target.value) ?? null)}>
                 <option value="">No kind</option>
-                {WORK_KINDS.map((k) => <option key={k} value={k}>{KIND_NAME[k]}</option>)}
+                {allKinds(kinds).map((k) => <option key={k} value={k}>{kindLook(k, kinds)?.name}</option>)}
               </select>
               <ChevronIcon dir="down" />
             </span>
           </label>
-        ) : r.kind && (
-          <div className={s.prop}><span className={s.l}>Kind</span><span className={s.pv} data-fixed=""><KindDot kind={r.kind} /><span>{KIND_NAME[r.kind]}</span></span></div>
+        ) : r.kind && kindLook(r.kind, kinds) && (
+          <div className={s.prop}><span className={s.l}>Kind</span><span className={s.pv} data-fixed=""><KindDot kind={r.kind} kinds={kinds} /><span>{kindLook(r.kind, kinds)?.name}</span></span></div>
         )}
         {open ? (
           <label className={s.prop}>

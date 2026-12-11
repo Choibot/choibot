@@ -196,7 +196,7 @@ export const STEPS: Step[] = [
   },
   {
     id: "claude",
-    title: "Log in to Claude",
+    title: "Sign in to Claude",
     why: "Your agents work with your Claude plan.",
     on: "box",
     completes: { kind: "form", name: "claude-login", built: true },
@@ -208,7 +208,7 @@ export const STEPS: Step[] = [
       // A read that failed is not a login that is gone: no new sign-in is asked for.
       if (c.unknown) return no(CLAUDE_UNCHECKED);
       if (!c.loggedIn) return no(claudeNotIn());
-      return ok("Logged in");
+      return ok("Signed in");
     },
   },
   {
@@ -406,11 +406,11 @@ export const STEPS: Step[] = [
 
 // A read of a Claude login that failed (the helper did not answer, or not in time): the text of
 // the row. The page offers Check again with it, and no sign-in (src/components/setup/SetupList.tsx).
-export const CLAUDE_UNCHECKED = "Could not check your Claude login.";
+export const CLAUDE_UNCHECKED = "Could not check your Claude sign-in.";
 export const SIGNIN_UNCHECKED = "Could not check this sign-in.";
-const claudeNotIn = (): string => `Claude is not logged in on ${computerWord()}.`;
+const claudeNotIn = (): string => `Claude is not signed in on ${computerWord()}.`;
 // The note of step "claude" while the one sign-in is active.
-export const ONE_SIGN_IN_NOTE = "Logged in · your lead and your helpers";
+export const ONE_SIGN_IN_NOTE = "Signed in · your lead and your helpers";
 
 // The facts of the one sign-in while it is active, else null (not active, or a reader with no
 // such probe: the CLI).
@@ -466,7 +466,7 @@ export const stepOf = (id: StepId): Step => STEPS.find((s) => s.id === id)!;
 export const LEAD_NONE = "No lead yet.";
 export const LEAD_NEEDS_CLAUDE = "Your lead needs one more approval. Same plan.";
 export const HELPER_NONE = "Your lead has not started a helper yet.";
-export const HELPER_WAITS = "Your lead's helper waits for a Claude login.";
+export const HELPER_WAITS = "Your lead's helper waits for a Claude sign-in.";
 export const HELPER_STOPPED = "Your lead's helper stopped with no ticket.";
 // A helper of the lead runs and no ticket is there yet: the step stays open.
 export const HELPER_WORKS = "Your lead's helper is at work.";

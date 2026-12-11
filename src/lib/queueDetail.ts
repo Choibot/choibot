@@ -5,7 +5,7 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { isPersistentAgentId } from "../../server/chief/kinds";
 import { isNotice, NOTICE_DONE } from "../../server/chief/queue/notice";
 
-export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "keep" | "replace" | "no" | "snooze" | "withdraw"; label: string; key?: string };
+export type DetailAction = { id: "accept" | "approve" | "changes" | "reply" | "pin" | "keep" | "replace" | "save" | "no" | "snooze" | "withdraw"; label: string; key?: string };
 
 // A pin ticket (an agent asks to keep one of its widgets as a page): only the person answers, with
 // Pin or No. It has no reply box and no accept.
@@ -20,10 +20,15 @@ export const KEEP_LABEL = "Keep";
 export const REPLACE_LABEL = "Replace";
 // The answer of a site ticket that keeps the copy: "keep", or "replace" for a new version.
 export const siteMain = (i: Pick<QueueItem, "site">): "keep" | "replace" => (i.site?.replaces ? "replace" : "keep");
+// A secret ticket (an agent asks for a secret): only the person answers it, here in the console,
+// with Save secret (Replace secret when the name is in use; SecretAsk.tsx) or No. The value goes
+// from its field to the secrets store (lib/secretAsk postSecret), never into an answer. `s` saves
+// (it is not Snooze here: Snooze is in the Later menu), `n` says no. No reply box, no suggestion.
+export const isSecret = (i: Pick<QueueItem, "kind" | "secret">): boolean => i.kind === "question" && !!i.secret;
 
 // Decision 39: a persistent agent's item gets no accept and no "Master suggests" line.
 // A pin ticket has no accept: only the person's Pin or No answers it.
-export const canAccept = (i: QueueItem): boolean => !!i.recommend && !isPersistentAgentId(i.agentId) && (i.kind === "choice" || i.kind === "question") && !isPin(i);
+export const canAccept = (i: QueueItem): boolean => !!i.recommend && !isPersistentAgentId(i.agentId) && (i.kind === "choice" || i.kind === "question") && !isPin(i) && !isSecret(i);
 
 // The kinds the user reviews: their answer is approve or changes (a pr: changes only).
 export const isReview = (i: Pick<QueueItem, "kind">): boolean => i.kind === "pr" || i.kind === "preview" || i.kind === "doc";
@@ -45,6 +50,8 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
   if (i.kind === "service") return i.service?.what === "failed" ? [{ id: "withdraw", label: "Withdraw" }] : [];
   if (isPin(i)) {
     out.push({ id: "pin", label: PIN_LABEL, key: "p" }, { id: "no", label: NO_LABEL, key: "n" });
+  } else if (isSecret(i)) {
+    out.push({ id: "save", label: "Save secret", key: "s" }, { id: "no", label: NO_LABEL, key: "n" });
   } else if (isSite(i)) {
     const main = siteMain(i);
     out.push({ id: main, label: main === "replace" ? REPLACE_LABEL : KEEP_LABEL }, { id: "no", label: NO_LABEL, key: "n" });
@@ -58,8 +65,10 @@ export function detailActions(i: QueueItem, readOnly: boolean): DetailAction[] {
     // A "Make this a rule?" item (the console's own): its reply is the new rule text.
     out.push({ id: "reply", label: i.rule ? "Edit" : "Reply", key: "r" });
   }
-  out.push({ id: "snooze", label: "Snooze 1 h", key: "s" });
-  if (!isNotice(i)) out.push({ id: "withdraw", label: "Withdraw" });
+  out.push({ id: "snooze", label: "Snooze 1 h", ...(isSecret(i) ? {} : { key: "s" }) });
+  // A Slack to-do's ticket has no Withdraw: its option "Close" does the same (the ticket closes,
+  // the to-do stays in Slack), and the owner wants one press per ticket.
+  if (!isNotice(i) && !i.slack) out.push({ id: "withdraw", label: "Withdraw" });
   return out;
 }
 

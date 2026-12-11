@@ -19,9 +19,6 @@ export const bgWorks = (a: BgHolder, now?: number): boolean => bgLive(a, now).le
 
 export const subsWork = (a: BgHolder, now?: number): boolean => bgLive(a, now).some((t) => t.kind !== "cmd");
 
-// A live sub-agent entry: only then the state word opens the sub-agents panel.
-export const bgHasSub = (a: BgHolder, now?: number): boolean => bgLive(a, now).some((t) => t.kind === "sub");
-
 // The first kind that counts gives the word: sub-agents, then workflows, then commands.
 export function bgWord(a: BgHolder, now?: number): string | null {
   const live = bgLive(a, now);

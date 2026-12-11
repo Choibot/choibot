@@ -122,7 +122,7 @@ describe("accounts api", () => {
 
     res = await a.inject({ method: "POST", url: "/api/agents", payload: { repo: "__workspace__", account: "ghost" } });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toBe("unknown account: ghost. The logins are: default");
+    expect(res.json().error).toBe("unknown account: ghost. The accounts are: default");
     res = await a.inject({ method: "POST", url: "/api/agents", payload: { repo: "__workspace__", account: "Bad Id" } });
     expect(res.statusCode).toBe(400);
 
@@ -396,7 +396,7 @@ describe("accounts api: a login at its limit", () => {
     expect((await a.inject({ method: "POST", url: "/api/accounts/default/move", payload: { to: "nope" } })).statusCode).toBe(404);
     const r = await a.inject({ method: "POST", url: "/api/accounts/default/move", payload: { to: "empty" } });
     expect(r.statusCode).toBe(409);
-    expect(r.json().error).toMatch(/not logged in/);
+    expect(r.json().error).toMatch(/not signed in/);
     await a.close();
   });
 
@@ -652,7 +652,7 @@ describe("an agent and a Claude login at its limit", () => {
       const other = "bbbbbbbb-1111-4111-8111-111111111111";
       await worker(other);
       const move = await a.inject({ method: "POST", url: `/api/agents/${other}/account`, payload: { account: "work" } });
-      expect([move.statusCode, move.json().error]).toEqual([409, "That login is signed out. Log in to it again first."]);
+      expect([move.statusCode, move.json().error]).toEqual([409, "That account is signed out. Sign in to it again first."]);
       expect((await store.load(other))?.account).toBeUndefined();
       const all = await a.inject({ method: "POST", url: "/api/accounts/default/move", payload: { to: "work" } });
       expect(all.statusCode).not.toBe(200);
@@ -1460,7 +1460,7 @@ describe("an agent and a Claude login at its limit", () => {
     await writeFile(claudeJsonPath("work", paths), JSON.stringify({ oauthAccount: { emailAddress: "builder@example.com" } }));
     const logins = await api.limitOps.logins();
     expect(logins?.map((l) => [l.id, l.name, l.loggedIn, l.signedOut, l.use?.atLimit])).toEqual([
-      ["default", "Main login", true, false, true], ["work", "builder", true, false, false],
+      ["default", "Main account", true, false, true], ["work", "builder", true, false, false],
     ]);
     expect(JSON.stringify(logins)).not.toContain("@");
     await a.close();
@@ -1556,9 +1556,9 @@ exit 1
     try {
       await mkdir(join(paths.root, "login-2"), { recursive: true });
       const r = await a.inject({ method: "POST", url: "/api/accounts/login-2/login", payload: {} });
-      expect([r.statusCode, r.json().error]).toEqual([409, "On this console the agents have one Claude login: the default one."]);
+      expect([r.statusCode, r.json().error]).toEqual([409, "On this console the agents have one Claude account: the default one."]);
       const add = await a.inject({ method: "POST", url: "/api/accounts", payload: { id: "work" } });
-      expect([add.statusCode, add.json().error]).toEqual([409, "On this console the agents have one Claude login: the default one."]);
+      expect([add.statusCode, add.json().error]).toEqual([409, "On this console the agents have one Claude account: the default one."]);
       expect(sudoLog()).not.toContain("claude-auth login");
     } finally { await a.close(); }
   });
@@ -1567,7 +1567,7 @@ exit 1
     const { a, sudoLog } = await strongApp({ agentAuth: false });
     try {
       const r = await a.inject({ method: "POST", url: "/api/accounts/default/login", payload: {} });
-      expect([r.statusCode, r.json().error]).toEqual([409, "On this console the agents have their own Claude login. It is set up on the server, not from this page."]);
+      expect([r.statusCode, r.json().error]).toEqual([409, "On this console the agents have their own Claude account. It is set up on the server, not from this page."]);
       expect(sudoLog()).toBe("");
     } finally { await a.close(); }
   });

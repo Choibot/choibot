@@ -8,7 +8,7 @@ import { isPersistentKind } from "./store.js";
 import { type AgentModel, settingModel } from "./models.js";
 
 // The pure parts live in models.ts (no import, browser code uses it); re-exported here.
-export { AGENT_MODELS, DEFAULT_AGENT_MODEL, isAgentModel, modelWord, MODEL_REFUSAL, MODEL_SETTING_KEY, settingModel } from "./models.js";
+export { AGENT_MODELS, CODEX_DEFAULT_MODEL, CODEX_MODEL_REFUSAL, codexModelList, DEFAULT_AGENT_MODEL, isAgentModel, isCodexModel, modelWord, MODEL_REFUSAL, MODEL_SETTING_KEY, settingModel } from "./models.js";
 export type { AgentModel } from "./models.js";
 
 // The --model of a Claude agent's start: its own model (from its spawn, or the pick of the user on

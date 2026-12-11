@@ -5,13 +5,14 @@
 // write the file while it is open, so the text is read again.
 import DOMPurify from "dompurify";
 import { useEffect, useMemo, useState } from "react";
-import { isMarkdownPath } from "../lib/docs";
 import { readFileContent } from "../lib/files";
 import { MESSAGE_PURIFY, renderDocMarkdown } from "../lib/markdown";
-import d from "./DocsPanel.module.css";
+import d from "./WorkFile.module.css";
 import q from "./QueueDoc.module.css";
 
 const POLL_MS = 5000;
+// The file names that render as Markdown; any other file shows as plain text.
+export const MARKDOWN = /\.(md|mdx|markdown)$/i;
 type Doc = { content?: string; tooLarge?: boolean; binary?: boolean; size: number };
 
 // `onClose`: none on the phone, where the screen's back arrow closes the file.
@@ -31,11 +32,11 @@ export function WorkFile({ root, rel, onClose }: { root: string; rel: string; on
   }, [root, rel]);
   return (
     <section className={d.view} aria-label="File">
-      <header className={d.viewHead}>
+      <header className={d.head}>
         <span className={d.path} title={rel}>{rel}</span>
-        {onClose && <button type="button" className={d.rawBtn} onClick={onClose} title="Back to the thread">Close</button>}
+        {onClose && <button type="button" className={d.close} onClick={onClose} title="Back to the thread">Close</button>}
       </header>
-      <div className={d.viewBody}><WorkFileText rel={rel} doc={doc} failed={failed} /></div>
+      <div className={d.body}><WorkFileText rel={rel} doc={doc} failed={failed} /></div>
     </section>
   );
 }
@@ -44,7 +45,7 @@ export function WorkFile({ root, rel, onClose }: { root: string; rel: string; on
 export function WorkFileText({ rel, doc, failed }: { rel: string; doc: Doc | null; failed: boolean }) {
   const text = doc?.content;
   const html = useMemo(
-    () => (typeof window === "undefined" || !text || !isMarkdownPath(rel) ? null : DOMPurify.sanitize(renderDocMarkdown(text), MESSAGE_PURIFY)),
+    () => (typeof window === "undefined" || !text || !MARKDOWN.test(rel) ? null : DOMPurify.sanitize(renderDocMarkdown(text), MESSAGE_PURIFY)),
     [text, rel],
   );
   if (!doc) return failed ? <div className={d.empty}>This file could not be read.</div> : <div className={`${d.empty} late`}>Loading…</div>;

@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, lstat, symlink } f
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SHARED_DOCS_PROMPT, agentPrompt, widgetsPrompt } from "./argv.js";
+import { agentPrompt, widgetsPrompt } from "./argv.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import {
   claudeTranscriptPath,
@@ -310,23 +310,16 @@ describe("resumeAgent", () => {
     } finally { vi.restoreAllMocks(); }
   });
 
-  // main sent nothing at a Codex cold start; a Codex agent whose hook plugin fails never
-  // clears the message, so it would get its first task again at each start.
-  it("a codex agent's cold start sends no kept first message", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "recovery-codex-fp-"));
-    const prev = process.env.CODEX_EXECUTABLE;
-    process.env.CODEX_EXECUTABLE = join(dir, "no-such-codex");
-    try {
-      const cx = rec({ id: "cxp", repo: "/r", worktree: dir, cwd: dir, runtime: "codex", firstPrompt: "the task" });
-      const { ctx, spawned } = fakeCtx([cx]);
-      await resumeAgent(cx, ctx);
-      expect(spawned).toHaveLength(1);
-      expect(spawned[0].args.join(" ")).not.toContain("the task");
-    } finally {
-      if (prev === undefined) delete process.env.CODEX_EXECUTABLE;
-      else process.env.CODEX_EXECUTABLE = prev;
-      await rm(dir, { recursive: true, force: true });
-    }
+  // A Codex worker runs with no terminal only (headless/wiring.ts codexWhy). With no wiring of
+  // agents with no terminal, its relaunch throws the reason: nothing starts and the record stays.
+  it("a Codex worker with no wiring of agents with no terminal: no start, with the reason; the record is not changed", async () => {
+    const cx = rec({ id: "cxp", runtime: "codex", firstPrompt: "the task" });
+    const { ctx, spawned } = fakeCtx([cx]);
+    const patches: Partial<AgentRecord>[] = [];
+    (ctx.store as { patch: unknown }).patch = async (_id: string, p: Partial<AgentRecord>) => { patches.push(p); };
+    await expect(resumeAgent(cx, ctx)).rejects.toThrow(WHY_TERMINAL.codexWorkersOff);
+    expect(spawned).toEqual([]);
+    expect(patches).toEqual([]);
   });
 
   it("re-applies the fleet master prompt at the master's own cwd", async () => {
@@ -357,56 +350,13 @@ describe("resumeAgent", () => {
     expect(byId.w1.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(widgetsPrompt(join(resolveWidgetsDataDir(), "w1"), { cli: chiefCli(process.cwd()) }));
   });
 
-  it("re-applies the issue prompt after the shared-docs prompt when resuming an issue agent", async () => {
+  it("re-applies the issue prompt when resuming an issue agent", async () => {
     const issueAgent = rec({ id: "i1", kind: "issue", issueId: "t42" });
     const { ctx, spawned } = fakeCtx([issueAgent]);
     await resumeAgent(issueAgent, ctx);
     const args = spawned[0].args;
     expect(args.find((w) => w.startsWith("--append-system-prompt="))?.slice("--append-system-prompt=".length)).toBe(agentPrompt({ id: "i1", repo: "r", kind: "issue" }, resolveWidgetsDataDir(), undefined, undefined, true));
   });
-
-  // The hook seam writes a settings FILE, which is a Claude-only shape. A Codex
-  // agent that took it would launch with no CODEX_HOME — against the user's real
-  // ~/.codex, with no hook plugin and so no status reporting at all. Production
-  // never sets the seam, but the type must not make that reachable.
-  it("ignores the claude hook seam for a codex agent and still runs its prepare()", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "recovery-codex-"));
-    const prev = process.env.CODEX_EXECUTABLE;
-    // Fail plugin registration fast instead of shelling out to the real CLI.
-    process.env.CODEX_EXECUTABLE = join(dir, "no-such-codex");
-    try {
-      // repo set, so the generated CODEX_HOME lands under the temp worktree.
-      const cx = rec({ id: "cx", repo: "/r", worktree: dir, cwd: dir, runtime: "codex" });
-      const { ctx, spawned } = fakeCtx([cx]);
-      await resumeAgent(cx, ctx);
-      // prepare() ran: CODEX_HOME is set, and no claude settings path reached argv.
-      expect(spawned[0].env?.CODEX_HOME).toBeTruthy();
-      expect(spawned[0].args).not.toContain("/tmp/h.json");
-      expect(spawned[0].args).not.toContain("--settings");
-    } finally {
-      if (prev === undefined) delete process.env.CODEX_EXECUTABLE;
-      else process.env.CODEX_EXECUTABLE = prev;
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-  it("writes the docs + widgets text into a codex agent's AGENTS.md on relaunch", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "recovery-codex-w-"));
-    const prev = process.env.CODEX_EXECUTABLE;
-    process.env.CODEX_EXECUTABLE = join(dir, "no-such-codex");
-    try {
-      const cx = rec({ id: "cxw", repo: "/r", worktree: dir, cwd: dir, runtime: "codex" });
-      const { ctx, spawned } = fakeCtx([cx]);
-      await resumeAgent(cx, ctx);
-      const md = await readFile(join(spawned[0].env!.CODEX_HOME, "AGENTS.md"), "utf8");
-      expect(md).toContain(SHARED_DOCS_PROMPT);
-      expect(md).toContain(widgetsPrompt(join(resolveWidgetsDataDir(), "cxw"), { cli: chiefCli(process.cwd()) }));
-    } finally {
-      if (prev === undefined) delete process.env.CODEX_EXECUTABLE;
-      else process.env.CODEX_EXECUTABLE = prev;
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
 });
 
 describe("reconcileAgents", () => {
@@ -1766,7 +1716,7 @@ describe("noTerminalOffer: the move to no terminal as the leads row gives it", (
     expect(await moveWhy(lead({ terminal: true }))).toBeNull();
     for (const [r, why] of [
       [lead({ status: "running" }), MOVE_IDLE_ERR],
-      [lead({ runtime: "codex" }), WHY_TERMINAL.notClaude],
+      [lead({ runtime: "codex" }), WHY_TERMINAL.codexKind],
     ] as const) {
       expect(noTerminalOffer(r)).toEqual({ why });
       expect(await moveWhy(r)).toBe(why);

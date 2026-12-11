@@ -89,11 +89,22 @@ const PREVIEW_URL_RE = /^\/site-preview\/[0-9a-f]{64}\/$/;
 
 // The preview key of a site (POST /api/sites/:id/preview, the person only). The answer is the
 // address of the copy's folder; an answer of another form is not used. A bad id is not sent.
-export async function previewSite(id: string): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+export function previewSite(id: string): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+  return siteKey(id, "preview", "Opening the preview");
+}
+
+// The tab key of a site (POST /api/sites/:id/tab, the person only) for "Open in a new tab": 5
+// minutes, its page opens one time, and the server adds no fetch and no outside file to the
+// frame's limits (server/sites/serve.ts SITE_TAB_CSP).
+export function tabSite(id: string): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+  return siteKey(id, "tab", "Opening the new tab");
+}
+
+async function siteKey(id: string, kind: "preview" | "tab", doing: string): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
   if (!SITE_ID_RE.test(id)) return { ok: false, error: "This site is not known" };
   try {
-    const res = await chiefFetch(`/api/sites/${id}/preview`, { method: "POST" });
-    if (!res.ok) return { ok: false, error: await actionError(res, "Opening the preview") };
+    const res = await chiefFetch(`/api/sites/${id}/${kind}`, { method: "POST" });
+    if (!res.ok) return { ok: false, error: await actionError(res, doing) };
     const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
     const url = body?.url;
     return typeof url === "string" && PREVIEW_URL_RE.test(url) ? { ok: true, url } : { ok: false, error: NO_ANSWER };

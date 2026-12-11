@@ -61,7 +61,7 @@ if (ARGV_MODE !== "contract") {
 }
 // The line of a mint in the console log, after the token is read (claudemint.ts).
 const MINT_READ_LINE = "[accounts] Claude one sign-in the token is read";
-const NOT_IN_TEXT = "Claude is not logged in on your server.";
+const NOT_IN_TEXT = "Claude is not signed in on your server.";
 const CODE = "fake-code-abcdef12#state";
 const ONE_TOP = "One sign-in for your lead and your helpers.";
 const ONE_LABEL = "Your lead and your helpers";
@@ -799,7 +799,7 @@ async function openSection(page, label) {
 }
 
 async function claudeRow(page) {
-  const row = await visible(page.locator('[data-step="claude"]'), "the Log in to Claude row of Set-up");
+  const row = await visible(page.locator('[data-step="claude"]'), "the Sign in to Claude row of Set-up");
   const head = row.locator("button[aria-expanded]").first();
   if ((await head.count()) && (await head.getAttribute("aria-expanded")) === "false") await head.click();
   return row;
@@ -1040,7 +1040,7 @@ try {
       const c = (r.json?.steps ?? []).find((x) => x.id === "claude");
       lastStep = { status: r.status, state: c?.state, text: c?.text };
       return ok(r) && c?.state === "todo" && c?.text === NOT_IN_TEXT;
-    }, 20_000, "the Set-up step claude: todo, not logged in").catch((e) => { throw new Fail(`${e.message}; the last answer: ${JSON.stringify(lastStep)}`); });
+    }, 20_000, "the Set-up step claude: todo, not signed in").catch((e) => { throw new Fail(`${e.message}; the last answer: ${JSON.stringify(lastStep)}`); });
     facts.outSetup = lastStep;
     const accMark = acceptedOf(A.accepted(), UID_AGENT, "spawn-claude", sock).length;
     const exitMark = A.exits().length;
@@ -1072,13 +1072,13 @@ try {
     await page.screenshot({ path: shot("one-sign-in-4.png") });
   }, { needs: ["s6"] });
 
-  await steps.step("v1", "pictures 1-3 and mint 2 in the browser: the set-up card, the done card, Claude accounts", async () => {
+  await steps.step("v1", "pictures 1-3 and mint 2 in the browser: the set-up card, the done card, AI accounts", async () => {
     const mark = A.calls().length;
     const accMark = A.accepted().length;
     const page = steps.pages.get("desktop") ?? await newPage(A, "desktop", false);
     await openSection(page, "Set-up");
     const row = await claudeRow(page);
-    await (await visible(row.getByRole("button", { name: "Log in to Claude", exact: true }), "the Log in to Claude button")).click();
+    await (await visible(row.getByRole("button", { name: "Sign in to Claude", exact: true }), "the Sign in to Claude button")).click();
     await visible(row.getByText(ONE_TOP, { exact: true }), "the top line of the one sign-in", 60_000);
     const card = row.locator('[data-part="claude-login"]').first();
     await card.scrollIntoViewIfNeeded();
@@ -1093,12 +1093,12 @@ try {
     await phone.context().close();
     steps.pages.delete("phone");
     // The code, then the done card. A step that is done folds closed in Set-up (SetupList), so
-    // the code goes in through the card of Claude accounts: its card takes the same waiting
+    // the code goes in through the card of AI accounts: its card takes the same waiting
     // sign-in on mount (ClaudeLogin), and its done card stays until the user presses Done.
-    await openSection(page, "Claude accounts");
-    await (await visible(page.getByRole("button", { name: "Log in", exact: true }), "the Log in button of the one row")).click();
-    await visible(page.getByText(ONE_TOP, { exact: true }), "the top line in Claude accounts", 60_000);
-    await (await visible(page.getByLabel("Code of the Claude page"), "the code field in Claude accounts")).fill(CODE);
+    await openSection(page, "AI accounts");
+    await (await visible(page.getByRole("button", { name: "Sign in", exact: true }), "the Sign in button of the one row")).click();
+    await visible(page.getByText(ONE_TOP, { exact: true }), "the top line in AI accounts", 60_000);
+    await (await visible(page.getByLabel("Code of the Claude page"), "the code field in AI accounts")).fill(CODE);
     await (await visible(page.getByRole("button", { name: "Finish", exact: true }), "the Finish button")).click();
     await visible(page.getByText(/^Signed in as /), "the done line Signed in as", 60_000);
     await visible(page.getByRole("button", { name: NOT_MINE, exact: true }), `the ${NOT_MINE} button`, 10_000);
@@ -1108,9 +1108,9 @@ try {
     await page.screenshot({ path: shot("one-sign-in-2.png") });
     await page.context().close();
     steps.pages.delete("desktop");
-    // Claude accounts on a new page: the one row alone, with no card under it.
+    // AI accounts on a new page: the one row alone, with no card under it.
     const acc = await newPage(A, "accounts", false);
-    await openSection(acc, "Claude accounts");
+    await openSection(acc, "AI accounts");
     await visible(acc.getByText(ONE_LABEL, { exact: true }), `the row ${ONE_LABEL}`, 60_000);
     await sleep(800);
     await acc.screenshot({ path: shot("one-sign-in-3.png") });
@@ -1423,7 +1423,7 @@ try {
     await until(async () => (await nStatus(facts.nWorker)) === "idle" && (await nStatus(lead)) === "idle", 60_000, "both agents idle");
     await sleep(12_000);
     const page = await pageN();
-    await openSection(page, "Claude accounts");
+    await openSection(page, "AI accounts");
     const mark = N.calls().length;
     const clears = () => callsAfter(N, mark).filter((l) => / claude-token clear$/.test(l)).map((l) => l.split(" ")[0]).sort();
     const form = page.locator('[data-part="sign-out-form"]');
@@ -1444,8 +1444,8 @@ try {
     await until(() => clears().length >= 2, 30_000, `the two claude-token clear calls after ${presses} press(es)`).catch(() => {});
     must(clears().join(",") === `uid=${UID_AGENT},uid=${UID_CHIEF}`, `the claude-token clear calls after ${presses} press(es): ${clears().join(",") || "none"}`);
     for (const uid of [UID_AGENT, UID_CHIEF]) must(!existsSync(N.tokenFile(uid)), `the token of uid ${uid} is still at the fake helper`);
-    // The page: the one row offers Log in again.
-    await visible(page.getByRole("button", { name: "Log in", exact: true }), "the Log in button of the one row after the sign-out", 60_000);
+    // The page: the one row offers Sign in.
+    await visible(page.getByRole("button", { name: "Sign in", exact: true }), "the Sign in button of the one row after the sign-out", 60_000);
     must(!(await firstShown(page.getByText(/^Signed in as /))), "the page still says Signed in as");
     await page.screenshot({ path: shot("n7-signed-out.png") });
     const acc = await N.api("GET", "/api/accounts");
@@ -1530,8 +1530,8 @@ try {
     const worker = facts.nWorker;
     const mark = N.calls().length, acc = N.accepted().length;
     const page = await pageN();
-    await openSection(page, "Claude accounts");
-    await (await visible(page.getByRole("button", { name: "Log in", exact: true }), "the Log in button of the one row")).click();
+    await openSection(page, "AI accounts");
+    await (await visible(page.getByRole("button", { name: "Sign in", exact: true }), "the Sign in button of the one row")).click();
     await visible(page.getByText(ONE_TOP, { exact: true }), "the top line of the one sign-in", 60_000);
     await page.getByLabel("Code of the Claude page").fill(CODE);
     await (await visible(page.getByRole("button", { name: "Finish", exact: true }), "the Finish button")).click();

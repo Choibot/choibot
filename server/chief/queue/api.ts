@@ -18,6 +18,8 @@
 //   POST /api/queue/:id/hold|back|forget    USER only: Move to backlog, Back to the Queue, Delete of
 //                                           a row whose agent is gone (backlog.ts); body {}
 //   POST /api/queue/:id/withdraw            the item's own agent, or USER
+//   POST /api/queue/:id/secret              USER only: Save secret on a secret ticket. It is in
+//                                           server/secrets/api.ts, with the checks of the secrets.
 //   GET|POST /api/queue/:id/merge           USER only, never the master (merge.ts): the Merge
 //                                           button of a pr ticket; no other route merges
 //   GET|POST /api/queue/:id/share, POST /api/queue/:id/share/stop, GET /api/queue/:id/share/file
@@ -47,8 +49,9 @@ import { createdByOf, QueueAddError, type CreatedBy } from "./add.js";
 import { fileName } from "./files.js";
 import { MEDIA_NAME_RE } from "./media.js";
 import { ANSWER_IMAGE_RE, answerKeeps } from "./answerImages.js";
-import { MAX_UPLOAD_BYTES } from "../../agents/upload.js";
+import { MAX_FILE_BYTES, MAX_UPLOAD_BYTES } from "../../agents/upload.js";
 import { checkRich } from "./rich.js";
+import { registerPageTab } from "./pageTab.js";
 import { isNotice, NOTICE_LIMITS, NOTICE_PLACE, parseNotice } from "./notice.js";
 import { sortOpen } from "./priority.js";
 import type { PrWatch } from "./prwatch.js";
@@ -200,7 +203,7 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
 
   // Any session (a plain <img src> in the tab sends no device header). The
   // name must match the pattern AND be one of the item's own images before it
-  // is joined into a path.
+  // is joined into a path. Pictures only: a PDF or a video of an answer never goes back.
   app.get("/api/queue/:id/media/:name", guard(async (req, reply) => {
     if (!gateRoute(gate, reply)) return reply;
     const name = (req.params as { name: string }).name;
@@ -237,6 +240,9 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     return reply.header("x-content-type-options", "nosniff").header("cache-control", "private, no-store")
       .send({ css: c.page.css, html: c.page.html, ...(item.html.height !== undefined ? { height: item.html.height } : {}) });
   }));
+
+  // "Open in a new tab" for the page (pageTab.ts): the person's press makes a one-use address.
+  registerPageTab(app, { gate, store: d.store, guard });
 
   // The document of a doc item (doc.ts), as the queue stored it (its file, QueueStore.docPath): for
   // the paired user only (gateUser); the Queue fetches it when the ticket opens, and Download saves
@@ -367,14 +373,15 @@ export function registerQueueApi(app: FastifyInstance, d: QueueApiDeps): void {
     return pairRequired(gate, reply);
   }));
 
-  // The bytes of one image (the client sends application/octet-stream: the server reads the type
-  // from the bytes). The paired user only: an agent header is never the user (gateUser).
+  // The bytes of one file of an answer: a picture, a PDF or a video (the client sends
+  // application/octet-stream: the server reads the type from the bytes). The paired user only: an
+  // agent header is never the user (gateUser).
   if (!app.hasContentTypeParser("application/octet-stream")) {
     app.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: MAX_UPLOAD_BYTES }, (_req, body, done) => done(null, body));
   }
-  app.post("/api/queue/:id/answer-image", { bodyLimit: MAX_UPLOAD_BYTES }, guard(async (req, reply) => {
+  app.post("/api/queue/:id/answer-image", { bodyLimit: MAX_FILE_BYTES }, guard(async (req, reply) => {
     if (!(await gateUser(gate, req, reply))) return reply;
-    if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: "send the image as application/octet-stream" });
+    if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: "send the file as application/octet-stream" });
     const r = await d.actions.answerImage(idOf(req), req.body);
     return r.code === 200 ? { name: r.name } : reply.code(r.code).send({ error: r.error });
   }));

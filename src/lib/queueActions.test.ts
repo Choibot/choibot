@@ -360,3 +360,21 @@ describe("a site ticket", () => {
     expect(sent).toEqual([[site, "keep"], [site, "no"], [next, "replace"]]);
   });
 });
+
+describe("a secret ticket's plans", () => {
+  const sec = item({ kind: "question", choice: undefined, secret: { name: "WEATHER_API_KEY" } });
+  it("s goes to the ticket's field, n says no, the snooze stays; no reply, pick or accept; nothing read-only", () => {
+    expect(planAction({ t: "save" }, ctx(sec))).toEqual({ t: "saveSecret", item: sec });
+    expect(planAction({ t: "no" }, ctx(sec))).toEqual({ t: "answer", item: sec, value: "no" });
+    expect(planAction({ t: "snooze" }, ctx(sec))).toEqual({ t: "snooze", item: sec, minutes: 60 });
+    for (const a of [{ t: "reply" }, { t: "pick", key: "A" }, { t: "accept" }, { t: "pin" }] as const) expect(planAction(a, ctx(sec, { draft: "example-value" })), a.t).toBeNull();
+    expect(planAction({ t: "save" }, ctx(sec, { readOnly: true }))).toBeNull();
+  });
+  it("runAnswer: only No, to the person's path; no other value is sent", async () => {
+    const pins: unknown[] = [];
+    const d = { respond: async () => { throw new Error("no respond"); }, clearDraft: () => {}, pin: async (...a: unknown[]) => { pins.push(a); return true; } };
+    expect(await runAnswer({ t: "answer", item: sec, value: "no" }, d)).toBe(true);
+    expect(await runAnswer({ t: "answer", item: sec, value: "saved" }, d)).toBe(false);
+    expect(pins).toEqual([[sec, "no"]]);
+  });
+});

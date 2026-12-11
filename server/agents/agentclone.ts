@@ -57,10 +57,6 @@ export function ownClonePath(rec: { id: string; clone?: boolean }): string | nul
 
 export const CLONE_NO_HELPER = "This agent works in its own copy of the repo, and the helper of strong protection is not ready. The console does nothing with the copy without it.";
 
-// A Codex agent cannot work in its own clone in this version: its home would be a folder of the
-// console's inside the clone. Spawn refuses it; the Codex paths refuse a clone.
-export const CLONE_CLAUDE_ONLY = "With strong protection, only a Claude agent can work on a repo in this version.";
-
 // The helper for an action on an agent's clone, or the refusal.
 export function cloneExecOrRefuse(): AgentExec {
   if (!cloneExec) throw new Error(CLONE_NO_HELPER);

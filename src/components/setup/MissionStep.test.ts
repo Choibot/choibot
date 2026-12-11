@@ -100,7 +100,7 @@ describe("MissionStep", () => {
   });
 
   it("waits: the login of Claude under the line (the one action); no other state has it", () => {
-    const LOGIN = "Reading the state of the login";
+    const LOGIN = "Reading the state of the sign-in";
     const html = draw(view("waits"), HELPER_WAITS);
     expect(html.indexOf(LOGIN)).toBeGreaterThan(html.indexOf(esc(HELPER_WAITS)));
     for (const state of ["ask", "sent", "helper", "page", "stopped"] as const) expect(draw(view(state))).not.toContain(LOGIN);

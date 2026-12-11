@@ -5,7 +5,7 @@ import { createConsoleClient, msg, CliError, defaultIo, readStdinJson, type CliE
 import type { Cli } from "./cli.js";
 import { CLI_NAME } from "../../server/brand.js";
 import { contextText } from "../../server/chief/work/text.js";
-import type { Goal, WorkView } from "../../server/chief/work/types.js";
+import type { Goal, OwnKind, WorkView } from "../../server/chief/work/types.js";
 import { oneLine } from "../../server/text.js";
 
 const HELP = `${CLI_NAME} work — the lead's work list
@@ -14,12 +14,15 @@ const HELP = `${CLI_NAME} work — the lead's work list
   add                          add an item; JSON on stdin {"title", "note"?, "from"?, "after"?, "kind"?, "goal"?}; prints its id
   set <id>                     change an item; JSON on stdin {"title"?, "note"?, "after"?, "open"?, "kind"?, "goal"?}; null clears
   goals                        the goals of the user, one per line (id and name); only the user makes a goal
+  kinds                        all kinds: the built-in ones, then the added ones (id and name)
+  kinds add                    add a kind only when no kind fits; JSON on stdin {"name"}; prints its id
   link <id> <ref>              link a ticket, a worker or a pull request url to an item
   done <id> [line]             mark an item done
   drop <id> <line>             drop an item; the line says why
   dismiss <ticket> <line>      an answered ticket that is no work; the line says why
 
-  kind: feature, bug, infra or chore. goal: the id of a goal of the user (g1, g2, ...).`;
+  kind: feature, bug, infra, chore, marketing, research, design or admin, or an added kind (its id or its name).
+  goal: the id of a goal of the user (g1, g2, ...).`;
 
 export type WorkDeps = {
   fetch: typeof fetch;
@@ -67,6 +70,17 @@ export async function runWork(sub: string | undefined, rest: string[], overrides
       case "goals": {
         const { goals } = (await call("GET", "/api/lead-work/goals")) as { goals: Goal[] };
         d.out(goals.length > 0 ? goals.map((g) => `${g.id}  ${oneLine(g.name)}`).join("\n") : "There is no goal yet: only the user makes one.");
+        return 0;
+      }
+      case "kinds": {
+        if (rest[0] === "add") {
+          const r = (await call("POST", "/api/lead-work/kinds", await readStdinJson(d, "kinds add"))) as { kind: OwnKind };
+          d.out(r.kind.id);
+          return 0;
+        }
+        if (rest[0] !== undefined) throw usage("[add]");
+        const { builtIn, kinds } = (await call("GET", "/api/lead-work/kinds")) as { builtIn: string[]; kinds: OwnKind[] };
+        d.out([`built in: ${builtIn.join(", ")}`, ...(kinds.length > 0 ? kinds.map((k) => `${k.id}  ${oneLine(k.name)}`) : ["no added kind yet"])].join("\n"));
         return 0;
       }
       case "link": {

@@ -191,7 +191,7 @@ export function RecurringForm({ task, serverZone, viewerZone, onSaved, onCancel,
   if (phone) {
     return (
       <div className={s.phonePage}>
-        <PhoneHeader onBack={onCancel} backLabel="Cancel" title={task ? "Change" : "New recurring task"} sub={task ? taskTitle(task.name) : undefined} />
+        <PhoneHeader onBack={onCancel} backLabel="Cancel" swipeBack={false} title={task ? "Change" : "New recurring task"} sub={task ? taskTitle(task.name) : undefined} />
         <div className={s.phoneScroll}>{body}</div>
       </div>
     );

@@ -324,7 +324,7 @@ export class LimitTicket {
       const logins = await this.d.agents.logins().catch(() => null);
       const l = logins?.find((x) => x.id === p.to);
       if (!l) return { code: 400, error: "no such login" };
-      if (!l.loggedIn || l.signedOut) return { code: 409, error: `${l.name} is not logged in now.` };
+      if (!l.loggedIn || l.signedOut) return { code: 409, error: `${l.name} is not signed in now.` };
       if (!l.use || !hasRoom(l.use)) return { code: 409, error: `${l.name} has no room now.` };
       to = { id: l.id, name: l.name };
     }

@@ -1,26 +1,18 @@
 // src/lib/markdown.ts — the markdown parsers of the console. Pure string →
 // HTML string (marked + highlight.js), so they run in tests; the caller passes
 // the result through DOMPurify before it reaches the DOM.
-//   - docsParser: the Docs panel's parser for repo documents (raw HTML is kept
-//     for DOMPurify to filter, headings get ids for anchor links).
 //   - renderMessageMarkdown: for agent messages in the thread view. An agent's
-//     text is less trusted than a repo doc and is rendered on every look at the
-//     agent: raw HTML shows as text, an image never loads (it becomes a link),
+//     text is rendered on every look at the agent: raw HTML shows as text, an image never loads (it becomes a link),
 //     and a link opens only http, https or mailto, in a new tab.
 //   - renderDocMarkdown: for the document of a doc ticket (a Markdown file of an agent), with the
 //     rules of a message, and each link and image shows its address too.
 import { Marked, type Tokens } from "marked";
 import hljs from "highlight.js/lib/common";
 
-export function escapeHtml(str: string): string {
+function escapeHtml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 const escapeAttr = (str: string): string => escapeHtml(str).replace(/"/g, "&quot;");
-
-// GitHub-flavoured heading slug, so TOC links like [Install](#install) land.
-function slugify(text: string): string {
-  return text.toLowerCase().trim().replace(/<[^>]*>/g, "").replace(/[^\w\- ]+/g, "").replace(/\s+/g, "-");
-}
 
 // Fenced code goes through hljs (same bundle as the diff views) so colours
 // match the rest of the app. hljs output is pre-escaped. token.lang is the
@@ -38,17 +30,6 @@ function codeBlock({ text, lang }: Pick<Tokens.Code, "text" | "lang">): string {
   }
   return `<pre><code class="hljs">${html}</code></pre>`;
 }
-
-export const docsParser = new Marked({ gfm: true });
-docsParser.use({
-  renderer: {
-    code: codeBlock,
-    heading({ tokens, depth }) {
-      const inner = this.parser.parseInline(tokens);
-      return `<h${depth} id="${slugify(inner)}">${inner}</h${depth}>`;
-    },
-  },
-});
 
 const SAFE_HREF = /^(https?:\/\/|mailto:)/i;
 

@@ -329,9 +329,9 @@ describe("the model of a task", () => {
   };
   it("shows one tag on each row: the model of the task, else the default, none for an older server", () => {
     const html = page({ jobs: [job("a", { model: "haiku" }), job("b"), job("c", { model: "claude-sonnet-4-5" })], defaultModel: "sonnet" });
-    expect(tags(html, "a")).toEqual(["haiku"]);
-    expect(tags(html, "b")).toEqual(["sonnet"]);
-    expect(tags(html, "c")).toEqual(["sonnet-4-5"]);
+    expect(tags(html, "a")).toEqual(["Haiku"]);
+    expect(tags(html, "b")).toEqual(["Sonnet"]);
+    expect(tags(html, "c")).toEqual(["Sonnet"]);
     expect(html).toContain('title="Model: claude-sonnet-4-5"');
     const none = page({ jobs: [job("d")], defaultModel: null });
     expect(none).not.toContain("data-model-tag");

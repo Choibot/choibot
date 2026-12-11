@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { docsParser, renderMessageMarkdown } from "./markdown";
+import { renderMessageMarkdown } from "./markdown";
 
 describe("renderMessageMarkdown", () => {
   it("renders tables, lists, inline code and emphasis", () => {
@@ -65,13 +65,5 @@ describe("renderMessageMarkdown with breaks (a queue ticket's body)", () => {
     expect(html).toContain("&lt;id&gt;");
     expect(html).toContain('<a href="https://e.example/a.png" target="_blank" rel="noopener noreferrer">[image: shot]</a>');
     expect(html).toContain('<a href="https://share.example.com/p#pw=AB-CD" target="_blank" rel="noopener noreferrer">');
-  });
-});
-
-describe("docsParser", () => {
-  it("keeps the Docs panel's render: heading ids and highlighted code", () => {
-    const html = docsParser.parse("# Install it\n\n```sh\nls\n```", { async: false });
-    expect(html).toContain('<h1 id="install-it">Install it</h1>');
-    expect(html).toContain('<pre><code class="hljs">');
   });
 });

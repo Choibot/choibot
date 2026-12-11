@@ -7,11 +7,18 @@
 // no referrer, the folder's index.html. The server sends the same policy with every file
 // (server/sites/serve.ts). While the preview is open, no key reaches the page under it (the Queue's
 // keys, for one). Every string here is plain text: the title and the name are the agent's.
+// "Open in a new tab" (OpenSiteTab): a tab key (lib/sites tabSite), not the preview key. The server
+// sends the frame's sandbox (allow-scripts, no origin of its own) and adds no fetch and no outside
+// file: files of the console's own host and data: only, no fetch, no form, no frame
+// (server/sites/serve.ts SITE_TAB_CSP). The key lives 5 minutes and its page opens one time. The tab has no opener and no
+// referrer (lib/newTab.ts).
 "use client";
 import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 // @ts-expect-error The repo has no types for react-dom. The one function used is typed below.
 import { createPortal as toPortal } from "react-dom";
-import { LOOK_AT_IT, previewBarWords, previewSite, type PreviewFacts } from "../lib/sites";
+import { startNewTab, TAB_BLOCKED } from "../lib/newTab";
+import { LOOK_AT_IT, previewBarWords, previewSite, tabSite, type PreviewFacts } from "../lib/sites";
+import { ExternalIcon } from "./SideIcons";
 import s from "./SitePreview.module.css";
 
 const createPortal = toPortal as (node: ReactNode, to: Element) => ReactNode;
@@ -95,6 +102,30 @@ export function LookAtIt({ siteId, facts, className, errClass, label, onError }:
       <button ref={ref} type="button" className={className} disabled={busy} aria-label={label} onClick={() => void open()}>{LOOK_AT_IT}</button>
       {error && <span className={errClass} role="alert">{error}</span>}
       {url && <SitePreview facts={facts} url={url} onClose={close} />}
+    </>
+  );
+}
+
+export function OpenSiteTab({ siteId, className, errClass, label = "Open in a new tab" }: {
+  siteId: string; className: string; errClass?: string; label?: string;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // The tab opens in the press (lib/newTab.ts); it goes to the copy when the key comes.
+  const open = async () => {
+    setError("");
+    const tab = startNewTab();
+    if (!tab) { setError(TAB_BLOCKED); return; }
+    setBusy(true);
+    const r = await tabSite(siteId);
+    setBusy(false);
+    if (!r.ok) { tab.close(); setError(r.error); }
+    else if (!tab.go(r.url)) setError("The copy did not open in a new tab. Try again.");
+  };
+  return (
+    <>
+      <button type="button" className={className} disabled={busy} title="Opens the copy in a new tab, with the limits of the preview: no fetch and no outside files" onClick={() => void open()}>{label}<ExternalIcon size={10} /></button>
+      {error && <span className={errClass} role="alert">{error}</span>}
     </>
   );
 }

@@ -25,11 +25,11 @@ import { registerVersionHeader } from "../release.js";
 import { makeSessionValue } from "../session.js";
 import { registerSitesApi } from "./api.js";
 import { siteContentType } from "./check.js";
-import { PREVIEW_TTL_MS, PreviewKeys } from "./preview.js";
+import { PREVIEW_TTL_MS, PreviewKeys, SITE_TAB_TTL_MS } from "./preview.js";
 import {
   DOOR_SESSION_HEADER, ownNameHost, previewFrameworkErrors, previewFrameworkErrorsFor, registerSitePreview, registerSitePreviewGuards, testLinkHost,
 } from "./previewRoutes.js";
-import { RateCap, SITE_CSP, siteHeaders } from "./serve.js";
+import { RateCap, SITE_CSP, SITE_TAB_CSP, siteHeaders, siteTabHeaders } from "./serve.js";
 import { SiteStore, type SiteRecord } from "./store.js";
 
 const STRONG_ENV = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://127.0.0.1:4999", CHIEF_AGENT_UID: "1001" };
@@ -386,6 +386,124 @@ describe("the files: GET and HEAD /site-preview/<key>/<path>, with no cookie and
     }
     // The open list is the GET/HEAD of the files route only.
     expect((await get(app, "/api/sites")).statusCode).toBe(401);
+  });
+});
+
+// "Open in a new tab": the copy in a tab of its own keeps the frame's limits and adds no fetch and no
+// outside file.
+describe("the tab key: POST /api/sites/:id/tab, then the copy in a tab of its own", () => {
+  const tabbed = async (app: FastifyInstance, site: SiteRecord): Promise<string> => {
+    const r = await get(app, `/api/sites/${site.id}/tab`, { method: "POST", headers: { ...user, ...cookie(app) } });
+    expect(r.statusCode).toBe(200);
+    const { url } = r.json() as { url: string };
+    expect(url).toMatch(/^\/site-preview\/[0-9a-f]{64}\/$/);
+    return url;
+  };
+  // The headers of a tab key's file: the tab policy, and no cookie.
+  const expectTabHeaders = (r: LightMyRequestResponse, type: string): void => {
+    for (const [k, v] of Object.entries(siteTabHeaders(type))) expect(r.headers[k], k).toBe(v);
+    expect(r.headers["set-cookie"]).toBeUndefined();
+  };
+
+  it("the policy: the frame's sandbox (opaque origin, script runs) and no fetch, no outside file, no frame, no form", () => {
+    const parts = SITE_TAB_CSP.split("; ");
+    expect(parts[0]).toBe("sandbox allow-scripts");
+    expect(SITE_TAB_CSP).not.toContain("allow-same-origin");
+    expect(SITE_TAB_CSP).not.toContain("allow-top-navigation");
+    expect(SITE_TAB_CSP).not.toContain("allow-popups");
+    expect(SITE_TAB_CSP).not.toContain("allow-forms");
+    for (const d of ["default-src 'none'", "connect-src 'none'", "form-action 'none'", "frame-ancestors 'none'", "base-uri 'none'"]) expect(parts, d).toContain(d);
+    // The files come from the console's own host and data: only: no other host, no scheme, no "*".
+    for (const p of parts.slice(1)) expect(p, p).toMatch(/^[a-z-]+( ('none'|'self'|'unsafe-inline'|data:))+$/);
+    expect(siteTabHeaders()["x-frame-options"]).toBe("DENY");
+    expect(siteTabHeaders()["referrer-policy"]).toBe("no-referrer");
+    expect(siteTabHeaders()["cache-control"]).toBe("no-store");
+    expect(siteTabHeaders()["x-dns-prefetch-control"]).toBe("off");
+  });
+
+  it("the person only: no cookie 401; a session with no device, an agent: 403; strong protection: an agent from loopback too", async () => {
+    const app = await build();
+    const site = await offer();
+    expect((await get(app, `/api/sites/${site.id}/tab`, { method: "POST" })).statusCode).toBe(401);
+    expect((await get(app, `/api/sites/${site.id}/tab`, { method: "POST", headers: cookie(app) })).statusCode).toBe(403);
+    expect((await get(app, `/api/sites/${site.id}/tab`, { method: "POST", headers: { ...cookie(app), ...worker } })).statusCode).toBe(403);
+    expect((await get(app, "/api/sites/s99999999/tab", { method: "POST", headers: { ...user, ...cookie(app) } })).statusCode).toBe(404);
+    expect((await get(app, "/api/sites/..%2f/tab", { method: "POST", headers: { ...user, ...cookie(app) } })).statusCode).toBe(400);
+    expect(keys.size()).toBe(0);
+    const strong = await build({ strong: true });
+    for (const remote of [REMOTE, "127.0.0.1"]) {
+      const r = await get(strong, `/api/sites/${site.id}/tab`, { method: "POST", headers: worker, remote });
+      expect(r.statusCode, remote).toBe(403);
+      expect(r.body).not.toMatch(/site-preview/);
+    }
+    expect(keys.size()).toBe(0);
+  });
+
+  it("each file of a tab key carries the tab policy; a preview key keeps the frame's policy", async () => {
+    const app = await build();
+    const site = await offer();
+    const tab = await tabbed(app, site);
+    for (const [path, type] of [["index.html", "text/html; charset=utf-8"], ["style.css", "text/css; charset=utf-8"], ["app.js", "text/javascript; charset=utf-8"], ["img/a_b-1.png", "image/png"]] as const) {
+      const r = await get(app, `${tab}${path}`);
+      expect(r.statusCode, path).toBe(200);
+      expectTabHeaders(r, type);
+      expect(r.headers["content-security-policy"], path).toBe(SITE_TAB_CSP);
+    }
+    const preview = await pressed(app, site);
+    const r = await get(app, `${preview}index.html`);
+    expect(r.statusCode).toBe(200);
+    expect(r.headers["content-security-policy"]).toBe(SITE_CSP);
+    expect(reached).toEqual([]);
+  });
+
+  it("a page opens one time: then every page of the key is the empty 404; a HEAD leaves it; the other files still load", async () => {
+    const app = await build();
+    const tab = await tabbed(app, await offer());
+    const head = await get(app, tab, { method: "HEAD" });
+    expect(head.statusCode).toBe(200);
+    expectTabHeaders(head, "text/html; charset=utf-8");
+    expect((await get(app, tab)).body).toBe("<h1>Hi</h1>");
+    for (const path of ["", "index.html", "docs/guide.html", "shop/"]) expectMiss(await get(app, `${tab}${path}`), path);
+    expectMiss(await get(app, `${tab}index.html`, { method: "HEAD" }), "HEAD after the open");
+    for (let n = 0; n < 2; n++) expect((await get(app, `${tab}style.css`)).statusCode).toBe(200);
+  });
+
+  it("any file the browser opens as the page of the tab opens one time; as a picture or a style it loads many times", async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>';
+    const NAV = { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+    const AS_IMAGE = { "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" };
+    for (const page of [NAV, { "sec-fetch-mode": "navigate" }, { "sec-fetch-dest": "document" }] as Record<string, string>[]) {
+      const app = await build();
+      const tab = await tabbed(app, await offer({ ...FILES, "img/logo.svg": svg }));
+      for (let n = 0; n < 2; n++) expect((await get(app, `${tab}img/logo.svg`, { headers: AS_IMAGE })).statusCode).toBe(200);
+      const opened = await get(app, `${tab}img/logo.svg`, { headers: page });
+      expect(opened.statusCode).toBe(200);
+      expectTabHeaders(opened, "image/svg+xml");
+      // Then no page of the key opens again: the same file, another one, the HTML page.
+      for (const path of ["img/logo.svg", "style.css", "", "index.html"]) expectMiss(await get(app, `${tab}${path}`, { headers: page }), `${JSON.stringify(page)} ${path}`);
+      expectMiss(await get(app, tab), "the HTML page");
+      // As a picture of a page, it still loads.
+      expect((await get(app, `${tab}img/logo.svg`, { headers: AS_IMAGE })).statusCode).toBe(200);
+      expect((await get(app, `${tab}style.css`, { headers: { "sec-fetch-dest": "style" } })).statusCode).toBe(200);
+    }
+  });
+
+  it("two requests for the page at once: one gets it", async () => {
+    const app = await build();
+    const tab = await tabbed(app, await offer());
+    const codes = (await Promise.all([get(app, tab), get(app, tab), get(app, `${tab}index.html`)])).map((r) => r.statusCode).sort();
+    expect(codes).toEqual([200, 404, 404]);
+  });
+
+  it("the key ends after 5 minutes: then each file is the empty 404", async () => {
+    const app = await build();
+    const tab = await tabbed(app, await offer());
+    expect(SITE_TAB_TTL_MS).toBe(5 * 60 * 1000);
+    clock += SITE_TAB_TTL_MS - 1;
+    expect((await get(app, `${tab}style.css`)).statusCode).toBe(200);
+    clock += 1;
+    expectMiss(await get(app, `${tab}style.css`), "ended");
+    expectMiss(await get(app, tab), "ended page");
   });
 });
 

@@ -64,10 +64,17 @@ describe("the model tag of a row and a header", () => {
     expect(agentModel({ model: "sonnet" })).toBe("sonnet");
     expect(agentModel({})).toBeUndefined();
   });
+  it("rowModel: no tag for a Codex worker on the default of its sign-in; a pick keeps its name", async () => {
+    const { rowModel } = await import("./agents");
+    expect(rowModel({ runtime: "codex" })).toBeUndefined();
+    expect(rowModel({ runtime: "codex", model: "gpt-6.2-astra" })).toBe("gpt-6.2-astra");
+    expect(rowModel({ runModel: "opus" })).toBe("opus");
+  });
   it("the row's tag is the model word only; the login is not the default one", async () => {
     const { modelWord, loginOf } = await import("./agents");
-    expect(modelWord("opus")).toBe("opus");
-    expect(modelWord("claude-opus-5-5")).toBe("opus-5-5");
+    expect(modelWord("opus")).toBe("Opus");
+    expect(modelWord("claude-opus-5-5")).toBe("Opus");
+    expect(modelWord("gpt-6.2-astra")).toBe("gpt-6.2-astra");
     expect(modelWord(undefined)).toBeUndefined();
     expect(loginOf("choibot")).toBe("choibot");
     expect(loginOf("default")).toBeUndefined();
@@ -76,9 +83,10 @@ describe("the model tag of a row and a header", () => {
   });
   it("shows the model and the login; no tag when the console cannot know either", async () => {
     const { modelTag } = await import("./agents");
-    expect(modelTag("opus", "choibot")).toEqual({ text: "opus · @choibot", title: "Model: opus · Claude account: choibot" });
-    expect(modelTag("claude-sonnet-5-5", "default")).toEqual({ text: "sonnet-5-5", title: "Model: claude-sonnet-5-5" });
-    expect(modelTag(undefined, "choibot")).toEqual({ text: "@choibot", title: "Claude account: choibot" });
+    expect(modelTag("opus", "choibot")).toEqual({ text: "Opus · choibot", title: "Model: opus · Claude account: choibot" });
+    expect(modelTag("opus", "login-2")).toEqual({ text: "Opus · Account 2", title: "Model: opus · Claude account: Account 2" });
+    expect(modelTag("claude-sonnet-5-5", "default")).toEqual({ text: "Sonnet", title: "Model: claude-sonnet-5-5" });
+    expect(modelTag(undefined, "choibot")).toEqual({ text: "choibot", title: "Claude account: choibot" });
     expect(modelTag(undefined, "default")).toBeNull();
     expect(modelTag(undefined)).toBeNull();
   });

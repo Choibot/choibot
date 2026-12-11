@@ -1,12 +1,15 @@
 // src/components/ModelPick.tsx — the model of an agent, in its open chat: a quiet button in the
 // message box, left of Send. One press opens a small menu above it (a head line that says when a
-// change starts, and the four models), one more press changes the model. The status line of the chat
+// change starts, and the models: the four Claude ones, or the ones that the Codex account lists), one
+// more press changes the model. The status line of the chat
 // and the rows of the list have the plain word. The rules and the texts: lib/modelPick.ts.
 // The menu is in <body>: the phone's screen cuts what goes over its edge.
 "use client";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type Ref } from "react";
 // @ts-expect-error The repo has no types for react-dom. The one function used is typed below.
 import { createPortal as toPortal } from "react-dom";
+import { codexModelList } from "../../server/agents/models";
+import { fetchCodexLogin } from "../lib/accounts";
 import { agentModel, fetchAgent, modelTag, setAgentModel, type AgentSession } from "../lib/agents";
 import { subscribeChiefState } from "../lib/chief";
 import { menuKey } from "../lib/menuKey";
@@ -23,6 +26,27 @@ const picks = modelPicks(setAgentModel, sayEvent);
 const noPick = () => undefined;
 const useShownModel = (id: string, model: string | undefined): string | undefined =>
   useSyncExternalStore(picks.subscribe, () => picks.word(id), noPick) ?? model;
+
+// The menu of a Codex worker: "default" and the ids that the Codex account lists. One list for the
+// page, read when the first Codex control shows and at each open of its menu (the server keeps its
+// own read for a minute).
+let codexList: readonly string[] = codexModelList(null);
+let codexRead = false;
+let codexReading = false;
+const codexListeners = new Set<() => void>();
+const subscribeCodexList = (l: () => void) => { codexListeners.add(l); return () => { codexListeners.delete(l); }; };
+const readCodexList = () => codexList;
+function loadCodexList(): void {
+  if (codexReading) return;
+  codexReading = true;
+  void fetchCodexLogin().then((st) => {
+    codexRead = true;
+    const next = codexModelList(st.models);
+    if (next.join("\n") === codexList.join("\n")) return;
+    codexList = next;
+    for (const l of [...codexListeners]) l();
+  }, () => { /* the list stays */ }).finally(() => { codexReading = false; });
+}
 
 // The server takes a change from the paired user only.
 const notPaired = () => false;
@@ -43,15 +67,15 @@ export function ModelButton({ word, name, phone, open, onClick, ref }: {
   );
 }
 
-export function ModelMenuBody({ agent, word, phone, onPick, onKeyDown, ref }: {
-  agent: PickAgent; word: string; phone: boolean; onPick: (model: ModelRow["id"]) => void;
+export function ModelMenuBody({ agent, word, phone, codexModels, onPick, onKeyDown, ref }: {
+  agent: PickAgent; word: string; phone: boolean; codexModels?: readonly string[]; onPick: (model: ModelRow["id"]) => void;
   onKeyDown?: (e: ReactKeyboardEvent) => void; ref?: Ref<HTMLDivElement>;
 }) {
   const head = modelHead(agent);
   return (
     <div ref={ref} className={s.menu} role="menu" aria-label={head} data-phone={phone ? "" : undefined} onKeyDown={onKeyDown} onMouseDown={keepFocus}>
       <div className={s.head} aria-hidden>{head}</div>
-      {modelRows(word).map((r) => (
+      {modelRows(word, agent.codex, codexModels).map((r) => (
         <button key={r.id} type="button" role="menuitemradio" aria-checked={r.current} tabIndex={-1} className={s.item} onClick={() => onPick(r.id)}>
           <span className={s.check} aria-hidden>{r.current && <CheckIcon size={13} />}</span>{r.label}
         </button>
@@ -61,8 +85,9 @@ export function ModelMenuBody({ agent, word, phone, onPick, onKeyDown, ref }: {
 }
 
 // The open menu above its button. A press outside, Esc and Tab close it.
-function ModelMenu({ button, phone, agent, word, onPick, onClose }: {
-  button: () => HTMLElement | null; phone: boolean; agent: PickAgent; word: string; onPick: (model: ModelRow["id"]) => void; onClose: () => void;
+function ModelMenu({ button, phone, agent, word, codexModels, onPick, onClose }: {
+  button: () => HTMLElement | null; phone: boolean; agent: PickAgent; word: string; codexModels: readonly string[];
+  onPick: (model: ModelRow["id"]) => void; onClose: () => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const now = useRef({ button, onClose });
@@ -125,7 +150,7 @@ function ModelMenu({ button, phone, agent, word, onPick, onClose }: {
     else all[act].focus();
   };
   return createPortal(
-    <ModelMenuBody ref={menu} agent={agent} word={word} phone={phone} onKeyDown={onKeyDown} onPick={(m) => { now.current.onClose(); onPick(m); }} />,
+    <ModelMenuBody ref={menu} agent={agent} word={word} phone={phone} codexModels={codexModels} onKeyDown={onKeyDown} onPick={(m) => { now.current.onClose(); onPick(m); }} />,
     document.body,
   );
 }
@@ -135,10 +160,13 @@ function ModelPick({ agent, name, word, phone, onPick }: {
 }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
+  const codexModels = useSyncExternalStore(subscribeCodexList, readCodexList, readCodexList);
+  useEffect(() => { if (agent.codex && !codexRead) loadCodexList(); }, [agent.codex]);
+  useEffect(() => { if (open && agent.codex) loadCodexList(); }, [open, agent.codex]);
   return (
     <>
       <ModelButton ref={btn} word={word} name={name} phone={phone} open={open} onClick={() => setOpen((v) => !v)} />
-      {open && <ModelMenu button={() => btn.current} phone={phone} agent={agent} word={word} onPick={onPick} onClose={() => setOpen(false)} />}
+      {open && <ModelMenu button={() => btn.current} phone={phone} agent={agent} word={word} codexModels={codexModels} onPick={onPick} onClose={() => setOpen(false)} />}
     </>
   );
 }

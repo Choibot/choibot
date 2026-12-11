@@ -68,7 +68,7 @@ export function headLine(r: { safeBytes: number; checkBytes: number; rows: Row[]
 // Why the words of the rows are the fixed ones, or null when the AI step ran.
 export function aiLine(ai: string): string | null {
   if (ai === "ok") return null;
-  const why = ai === "login" ? "Claude is not logged in on your server"
+  const why = ai === "login" ? "Claude is not signed in on your server"
     : ai === "limit" ? "your Claude plan is at its limit"
     : ai === "none" ? "this server has no AI step" : "Claude gave no answer";
   return `The AI part did not run: ${why}. The list is complete; its words are the fixed ones.`;

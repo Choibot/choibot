@@ -13,7 +13,7 @@ import type { QueueItem } from "../chief/queue/types.js";
 import { OLD_NAMES } from "../names.mjs";
 import { JOURNAL_MAX_BYTES, SvcCtl } from "./control.js";
 import type { SvcHelper } from "./helper.js";
-import { SvcManager, SvcRefused } from "./manager.js";
+import { AGENT_RESTART_MS, SvcManager, SvcRefused } from "./manager.js";
 import { packDir } from "./pack.js";
 import { MAX_SERVICES } from "./rules.mjs";
 import { SvcError, SvcStore } from "./store.js";
@@ -364,6 +364,18 @@ describe("SvcManager: a Start against what the manager keeps in memory", () => {
     }
   });
 
+  it("a restart that is not the person's waits for the person's Restart, which completes the update", async () => {
+    await badUpdate("web", { fail: "restart" });
+    fake.calls.length = 0;
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("unfinished");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("unfinished");
+    expect(starterCalls()).toEqual([]);
+    await mgr.restart("web");
+    expect(await mgr.view("web")).not.toHaveProperty("unfinished");
+    // The refused ask did not count toward the cap.
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("restarted");
+  });
+
   it("a Restart that fails too leaves the update not complete", async () => {
     await badUpdate("web", { fail: "restart" });
     fake.failNext = "restart";
@@ -497,7 +509,8 @@ describe("SvcManager: only the person starts (R1)", () => {
     await mgr.stop("web");
     const count = fake.startCount("web");
     fake.calls.length = 0;
-    expect(await mgr.restartNotByPerson("web")).toBe("refused");
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("not-running");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("not-running");
     expect(starterCalls()).toEqual([]);
     expect(fake.state("web")).toMatchObject({ active: "inactive", enabled: false });
     expect(fake.startCount("web")).toBe(count);
@@ -511,7 +524,8 @@ describe("SvcManager: only the person starts (R1)", () => {
     const count = fake.startCount("web");
     expect(count).toBe(5);
     fake.calls.length = 0;
-    expect(await mgr.restartNotByPerson("web")).toBe("refused");
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("not-running");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("not-running");
     expect(starterCalls()).toEqual([]);
     expect(fake.state("web")).toMatchObject({ active: "failed", enabled: false });
     expect(fake.startCount("web")).toBe(count);
@@ -520,17 +534,70 @@ describe("SvcManager: only the person starts (R1)", () => {
     await started("other");
     crashToFailed("other");
     fake.calls.length = 0;
-    expect(await mgr.restartNotByPerson("other")).toBe("refused");
-    expect(await mgr.restartNotByPerson("nothing")).toBe("refused");
+    expect(await mgr.restartNotByPerson("other", "widget")).toBe("not-running");
+    expect(await mgr.restartNotByPerson("other", { agentId: "agent-1" })).toBe("not-running");
+    expect(fake.state("other")).toMatchObject({ active: "failed" });
+    expect(await mgr.restartNotByPerson("nothing", "widget")).toBe("no-service");
+    expect(await mgr.restartNotByPerson("Bad/Name", { agentId: "agent-1" })).toBe("no-service");
     expect(starterCalls()).toEqual([]);
   });
 
   it("such a restart of a running service is a try-restart and never a reset", async () => {
     await started();
     fake.calls.length = 0;
-    expect(await mgr.restartNotByPerson("web")).toBe("restarted");
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("restarted");
     expect(starterCalls()).toEqual(["try-restart choibot-svc-web.service"]);
     expect(fake.startCount("web")).toBe(2);
+  });
+
+  it("an agent gets one restart of a service in 10 minutes; a widget's restart (the person's press) has no cap", async () => {
+    await started();
+    await started("other");
+    fake.calls.length = 0;
+    const agent = { agentId: "agent-1" };
+    expect(await mgr.restartNotByPerson("web", agent)).toBe("restarted");
+    clock += AGENT_RESTART_MS - 1;
+    // The second one in 10 minutes: by the same agent or by another one.
+    expect(await mgr.restartNotByPerson("web", agent)).toBe("too-soon");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-2" })).toBe("too-soon");
+    // The cap is per service, and the person's press in a widget does not count toward it.
+    expect(await mgr.restartNotByPerson("other", agent)).toBe("restarted");
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("restarted");
+    expect(await mgr.restartNotByPerson("web", "widget")).toBe("restarted");
+    expect(starterCalls()).toEqual(Array(4).fill(0).map((_, i) => `try-restart choibot-svc-${i === 1 ? "other" : "web"}.service`));
+    clock += 1;
+    expect(await mgr.restartNotByPerson("web", agent)).toBe("restarted");
+  });
+
+  it("two agent asks at the same time give one restart: the cap is checked under the service's lock", async () => {
+    await started();
+    fake.calls.length = 0;
+    const both = await Promise.all([
+      mgr.restartNotByPerson("web", { agentId: "agent-1" }),
+      mgr.restartNotByPerson("web", { agentId: "agent-2" }),
+    ]);
+    expect([...both].sort()).toEqual(["restarted", "too-soon"]);
+    expect(starterCalls()).toEqual(["try-restart choibot-svc-web.service"]);
+  });
+
+  it("an agent's try-restart that ends by time-out counts toward the cap: it can still have restarted the unit", async () => {
+    await started();
+    fake.calls.length = 0;
+    fake.lateNext = "try-restart";
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("error");
+    expect(starterCalls()).toEqual(["try-restart choibot-svc-web.service"]);
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-2" })).toBe("too-soon");
+    expect(starterCalls()).toHaveLength(1);
+  });
+
+  it("a refused agent restart does not count toward the cap", async () => {
+    await started();
+    await mgr.stop("web");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("not-running");
+    const { id } = await ask("web", { update: true });
+    await mgr.start(id, store.proposal(id)!.sha256);
+    expect(fake.state("web").active).toBe("active");
+    expect(await mgr.restartNotByPerson("web", { agentId: "agent-1" })).toBe("restarted");
   });
 });
 
@@ -792,7 +859,7 @@ describe("SvcManager: when the console starts", () => {
     expect(["stopped", "still-running"]).toContain(v.state);
     // It still runs, but the person stopped it: no restart that is not the person's press.
     expect(fake.state("web").active).toBe("active");
-    expect(await next.restartNotByPerson("web")).toBe("refused");
+    expect(await next.restartNotByPerson("web", { agentId: "agent-1" })).toBe("not-running");
     expect(starterCalls()).toEqual([]);
     fake.reboot();
     expect(fake.state("web").active).toBe("inactive");
@@ -863,6 +930,59 @@ describe("SvcManager: the last lines (Review Focus 4)", () => {
     expect(lines).toHaveLength(1);
     expect(Buffer.byteLength(lines[0], "utf8")).toBeLessThanOrEqual(JOURNAL_MAX_BYTES);
     expect(lines[0]).toMatch(/^é+$/);
+  });
+});
+
+describe("SvcManager: the snapshot for a widget (spec section 9)", () => {
+  it("a running service: its state, its time, its restarts and its last lines, plain", async () => {
+    await started();
+    fake.setJournal("web", ["price 1", "\x1b[31mred\x1b[0m \u202eline", ...Array.from({ length: 80 }, (_, i) => `n${i}`)]);
+    const s = await mgr.snapshot("web");
+    expect(s).toMatchObject({ name: "web", state: "running", restarts: 0, approvedAt: store.record("web")!.approvedAt });
+    expect(s.since).toEqual(expect.any(String));
+    expect(s.lastExit).toBeUndefined();
+    expect(s.log).toHaveLength(50);
+    expect(s.log[49]).toBe("n79");
+    expect(Object.keys(s).sort()).toEqual(["approvedAt", "log", "name", "restarts", "since", "state"]);
+    // The journal's cap and clean-up: the same as the page's last lines.
+    fake.setJournal("web", ["a \x1b[31mred\x1b[0m\u202e\u200b\tb", "x".repeat(20000)]);
+    const cut = await mgr.snapshot("web");
+    expect(cut.log).toHaveLength(1);
+    expect(Buffer.byteLength(cut.log.join("\n"), "utf8")).toBeLessThanOrEqual(JOURNAL_MAX_BYTES);
+    fake.setJournal("web", ["a \x1b[31mred\x1b[0m\u202e\u200b\tb"]);
+    expect((await mgr.snapshot("web")).log).toEqual(["a red b"]);
+  });
+
+  it("a failed service: its last exit and when; a stopped one: no time of running", async () => {
+    await started();
+    for (let i = 0; i < 5; i++) fake.crash("web", { code: 3 });
+    await mgr.watch();
+    const s = await mgr.snapshot("web");
+    expect(s).toMatchObject({ name: "web", state: "failed", lastExit: { reason: "exit", code: 3, at: store.record("web")!.failed!.at } });
+    expect(s.since).toBeUndefined();
+    await started("other");
+    await mgr.stop("other");
+    const t = await mgr.snapshot("other");
+    expect(t.state).toBe("stopped");
+    expect(t.since).toBeUndefined();
+  });
+
+  it("an end by the out-of-memory killer and by a signal", async () => {
+    await started();
+    fake.crash("web", { oom: true, hold: true });
+    expect((await mgr.snapshot("web")).lastExit).toEqual({ reason: "oom" });
+    await started("other");
+    fake.crash("other", { signal: 9, hold: true });
+    expect((await mgr.snapshot("other")).lastExit).toEqual({ reason: "signal", code: 9 });
+  });
+
+  it("a name with only a proposal waits; a name with nothing is none; a bad name is refused", async () => {
+    await ask("web");
+    expect(await mgr.snapshot("web")).toEqual({ name: "web", state: "waiting", restarts: 0, log: [] });
+    expect(await mgr.snapshot("nothing")).toEqual({ name: "nothing", state: "none", restarts: 0, log: [] });
+    await expect(mgr.snapshot("Bad/Name")).rejects.toMatchObject({ status: 400 });
+    // No journal read for a service that is not there.
+    expect(fake.calls.filter((c) => c.startsWith("journalctl"))).toEqual([]);
   });
 });
 

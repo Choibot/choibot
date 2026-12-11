@@ -400,3 +400,20 @@ describe("a site ticket: n, and no key for Keep or Replace", () => {
     expect(act("k", { focused: site })).toEqual({ t: "move", by: -1 });
   });
 });
+
+// A secret ticket: `s` is Save secret and `n` is No, but not while the value field has the focus.
+describe("a secret ticket: s and n", () => {
+  const sec = item({ kind: "question", choice: undefined, status: "open", secret: { name: "WEATHER_API_KEY" } });
+  it("s saves, n says no, r gives no reply box; no key acts while the value field has the focus: the letters go in it", () => {
+    expect(act("s", { focused: sec })).toEqual({ t: "save" });
+    expect(act("n", { focused: sec })).toEqual({ t: "no" });
+    expect(act("r", { focused: sec })).toBeNull();
+    // The value field (SecretAsk.tsx): an input inside the ticket, not the reply box.
+    const field = { tagName: "INPUT", closest: (sel: string) => (sel.includes("data-secret-ask") ? {} : null) };
+    for (const key of ["s", "n", "j", "u", "b", "?", "Enter"]) {
+      const r = handleKey(ev(key, { target: field }), { ...base, focused: sec, inReplyBox: true });
+      expect(r.action, key).toBeNull();
+      expect(r.preventDefault, key).toBe(false);
+    }
+  });
+});

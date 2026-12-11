@@ -1,7 +1,8 @@
 // bin/lib/service.ts — `choibot service <sub>`: an agent proposes a long-running program and
 // reads its state. The console's routes check every value and make the person's ticket; this
 // file only shapes the request and prints the answer. It has no verb that starts, stops or
-// removes a service: those presses belong to the person, on the page.
+// removes a service: those presses belong to the person, on the page. `restart` only asks: the
+// console restarts a running service, at most once in 10 minutes (svc/manager.ts restartNotByPerson).
 // The program's own arguments follow the first `--`; bin/choibot.ts splits there before any flag
 // parsing, so two --setting flags stay two and the flags of the program stay its own.
 import { resolve } from "node:path";
@@ -20,6 +21,9 @@ export const SERVICE_HELP = `${CLI_NAME} service — long-running programs you p
                     the state of one service
   service logs <name>
                     the last log lines of one service
+  service restart <name>
+                    restart a service that runs (one restart in 10 minutes). A stopped or
+                    failed service stays down: the person starts it on the Server page.
   service list      all services`;
 
 export type ServiceDeps = {
@@ -90,12 +94,14 @@ export async function runService(raw: string[], tail: string[], overrides?: Part
         return 0;
       }
       case "status":
-      case "logs": {
+      case "logs":
+      case "restart": {
         const rest = raw.slice(1);
         if (rest.length !== 1 || rest[0].startsWith("--")) throw new CliError(`usage: ${CLI_NAME} service ${verb} <name>`);
         const name = encodeURIComponent(rest[0]);
         // The whole path stands in each call: the access test reads the calls of this folder.
         if (verb === "status") { print(await client().call("GET", `/api/svc/services/${name}`)); return 0; }
+        if (verb === "restart") { await client().call("POST", `/api/svc/services/${name}/agent-restart`, {}); d.out(`restarted ${rest[0]}`); return 0; }
         const r = await client().call("GET", `/api/svc/services/${name}/logs`);
         for (const line of Array.isArray(r?.lines) ? r.lines : []) d.out(String(line));
         return 0;

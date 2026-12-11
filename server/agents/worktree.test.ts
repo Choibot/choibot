@@ -173,7 +173,7 @@ describe("worktree manager", () => {
     expect(list2).not.toContain(wt.path);
   });
 
-  it("excludes .choibot/ so shared docs never dirty git status", async () => {
+  it("excludes .choibot/ so its files never dirty git status", async () => {
     const wt = await createWorktree({ repo, baseBranch: "main", branch: "agent/choibot-x", root });
     await mkdir(join(wt.path, ".choibot"), { recursive: true });
     await writeFile(join(wt.path, ".choibot", "docs.json"), "[]");

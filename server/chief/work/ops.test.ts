@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GOAL_FORM_ERR, GOAL_ID_RE, KIND_ERR, USER_DROPPED_ERR, USER_TITLE_ERR, addItem, backItem, clearGoal, dismissTicket, doneItem, dropItem, emptyFile, linkRef, moveToTop, orderIds, prune, setItem, touchItem } from "./ops.js";
+import { GOAL_FORM_ERR, GOAL_ID_RE, KIND_ERR, USER_DROPPED_ERR, USER_TITLE_ERR, addItem, backItem, clearGoal, clearKind, isKindRef, dismissTicket, doneItem, dropItem, emptyFile, linkRef, moveToTop, orderIds, prune, setItem, touchItem } from "./ops.js";
 import type { WorkFile } from "./types.js";
 
 const NOW = 1_800_000_000_000;
@@ -155,7 +155,7 @@ describe("labels", () => {
     expect(["kind" in g.items[0]!, "goal" in g.items[0]!]).toEqual([false, false]);
   });
   it("add refuses a kind not in the list and a goal that is no goal id", () => {
-    expect(KIND_ERR).toBe("kind must be one of: feature, bug, infra, chore");
+    expect(KIND_ERR).toBe("kind must be one of: feature, bug, infra, chore, marketing, research, design, admin");
     for (const kind of ["epic", "Bug", ""]) {
       expect(addItem(emptyFile(NOW), { title: "t", kind, origin: "lead", now: NOW })).toEqual({ error: KIND_ERR });
     }
@@ -255,6 +255,24 @@ describe("clearGoal", () => {
   });
 });
 
+describe("added kinds", () => {
+  it("a kind id k1, k2 ... is a kind; other forms are not", () => {
+    for (const k of ["k1", "k12", "k999999999", "marketing", "admin"]) expect(isKindRef(k), k).toBe(true);
+    for (const k of ["k0", "K1", "k01", "k1234567890", "kind", "Sales", ""]) expect(isKindRef(k), k).toBe(false);
+    const f = ok(addItem(emptyFile(NOW), { title: "t", kind: "k3", origin: "lead", now: NOW }));
+    expect(f.items[0]!.kind).toBe("k3");
+  });
+  it("clearKind takes the kind from its items only; with no item of it, null", () => {
+    let f = add(add(add(emptyFile(NOW))));
+    f = ok(setItem(f, "w1", { kind: "k2", goal: "g1", by: "lead", now: NOW }));
+    f = ok(setItem(f, "w2", { kind: "bug", by: "lead", now: NOW }));
+    f = ok(setItem(f, "w3", { kind: "k2", by: "lead", now: NOW }));
+    const c = clearKind(f, "k2")!;
+    expect(c.items.map((i) => [i.id, i.kind ?? "-", i.goal ?? "-"])).toEqual([["w1", "-", "g1"], ["w2", "bug", "-"], ["w3", "-", "-"]]);
+    expect(c.items.every((i) => "kind" in i === (i.id === "w2"))).toBe(true);
+    expect(clearKind(c, "k2")).toBeNull();
+  });
+});
 describe("touchItem", () => {
   it("sets only the step", () => {
     const f = add(emptyFile(NOW));

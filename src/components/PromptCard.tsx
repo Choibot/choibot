@@ -40,7 +40,7 @@ export function PromptCard({ prompt, who, busy, note, onPress }: {
   }, [prompt.rev]);
 
   // The number keys. Not while a modal is open, and not while the card is
-  // hidden (the pane stays mounted under the Docs view).
+  // hidden (a parent with display:none).
   const card = useRef<HTMLElement | null>(null);
   const keyed = unknown ? 0 : Math.min(prompt.options.length, MAX_KEYED);
   useEffect(() => {

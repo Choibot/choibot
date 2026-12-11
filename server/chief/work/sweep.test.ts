@@ -53,7 +53,7 @@ const add = (f: WorkFile, title: string, o: { after?: string; kind?: string } = 
 // An item with no kind.
 const bare = (f: WorkFile, title: string): WorkFile => (addItem(f, { title, origin: "lead", now: T0 }) as { file: WorkFile }).file;
 const ASK1 = "[work] 1 open item has no kind. Give each one a kind, and a goal where one fits: `tool work set <id>` with "
-  + '{"kind": "bug", "goal": "g2"} on stdin (kinds: feature, bug, infra, chore; `tool work goals` lists the goals).';
+  + '{"kind": "bug", "goal": "g2"} on stdin (kinds: feature, bug, infra, chore, marketing, research, design, admin; `tool work kinds` lists the rest; `tool work goals` lists the goals).';
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "work-sweep-"));

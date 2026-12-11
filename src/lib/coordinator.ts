@@ -38,7 +38,7 @@ export function coordinatorLine(v: CoordinatorView, now = Date.now(), one = fals
   if (v.state === "asks") return `${WORD[v.state]} · Claude asks a question in its thread`;
   if (v.state === "starting") return `${WORD[v.state]} · it reads the events when its session is ready`;
   if (v.state === "waits-sign-in" && one) return `Waits for your Claude sign-in · it starts by itself after your Claude sign-in${droppedLine(v)}`;
-  if (v.state === "waits-sign-in" && v.waitsLogin) return `${WORD[v.state]} · it starts again when you log in again in Settings, Claude accounts${droppedLine(v)}`;
+  if (v.state === "waits-sign-in" && v.waitsLogin) return `${WORD[v.state]} · it starts again when you sign in again in Settings, AI accounts${droppedLine(v)}`;
   if (v.state === "waits-sign-in") return `${WORD[v.state]} · it starts after you press Approve in its view${droppedLine(v)}`;
   const tail = v.state === "stopped" ? "the console starts it again in a minute" : v.lastActivityAt ? `last activity ${reportAge(v.lastActivityAt, now)}` : "no activity yet";
   return `${WORD[v.state]} · ${tail}${droppedLine(v)}`;

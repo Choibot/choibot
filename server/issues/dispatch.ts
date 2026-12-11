@@ -5,7 +5,7 @@ import type { SpawnRequest, SpawnResult } from "../agents/spawn.js";
 import { isLocalRepo } from "../agents/localrepo.js";
 import { truncateChars } from "./text.js";
 
-const TASK = "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open a PR with `gh pr create`.";
+const TASK = "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open the pull request.";
 
 const TASK_NO_REMOTE = "Fix this issue reported from Telegram. Investigate, fix, test,\nthen commit on your branch. The repo has no remote: no pull request.";
 

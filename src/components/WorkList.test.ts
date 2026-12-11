@@ -14,6 +14,7 @@ import type { Nest, NestWorker, NotWorkRow, SortRow, Strip, WorkRow, WorkView } 
 import { cardFace } from "../lib/workRow";
 import { DoneMark, ItemRow, keepOpen, NotWorkEntry, StateDot, WorkList } from "./WorkList";
 import s from "./WorkList.module.css";
+import wa from "./WorkAll.module.css";
 
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 (globalThis as { React?: unknown }).React = React;
@@ -267,12 +268,18 @@ describe("WorkList order and stacks", () => {
   it("each stack: a head button with its label and count; all stacks start closed", () => {
     const tab = full();
     const head = (mark: string, label: string, n: number) =>
-      new RegExp(`<button type="button" class="${s.stackHead}" ${mark}="" aria-expanded="false"[^>]*><span class="${s.stackLabel}">${label}</span><span class="${s.count}">${n}</span>`);
+      new RegExp(`<button type="button" class="${s.stackHead}" ${mark}="" aria-expanded="false"[^>]*><span class="${wa.mk}"[^>]*>(?:(?!</button>).)*?</span><span class="${s.stackLabel}">${label}</span><span class="${s.count}">${n}</span>`);
     expect(tab).toMatch(head("data-sort-fold", "To sort", 2));
     expect(tab).toMatch(head("data-next-fold", "Later", 2));
     expect(tab).toMatch(head("data-done-fold", "Done this week", 1));
     expect(tab).toMatch(head("data-notwork-fold", "Not work", 1));
     expect(quick({ ...fixture, next: nexts(27) })).toMatch(head("data-next-fold", "Later", 27));
+    // The mark before each label is the Work page's: "Later" has the mark of its "Next", "Done" its check.
+    const mark = (fold: string) => new RegExp(`${fold}="" [^>]*><span class="${wa.mk}"( data-tone="([^"]+)")?`).exec(tab)?.[2];
+    expect(mark("data-sort-fold")).toBe("ink2");
+    expect(mark("data-next-fold")).toBe("ink2");
+    expect(mark("data-done-fold")).toBe("ok");
+    expect(mark("data-notwork-fold")).toBe("ink2");
     // Closed: no row of a stack.
     expect(tab).not.toContain('aria-expanded="true"');
     for (const t of ["data-sort-ticket", 'data-work-row="n1"', 'data-work-row="d1"', "Lunch order", "Choose the box colour"]) expect(tab, t).not.toContain(t);
@@ -392,6 +399,24 @@ describe("WorkList order and stacks", () => {
     expect(html).toMatch(new RegExp(`<div class="${s.card}" data-add-form="">(?:(?!</form>).)*<input`));
     expect(html).not.toContain(">Add an item<");
     expect(html).toContain(">Full list<");
+  });
+});
+
+describe("WorkList kind pill", () => {
+  it("a card with a kind: the Work page's pill after the title, in the title button; a card with none: no pill", () => {
+    const html = full({ ...EMPTY, work: [item("k7", "work", "Fix the till", { kind: "bug" }), item("k8", "work", "Sweep the floor")] });
+    expect(html).toMatch(new RegExp(`<b class="${s.title}">Fix the till</b><span class="${wa.kd}" data-kind="bug">Bug</span>`));
+    expect(html).toMatch(new RegExp(`<b class="${s.title}">Sweep the floor</b></button>`));
+  });
+  it("a dropped row: its pill goes muted, as the rest of the row", () => {
+    const css = readFileSync(new URL("./WorkList.module.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.srow\[data-dropped\] \.pick > :is\(\[data-kind\], \[data-kc\]\) \{ color: var\(--ink-2\); background: var\(--bg-2\); \}/);
+  });
+  it("an added kind: its name and colour slot from the view; a gone added kind: no pill", () => {
+    const kinds = [{ id: "k2", name: "Sales", color: 3, madeAt: 1 }];
+    const html = full({ ...EMPTY, kinds, work: [item("k7", "work", "Call a buyer", { kind: "k2" }), item("k8", "work", "Old kind", { kind: "k5" })] });
+    expect(html).toMatch(new RegExp(`<b class="${s.title}">Call a buyer</b><span class="${wa.kd}" data-kc="3" title="Sales">Sales</span>`));
+    expect(html).toMatch(new RegExp(`<b class="${s.title}">Old kind</b><span></span></button>`));
   });
 });
 
@@ -787,12 +812,31 @@ describe("WorkList css", () => {
   it("the state dots: 8 px in 16 px, a 3 px halo; the blue dot pulses with the keyframes of globals.css", () => {
     expect(block(css, "\n.dot {")).toMatch(/width: 16px; height: 16px/);
     expect(block(css, "\n.dot::before {")).toMatch(/width: 8px; height: 8px/);
-    for (const [dot, token] of [["runs", "run"], ["held", "warn"], ["error", "err"], ["done", "ok"]]) {
+    for (const [dot, token] of [["held", "warn"], ["error", "err"]]) {
       expect(css, dot).toContain(`.dot[data-dot="${dot}"]::before { background: var(--${token}); box-shadow: 0 0 0 3px color-mix(in srgb, var(--${token}) 24%, transparent); }`);
     }
+    // Runs: the green of the Work page, never gray (gray is idle only), with a slow pulse. Done: a green ring.
+    expect(block(css, '\n.dot[data-dot="runs"]::before {')).toMatch(/background: var\(--ok\); box-shadow: 0 0 0 3px color-mix\(in srgb, var\(--ok\) 26%, transparent\);\s*animation: runPulse 1\.6s/);
+    expect(css).not.toMatch(/data-dot="runs"\]::before \{[^}]*var\(--run\)/);
+    expect(css).toContain('.dot[data-dot="done"]::before { border: 1.5px solid var(--ok); }');
     expect(css).toMatch(/\.dot\[data-dot="idle"\]::before \{ border: 1\.5px solid var\(--idle\); \}/);
     expect(css).toContain("animation: global(ringPulse) 2.2s ease-out infinite");
     expect(globals).toContain("@keyframes ringPulse");
+  });
+
+  it("a long ticket title ends inside the card, on one line with an ellipsis", () => {
+    // A button is as wide as its text, so with no limit it runs past the card. The limit is the
+    // card's content plus the two paddings that the negative margins take back.
+    expect(block(css, "\n.go {\n  all: unset")).toContain("max-width: calc(100% + 28px)");
+    expect(block(css, ".goText {")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis/);
+  });
+
+  it("no room is kept for the grip: the kind pill ends on the card's right line; the grip sits in the right padding", () => {
+    expect(css).not.toMatch(/:has\(> \.grip\)/);
+    expect(css).not.toMatch(/(padding|margin)-right: (18|22|36)px/);
+    // 14 px wide at the edge: the width of the right padding of a card and of a row.
+    expect(block(css, ".grip {")).toMatch(/right: 0;[^}]*width: 14px/);
+    expect(block(css, ".card {")).toContain("padding: 11px 14px");
   });
 
   it("hover only with a fine pointer (the form's own block aside); the grip shows only there", () => {
@@ -820,6 +864,7 @@ describe("WorkList css", () => {
     // The rule of the pulse is named with its own selector: a weaker one loses to it.
     expect(css).toContain('.dot[data-dot="turn"]::before { background: var(--turn); animation: global(ringPulse)');
     expect(calm).toMatch(/\.dot\[data-dot="turn"\]::before \{ animation: none; \}/);
+    expect(calm).toContain('.dot[data-dot="runs"]::before,');
     expect(calm).toContain("transform: none");
     // Each part with a transition or an animation is in the block.
     const plain = withoutBlocks(css.replace(/\/\*[\s\S]*?\*\//g, ""), "@media (prefers-reduced-motion");

@@ -1,8 +1,7 @@
 // src/components/ChangesRail.tsx — the inspector on the right of an agent's
-// panel (A · Inset): text tabs Changes / Docs, the branch line, the open
-// PR's checks line, Review and Open in editor, then the body. Changes lists the
-// agent's edited files in sections (Uncommitted, Committed); Docs switches the
-// center to the repo's docs. Workspace agents have no single worktree: no Docs tab.
+// panel (A · Inset): the Changes label, the branch line, the open PR's checks
+// line, Review and Open in editor, then the body: the agent's edited files in
+// sections (Uncommitted, Committed).
 // A role lead's worker (`workFolder`) has no git: the rail is the plain list of its folder's files.
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -58,8 +57,6 @@ export function ChangesRail({
   onSeePr,
   reviewing,
   onToggleReview,
-  docs,
-  onToggleDocs,
   workspace,
   workFolder = false,
   usage = true,
@@ -78,10 +75,6 @@ export function ChangesRail({
   onSeePr?: (pr: { slug: string; number: number }) => void;
   reviewing: boolean;
   onToggleReview: () => void;
-  // Docs mode: the center pane shows the repo's .md files instead of the
-  // terminal. The toggle lives here so all center-pane switches share one row.
-  docs: boolean;
-  onToggleDocs: () => void;
   // Workspace (no-repo) agent: no single HEAD/base, so the git-state bar is
   // meaningless and changed-file paths are namespaced `<repo>/<path>`.
   workspace?: boolean;
@@ -154,16 +147,14 @@ export function ChangesRail({
   const filesKnown = files !== NO_FILES;
   const checks = ci ? checksLine(ci) : null;
   const ciRows = !!ci && (ci.deployments.length > 0 || ci.checkRuns.length > 0);
-  // Changes is the rail's body; Docs switches the center to the repo's docs (the rail stays).
-  // One of the two is underlined. A rail with no Docs button (a workspace agent) shows Changes
-  // as a plain label: a toggle with one state would only look pressable.
-  const tab = (on: boolean) => `${s.tab} ${on ? s.tabOn : ""}`;
+  // Changes is a plain label (underlined): a toggle with one state would only look pressable.
+  const tab = `${s.tab} ${s.tabOn}`;
   const count = <span className={s.pill} style={filesKnown ? undefined : { visibility: "hidden" }}>{files.length}</span>;
 
   if (workFolder) {
     return (
       <div className={s.rail}>
-        <div className={s.tabs} role="group" aria-label="Inspector"><span className={tab(true)}>Files {count}</span></div>
+        <div className={s.tabs} role="group" aria-label="Inspector"><span className={tab}>Files {count}</span></div>
         <AccountBar agentId={agentId} status={status} />
         {files.length === 0 ? (
           <div className={s.empty} style={filesKnown ? undefined : { visibility: "hidden" }}>No files yet.</div>
@@ -193,22 +184,7 @@ export function ChangesRail({
 
   return (
     <div className={s.rail}>
-      <div className={s.tabs} role="group" aria-label="Inspector">
-        {/* Plain toggle buttons — deliberately NOT the ARIA tab pattern (that
-            contract wants tabpanel wiring + arrow-key focus); aria-pressed
-            describes exactly what these are. */}
-        {worktree ? (
-          <button type="button" aria-pressed={!docs} className={tab(!docs)} onClick={() => { if (docs) onToggleDocs(); }}>
-            Changes {count}
-          </button>
-        ) : (
-          <span className={tab(true)}>Changes {count}</span>
-        )}
-        {worktree && (
-          <button type="button" aria-pressed={docs} className={tab(docs)} onClick={onToggleDocs}
-            title={docs ? "Back to the thread" : "The repo's docs and shared pages, in the panel"}>Docs</button>
-        )}
-      </div>
+      <div className={s.tabs} role="group" aria-label="Inspector"><span className={tab}>Changes {count}</span></div>
       <div className={s.top}>
         {workspace
           ? branch && <div className={s.line} title={branchTitle}><BranchIcon /><span className={s.mono}>{branch}</span></div>

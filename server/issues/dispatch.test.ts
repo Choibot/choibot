@@ -7,14 +7,14 @@ describe("issuePrompt", () => {
   it("has the task, the forward line, the text and the screenshot paths", () => {
     const p = issuePrompt(makeIssue({ forwardedFrom: "Dana", text: "Swap fails", photos: ["/d/t100/photo-1.jpg", "/d/t100/photo-2.jpg"] }));
     expect(p).toBe([
-      "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open a PR with `gh pr create`.",
+      "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open the pull request.",
       "Forwarded from: Dana\nSwap fails",
       "Screenshots (read them with the Read tool):\n/d/t100/photo-1.jpg\n/d/t100/photo-2.jpg",
     ].join("\n\n"));
   });
   it("omits empty parts", () => {
     expect(issuePrompt(makeIssue({ text: "Bug" }))).toBe(
-      "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open a PR with `gh pr create`.\n\nBug");
+      "Fix this issue reported from Telegram. Investigate, fix, test,\nthen open the pull request.\n\nBug");
   });
   it("keeps the whole text, however long", () => {
     expect(issuePrompt(makeIssue({ text: "y".repeat(100_000) }))).toContain("y".repeat(100_000));
@@ -68,6 +68,6 @@ describe("makeDispatcher", () => {
     await makeDispatcher({ spawn, listRepos: repos, isLocal: async (p) => p === "/ws/choibot" })(makeIssue());
     await makeDispatcher({ spawn, listRepos: repos, isLocal: async () => { throw new Error("x"); } })(makeIssue());
     expect(reqs[0].prompt).toContain("The repo has no remote: no pull request.");
-    expect(reqs[1].prompt).toContain("gh pr create");
+    expect(reqs[1].prompt).toContain("then open the pull request.");
   });
 });

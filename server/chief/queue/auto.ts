@@ -80,6 +80,8 @@ const USER_ANSWERS = "the user answers this item";
 export const PIN_NEVER_AUTO = "a pin ticket is never auto-answered";
 // A site ticket (server/sites): only the person keeps a site. Check 9 refuses it first.
 export const SITE_NEVER_AUTO = "a site ticket is never auto-answered";
+// A secret ticket (server/secrets): only the person gives a value. Check 9 refuses it first.
+export const SECRET_NEVER_AUTO = "a secret ticket is never auto-answered";
 const DIFFERS = "differs from the shown recommendation";
 const BREAKER = `breaker: ${AUTO_PER_HOUR} auto answers in the last hour`;
 
@@ -162,6 +164,7 @@ export class AutoAnswer {
   private async firstFailure(item: QueueItem, b: AutoBody, rules: Map<string, Rule>, at: number): Promise<string | null> {
     if (item.pin) return PIN_NEVER_AUTO;
     if (item.kind === "site") return SITE_NEVER_AUTO;
+    if (item.secret) return SECRET_NEVER_AUTO;
     if (item.kind !== "choice" && item.kind !== "question") return "pr and preview items are never auto-answered";
     if (item.kind === "question" && !item.recommend) return "a question needs a recommendation first";
     // Never another answer than the one the user sees suggested (decision 58;

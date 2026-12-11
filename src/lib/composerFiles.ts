@@ -6,7 +6,7 @@
 "use client";
 import { useSyncExternalStore } from "react";
 import { chiefFetch } from "./chief";
-import { IMAGE_TYPES, insertPaths, uploadFile, uploadPath, uploadSrc, type UploadResult } from "./upload";
+import { IMAGE_TYPES, insertPaths, reasonLine, uploadFile, uploadPath, uploadSrc, type UploadResult } from "./upload";
 
 export const FILES_PREFIX = "choibot.composer.files.";
 // After a reload the send waits for the answer "is the picture still there" at most this long.
@@ -48,7 +48,7 @@ export function makeComposerFiles(d: Deps = {}) {
   const lists = new Map<string, readonly BoxFile[]>();
   const loaded = new Set<string>();
   // Why files are not in the message, per agent: a line above the box until the next change.
-  const failed = new Map<string, { n: number; line: string }[]>();
+  const failed = new Map<string, { n: number; name: string; why: string }[]>();
   const subs = new Set<() => void>();
   let n = 0;
 
@@ -130,7 +130,7 @@ export function makeComposerFiles(d: Deps = {}) {
     remove,
     subscribe(f: () => void): () => void { subs.add(f); return () => { subs.delete(f); }; },
     // A failed upload leaves the row.
-    note: (id: string): string | null => (failed.has(id) ? `Not uploaded — ${failed.get(id)!.map((x) => x.line).join("; ")}` : null),
+    note: (id: string): string | null => (failed.has(id) ? `Not uploaded — ${reasonLine(failed.get(id)!)}` : null),
     clearNote(id: string): void { if (failed.delete(id)) ping(); },
     add(id: string, files: File[]): void {
       if (files.length === 0) return;
@@ -147,7 +147,7 @@ export function makeComposerFiles(d: Deps = {}) {
           if ("path" in r) { if (patch(id, f.key, { state: "ok", path: r.path })) save(id); return; }
           if (!get(id).some((x) => x.key === f.key)) return;
           // In the order of the files, not of the answers.
-          failed.set(id, [...(failed.get(id) ?? []), { n: first + i, line: `${f.name}: ${r.error}` }].sort((a, b) => a.n - b.n));
+          failed.set(id, [...(failed.get(id) ?? []), { n: first + i, name: f.name, why: r.error }].sort((a, b) => a.n - b.n));
           remove(id, f.key);
         });
       });

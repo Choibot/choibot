@@ -119,17 +119,18 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await allowedFor("lead")).toEqual([...new Set([...NONE_ROUTES, ...keys(LEAD_RULES)])].sort());
   });
 
-  it("the services: a worker proposes and reads, a lead reads, and only the person presses", async () => {
+  it("the services: a worker proposes and reads, a worker and a lead read and ask for a restart, and only the person presses", async () => {
     const reads = ["GET /api/svc/services", "GET /api/svc/services/:name", "GET /api/svc/services/:name/logs"];
+    const ask = "POST /api/svc/services/:name/agent-restart";
     const all = API.filter((k) => k.includes("/api/svc/"));
-    const presses = all.filter((k) => !reads.includes(k) && k !== "POST /api/svc/proposals");
+    const presses = all.filter((k) => !reads.includes(k) && k !== "POST /api/svc/proposals" && k !== ask);
     expect(presses).toEqual([
       "POST /api/svc/proposals/:id/not-now", "POST /api/svc/proposals/:id/start", "POST /api/svc/services/:name/remove",
       "POST /api/svc/services/:name/restart", "POST /api/svc/services/:name/start-again", "POST /api/svc/services/:name/stop",
     ]);
     const of = async (level: CallerLevel) => (await allowedFor(level)).filter((k) => k.includes("/api/svc/"));
-    expect(await of("agent")).toEqual([...reads, "POST /api/svc/proposals"]);
-    expect(await of("lead")).toEqual(reads);
+    expect(await of("agent")).toEqual([...reads, "POST /api/svc/proposals", ask]);
+    expect(await of("lead")).toEqual([...reads, ask]);
     // The Coordinator keeps its own gate: every read, and no write of the services.
     expect(await of("coordinator")).toEqual(reads);
     for (const level of ["master", "console", "none"] as const) expect(await of(level), level).toEqual([]);
@@ -242,6 +243,15 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(await allowedFor("user")).toContain(PICTURE);
   });
 
+  it("Save secret on a secret ticket (secrets/api.ts): the user alone; no list names it; the Coordinator is refused here too", async () => {
+    const SAVE = "POST /api/queue/:id/secret";
+    expect(API).toContain(SAVE);
+    const listed = [...NONE_ROUTES, ...LOOPBACK_ROUTES, ...keys(WORKER_RULES), ...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(CONSOLE_RULES), ...COORDINATOR_WRITES];
+    expect(listed).not.toContain(SAVE);
+    for (const level of ["none", "agent", "lead", "master", "console", "coordinator"] as CallerLevel[]) expect(await allowedFor(level), level).not.toContain(SAVE);
+    expect(await allowedFor("user")).toContain(SAVE);
+  });
+
   it("fails closed: a route that no list names is refused for every level but the user", async () => {
     const key = "POST /api/a-route-added-later";
     for (const level of ["none", "agent", "lead", "master", "console"] as CallerLevel[]) {
@@ -251,11 +261,19 @@ describe("the route walk: every registered route, for each caller level (strong 
     expect(Object.keys(LEVEL_RULES).sort()).toEqual(["agent", "console", "lead", "master"]);
   });
 
+  it("the token numbers of the Usage page have the wall of GET /api/usage", async () => {
+    expect(API).toContain("GET /api/usage/tokens");
+    for (const level of ["none", "agent", "lead", "master", "console", "coordinator", "user"] as CallerLevel[]) {
+      const usage = await mayAccess(level, callerOf(level), req("GET /api/usage"), PAGE_ROUTE, GOOD);
+      expect(await mayAccess(level, callerOf(level), req("GET /api/usage/tokens"), PAGE_ROUTE, GOOD), level).toBe(usage);
+    }
+  });
+
   // The kept sites (server/sites/api.ts): no list names them, so no agent level reaches them. The
   // Coordinator's reads pass here and stop at the route's own gate (gateUser, sites/api.test.ts).
   it("the sites routes: refused for every agent level; the Coordinator has no write there", async () => {
     const SITES = [
-      "GET /api/sites", "GET /api/sites/:id", "POST /api/sites/:id/remove", "POST /api/sites/:id/preview",
+      "GET /api/sites", "GET /api/sites/:id", "POST /api/sites/:id/remove", "POST /api/sites/:id/preview", "POST /api/sites/:id/tab",
       "POST /api/sites/sharing", "POST /api/sites/:id/share", "POST /api/sites/:id/stop", "POST /api/sites/stop-all",
       "POST /api/sites/tunnel", "POST /api/sites/names", "POST /api/sites/names/:host/remove", "POST /api/sites/names/:host/check",
     ];
@@ -651,6 +669,8 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "fleet": { routes: ["GET /api/queue", "GET /api/agents", "GET /api/leads", "GET /api/cron/jobs", "GET /api/coordinator", "GET /api/work"], levels: ["master"] },
   "work list": { routes: ["GET /api/lead-work"], levels: ["lead"] },
   "work goals": { routes: ["GET /api/lead-work/goals"], levels: ["lead"] },
+  "work kinds": { routes: ["GET /api/lead-work/kinds"], levels: ["lead"] },
+  "work kinds add": { routes: ["POST /api/lead-work/kinds"], levels: ["lead"] },
   "work list --area": { routes: ["GET /api/work/:area"], levels: ["master"] },
   "work add": { routes: ["POST /api/lead-work/items"], levels: ["lead"] },
   "work set": { routes: ["POST /api/lead-work/items/:id"], levels: ["lead"] },
@@ -671,6 +691,7 @@ const CLI: Record<string, { routes: string[]; levels: Use[] }> = {
   "service status": { routes: ["GET /api/svc/services/:name"], levels: ["agent", "lead", "coordinator"] },
   "service logs": { routes: ["GET /api/svc/services/:name/logs"], levels: ["agent", "lead", "coordinator"] },
   "service list": { routes: ["GET /api/svc/services"], levels: ["agent", "lead", "coordinator"] },
+  "service restart": { routes: ["POST /api/svc/services/:name/agent-restart"], levels: ["agent", "lead"] },
 };
 // Commands that the texts name and that ask the console nothing (they write files): the Recurring
 // tasks of the fleet master go through its spool (bin/lib/cron.ts spoolAddEdit).

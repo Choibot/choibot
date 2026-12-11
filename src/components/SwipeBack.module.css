@@ -1,0 +1,35 @@
+/* src/components/SwipeBack.module.css — the sign of the phone's swipe back: a small round back
+   arrow that comes in from the screen edge with the finger, fills when a release goes back, then
+   shrinks away. No text. It never takes a touch. */
+.sign {
+  position: fixed;
+  top: 50%;
+  z-index: 70; /* over a screen and the Work task sheet (20), under the phone sheets and their scrim (80, 90) */
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-1);
+  color: var(--ink-1);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, -50%, 0);
+}
+.sign[data-side="right"] { right: 0; }
+.sign[data-side="left"] { left: 0; }
+.sign[data-state="idle"] { visibility: hidden; }
+/* Track: 1:1 with the finger (no transform transition); only the fill eases. */
+.sign[data-state="track"] { transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+.sign[data-state="out"] { transition: opacity 180ms ease-out, transform 180ms ease-out; }
+.sign[data-armed] { background: var(--inv); color: var(--inv-ink); border-color: transparent; }
+
+/* Reduce motion: the sign does not travel; it shows in place and fades. */
+@media (prefers-reduced-motion: reduce) {
+  .sign { transform: translate3d(0, -50%, 0) !important; }
+  .sign[data-side="right"] { right: 14px; }
+  .sign[data-side="left"] { left: 14px; }
+  .sign[data-state="out"] { transition: opacity 140ms ease-out; }
+}

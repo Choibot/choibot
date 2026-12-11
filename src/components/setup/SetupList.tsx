@@ -163,7 +163,7 @@ function Open({ onClick, children }: { onClick?: () => void; children: string })
   return onClick ? <button type="button" className={k.btn} onClick={onClick}>{children}</button> : null;
 }
 
-// The Claude logins of the server, as the Claude accounts section of Settings reads them.
+// The Claude logins of the server, as the AI accounts section of Settings reads them.
 function ClaudeLogins() {
   const [rows, setRows] = useState<AccountInfo[] | null>(null);
   useEffect(() => {
@@ -174,12 +174,12 @@ function ClaudeLogins() {
   }, []);
   if (!rows || rows.length === 0) return null;
   return (
-    <ul className={c.logins} aria-label="Claude logins">
+    <ul className={c.logins} aria-label="Claude accounts">
       {rows.map((a) => (
         <li key={a.id}>
           <Dot tone={a.loggedIn ? "ok" : "off"} />
           <span>{a.email ?? (a.isDefault ? "Main account" : a.id)}</span>
-          <span className={k.help}>{a.loggedIn ? "Logged in" : "Not logged in"}</span>
+          <span className={k.help}>{a.loggedIn ? "Signed in" : "Not signed in"}</span>
         </li>
       ))}
     </ul>
@@ -253,10 +253,10 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
         return (
           <>
             <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
-            <More label="the logins">
+            <More label="the accounts">
               <p className={c.quiet}>The code goes to {computerWord()} one time and is not kept.</p>
               <ClaudeLogins />
-              <div className={c.acts}><Open onClick={settings("accounts")}>More logins</Open></div>
+              <div className={c.acts}><Open onClick={settings("accounts")}>More accounts</Open></div>
             </More>
           </>
         );
@@ -266,7 +266,7 @@ export function StepAction({ row, nav, onDone, auto = false, stage = false, phon
           <ClaudeLogins />
           <Today>You sign in on the page of Claude and paste its code here.</Today>
           <ClaudeLogin account={DEFAULT_ACCOUNT} onDone={onDone} />
-          <div className={c.acts}><Open onClick={settings("accounts")}>More logins</Open></div>
+          <div className={c.acts}><Open onClick={settings("accounts")}>More accounts</Open></div>
         </>
       );
     case "persistent":

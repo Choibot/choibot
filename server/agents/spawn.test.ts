@@ -8,10 +8,10 @@ import { spawnAgent, type SpawnDeps } from "./spawn.js";
 import { SessionStore } from "./store.js";
 import { EventHub, type ConsoleEvent } from "../events.js";
 import { agentPrompt, widgetsPrompt } from "./argv.js";
-import { buildMethodWorker } from "./method.js";
-import { secretsBrief } from "../../bin/lib/secret-brief.mjs";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
 import { codexRuntime } from "./runtimes/codex.js";
+import { CODEX_MODEL_REFUSAL } from "./model.js";
+import { WHY_TERMINAL } from "./headless/wiring.js";
 import { claudeRuntime } from "./runtimes/claude.js";
 import { onboardedLaunch } from "./runtimes/claude-trust.js";
 import { CLAUDE_CNTRL_LINE, CLAUDE_DASH_LINE, CLAUDE_LONG_LINE, CLAUDE_URL_LINE, CLAUDE_WORD_LINE } from "./runtimes/claude-commands.js";
@@ -21,8 +21,6 @@ import { AreaStore } from "../chief/leads/areas.js";
 import { roleById } from "../chief/leads/roles.js";
 import { ROLE_WORKER_NO_ROLE_ERR, ensureAreaWorkDir } from "../chief/leads/workdir.js";
 import { msgPrompt, workerMsgLine } from "../chief/messages/prompt.js";
-import { queueAgentPrompt } from "../chief/queue/prompt.js";
-import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { RuleStore } from "../chief/brain/store.js";
 import { CHIEF_PROMPT_REV, chiefCli, chiefPaths } from "../chief/paths.js";
 import { chiefCurrent } from "../chief/chiefaccount.js";
@@ -122,7 +120,7 @@ describe("spawnAgent", () => {
     } finally { await t.cleanup(); }
   });
 
-  it("keeps a normal agent free of kind/issueId and on the plain shared-docs prompt", async () => {
+  it("keeps a normal agent free of kind/issueId and on the plain prompt", async () => {
     const t = await setup();
     try {
       const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "do it" });
@@ -148,30 +146,7 @@ describe("spawnAgent", () => {
     } finally { await t.cleanup(); }
   });
 
-  it("gives a codex agent the same prompt through its AGENTS.md", async () => {
-    const t = await setup();
-    const prev = process.env.CODEX_EXECUTABLE;
-    // Fail plugin registration fast instead of shelling out to the real CLI.
-    process.env.CODEX_EXECUTABLE = `${t.deps.workspaceDir}/no-such-codex`;
-    try {
-      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
-      if (!r.ok) throw new Error(r.error);
-      const home = t.spawned[0].env?.CODEX_HOME;
-      expect(home).toBeTruthy();
-      const md = await readFile(`${home}/AGENTS.md`, "utf8");
-      expect(md).toContain(agentPrompt({ id: r.id, repo: t.repo }, resolveWidgetsDataDir()));
-      // Its hooks can fail: a kept first message would go again at each start (store.ts).
-      const rec = (await t.store.load(r.id))!;
-      expect(rec.firstPrompt).toBeUndefined();
-      expect(rec.firstPromptAt).toBeUndefined();
-    } finally {
-      if (prev === undefined) delete process.env.CODEX_EXECUTABLE;
-      else process.env.CODEX_EXECUTABLE = prev;
-      await t.cleanup();
-    }
-  });
-
-  it("model: one alias is stored and passed as --model; none: the setting (opus when not set); a bad one or a codex agent: 400 and no record", async () => {
+  it("model: one alias is stored and passed as --model; none: the setting (opus when not set); a bad one, a bad Codex name or a Codex worker with no wiring: 400 and no record", async () => {
     const t = await setup();
     try {
       const withModel = await spawnAgent(t.deps, { prompt: "x y", model: " sonnet " });
@@ -189,7 +164,14 @@ describe("spawnAgent", () => {
       for (const model of ["gpt-5", "claude-opus-5-5", 3]) {
         expect(await spawnAgent(t.deps, { prompt: "x y", model })).toEqual({ ok: false, code: 400, error: "model must be one of fable, opus, sonnet, haiku" });
       }
-      expect(await spawnAgent(t.deps, { prompt: "x y", model: "haiku", runtime: "codex" })).toEqual({ ok: false, code: 400, error: "model is for a Claude agent only" });
+      // A Codex worker takes a Codex model name; a bad name is refused before anything else.
+      for (const model of ["gpt 6", "-x", "../x", 3]) {
+        expect(await spawnAgent(t.deps, { prompt: "x y", model, runtime: "codex" })).toEqual({ ok: false, code: 400, error: CODEX_MODEL_REFUSAL });
+      }
+      // A good Codex name passes the model check; with no wiring of agents with no terminal, the start is refused.
+      for (const model of ["gpt-6.2-astra", "default", undefined]) {
+        expect(await spawnAgent(t.deps, { prompt: "x y", model, runtime: "codex" })).toEqual({ ok: false, code: 400, error: WHY_TERMINAL.codexWorkersOff });
+      }
       expect(await t.store.list()).toHaveLength(3);
     } finally { await t.cleanup(); }
   });
@@ -220,11 +202,11 @@ describe("spawnAgent", () => {
       const ok = await spawnAgent(t.deps, { repo: t.repo, prompt: "doctor please" });
       expect(ok.ok).toBe(true);
       expect(existsSync(marks)).toBe(true);
-      // A codex agent reads its prompt in another way: not refused.
-      const c = await spawnAgent(t.deps, { prompt: "doctor", runtime: "codex" });
-      expect(c.ok).toBe(true);
-      const cc = await spawnAgent(t.deps, { prompt: "fix \u001b[31mthe bug", runtime: "codex" });
-      expect(cc.ok).toBe(true);
+      // A codex agent reads its prompt in another way: the Claude word rule does not refuse it
+      // (with no wiring of agents with no terminal, it is refused for that reason only).
+      for (const prompt of ["doctor", "fix \u001b[31mthe bug"]) {
+        expect(await spawnAgent(t.deps, { prompt, runtime: "codex" })).toEqual({ ok: false, code: 400, error: WHY_TERMINAL.codexWorkersOff });
+      }
       // The most that one argv word holds: a start.
       const most = await spawnAgent(t.deps, { prompt: `${"é".repeat(65535)}a` });
       if (!most.ok) throw new Error(most.error);
@@ -471,24 +453,6 @@ describe("spawnAgent chief identity", () => {
     } finally { await t.cleanup(); await rm(dir, { recursive: true, force: true }); }
   });
 
-  it("flag on: a codex agent's AGENTS.md has the queue, reminder and messages paragraphs, the secrets block, the build method, then the brain, after the merge rule", async () => {
-    chiefOn();
-    const dir = await brainDir();
-    const t = await setup();
-    const prev = process.env.CODEX_EXECUTABLE;
-    process.env.CODEX_EXECUTABLE = `${t.deps.workspaceDir}/no-such-codex`;
-    try {
-      const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
-      if (!r.ok) throw new Error(r.error);
-      const md = await readFile(`${t.spawned[0].env?.CODEX_HOME}/AGENTS.md`, "utf8");
-      expect(md).toContain(`${NO_MERGE_RULE}\n\n${queueAgentPrompt(chiefCli(process.cwd()))}\n\n${remindAgentPrompt(chiefCli(process.cwd()))}\n\n## Messages\n${msgPrompt(chiefCli(process.cwd()))}\n\n${secretsBrief(chiefCli(process.cwd()))}\n\n${buildMethodWorker({ chief: true })}\n\n${BRAIN_PROMPT_HEAD}`);
-      expect(md).toContain("WORKERLINE");
-    } finally {
-      if (prev === undefined) delete process.env.CODEX_EXECUTABLE; else process.env.CODEX_EXECUTABLE = prev;
-      await t.cleanup(); await rm(dir, { recursive: true, force: true });
-    }
-  });
-
   it("flag on but misconfigured (no CHIEF_CONSOLE_URL): as flag off", async () => {
     vi.stubEnv("CHIEF_ENABLED", "1");
     vi.stubEnv("CHIEF_USER_AUTH", "log");
@@ -499,45 +463,5 @@ describe("spawnAgent chief identity", () => {
       expect(t.spawned[0].env).toBeUndefined();
       expect(await recordKeys(t.storeDir, r.id)).not.toContain("chiefRev");
     } finally { await t.cleanup(); }
-  });
-
-  // CODEX_EXECUTABLE as in api.test.ts: prepare() writes the whole CODEX_HOME,
-  // but its `codex plugin add` calls fail fast instead of running the real CLI.
-  describe("codex", () => {
-    it("flag on: the identity is merged into the CODEX_HOME env, not replacing it", async () => {
-      vi.stubEnv("CODEX_EXECUTABLE", "/nonexistent/bin/codex");
-      chiefOn();
-      const t = await setup();
-      try {
-        const r = await spawnAgent(t.deps, { repo: t.repo, prompt: "x y", runtime: "codex" });
-        if (!r.ok) throw new Error(r.error);
-        const rec = await t.store.load(r.id);
-        const env = t.spawned[0].env;
-        expect(env?.CODEX_HOME).toBeTruthy();
-        expect(env?.CHOIBOT_AGENT_ID).toBe(r.id);
-        expect(env?.CHOIBOT_AGENT_PASS).toBe(rec?.hookToken);
-        expect(t.spawned[0].args).not.toContain("--system-prompt-snapshot");
-      } finally { await t.cleanup(); }
-    });
-
-    it("config.toml is byte-identical with the flag off and on (identity travels only in the env)", async () => {
-      vi.stubEnv("CODEX_EXECUTABLE", "/nonexistent/bin/codex");
-      const dir = await mkdtemp(join(tmpdir(), "spawn-codex-toml-"));
-      try {
-        const rec = {
-          id: "cx1", label: "cx", repo: "/r", worktree: dir, branch: "b", baseBranch: "main",
-          sessionId: null, hookToken: "tok-cx1", status: "idle" as const, createdAt: 1, cwd: dir,
-          runtime: "codex" as const,
-        };
-        const ctx = { port: 3100, workspaceDir: dir, systemPrompt: "SP" };
-        const off = await codexRuntime.prepare(rec, ctx);
-        const offToml = await readFile(join(off.env!.CODEX_HOME, "config.toml"));
-        chiefOn();
-        const on = await codexRuntime.prepare(rec, ctx);
-        expect(on.env!.CODEX_HOME).toBe(off.env!.CODEX_HOME);
-        const onToml = await readFile(join(on.env!.CODEX_HOME, "config.toml"));
-        expect(onToml.equals(offToml)).toBe(true);
-      } finally { await rm(dir, { recursive: true, force: true }); }
-    });
   });
 });

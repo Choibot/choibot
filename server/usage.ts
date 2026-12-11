@@ -1,15 +1,11 @@
 // server/usage.ts
 //
-// Subscription usage readout for every runtime the console hosts. Agents bill
-// against the box's own subscription logins — Claude Code's (see
-// server/agents/terminal.ts, where ANTHROPIC_API_KEY is deliberately unset) and,
-// for Codex agents, ChatGPT's — so "how much of my plan is left" is account-wide,
-// not per-agent. The two sources are read independently and merged into one
-// windows[] (see mergeUsage below), and either can be missing: a box with no
-// Codex shows exactly the Claude windows, and vice versa.
-//
-// The Claude half surfaces the same numbers the `claude` /usage command shows;
-// the ChatGPT half lives in agents/runtimes/codex-usage.ts.
+// Subscription usage readout for the Claude logins of this server. Agents bill
+// against the box's own subscription logins (see server/agents/terminal.ts,
+// where ANTHROPIC_API_KEY is deliberately unset), so "how much of my plan is
+// left" is account-wide, not per-agent. It surfaces the same numbers the
+// `claude` /usage command shows. Codex workers show their tokens at each turn
+// end in their thread; this meter does not read them.
 //
 // Source: GET https://api.anthropic.com/api/oauth/usage, authorized with the
 // OAuth access token that `claude` keeps fresh in ~/.claude/.credentials.json.
@@ -20,13 +16,10 @@
 // The response's authoritative field is `limits[]` (the flat five_hour/seven_day_*
 // fields are legacy and go null as models are scoped), so we render whatever
 // windows it returns — Fable today, Opus/Sonnet/whatever tomorrow — with no code
-// change. That same property is what lets the Codex windows simply be appended:
-// the widget renders whatever it is handed, so a second subscription needed no
-// UI change at all.
+// change.
 import type { FastifyInstance } from "fastify";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { codexUsageWindows } from "./agents/runtimes/codex-usage.js";
 import { accessTokenFor, listAccounts, type AccountInfo } from "./agents/accounts.js";
 import { resolveClaudeBin } from "./defaults.js";
 
@@ -207,23 +200,11 @@ export function mergeAccounts(results: { account: AccountInfo; result: UsageResu
   return first && !first.ok ? first : { ok: false, reason: "no-windows" };
 }
 
-// Both runtimes bill against their own subscription, and the meter is
-// account-wide, so the two window lists concatenate. Claude leads because it is
-// the default runtime; a failure on either side degrades to the other's windows
-// rather than blanking the strip.
-export function mergeUsage(claude: UsageResult, codex: UsageWindow[]): UsageResult {
-  if (!codex.length) return claude;
-  const windows = [...(claude.ok ? claude.windows : []), ...codex];
-  if (!windows.length) return claude.ok ? { ok: false, reason: "no-windows" } : claude;
-  return { ok: true, windows };
-}
-
 // One refresh at a time, shared by every caller that misses the cache. The
-// cache is only written once both sources settle, so N concurrent cold-cache
-// requests would otherwise each start their own — which used to mean N HTTP
-// calls and now also means N `codex app-server` processes. It matters most in
-// the failure case: FAIL_TTL_MS is 30s, so a Claude outage puts the UI's poll
-// straight through to a spawn six times more often than a healthy one does.
+// cache is only written once the read settles, so N concurrent cold-cache
+// requests would otherwise each start their own N HTTP calls. It matters most
+// in the failure case: FAIL_TTL_MS is 30s, so an outage puts the UI's poll
+// straight through to a read six times more often than a healthy one does.
 let inflight: Promise<UsageResult> | null = null;
 
 export async function getUsage(): Promise<UsageResult> {
@@ -234,10 +215,8 @@ export async function getUsage(): Promise<UsageResult> {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      // Independent sources, so neither waits on the other; both resolve rather
-      // than reject, which is what keeps Promise.all safe here.
-      const [claude, codex] = await Promise.all([fetchAllAccounts(), codexUsageWindows()]);
-      const value = mergeUsage(claude, codex);
+      // It resolves rather than rejects, on every path.
+      const value = await fetchAllAccounts();
       // Stamped with the time the refresh STARTED, so a slow fetch cannot extend
       // the TTL past what a caller was told to expect.
       cache = { at: now, value };

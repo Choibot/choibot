@@ -13,7 +13,7 @@ Each agent runs on one of two CLIs, picked in the launcher before you spawn it:
 
 Claude is the default — an agent created without a runtime is a Claude agent, and
 the runtime is fixed for that agent's life. Everything around the agent is shared:
-the same worktree, diff, Changes rail, Docs tab and GitHub/PR flow, because those
+the same worktree, diff, Changes rail and GitHub/PR flow, because those
 read git and the filesystem rather than the agent. The usage meter shows your
 ChatGPT limit windows next to the Claude ones whenever a Codex login is present.
 
@@ -76,7 +76,7 @@ one-login console behaves exactly as before and never shows the account controls
   the real one, and only the login itself (`.credentials.json`, `.claude.json`,
   `statsig/`) is private. So the second account has your whole setup from the
   start, and a transcript is reachable from either account.
-- **Log in** on the page: Settings, Claude accounts, "Add a login" (or "Log in" on a login).
+- **Log in** on the page: Settings, AI accounts, "Add a login" (or "Log in" on a login).
   The console shows the sign-in page of Claude and takes its code. No terminal. The launcher
   shows `not logged in` next to an account until then.
 - **Switch a running agent** from the *Account* row in the right rail. `claude`

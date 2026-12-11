@@ -9,14 +9,14 @@ import type { SessionStore, AgentRecord, AgentRuntimeId } from "./store.js";
 import type { TerminalManager } from "./terminal.js";
 import type { EventHub } from "../events.js";
 import { createWorktree, hardenedRefRefusal, startCommit, validBranchName } from "./worktree.js";
-import { CLONE_CLAUDE_ONLY, agentClones, cloneFolders, cloneForAgent } from "./agentclone.js";
+import { agentClones, cloneFolders, cloneForAgent } from "./agentclone.js";
 import { agentPrompt } from "./argv.js";
 import { specFirst } from "./method.js";
 import { isLocalRepo } from "./localrepo.js";
 import { resolveWidgetsDataDir } from "../widgets/paths.js";
-import { pick, isRuntimeId } from "./runtimes/index.js";
+import { pick, isRuntimeId, runtimesOn } from "./runtimes/index.js";
 import type { Preset } from "./runtimes/types.js";
-import { isAgentModel, MODEL_REFUSAL, startModel, type AgentModel } from "./model.js";
+import { CODEX_DEFAULT_MODEL, CODEX_MODEL_REFUSAL, isAgentModel, isCodexModel, MODEL_REFUSAL, startModel, type AgentModel } from "./model.js";
 import { agentClaudeConfigDir, claudeHooksPath, noProjectSources } from "./runtimes/claude.js";
 import { claudeStartProblem } from "./runtimes/claude-commands.js";
 import { discard } from "./reconcile.js";
@@ -28,7 +28,7 @@ import { chiefPromptFor } from "../chief/brain/prompt.js";
 import { chiefActive, CHIEF_PROMPT_REV, agentIdentityEnv } from "../chief/paths.js";
 import { sessionAccount } from "../chief/chiefaccount.js";
 import { resolveWorkspaceDir } from "../defaults.js";
-import { headless } from "./headless/wiring.js";
+import { WHY_TERMINAL, headless } from "./headless/wiring.js";
 import { helperLaunchOf } from "./launch.js";
 import { workerLaunchRole } from "../chief/leads/workdir.js";
 
@@ -136,7 +136,7 @@ async function resolveLogin(
   if (!(await accountExists(wanted, accounts))) {
     // The caller (a lead with `agents spawn`) gets the ids it can name.
     const ids = (await listAccounts(accounts)).map((a) => a.id);
-    return { error: `unknown account: ${wanted}. The logins are: ${ids.join(", ")}` };
+    return { error: `unknown account: ${wanted}. The accounts are: ${ids.join(", ")}` };
   }
   return { account: wanted };
 }
@@ -156,13 +156,20 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     }
     runtimeId = wantedRuntime;
   }
-  // The model (model.ts): absent, null or blank means none; else one alias, for a Claude agent.
+  // The model (model.ts): absent, null or blank means none; else one alias, for a Claude agent. A
+  // Codex worker: a Codex model name (models.ts isCodexModel); "default" is the tool's own one.
   const wantedModel = typeof req.model === "string" ? req.model.trim() : req.model;
   let model: AgentModel | undefined;
+  let codexModel: string | undefined;
   if (wantedModel != null && wantedModel !== "") {
-    if (!isAgentModel(wantedModel)) return { ok: false, code: 400, error: MODEL_REFUSAL };
-    if (runtimeId !== "claude") return { ok: false, code: 400, error: "model is for a Claude agent only" };
-    model = wantedModel;
+    if (runtimeId === "codex") {
+      if (!isCodexModel(wantedModel)) return { ok: false, code: 400, error: CODEX_MODEL_REFUSAL };
+      if (wantedModel !== CODEX_DEFAULT_MODEL) codexModel = wantedModel;
+    } else {
+      if (!isAgentModel(wantedModel)) return { ok: false, code: 400, error: MODEL_REFUSAL };
+      if (runtimeId !== "claude") return { ok: false, code: 400, error: "model is for a Claude agent only" };
+      model = wantedModel;
+    }
   }
   // Hardened (final review C1): the caller's branch, base and start names are
   // plain ref text, checked before any git call. Not hardened: null.
@@ -186,7 +193,8 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   // Off, the record and the env are exactly as before.
   const chief = chiefActive();
   // The --model of the first start (model.ts startModel): the agent's own model, else the setting.
-  const runModel = runtimeId === "claude" ? startModel({ kind: req.kind, model }, { fresh: true }) : undefined;
+  // A Codex worker: its pick, as the page shows it (none: the tool's default, no -m).
+  const runModel = runtimeId === "claude" ? startModel({ kind: req.kind, model }, { fresh: true }) : codexModel;
   const extra: Partial<AgentRecord> = {
     ...(req.kind ? { kind: req.kind } : {}),
     ...(req.issueId ? { issueId: req.issueId } : {}),
@@ -210,6 +218,13 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   const headlessStart = headless()?.eligible({ runtime: runtimeId, kind: req.kind, ...(ownClone ? { clone: true } : {}) }) ?? false;
   const earlyProblem = runtimeId === "claude" && !headlessStart ? claudeStartProblem(prompt ?? "") : null;
   if (earlyProblem) return { ok: false, code: 400, error: earlyProblem.line };
+  // A Codex agent runs with no terminal only (headless/wiring.ts codexWhy): one line for the user,
+  // before any side effect.
+  if (runtimeId !== "claude" && !headlessStart) {
+    const why = headless()?.whyTerminal({ runtime: runtimeId, kind: req.kind, ...(ownClone ? { clone: true as const } : {}) })
+      ?? (runtimesOn().includes(runtimeId) ? WHY_TERMINAL.codexWorkersOff : WHY_TERMINAL.codexOff);
+    return { ok: false, code: 400, error: why };
+  }
 
   // A workspace agent (no repo, or the explicit sentinel) runs at the
   // workspace ROOT with no worktree, branch, or fork point. A worker of a lead with a role runs
@@ -256,7 +271,6 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     // Strong protection (design B, agentclone.ts): the agent's own clone, made as the agent.
     const x = agentClones();
     const folders = cloneFolders();
-    if (x && folders && runtimeId !== "claude") return { ok: false, code: 400, error: CLONE_CLAUDE_ONLY };
     try {
       if (x && folders) {
         // The helper's repo-clone needs the agent's CLAUDE_CONFIG_DIR: the same value as its spawn.
@@ -282,6 +296,14 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   const hw = headless();
   // A headless worker keeps no first message (store.ts firstPrompt): undefined is not saved.
   if (hw?.eligible(record)) record = { ...record, host: "headless", firstPrompt: undefined, firstPromptAt: undefined };
+  // A Codex agent that the wiring no longer takes (a failed check while its clone was made): no
+  // terminal start, the same line as before any side effect.
+  if (runtimeId !== "claude" && record.host !== "headless") {
+    if (record.repo) {
+      try { await discard(record); } catch { /* best-effort cleanup */ }
+    }
+    return { ok: false, code: 400, error: hw?.whyTerminal(record) ?? WHY_TERMINAL.codexWorkersOff };
+  }
   // The same check again for the rare case that the stream check of the headless host failed
   // while the clone or the worktree was made (the worker then starts in a terminal).
   const promptProblem = runtimeId === "claude" && record.host !== "headless" ? claudeStartProblem(prompt ?? "") : null;
@@ -298,9 +320,8 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
       return { ok: true, id, status: initialStatus, waitsLogin: { until: waits.until, ...(waits.signin ? { signin: true as const } : {}) } };
     }
     const runtime = pick(record);
-    // Every agent gets the widgets instruction; worktree agents also get the
-    // shared-docs one (plus the issue prompt for kind "issue"). Computed once
-    // so prepare() and buildArgs() carry the SAME prompt.
+    // Every agent gets the widgets instruction (an issue agent the issue prompt
+    // first). Computed once so prepare() and buildArgs() carry the SAME prompt.
     // A role lead's worker gets its role's prompt. A worker in a work folder with no role for it, in
     // a folder that is not this workspace's (by its real path), or under strong protection fails
     // the start, as does an areas.json that cannot be read.
@@ -317,7 +338,7 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
     const env = chief ? { ...(prepared.env ?? {}), ...agentIdentityEnv(record) } : prepared.env;
     if (record.host === "headless" && hw) {
       // The prompt is the first message of the stream, not an arg.
-      const args = runtime.buildArgs(preset, { prompt: "", settingsPath, cwd, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
+      const args = runtime.buildArgs(preset, { prompt: "", settingsPath, cwd, id, promptSnapshotOff: chief, projectSourcesOff: noProjectSources(record) });
       // The helper found no Claude sign-in (78 before any start): the hold keeps the task, and the
       // worker waits for the sign-in as one that waited from its start (no status event here).
       if ((await hw.launch(record, { cwd, args, command: runtime.bin(), env, settingsPath })) === "no-sign-in") {
@@ -334,8 +355,10 @@ export async function spawnAgent(deps: SpawnDeps, req: SpawnRequest): Promise<Sp
   } catch (e) {
     // A failed prepare or spawn must not become a record that boot recovery
     // retries forever. Remove every side effect created for this launch.
-    if (record.host === "headless" && hw) await hw.remove(id);
-    else terminals.kill(id);
+    if (record.host === "headless" && hw) {
+      await hw.remove(id);
+      if (runtimeId === "codex") hw.dropThread(id);
+    } else terminals.kill(id);
     if (record.repo) {
       try { await discard(record); } catch { /* best-effort cleanup */ }
     } else {

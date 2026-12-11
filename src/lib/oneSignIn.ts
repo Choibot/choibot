@@ -1,11 +1,11 @@
 // src/lib/oneSignIn.ts — the words and the choices of the page for the one Claude sign-in of the
 // lead and the helpers (server/agents/onesignin-api.ts, piece S): the sign-in card, its done line
 // and "Not my account", the sign-out confirm with its date, the wait card, the row in Settings,
-// Claude accounts, and the offer. Pure: the parts only call these. With no one sign-in (no
+// AI accounts, and the offer. Pure: the parts only call these. With no one sign-in (no
 // `oneSignIn` in GET /api/accounts, no `one` on a view or a row) each choice gives today's page.
 import { thisWord } from "./edition";
 import {
-  claudeLoginDone, loginMeta, loginName, signOutNote,
+  claudeLoginDone, clockText, loginMeta, loginName, signOutNote,
   type AccountInfo, type ClaudeLoginReason, type ClaudeLoginView, type OneSignInState, type SignOutFacts,
 } from "./accounts";
 
@@ -30,13 +30,13 @@ export function oneDoneLine(v: { email: string | null; org?: string | null }): s
 }
 
 // The done card: its line, the quiet line under it, and its press. The one sign-in: "Not my
-// account" (the sign-out of the one row). Else today's "Log in again".
+// account" (the sign-out of the one row). Else today's "Sign in again".
 export function doneCard(v: { email: string | null; plan: string | null; org?: string | null; one?: true }): { line: string; quiet: string | null; press: string } {
   if (v.one) return { line: oneDoneLine(v), quiet: null, press: NOT_MY_ACCOUNT };
   return {
     line: claudeLoginDone(v),
-    quiet: "Not the right account? Press Log in again, and sign in with the other account on the page of Claude.",
-    press: "Log in again",
+    quiet: "Not the right account? Press Sign in again, and sign in with the other account on the page of Claude.",
+    press: "Sign in again",
   };
 }
 
@@ -87,30 +87,38 @@ export function otherLogins(accounts: AccountInfo[], current: string): number {
   return hasOneSignIn(accounts) ? 0 : accounts.filter((a) => a.id !== current && a.loggedIn).length;
 }
 
-// ---- the row in Settings, Claude accounts ----
+// ---- the row in Settings, AI accounts ----
 
 // The name of a row. The one row: its label, never the e-mail (the e-mail is in its quiet line).
 export const rowName = (a: AccountInfo): string => (a.one ? a.label : loginName(a));
 
-// The quiet line of a row: the one row has its e-mail first.
+// The quiet line of a row: the one row has its e-mail first. An account at its limit has that in
+// its badge (rowState): the line keeps only the time it comes back ("until 14:00") and its agents.
 export function rowMeta(a: AccountInfo, now: number): string {
-  const meta = loginMeta(a, now);
+  const n = a.agents ?? 0;
+  const meta = atLimit(a)
+    ? [a.use?.until ? `until ${clockText(a.use.until, now)}` : "", n > 0 ? `${n} agent${n === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")
+    : loginMeta(a, now);
   return a.one ? [a.email ?? "", meta].filter(Boolean).join(" · ") : meta;
 }
 
-// The title of the sign-out block.
-export const signOutTitle = (a: AccountInfo): string => (a.one ? "Sign out" : `Sign out of ${loginName(a)}`);
+const atLimit = (a: Pick<AccountInfo, "loggedIn" | "use">): boolean => a.loggedIn && !!a.use?.atLimit;
+
+// The one state badge of a row: "Signed in", "At its limit", "Signed out" (Claude said so) or
+// "Not signed in".
+export const rowState = (a: Pick<AccountInfo, "loggedIn" | "signedOut" | "use">): string =>
+  (atLimit(a) ? "At its limit" : a.loggedIn ? "Signed in" : a.signedOut ? "Signed out" : "Not signed in");
 
 // The parts of a row. The one row: no "Default for new agents", no Make default, no Remove, and
-// no "Log in again" (a new sign-in is "Not my account", then "Log in"). `logIn`: the word of the
+// no "Sign in again" (a new sign-in is "Not my account", then "Sign in"). `logIn`: the word of the
 // login press; null: none.
 export type LoginRowParts = { defaultTag: boolean; makeDefault: boolean; logIn: string | null; remove: boolean; signOut: boolean };
 export function loginRowParts(a: AccountInfo, preferred: string): LoginRowParts {
-  if (a.one) return { defaultTag: false, makeDefault: false, logIn: a.loggedIn ? null : "Log in", remove: false, signOut: a.loggedIn };
+  if (a.one) return { defaultTag: false, makeDefault: false, logIn: a.loggedIn ? null : "Sign in", remove: false, signOut: a.loggedIn };
   return {
     defaultTag: a.id === preferred,
     makeDefault: a.loggedIn && a.id !== preferred && !a.persistent,
-    logIn: a.loggedIn ? "Log in again" : "Log in",
+    logIn: a.loggedIn ? "Sign in again" : "Sign in",
     remove: !a.isDefault && !a.loggedIn && !a.persistent,
     signOut: a.loggedIn,
   };

@@ -30,7 +30,7 @@ export function LineChart({ title, now, series, gapMs }: { title: string; now: s
         <span className={s.chartNow}>{at ? `${percent(at[1])} at ${clock(at[0])}` : now}</span>
       </figcaption>
       <div
-        className={s.plot} ref={box} onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setAt(null)}
+        className={s.plot} ref={box} onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setAt(null)} data-swipe-back="off"
         role="img" aria-label={series.points.length ? `${title}: now ${now}, highest ${percent(peak)} in this time` : `${title}: no history yet`}
       >
         <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">

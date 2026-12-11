@@ -69,7 +69,9 @@ describe("the pane of a ticket on hold", () => {
     expect(html).not.toMatch(/Snoozed until|Snooze 1 h|>Later/);
   });
   it("its head says On hold, never Snoozed", () => {
-    expect(open(HELD, { onToQueue: no })).toContain('title="Choice · On hold · r · agent a1 · 5 min"');
+    // The kind is the tag before the line; the line starts with the state.
+    const html = open(HELD, { onToQueue: no });
+    expect(html).toMatch(/data-q="choice">Choice<\/span><span class="[^"]*" title="On hold · r · agent a1 · 5 min">/);
   });
   it("read-only: On hold one time, and no Back to the Queue", () => {
     const html = open(HELD, { onToQueue: no, readOnly: true });

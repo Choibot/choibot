@@ -39,7 +39,7 @@ const CODE = "good-code_123#state-456";
 const ONE = "This server has one Claude sign-in for your lead and your helpers.";
 const BUSY = "A sign-in is already open.";
 const NO_PAIRING = "Pair a device first. Only a paired device can sign in to Claude.";
-const NO_PAIRING_OUT = "Pair a device first. Only a paired device can sign out a Claude login.";
+const NO_PAIRING_OUT = "Pair a device first. Only a paired device can sign out a Claude account.";
 const YEAR = 365 * 24 * 60 * 60 * 1000;
 // The clock of the mint: fixed, so the record and the end date are known.
 const MINTED = Date.now();
@@ -634,7 +634,7 @@ describe("one sign-in: active", () => {
       expect(list.oneSignIn.endsAt).toBe(MINTED + YEAR);
       // Not signed in any more: a second press is refused.
       const again = await x.a.inject({ method: "POST", url: "/api/accounts/default/logout", payload: {}, headers: USER });
-      expect([again.statusCode, again.json().error]).toEqual([409, "This login is not signed in on your server."]);
+      expect([again.statusCode, again.json().error]).toEqual([409, "This account is not signed in on your server."]);
       expect(x.helper).toEqual(["clear"]);
       // Another id has no row to sign out.
       const other = await x.a.inject({ method: "POST", url: "/api/accounts/persistent/logout", payload: {}, headers: USER });
@@ -675,7 +675,7 @@ describe("one sign-in: active", () => {
     try {
       await y.login("work");
       const r = await y.a.inject({ method: "POST", url: "/api/accounts/default/logout", payload: {}, headers: USER });
-      expect([r.statusCode, r.json().error]).toEqual([409, "A sign-in of this login is open. Close it first."]);
+      expect([r.statusCode, r.json().error]).toEqual([409, "A sign-in of this account is open. Close it first."]);
       expect(y.helper).toEqual([]);
     } finally { await y.a.close(); }
   });

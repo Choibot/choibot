@@ -20,6 +20,10 @@ describe("speakerOf", () => {
     expect(speakerOf({ kind: "peer", id: "a", ts: 0, text: "", from: "lead-app" })).toEqual({ name: "lead-app", mine: false });
     expect(speakerOf({ kind: "assistant", id: "a", ts: 0, text: "" })).toEqual({ name: "Claude", mine: false, agent: true });
   });
+  it("names the program that answers: a Codex worker's answers say Codex", () => {
+    expect(speakerOf({ kind: "assistant", id: "a", ts: 0, text: "" }, "Codex")).toEqual({ name: "Codex", mine: false, agent: true });
+    expect(speakerOf({ kind: "user", id: "a", ts: 0, text: "" }, "Codex")).toEqual({ name: "You", mine: true });
+  });
 });
 
 describe("speakerHeads", () => {

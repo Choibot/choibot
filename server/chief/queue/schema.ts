@@ -6,6 +6,7 @@ import { PR_URL_RE } from "../../master/events.js";
 import { oneLine } from "../../text.js";
 import { isWidgetId } from "../../widgets/paths.js";
 import { isSiteId } from "../../sites/id.js";
+import { nameProblem, noteProblem, SECRET_ERR } from "../../secrets/rules.js";
 import type { QueueKind } from "../kinds.js";
 import { FILES_MAX } from "./files.js";
 import { isNotice } from "./notice.js";
@@ -52,7 +53,12 @@ export type AddInputValue = {
   doc?: { file: string };
   files?: { file: string }[];
   pin?: { widget: string };
+  secret?: { name: string; note?: string };
   site?: { dir: string; files: string[]; replaces?: string };
+  live?: { dir: string; files: string[] };
+  slack?: { todo: string; lead?: string };
+  // Add it with no TypeSafe ticket check (jev/ticketcheck.ts): the way out of a flag the agent finds wrong.
+  asIs?: boolean;
 };
 
 const option = z.object({
@@ -86,6 +92,17 @@ const filesBody = z.array(z.object({
 }).strict()).min(1).max(FILES_MAX);
 // A pin ticket: one widget of the agent's own (add.ts checks that it is there and not a page yet).
 const pinBody = z.object({ widget: z.unknown().refine(isWidgetId, "pin.widget must be a widget id") }).strict();
+// A secret ticket: the name that the agent asks a value for, and a note, with the rules of the
+// secrets store (server/secrets/rules.ts). Strict: a part with any other key (a value) is refused.
+const secretBody = z.object({
+  name: z.unknown().superRefine((n, ctx) => {
+    const p = nameProblem(n);
+    if (p) ctx.addIssue({ code: "custom", message: SECRET_ERR[p] });
+  }),
+  note: z.unknown().superRefine((n, ctx) => {
+    if (noteProblem(n)) ctx.addIssue({ code: "custom", message: SECRET_ERR.note });
+  }).optional(),
+}).strict();
 // A site ticket: the folder of the site (relative to the agent's folder, as other ticket paths) and
 // the relative paths of its files, as `queue add` lists them. The server checks each name and reads
 // each file through the agent's boundary (add.ts): the list names files, it grants nothing.
@@ -95,20 +112,44 @@ const siteBody = z.object({
   files: z.array(z.string().min(1).max(IMAGE_MAX).refine(notPath, "is not a path")).min(1).max(SITE_LIST_MAX),
   replaces: z.string().refine(isSiteId, "must be a site id").optional(),
 }).strict();
+// A live example on an item of another kind: a folder like a site's, copied the same way (add.ts),
+// with no kept site to replace.
+const liveBody = siteBody.omit({ replaces: true });
+// A ticket of the fleet master for one Slack to-do (server/slack): the to-do's ref from its
+// "[slack <ref>]" line. The console puts in the quote and the last option (add.ts).
+export const SLACK_REF_RE = /^sk_[a-z2-9]{6}$/;
+// An agent's option of a Slack ticket that looks like the console's last option ("Close", before
+// "Not a task for ChoiBot"): its letters alone, so case, spaces, marks and look-alike forms do not
+// hide it. An option A "Close" would mark the to-do done in Slack: two "Close" with two effects.
+export const SLACK_OWN_LAST = 'leave out "Close": the console adds it';
+export const SLACK_ONE_OPTION = 'a Slack ticket takes exactly one option (A, the yes): the console adds "Close"';
+export const looksLikeClose = (label: string): boolean => {
+  const letters = label.normalize("NFKC").toLowerCase().replace(/[^a-z]/g, "");
+  return letters === "close" || letters.includes("notatask");
+};
+// `lead`: the area of the lead of option A (the Queue shows its avatar there).
+const slackBody = z.object({
+  todo: z.string().regex(SLACK_REF_RE, "must be the ref of a Slack to-do (sk_…)"),
+  lead: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "must be the area of a lead").optional(),
+}).strict();
 const addBody = z.object({
   kind: z.enum(KINDS),
   // One line: control characters and whitespace runs collapse before the length check.
   title: z.string().transform(oneLine).pipe(z.string().min(1).max(TITLE_MAX)),
   body: z.string().refine((s) => bodyLength(s) <= BODY_MAX, `must be at most ${BODY_MAX} characters`),
   blocking: z.boolean().optional(),
-  options: z.array(option).min(2).max(6).optional(),
+  options: z.array(option).min(1).max(6).optional(),
   pr: prBody.optional(),
   preview: previewBody.optional(),
   html: htmlBody.optional(),
   doc: docBody.optional(),
   files: filesBody.optional(),
   pin: pinBody.optional(),
+  secret: secretBody.optional(),
   site: siteBody.optional(),
+  live: liveBody.optional(),
+  slack: slackBody.optional(),
+  asIs: z.boolean().optional(),
 }).superRefine((b, ctx) => {
   // One main form per ticket. With a page, the page carries the content and the body is its short
   // summary: Telegram, the master and a search read only the body, so it is required, and a long
@@ -152,12 +193,34 @@ const addBody = z.object({
   if (b.kind === "site") {
     if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for site tickets" });
     if (b.files !== undefined) ctx.addIssue({ code: "custom", path: ["files"], message: "is not for site tickets" });
+    if (b.live !== undefined) ctx.addIssue({ code: "custom", path: ["live"], message: "is not for site tickets" });
   }
   // A pin ticket shows the live widget itself: no page of its own.
   if (b.pin !== undefined) {
     if (b.kind !== "question") ctx.addIssue({ code: "custom", path: ["pin"], message: "pin is only for question items" });
     if (b.html !== undefined) ctx.addIssue({ code: "custom", path: ["html"], message: "is not for pin tickets" });
     if (b.files !== undefined) ctx.addIssue({ code: "custom", path: ["files"], message: "is not for pin tickets" });
+    if (b.live !== undefined) ctx.addIssue({ code: "custom", path: ["live"], message: "is not for pin tickets" });
+  }
+  // A secret ticket: the person types the value in the ticket itself, so it has no page of its own.
+  if (b.secret !== undefined) {
+    if (b.kind !== "question") ctx.addIssue({ code: "custom", path: ["secret"], message: "secret is only for question items" });
+    for (const k of ["html", "files", "live", "pin"] as const) {
+      if (b[k] !== undefined) ctx.addIssue({ code: "custom", path: [k], message: "is not for secret tickets" });
+    }
+  }
+  // A Slack ticket is a choice with ONE option of the agent (A, the yes); the console adds the last
+  // one (B, "Close"). Each answer but B marks the to-do done in Slack (runner.ts),
+  // so a second option of the agent ("Skip") would mark it done too.
+  if (b.slack !== undefined) {
+    if (b.kind !== "choice") ctx.addIssue({ code: "custom", path: ["slack"], message: "slack is only for choice items" });
+    if (b.kind === "choice" && b.options?.length !== 1) ctx.addIssue({ code: "custom", path: ["options"], message: SLACK_ONE_OPTION });
+    if (b.options?.some((o) => looksLikeClose(o.label))) ctx.addIssue({ code: "custom", path: ["options"], message: SLACK_OWN_LAST });
+    for (const k of ["html", "files", "pin", "secret", "site", "live", "preview", "doc", "pr"] as const) {
+      if (b[k] !== undefined) ctx.addIssue({ code: "custom", path: [k], message: "is not for Slack tickets" });
+    }
+  } else if (b.options && b.options.length < 2) {
+    ctx.addIssue({ code: "custom", path: ["options"], message: "Array must contain at least 2 element(s)" });
   }
   b.options?.forEach((o, i) => {
     if (o.key !== KEYS[i]) ctx.addIssue({ code: "custom", path: ["options", i, "key"], message: `must be ${KEYS[i]} (keys run A.. in order)` });
@@ -180,24 +243,32 @@ export function parseAddInput(body: unknown, o: { previewEnabled: boolean }): Re
   if (d.doc) v.doc = { file: d.doc.file };
   if (d.files) v.files = d.files.map((f) => ({ file: f.file }));
   if (d.pin) v.pin = { widget: d.pin.widget as string };
+  if (d.secret) v.secret = { name: d.secret.name as string, ...(typeof d.secret.note === "string" && d.secret.note !== "" ? { note: d.secret.note } : {}) };
   if (d.site) v.site = { dir: d.site.dir, files: d.site.files, ...(d.site.replaces !== undefined ? { replaces: d.site.replaces } : {}) };
+  if (d.live) v.live = { dir: d.live.dir, files: d.live.files };
+  if (d.slack) v.slack = { todo: d.slack.todo, ...(d.slack.lead !== undefined ? { lead: d.slack.lead } : {}) };
+  if (d.asIs === true) v.asIs = true;
   return { ok: true, value: v };
 }
+
+// The answer of a secret ticket other than No: only its own route takes the value.
+export const SECRET_SAVE_ROUTE = "value must be no: Save secret has its own route";
 
 const answerBody = z.object({ value: z.string(), text: z.string().max(BODY_MAX).optional(), images: z.unknown().optional() });
 
 type UserAnswer = { ok: true; value: string; text?: string; images?: string[] } | { ok: false; error: string };
 
-// The images of an answer (answerImages.ts), as the client names them: each the name of a draft
-// that the server made (the pattern), at most four, each once. No file is read here.
+// The files of an answer (answerImages.ts; the field keeps its first name, `images`), as the client
+// names them: each the name of a draft that the server made (the pattern), at most four, each once.
+// No file is read here.
 export const ANSWER_IMAGES_MAX = 4;
-export const DRAFT_RE = /^d-[0-9a-f]{16}\.(png|jpg|gif|webp)$/;
+export const DRAFT_RE = /^d-[0-9a-f]{16}\.(png|jpg|gif|webp|pdf|mp4|mov|webm)$/;
 export function checkNames(names: unknown): { ok: true; names: string[] } | { ok: false; error: string } {
   if (names === undefined) return { ok: true, names: [] };
   if (!Array.isArray(names)) return fail("images must be a list");
-  if (names.length > ANSWER_IMAGES_MAX) return fail(`at most ${ANSWER_IMAGES_MAX} images in one answer`);
-  if (!names.every((n): n is string => typeof n === "string" && DRAFT_RE.test(n))) return fail("images must be the names of uploaded images");
-  if (new Set(names).size !== names.length) return fail("an image is named twice");
+  if (names.length > ANSWER_IMAGES_MAX) return fail(`at most ${ANSWER_IMAGES_MAX} files in one answer`);
+  if (!names.every((n): n is string => typeof n === "string" && DRAFT_RE.test(n))) return fail("images must be the names of uploaded files");
+  if (new Set(names).size !== names.length) return fail("a file is named twice");
   return { ok: true, names };
 }
 
@@ -214,7 +285,7 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
   if (!named.ok) return fail(named.error);
   const images = named.names;
   const done = (needText: boolean, takesImages = false): UserAnswer => {
-    if (images.length > 0 && !takesImages) return fail("images go only with a reply or a change request");
+    if (images.length > 0 && !takesImages) return fail("files go only with a reply or a change request");
     if (needText && !text && images.length === 0) return fail(`${value} needs text`);
     return { ok: true, value, ...(text ? { text } : {}), ...(images.length > 0 ? { images } : {}) };
   };
@@ -230,10 +301,16 @@ export function validateUserAnswer(item: QueueItem, body: unknown): UserAnswer {
     case "question":
       // A pin ticket: only Pin or No, with no text and no image.
       if (item.pin) return value === "pin" || value === "no" ? done(false) : fail("value must be pin or no");
+      // A secret ticket: only No here, with no text and no file. Save secret is its own route
+      // (server/secrets/api.ts), the one way that a value reaches the secrets store.
+      if (item.secret) {
+        if (text) return fail("a secret answer takes no text");
+        return value === "no" ? done(false) : fail(SECRET_SAVE_ROUTE);
+      }
       // A notice (notice.ts): Done, or a text. Nobody gets the answer, so it takes no image.
       if (isNotice(item)) {
         if (value !== "approve" && value !== "reply") return fail("value must be approve or reply");
-        if (images.length > 0) return fail("a notice takes no images");
+        if (images.length > 0) return fail("a notice takes no files");
         if (value === "approve" && text) return fail("approve takes no text: send a text as reply");
         return done(value === "reply");
       }
@@ -270,6 +347,7 @@ export function parseRecommend(item: QueueItem, body: unknown): Res<{ value: str
   const ruleIds = [...new Set(r.data.ruleIds)];
   // Only the person answers a pin ticket, so nothing suggests an answer to it.
   if (item.pin) return fail("a pin item takes no recommend");
+  if (item.secret) return fail("a secret item takes no recommend");
   if (item.kind === "site") return fail("a site item takes no recommend");
   if (item.kind === "choice") {
     if (!item.choice?.options.some((x) => x.key === value)) return fail("value must be an option key");

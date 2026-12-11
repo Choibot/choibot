@@ -13,7 +13,10 @@
 //   pr-opened                                 no line: its message or its pr item carries it
 //   pr-silent (status idle or done, the       a line, at once: it skips the digest gap. One
 //     worker opened a PR in that turn: the    line for each PR (in memory: a restart in that
-//     console recorded prAt after turnAt)     turn can give it one more time). Not when the
+//     console recorded prAt after turnAt,     turn can give it one more time). Not when the
+//     by its PR route or, for a PR the
+//     worker opened itself, by turnPr at
+//     the end of the turn: gh/turnpr.ts)
 //                                             worker sent its lead a message in that turn, or
 //                                             has an open or snoozed queue item of its own;
 //                                             then the held line above. While the user typed
@@ -57,7 +60,7 @@ export function messagedInLastTurn(items: ThreadItem[]): boolean {
 
 // One tail read of the agent's Claude session file (through the helper with strong protection).
 // No file: false.
-export async function lastTurnMessaged(rec: AgentRecord, ctx: { workspaceDir: string }): Promise<boolean> {
+export async function lastTurnMessaged(rec: AgentRecord, ctx: { workspaceDir: string; projectsRoot?: string }): Promise<boolean> {
   const file = await sessionFileFor(rec, ctx);
   if (!file.ok) return false;
   const page = await readThreadBefore(file.path, null);
@@ -90,6 +93,8 @@ export type LeadQuietDeps = {
   workspaceDir: string;
   // The chief core's message log (boot.ts): the quiet deps exist only with an active core.
   messages: Pick<MessageStore, "lastAt">;
+  // A PR that a worker opened itself in its last turn (gh/turnpr.ts makeTurnPr). Absent: none is looked for.
+  turnPr?: (rec: AgentRecord) => Promise<AgentRecord | null>;
 };
 
 // A held line is explained when the worker waits on someone who knows: it holds an open or
@@ -118,6 +123,7 @@ export function leadQuiet(d: LeadQuietDeps & { agents: Pick<SessionStore, "load"
         agents: d.agents, queue: d.queue,
         messaged: leadMessaged({ messages: d.messages, lastTurn: (rec) => lastTurnMessaged(rec, { workspaceDir: d.workspaceDir }) }),
       }),
+      ...(d.turnPr ? { turnPr: d.turnPr } : {}),
     },
   };
 }

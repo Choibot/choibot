@@ -13,6 +13,7 @@ import type { GitHubStatus } from "../../server/settings/github";
 import type { AppReposView, AppTokenView } from "../../server/gh/appapi";
 import type { UsedSource } from "../../server/gh/appused";
 import type { LinkKind, LinkView, Restart } from "../../server/settings/link";
+import type { SlackView } from "../../server/slack/routes";
 import { computerWord } from "./edition";
 
 // The dot of a status line: ok (set up and working), off (not set up), warn (set up, but
@@ -66,20 +67,21 @@ export function leadWord(status: string | null | undefined, waits = false, one =
 export function accountsStatus(r: Read<AccountInfo>, preferred: string): SectionStatus {
   if (r === null) return LOADING;
   if ("off" in r) return { tone: "off", text: "Not set up" };
-  if ("error" in r) return { tone: "err", text: `Cannot read the logins: ${r.error}` };
+  if ("error" in r) return { tone: "err", text: `Cannot read the accounts: ${r.error}` };
   const def = r.rows.find((a) => a.id === preferred);
-  if (!def) return { tone: "warn", text: `The default login "${preferred}" does not exist` };
+  if (!def) return { tone: "warn", text: `The default account "${preferred}" does not exist` };
   // The second sign-in (the fleet master's, the leads' and the helper's) asks for nothing until one
   // of them waits for it: before that, it is not a missing login.
   const counted = r.rows.filter((a) => !a.persistent || (a.waits?.length ?? 0) > 0);
   const waiting = counted.filter((a) => !a.loggedIn).length;
-  // No login at all: agents cannot work. The page has the login (no terminal).
-  if (waiting > 0 && waiting === counted.length) return { tone: "warn", text: "Not logged in to Claude. Press Log in." };
-  const base = `Connected · ${plural(r.rows.length, "login")}`;
-  // A login that Claude signed out is not a new one: it says so.
+  // No account is signed in: agents cannot work. The line names Claude: Codex has its own part.
+  if (waiting > 0 && waiting === counted.length) return { tone: "warn", text: "Claude is not signed in" };
+  const many = r.rows.length > 1 ? ` · ${plural(r.rows.length, "account")}` : "";
+  // An account that Claude signed out is not a new one: it says so.
   const out = counted.filter((a) => !a.loggedIn && a.signedOut).length;
-  const text = [base, out ? `${out} signed out` : "", waiting - out ? `${waiting - out} not logged in yet` : ""].filter(Boolean).join(" · ");
-  return waiting ? { tone: "warn", text } : { tone: "ok", text: base };
+  if (!waiting) return { tone: "ok", text: `Claude is signed in${many}` };
+  const text = [`Claude${many}`, out ? `${out} signed out` : "", waiting - out ? `${waiting - out} not signed in` : ""].filter(Boolean).join(" · ");
+  return { tone: "warn", text };
 }
 
 export function reposStatus(r: Read<RepoInfo>): SectionStatus {
@@ -405,3 +407,48 @@ export async function sendTelegramTest(target: TargetId | "account"): Promise<Ac
     return { ok: false, error: "The console did not answer" };
   }
 }
+
+// Slack (Settings › Add-ons › Slack). The view holds no token and no code (server/slack/routes.ts).
+export type { SlackView };
+export const fetchSlack = () => readJson<SlackView>("/api/settings/slack");
+
+// "1 min ago", "5 min ago", "2 h ago": the age of the last read of the Slack to-dos.
+export function agoWords(at: number, now: number): string {
+  const min = Math.max(1, Math.round((now - at) / 60_000));
+  return min < 60 ? `${min} min ago` : `${Math.round(min / 60)} h ago`;
+}
+
+export function slackStatusLine(r: Read<SlackView>, now = Date.now()): SectionStatus {
+  if (r === null) return LOADING;
+  if ("off" in r) return { tone: "off", text: "Off" };
+  if ("error" in r) return { tone: "err", text: `Cannot read the Slack set-up: ${r.error}` };
+  const v = r.rows[0];
+  if (v.problem) return { tone: v.problem.lost ? "err" : "warn", text: v.problem.line };
+  if (!v.linked || !v.on) return { tone: "off", text: "Off" };
+  return { tone: "ok", text: v.lastRead ? `On · last read ${agoWords(v.lastRead, now)}` : "On" };
+}
+
+type SlackPost<T> = { ok: true; value: T } | { ok: false; error: string };
+async function slackPost<T>(path: string, body: unknown, action: string): Promise<SlackPost<T>> {
+  try {
+    const res = await chiefFetch(`/api/settings/slack/${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!res.ok) return { ok: false, error: await actionError(res, action) };
+    return { ok: true, value: (await res.json()) as T };
+  } catch {
+    return { ok: false, error: "The console did not answer" };
+  }
+}
+// A new start: the answer is Slack's address for the browser. `origin`: this console's address
+// as the browser has it (the return address of an own Slack app).
+export const startSlack = (copy = false) =>
+  slackPost<{ url: string; kind: string }>("start", { copy, origin: window.location.origin }, "Connecting Slack");
+export const finishSlack = (b: { code?: string; state?: string; error?: string }) =>
+  slackPost<{ workspace: string | null }>("finish", b, "Connecting Slack");
+export const cancelSlack = () => slackPost<SlackView>("cancel", {}, "Going back");
+export const switchSlack = (on: boolean) => slackPost<SlackView>("switch", { on }, "The switch");
+// `notice`: Slack did not end the token; the line says the step in Slack.
+export const disconnectSlack = () => slackPost<SlackView & { notice?: string }>("disconnect", {}, "Disconnecting Slack");
+export const saveSlackApp = (clientId: string) => slackPost<SlackView>("app", { clientId }, "Saving the Client ID");
+export const removeSlackApp = () => slackPost<SlackView>("app/remove", {}, "Removing the Client ID");

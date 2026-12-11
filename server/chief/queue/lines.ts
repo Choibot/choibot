@@ -53,10 +53,10 @@ function reviewBody(kind: "pr" | "preview" | "doc", a: Answer, text: string | un
   throw new Error(`${kind} answer must be approve or changes, got ${JSON.stringify(a.value.slice(0, 40))}`);
 }
 
-// The images of a user's answer (answerImages.ts): one indented line each, the bare path as the
-// composer puts it in a message (the path that the agent opens). With no text, the header says
-// how many there are.
-const imageCount = (n: number): string => `(${n} ${n === 1 ? "image" : "images"})`;
+// The files of a user's answer (answerImages.ts: pictures, PDFs, videos): one indented line each, the
+// bare path as the composer puts it in a message (the path that the agent opens). With no text, the
+// header says how many there are.
+const imageCount = (n: number): string => `(${n} ${n === 1 ? "file" : "files"})`;
 const imageLines = (a: Answer): string => (a.by === "user" ? (a.images ?? []).map((x) => `\n  ${flat(x.path)}`).join("") : "");
 
 // A pin ticket (server/pages): only the person's Pin or No has a line. Fail closed: any other
@@ -77,6 +77,15 @@ function siteBody(a: Answer): string {
   throw new Error("a site ticket takes only keep, replace or no");
 }
 
+// A secret ticket (server/secrets): the agent gets "Saved NAME" or "No", the server's own words with
+// the name of the ticket. Only the person's answer has a line, and never a value.
+function secretBody(item: QueueItem, a: Answer): string {
+  if (a.by !== "user") throw new Error("a secret ticket takes only the user's answer");
+  if (a.value === "saved") return `secret: Saved ${flat(item.secret?.name ?? "")}`;
+  if (a.value === "no") return "secret: No";
+  throw new Error("a secret ticket takes only saved or no");
+}
+
 export function formatAnswerLine(item: QueueItem, a: Answer): string {
   // Fail closed: only a `by: "user"` answer keeps its lines; any other author is flattened.
   const said = a.text === undefined ? undefined : a.by === "user" ? userText(a.text) : flat(a.text);
@@ -94,7 +103,7 @@ export function formatAnswerLine(item: QueueItem, a: Answer): string {
       }
       break;
     }
-    case "question": body = item.pin ? pinBody(a) : `question: ${text ?? ""}`; break;
+    case "question": body = item.pin ? pinBody(a) : item.secret ? secretBody(item, a) : `question: ${text ?? ""}`; break;
     case "pr": case "preview": case "doc": body = reviewBody(kind, a, text); break;
     case "site": body = siteBody(a); break;
     // The console's own ticket has no agent and no answer: no line ever goes out for it.

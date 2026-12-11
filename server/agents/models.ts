@@ -27,3 +27,26 @@ export function settingModel(env: Record<string, string | undefined> = process.e
   if (isAgentModel(raw)) return { model: raw, wrong: null };
   return { model: DEFAULT_AGENT_MODEL, wrong: raw === "" ? null : raw };
 }
+
+// The models of a Codex worker (`codex exec -m <id>`). "default": no -m, the tool's own default.
+// The ids of the menu are per account: the ones that its plan lists (models_cache.json of its
+// Codex folder, read by the turn runner's status mode; codexModelList). A fixed list does not
+// fit: the real run of 2026-12-10 refused 5 of the 6 ids of the vendor's model page.
+// A typed id of the same form is taken too (isCodexModel): the tool refuses a model that it does
+// not know, at the turn.
+export const CODEX_DEFAULT_MODEL = "default";
+// As the runner's MODEL_RE (turn-runner.cjs).
+const CODEX_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+export const isCodexModel = (v: unknown): v is string => typeof v === "string" && CODEX_MODEL_RE.test(v);
+const CODEX_MODELS_MAX = 32;
+// The menu of a Codex worker: "default" first, then each id of the list once.
+export function codexModelList(ids: unknown): string[] {
+  const list = [CODEX_DEFAULT_MODEL];
+  if (!Array.isArray(ids)) return list;
+  for (const id of ids) {
+    if (list.length > CODEX_MODELS_MAX) break;
+    if (isCodexModel(id) && !list.includes(id)) list.push(id);
+  }
+  return list;
+}
+export const CODEX_MODEL_REFUSAL = "model must be a Codex model name (letters, digits, '.', '_', ':' or '-')";

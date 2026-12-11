@@ -67,6 +67,8 @@ export type HeadlessOpts = {
   // The ids of this host (default: each id): owns() and owned() give no other.
   accepts?: (id: string) => boolean;
   onEvent?: (id: string, e: StreamEvent) => void;
+  // Each whole output line, before its event (the thread file of a Codex worker, codexthread.ts).
+  onRaw?: (id: string, line: string) => void;
   // code null: no exit code (the scope was stopped or killed). killed: kill() or stop() ended it.
   // When it comes, no process of the program is left (the scope is stopped).
   onExit?: (id: string, code: number | null, killed: boolean) => void;
@@ -133,6 +135,9 @@ export class HeadlessHost implements AgentHost {
       return true;
     });
   }
+
+  // The kind of the transport of this host (the wiring gives the local holder the console's node).
+  get transportKind(): HolderTransport["kind"] { return this.t.kind; }
 
   private paths(id: string) {
     if (!SAFE_ID.test(id)) throw new Error(`bad agent id ${JSON.stringify(id)}`);
@@ -742,7 +747,9 @@ export class HeadlessHost implements AgentHost {
       return true;
     }
     for (const raw of buf.subarray(0, cut).toString("utf8").split("\n")) {
-      const e = raw ? parseEvent(raw) : null;
+      if (!raw) continue;
+      if (this.opts.onRaw) { try { this.opts.onRaw(id, raw); } catch (err) { warn(id, "onRaw", err); } }
+      const e = parseEvent(raw);
       if (e) this.onLine(id, e);
     }
     r.off += cut + 1;

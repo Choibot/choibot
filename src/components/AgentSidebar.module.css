@@ -155,7 +155,7 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   transition: color 0.15s;
 }
 @media (hover: hover) { .addRepo:hover { color: var(--ink-0); } }
-/* The launcher's links to Settings (Repos, Claude accounts): quiet text, one line. */
+/* The launcher's links to Settings (Repos, AI accounts): quiet text, one line. */
 .manage { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .manageLink {
   padding: 0; border: none; background: none; color: var(--ink-2); cursor: pointer;
@@ -211,37 +211,24 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
 .hint { font-family: var(--font-sans); color: var(--ink-1); font-size: var(--text-xs); margin: -3px 0 0; line-height: 1.4; }
 .newBranch { display: flex; flex-direction: column; gap: 6px; }
 
+/* A named field of the launcher: its name above, the control under it. The
+   name stands outside the control, so a switch never shows it as one more
+   choice. */
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fieldLabel { font-family: var(--font-sans); font-size: var(--text-sm); color: var(--ink-1); }
+
 /* Runtime picker — a field, not a header: the group wears .control's own box so
-   it reads as one more thing you fill in. Every other row in the launcher names
-   itself from inside its own box (the dropdown/input placeholders), so this one
-   carries an inline name in the same muted mono, and the options drop the
-   uppercase + 0.14em recipe that .h and .listH own in this sheet — an unselected
-   CODEX in heading type read as a heading for the row below it. The Changes |
-   Plan underline was tried here first and failed the same way. */
+   it reads as one more thing you fill in; the options drop the uppercase +
+   0.14em recipe that .h and .listH own in this sheet. */
 .runtimes {
   display: flex;
   align-items: center;
   gap: 2px;
   height: 32px;
-  padding: 2px 2px 2px 0;   /* the label carries its own 10px text inset */
+  padding: 2px;
   background: var(--bg-2);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-}
-/* Reads as .ddPlaceholder does — the field's name, not one of its values — and
-   the divider is .ddCaret's, so "name | control" is a shape the sheet already
-   uses rather than a new one. */
-.runtimesLabel {
-  flex: none;
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  margin-right: 6px;
-  border-right: 1px solid var(--line-2);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  color: var(--ink-2);
 }
 .runtime {
   flex: 1;
@@ -264,25 +251,6 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   color: var(--ink-0);
   box-shadow: var(--shadow);
 }
-
-/* Account row: "name | control", the shape .runtimes already uses — the login
-   dropdown shows an email, which does not name the field on its own. */
-.acctRow { display: flex; align-items: stretch; min-width: 0; }
-.acctRow > :last-child { flex: 1; min-width: 0; }
-.acctLabel {
-  flex: none;
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  background: transparent;
-  border: 1px solid var(--line-2);
-  border-right: none;
-  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
-  font-family: var(--font-sans);
-  font-size: var(--text-sm);
-  color: var(--ink-2);
-}
-.acctRow .ddBtn { border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
 
 /* ── List: the sidebar rows (A · Inset) ──────────────────
    One 30 px row per thing you go to; status is a dot, and the one count (open
@@ -408,8 +376,9 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
 .dotw { flex: none; width: 16px; display: grid; place-items: center; }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; }
 .d_turn { background: var(--turn); }
-.d_run { background: var(--run); box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 28%, transparent); }
-.d_ok { background: var(--ok); }
+/* Running is green (as on the Work page); done is a green ring, so the two differ; gray is idle only. */
+.d_run { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 28%, transparent); }
+.d_ok { background: transparent; border: 1.5px solid var(--ok); }
 .d_err { background: var(--err); }
 .d_idle { background: transparent; border: 1.5px solid var(--idle); }
 .d_wait { background: var(--warn); }
@@ -717,7 +686,7 @@ textarea.control { height: auto; padding: 7px 10px; resize: vertical; min-height
   /* Touch size: 44 px fields and buttons, 16 px text (no zoom into a field). */
   .dialog .control, .dialog .ddBtn, .dialog .start, .dialog .addBtn, .dialog .addCancel, .dialog .runtimes { height: 44px; min-width: 44px; font-size: var(--text-lg); }
   .dialog .ddItem { line-height: 44px; font-size: var(--text-lg); }
-  .dialog .runtimesLabel, .dialog .runtime, .dialog .acctLabel { font-size: var(--text-lg); }
+  .dialog .fieldLabel, .dialog .runtime { font-size: var(--text-lg); }
   .dialog .addRepo { min-height: 44px; font-size: var(--text-lg); }
   .dialog .manageLink { min-height: 36px; font-size: var(--text-sm); }
   .dialog .hint, .dialog .addErr { font-size: var(--text-sm); }

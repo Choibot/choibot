@@ -1,5 +1,8 @@
 // src/lib/agents.ts
 import type { RuntimeId } from "./runtimes";
+import { modelWord as familyOf } from "../../server/agents/models";
+import { modelName } from "../../server/cron/form";
+import { accountWord } from "./accounts";
 import { chiefFetch, refusalSentence } from "./chief";
 import { agentMemory } from "./viewCache";
 import type { BgTask } from "./bgWork";
@@ -180,26 +183,40 @@ export async function setAgentModel(id: string, model: string): Promise<string |
   const body = await r?.json().catch(() => null) as { error?: string; userAuth?: string; statusCode?: number } | null | undefined;
   return refusalSentence(r?.status ?? 0, body, "Changing the model") ?? (body && !body.statusCode && body.error ? body.error : "The model did not change. Try again.");
 }
-// The model an agent runs on: the --model of its last start, else its own pick. When the console
-// does not know it (an agent of before runModel that has no pick, a Codex agent): none, no guess.
-export function agentModel(a: { runModel?: string; model?: string }): string | undefined {
-  return a.runModel ?? a.model;
+// The model an agent runs on: the --model of its last start, else its own pick. A Codex worker with
+// no pick runs on the default of its Codex sign-in: "default". When the console does not know it (an
+// agent of before runModel that has no pick): none, no guess.
+export function agentModel(a: { runModel?: string; model?: string; runtime?: string }): string | undefined {
+  return a.runModel ?? a.model ?? (a.runtime === "codex" ? "default" : undefined);
 }
-// The model in short: "opus", "opus-5-5" for "claude-opus-5-5". The list row shows only this.
+// The model of a list row: a known model only. A Codex worker on the default of its sign-in has
+// no model name ("default" is a choice of the menu, not a model): its row shows no model tag, as a
+// Claude agent with no known model, and its Codex tag stays.
+export function rowModel(a: { runModel?: string; model?: string; runtime?: string }): string | undefined {
+  const m = agentModel(a);
+  return a.runtime === "codex" && m === "default" ? undefined : m;
+}
+// The model in one form on each screen (the list row, the head of a chat, Recurring): a Claude
+// model by its family with a capital ("Opus"), in each form that the server gives ("opus",
+// "claude-opus-5-5"); another name as it is ("gpt-6.2-astra").
 export function modelWord(model: string | undefined): string | undefined {
-  return model ? model.replace(/^claude-/, "") : undefined;
+  if (!model) return undefined;
+  const family = familyOf(model);
+  return family ? modelName(family) : model.replace(/^claude-/, "");
 }
 // The login of an agent when it is not the default one.
 export function loginOf(account: string | undefined): string | undefined {
   return account && account !== "default" ? account : undefined;
 }
-// The quiet tag of a header: the model in short, then the login: "opus · @choibot". The row's tag is
-// the model only (the title gets the room); its hover text keeps this `title`.
+// The quiet tag of a header: the model in short, then the account by the name of the Settings
+// page: "Opus · Account 2". The row's tag is the model only (the title gets the room); its hover
+// text keeps this `title`.
 export function modelTag(model: string | undefined, account?: string): { text: string; title: string } | null {
   const login = loginOf(account);
-  const text = [modelWord(model), login && `@${login}`].filter(Boolean).join(" · ");
+  const name = login && accountWord(login);
+  const text = [modelWord(model), name].filter(Boolean).join(" · ");
   if (!text) return null;
-  return { text, title: [model && `Model: ${model}`, login && `Claude account: ${login}`].filter(Boolean).join(" · ") };
+  return { text, title: [model && `Model: ${model}`, name && `Claude account: ${name}`].filter(Boolean).join(" · ") };
 }
 export async function reopenAgent(id: string): Promise<boolean> {
   const r = await chiefFetch(`/api/agents/${id}/reopen`, { method: "POST" }); return r.ok;

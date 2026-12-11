@@ -1,8 +1,8 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeUsage, mergeUsage, mergeAccounts, getUsage, usageWithin, type UsageWindow } from "./usage.js";
+import { normalizeUsage, mergeAccounts, getUsage, usageWithin, type UsageWindow } from "./usage.js";
 
 // Mirrors the real /api/oauth/usage payload: the flat *_opus/*_sonnet fields go
 // null as models get scoped, and the authoritative data lives in `limits[]`.
@@ -98,39 +98,6 @@ describe("normalizeUsage", () => {
   });
 });
 
-describe("mergeUsage", () => {
-  it("merges codex windows after the claude ones", async () => {
-    const claude = normalizeUsage({ limits: [{ kind: "session", percent: 20 }] });
-    expect(claude.ok).toBe(true);
-    const merged = mergeUsage(claude, [{
-      key: "codex:session", label: "Codex · Session", group: "session",
-      percent: 5, severity: "normal", resetsAt: null, active: false,
-    }]);
-    expect(merged.ok).toBe(true);
-    expect((merged as { windows: unknown[] }).windows).toHaveLength(2);
-  });
-
-  it("reports ok when only codex has windows", () => {
-    const merged = mergeUsage({ ok: false, reason: "no-credentials" }, [{
-      key: "codex:session", label: "Codex · Session", group: "session",
-      percent: 5, severity: "normal", resetsAt: null, active: false,
-    }]);
-    expect(merged.ok).toBe(true);
-  });
-
-  it("keeps the claude failure reason when neither source has windows", () => {
-    const merged = mergeUsage({ ok: false, reason: "no-credentials" }, []);
-    expect(merged).toEqual({ ok: false, reason: "no-credentials" });
-  });
-
-  it("keeps the claude windows when codex has none", () => {
-    const claude = normalizeUsage({ limits: [{ kind: "session", percent: 20 }] });
-    expect(mergeUsage(claude, [])).toEqual(claude);
-  });
-});
-
-// Runs against a box with no credentials and a fake codex, so no network call
-// and no real subscription are involved: HOME points at an empty temp dir, which
 const ACCT = (id: string, label = id) => ({ id, label, email: null, loggedIn: true, isDefault: id === "default" });
 const WIN = (key: string, label: string): UsageWindow =>
   ({ key, label, group: "session", percent: 10, severity: "normal", resetsAt: null, active: false });
@@ -168,21 +135,16 @@ describe("mergeAccounts", () => {
   });
 });
 
-// makes the Claude half return no-credentials before it ever reaches fetch().
-// The fake codex records each invocation, so "one spawn, not N" is asserted
-// directly rather than inferred.
+// Runs against a box with no credentials, so no network call and no real
+// subscription are involved: HOME points at an empty temp dir, which makes the
+// read return no-credentials before it ever reaches fetch().
 describe("getUsage single-flight", () => {
   afterEach(() => { vi.unstubAllEnvs(); });
 
   it("coalesces concurrent cold-cache callers into one refresh", async () => {
     const dir = await mkdtemp(join(tmpdir(), "usage-flight-"));
     try {
-      const log = join(dir, "spawns");
-      const bin = join(dir, "codex");
-      await writeFile(bin, `#!/bin/sh\necho spawned >> ${log}\nexit 0\n`, { mode: 0o755 });
-      await writeFile(log, "");
       vi.stubEnv("HOME", dir);
-      vi.stubEnv("CODEX_EXECUTABLE", bin);
 
       const results = await Promise.all(Array.from({ length: 5 }, () => getUsage()));
 
@@ -190,9 +152,6 @@ describe("getUsage single-flight", () => {
       // five discarded. Distinct runs would each build their own result.
       for (const r of results) expect(r).toBe(results[0]);
       expect(results[0]).toEqual({ ok: false, reason: "no-credentials" });
-
-      const spawns = (await readFile(log, "utf8")).trim();
-      expect(spawns === "" ? 0 : spawns.split("\n").length).toBe(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

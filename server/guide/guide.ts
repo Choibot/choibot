@@ -42,7 +42,7 @@ export const LIMIT_RETRY_MS = 10 * 60_000;
 
 const WORKS_WITHOUT = "All steps work from the list.";
 export const OFF_TEXT: Record<GuideOff["why"], string> = {
-  login: `Claude is not logged in on your server. ${WORKS_WITHOUT}`,
+  login: `Claude is not signed in on your server. ${WORKS_WITHOUT}`,
   limit: `Your Claude plan is at its limit. ${WORKS_WITHOUT}`,
   down: `The guide did not answer. ${WORKS_WITHOUT}`,
 };

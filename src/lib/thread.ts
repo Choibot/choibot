@@ -23,7 +23,7 @@ export type ThreadPageRes = {
   lastEntryAt?: number;
   // The background work of the agent (src/lib/bgWork.ts); absent = not known.
   bg?: BgTask[];
-  // How many sub-agents the hooks named in this session (the panel's full list); absent = none.
+  // How many sub-agents the hooks named in this session (GET /api/agents/:id/subagents); absent = none.
   subsTotal?: number;
   // The state of the subagents that the page's steps launched, and of the ones
   // named in `subs` of the request.
@@ -446,6 +446,26 @@ export function runningSubIds(subs: Record<string, SubagentState> | undefined): 
   const ids: string[] = [];
   for (const id in subs) if (subs[id].state === "running" && ids.length < MAX_POLLED_SUBS) ids.push(id);
   return ids;
+}
+
+// The running sub-agents of the server's list (lib/useSubAgents) whose launch is not in the loaded
+// items (an older part of the thread): a launch step made for each, oldest first, so that the chat
+// shows each of them at its end. An open loaded launch with no id yet is matched by its title: one
+// line for one sub-agent.
+export function subsOffPage(items: readonly ThreadItem[] | undefined, listed: readonly SubagentState[] | undefined): Step[] {
+  if (!listed?.length) return [];
+  const seen = new Set<string>();
+  const titles = new Set<string>();
+  for (const it of items ?? []) {
+    if (it.kind !== "step") continue;
+    if (it.agent) seen.add(it.agent);
+    // Only an open launch in the foreground shows as a running line of its own (subView).
+    else if (isSubagentTool(it.tool) && !it.bg && it.end === undefined) titles.add(it.label.replace(/ \(sub-agent\)$/, ""));
+  }
+  return listed
+    .filter((r) => r.state === "running" && !seen.has(r.id) && !titles.has(r.description))
+    .sort((a, b) => (a.start ?? a.last) - (b.start ?? b.last))
+    .map((r) => ({ kind: "step", id: `sub:${r.id}`, ts: r.start ?? r.last, tool: "Agent", label: r.description, agent: r.id }));
 }
 
 // The live line while the agent itself does not run and its subagents do:

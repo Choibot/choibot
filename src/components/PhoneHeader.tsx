@@ -8,15 +8,17 @@ import { BackIcon } from "./SideIcons";
 import { NextStepLine, useNextStep } from "./setup/NextStepLine";
 import s from "./PhoneHeader.module.css";
 
-export function PhoneHeader({ onBack, backLabel = "Back", icon, title, sub, right, extra }: {
+export function PhoneHeader({ onBack, backLabel = "Back", icon, title, sub, right, extra, swipeBack = true }: {
   onBack: () => void; backLabel?: string; icon?: ReactNode; title: ReactNode; sub?: ReactNode; right?: ReactNode; extra?: ReactNode;
+  // false: a swipe does not press this arrow (its back throws away a typed form).
+  swipeBack?: boolean;
 }) {
   const next = useNextStep();
   return (
     <>
     <header className={s.head}>
       <div className={s.line}>
-        <button type="button" className={s.back} onClick={onBack} aria-label={backLabel} title={backLabel}><BackIcon /></button>
+        <button type="button" className={s.back} onClick={onBack} aria-label={backLabel} title={backLabel} data-back-arrow={swipeBack ? "" : undefined}><BackIcon /></button>
         {icon && <span className={s.lead}>{icon}</span>}
         <div className={s.tt}>
           <b className={s.title}>{title}</b>

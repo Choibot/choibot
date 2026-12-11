@@ -95,6 +95,9 @@ export type WorkEvent = { type: "work"; area: string };
 // The goals of the user changed (chief/work/goals.ts): the page of all work re-fetches GET /api/work.
 export type WorkGoalsEvent = { type: "work-goals" };
 
+// The added kinds changed (chief/work/kinds.ts): the page of all work re-fetches GET /api/work.
+export type WorkKindsEvent = { type: "work-kinds" };
+
 // A lead was removed or brought back (chief/leads/remove.ts). The sidebar reads the leads again
 // (GET /api/leads).
 export type LeadsEvent = { type: "leads-changed" };
@@ -119,6 +122,7 @@ export type ConsoleEvent =
   | TourEvent
   | WorkEvent
   | WorkGoalsEvent
+  | WorkKindsEvent
   | LeadsEvent
   | BacklogEvent;
 

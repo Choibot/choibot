@@ -106,12 +106,14 @@ export const WORKER_RULES: readonly Rule[] = [
   { route: "POST /api/messages" },
   { route: "GET /api/messages" },
   { route: "GET /api/messages/peers" },
-  // The services (svc/api.ts): a worker proposes one and reads. The routes that start, stop,
-  // restart or remove one are the person's alone, so no level has them.
+  // The services (svc/api.ts): a worker proposes one and reads; a worker and a lead may ask for the
+  // restart of a running one (agent-restart: a try-restart, one in 10 minutes). The routes that
+  // start, stop, restart or remove one are the person's alone, so no level has them.
   { route: "POST /api/svc/proposals" },
   { route: "GET /api/svc/services" },
   { route: "GET /api/svc/services/:name" },
   { route: "GET /api/svc/services/:name/logs" },
+  { route: "POST /api/svc/services/:name/agent-restart" },
 ];
 
 // A lead: a worker's list, plus its workers (its prompt, server/chief/leads/prompt.ts: agents
@@ -120,7 +122,8 @@ export const WORKER_RULES: readonly Rule[] = [
 // `queue list`: every item, as before (the route filters only a worker's list).
 const LEAD_ITEM_ROUTES: ReadonlySet<RouteKey> = new Set(["GET /api/queue/:id", "GET /api/queue/:id/page"]);
 export const LEAD_RULES: readonly Rule[] = [
-  // A lead reads the services; only a worker proposes one (svc/api.ts refuses a lead).
+  // A lead reads the services and may ask for a restart (D2); only a worker proposes one
+  // (svc/api.ts refuses a lead).
   ...WORKER_RULES.filter((r) => r.route !== "GET /api/agents/:id" && r.route !== "POST /api/svc/proposals" && !LEAD_ITEM_ROUTES.has(r.route)),
   { route: "GET /api/agents/:id", target: "self-or-spawned" },
   { route: "GET /api/queue/:id", target: "own-or-spawned-item" },
@@ -151,6 +154,10 @@ export const LEAD_RULES: readonly Rule[] = [
   { route: "GET /api/lead-work" },
   // `work goals`: the goals of the user, read only (the user alone makes, renames and removes one).
   { route: "GET /api/lead-work/goals" },
+  // `work kinds` and `work kinds add`: the kinds of the console; a lead adds one (the user alone
+  // removes one). A worker has neither.
+  { route: "GET /api/lead-work/kinds" },
+  { route: "POST /api/lead-work/kinds" },
   { route: "POST /api/lead-work/items" },
   { route: "POST /api/lead-work/items/:id" },
   { route: "POST /api/lead-work/items/:id/link" },

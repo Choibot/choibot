@@ -11,10 +11,11 @@ export type WidgetWidth = number | "wide";
 export type WidgetStatus = { at: number; ok: boolean; mode: "script" | "agent"; error?: string };
 // Mirrors server/widgets/store.ts. kind: "parts" when the folder has parts.json, else "html".
 // htmlMtime: the mtime of the look file (parts.json for kind parts, else widget.html).
+// service: the name of the service in the widget's meta.json (server/svc), or null.
 export type WidgetInfo = {
   id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
-  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null;
+  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null; service?: string | null;
 };
 // The css and the js of the widget kit (server/widgets/kit.ts).
 export type WidgetKit = { css: string; js: string };
@@ -75,6 +76,12 @@ export async function askWidget(agentId: string, wid: string, body: { text: stri
   await request(url(agentId, wid, "/ask"), send("POST", body));
 }
 
+// choibot.service("restart"): with no `confirmed` the console answers 428 with the bar's text and the
+// service's name from its record; the confirmed call sends that name back.
+export async function serviceWidget(agentId: string, wid: string, body: { verb: "restart"; name?: string; confirmed?: true }): Promise<void> {
+  await request(url(agentId, wid, "/service"), send("POST", body));
+}
+
 export async function putWidgetState(agentId: string, wid: string, state: unknown): Promise<void> {
   await request(url(agentId, wid, "/state"), send("PUT", { state }));
 }
@@ -96,12 +103,13 @@ export type WidgetApi = {
   refresh(agentId: string, wid: string, body: { args?: unknown; confirmed?: true }): Promise<RefreshReply>;
   action(agentId: string, wid: string, name: string, args?: unknown): Promise<unknown>;
   ask(agentId: string, wid: string, body: { text: string; confirmed?: true }): Promise<void>;
+  service(agentId: string, wid: string, body: { verb: "restart"; name?: string; confirmed?: true }): Promise<void>;
   putState(agentId: string, wid: string, state: unknown): Promise<void>;
   putUi(agentId: string, wid: string, ui: { width?: unknown; height?: unknown; autoRefresh?: unknown }): Promise<void>;
 };
 
 export const widgetApi: WidgetApi = {
-  refresh: refreshWidget, action: widgetAction, ask: askWidget, putState: putWidgetState, putUi: putWidgetUi,
+  refresh: refreshWidget, action: widgetAction, ask: askWidget, service: serviceWidget, putState: putWidgetState, putUi: putWidgetUi,
 };
 
 // ---- frame ----
@@ -136,6 +144,7 @@ export function bootstrapScript(nonce: string): string {
     refresh: function (args) { return call("refresh", args); },
     action: function (name, args) { return call("action", { name: name, args: args }); },
     ask: function (text) { return call("ask", text).then(function () {}); },
+    service: function (verb) { return call("service", verb).then(function () {}); },
     setState: function (obj) { return call("setState", obj).then(function () { choibot.state = obj; }); },
     resize: function (size) { return call("resize", size || {}).then(function () {}); },
     setAutoRefresh: function (seconds) { return call("setAutoRefresh", seconds === undefined ? null : seconds).then(function () {}); }
@@ -275,25 +284,37 @@ export function onFrameLoad(loads: number): { loads: number; navigated: boolean 
 export type CallDeps = {
   agentId: string;
   widgetId: string;
-  // Shows the confirm bar with the exact text; true = Send, false = Cancel.
-  confirm: (text: string) => Promise<boolean>;
+  // Shows the confirm bar with the exact text and its one press (default "Send"); true = the press,
+  // false = Cancel.
+  confirm: (text: string, press?: string) => Promise<boolean>;
   onRefreshed?: (r: RefreshReply) => void;
   onUiChanged?: () => void;
   api?: WidgetApi;
 };
 
-// A frame-started refresh (agent mode) or ask is never confirmed by the
+// The press of the confirm bar is off for this long after the bar opens, so a widget cannot open
+// the bar under a click it baited and have that click land on the press.
+export const CONFIRM_ARM_MS = 600;
+export function pressArmed(shownAt: number, now: number): boolean {
+  return now - shownAt >= CONFIRM_ARM_MS;
+}
+
+// A frame-started refresh (agent mode), ask or service restart is never confirmed by the
 // frame: the server answers 428 with the exact text, the user sees it in the
-// confirm bar, and only Send repeats the call with confirmed: true.
-async function withConfirm<T>(sendIt: (confirmed: boolean) => Promise<T>, confirm: (text: string) => Promise<boolean>): Promise<T> {
+// confirm bar, and only its press repeats the call with confirmed: true (and the 428's body,
+// for a value that the server gave, such as a service's name).
+async function withConfirm<T>(
+  sendIt: (confirmed: boolean, asked: Record<string, unknown>) => Promise<T>,
+  confirm: CallDeps["confirm"], press?: string,
+): Promise<T> {
   try {
-    return await sendIt(false);
+    return await sendIt(false, {});
   } catch (e) {
     if (!(e instanceof WidgetApiError) || e.status !== 428) throw e;
     const text = typeof e.body.text === "string" ? e.body.text : "";
     if (!text) throw new Error("confirm text missing");
-    if (!(await confirm(text))) throw new Error("cancelled");
-    return sendIt(true);
+    if (!(await (press === undefined ? confirm(text) : confirm(text, press)))) throw new Error("cancelled");
+    return sendIt(true, e.body);
   }
 }
 
@@ -324,6 +345,18 @@ export async function handleFrameCall(
         await withConfirm(
           (confirmed) => api.ask(agentId, wid, confirmed ? { text, confirmed: true } : { text }),
           deps.confirm,
+        );
+        return undefined;
+      }
+      case "service": {
+        // Only a restart, of the service that the widget's meta.json names; the bar's text and the
+        // name come from the console (the 428), never from the frame.
+        if (call.args !== "restart") throw new Error('only choibot.service("restart")');
+        await withConfirm(
+          (confirmed, asked) => api.service(agentId, wid, confirmed
+            ? { verb: "restart", name: typeof asked.name === "string" ? asked.name : "", confirmed: true }
+            : { verb: "restart" }),
+          deps.confirm, "Restart",
         );
         return undefined;
       }
@@ -358,10 +391,10 @@ export function mergeHistory(prev: HistoryEntry[], incoming: HistoryEntry[]): Hi
   return [...prev, ...incoming.filter((e) => e.at > last)].slice(-HISTORY_KEEP);
 }
 
-// Spec "User-facing behavior" 7: only with a script, a period, and while the
-// strip is expanded and the tab visible (`active`).
+// Spec "User-facing behavior" 7: only with a script (or a service: the console reads it), a
+// period, and while the strip is expanded and the tab visible (`active`).
 export function autoRefreshSeconds(info: WidgetInfo, active: boolean): number | null {
-  if (!active || !info.hasRefresh || !info.autoRefresh) return null;
+  if (!active || !(info.hasRefresh || info.service) || !info.autoRefresh) return null;
   return Math.max(30, info.autoRefresh);
 }
 

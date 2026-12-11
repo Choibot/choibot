@@ -18,6 +18,16 @@ describe("the site rule", () => {
   });
 });
 
+describe("the live example rule", () => {
+  it("is once in each prompt, right after the site rule", () => {
+    const live = 'An item of any other kind can carry a live example: "live":{"dir":"<folder with index.html>"}; '
+      + "the ticket shows one line that opens the copy in a new tab, it never answers the ticket, and the rules of a site apply (relative links).";
+    for (const p of [queueAgentPrompt("CLI"), queueRolePrompt("CLI")]) {
+      expect(p.split(SITE_RULE + " " + live)).toHaveLength(2);
+    }
+  });
+});
+
 describe("queueRolePrompt", () => {
   // The answered item keeps the copy of the old version, so the user sees the new one only in a new item.
   it("orders a new doc item for the new version after a change request, and one open item per document", () => {

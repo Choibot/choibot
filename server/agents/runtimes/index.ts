@@ -6,6 +6,8 @@ import type { AgentRecord, AgentRuntimeId } from "../store.js";
 import { claudeRuntime } from "./claude.js";
 import { codexRuntime } from "./codex.js";
 import type { AgentRuntime } from "./types.js";
+import { runtimeList } from "../switches.mjs";
+import { DEFAULT_RUNTIMES, RUNTIMES as CATALOG } from "../../../src/lib/runtimes.js";
 
 // Keyed by AgentRuntimeId (not plain string) so `isRuntimeId` narrows an
 // untrusted body field straight to the record's own type — no cast at the
@@ -36,3 +38,12 @@ export function isRuntimeId(v: unknown): v is AgentRuntimeId {
 export * from "./types.js";
 export { claudeRuntime } from "./claude.js";
 export { codexRuntime } from "./codex.js";
+
+// The runtimes that a new agent can run on: the switch AGENT_RUNTIMES (switches.mjs), else the
+// catalog's default (src/lib/runtimes.ts), the same rule in both places. Only ids of the catalog;
+// Claude is always on (the console's own agents run on it).
+export function runtimesOn(env: Record<string, string | undefined> = process.env): AgentRuntimeId[] {
+  const list = runtimeList(env) ?? [...DEFAULT_RUNTIMES];
+  const known = list.filter((id): id is AgentRuntimeId => isRuntimeId(id) && CATALOG.some((r) => r.id === id));
+  return known.includes("claude") ? known : ["claude", ...known];
+}

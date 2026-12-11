@@ -157,9 +157,25 @@ describe("GET /api/agents/:id/thread", () => {
   });
 
   it("answers ok:false when there is no session file to read", async () => {
-    expect((await get("/api/agents/codex1/thread")).json()).toMatchObject({ ok: false, reason: "runtime", status: "running" });
+    // A Codex worker reads the console's own thread file (codexthread.ts): none yet here.
+    vi.stubEnv("AGENT_HEADLESS_DIR", join(base, "headless"));
+    expect((await get("/api/agents/codex1/thread")).json()).toMatchObject({ ok: false, reason: "no-file", status: "running" });
     expect((await get("/api/agents/nosession/thread")).json()).toMatchObject({ ok: false, reason: "no-session" });
     expect((await get("/api/agents/nofile/thread")).json()).toMatchObject({ ok: false, reason: "no-file" });
+  });
+
+  it("a Codex worker: reads the console's own thread file of the agent, with the agent's id as its session", async () => {
+    vi.stubEnv("AGENT_HEADLESS_DIR", join(base, "headless"));
+    const dir = join(base, "headless", "threads");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, "codex1.jsonl"), [userLine("cu1", "fix the bug"), sayLine("ca1", "Done.")].join("\n") + "\n", { mode: 0o600 });
+    const body = (await get("/api/agents/codex1/thread")).json();
+    expect(body).toMatchObject({ ok: true, sessionId: "codex1", status: "running" });
+    expect(body.items).toEqual([
+      { kind: "user", id: "cu1", ts: Date.parse(stamp), text: "fix the bug" },
+      { kind: "assistant", id: "ca1", ts: Date.parse(stamp), text: "Done." },
+    ]);
+    await rm(dir, { recursive: true, force: true });
   });
 
   it("never reads a path built from a session id that is not filename-shaped", async () => {

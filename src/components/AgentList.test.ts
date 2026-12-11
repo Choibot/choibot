@@ -90,6 +90,21 @@ describe("the sidebar rows and the rooms of the tour", () => {
     expect(work(2, at({ tour: true, allOpen: false, rooms: ["setup", "queue"], hints: {} }))).toContain("data-work-row");
   });
 
+  it("the Usage row: after the Work row, before the Fleet master, in the room of the usage meter", () => {
+    const use = (selected: boolean, rooms?: RoomsProp) => renderToStaticMarkup(createElement(AgentList, {
+      selected: null, onSelect: () => {}, queue: { ...row, open: 0, byAgent: {} }, work: { ...row, waits: 0 },
+      usage: { ...row, selected }, master: row, github: row, recurring: { ...row, needs: null }, server: { ...row, level: null }, rooms,
+    }));
+    const html = use(false);
+    expect(html).toMatch(/data-work-row[\s\S]*data-usage-row[\s\S]*>Usage<[\s\S]*Fleet master/);
+    expect(html).not.toMatch(/data-usage-row[^>]*>\s*<button[^>]*aria-current/);
+    expect(use(true)).toMatch(/data-usage-row[^>]*>\s*<button[^>]*aria-current="true"/);
+    // No row with no data, and none before the room of the usage meter opens.
+    expect(draw()).not.toContain("data-usage-row");
+    expect(use(false, at({ tour: true, allOpen: false, rooms: ["setup", "queue"], hints: {} }))).not.toContain("data-usage-row");
+    expect(use(false, at({ tour: true, allOpen: false, rooms: ["setup", "usage"], hints: {} }))).toContain("data-usage-row");
+  });
+
   it("the Agents room: its heading, and its line under the heading when no worker row shows", () => {
     const closed = draw(at({ tour: true, allOpen: false, rooms: ["setup"], hints: {} }));
     expect(closed).not.toContain("No agents yet.");
@@ -314,7 +329,7 @@ describe("a narrow row: the name first, then the model, and the clock and the co
         reminders: { byAgent: { w1: next, "lead-shop": { ...next, id: "r2" } }, now: 0, paired: false },
       }));
     } finally { fake.leads = []; fake.other = []; }
-    const words = { "data-lead-row=\"lead-shop\"": ["shop", "fable"], "data-open-agent=\"w1\"": ["A long name of a worker", "sonnet-5-5", "New", "Codex", "at a limit"] };
+    const words = { "data-lead-row=\"lead-shop\"": ["shop", "Fable"], "data-open-agent=\"w1\"": ["A long name of a worker", "Sonnet", "New", "Codex", "at a limit"] };
     for (const [at, want] of Object.entries(words)) {
       const r = html.slice(html.indexOf(at));
       const line = /<span class="[^"]*line[^"]*">((?:<span[^>]*>[^<]*<\/span>)+)<\/span><\/button>/.exec(r);

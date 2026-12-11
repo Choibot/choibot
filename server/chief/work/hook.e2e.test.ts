@@ -14,6 +14,7 @@ import { DeviceStore } from "../auth.js";
 import { makeGate } from "../gate.js";
 import { factsFor, registerWorkApi } from "./api.js";
 import { GOALS_FILE, GoalStore } from "./goals.js";
+import { KINDS_FILE, KindStore } from "./kinds.js";
 import { addItem } from "./ops.js";
 import { WorkStore } from "./store.js";
 import { contextText } from "./text.js";
@@ -49,6 +50,7 @@ beforeEach(async () => {
     gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices, agents } }),
     store, agents, queue, areas: async () => ["app"], notify: () => {}, cli: "tool", now: () => NOW, log: () => {},
     goals: new GoalStore({ file: join(dir, GOALS_FILE), now: () => NOW }),
+    kinds: new KindStore({ file: join(dir, KINDS_FILE), now: () => NOW }),
   });
   await app.listen({ port: 0, host: "127.0.0.1" });
   port = (app.server.address() as { port: number }).port;

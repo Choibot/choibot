@@ -3,7 +3,7 @@
 // wrote, ids, counts, dates and console words go in: never a ticket title, an answer or a worker label.
 // A goal name is the user's text.
 import { oneLine } from "../../text.js";
-import { WORK_KINDS, type Goal, type WorkKind, type WorkRow, type WorkView } from "./types.js";
+import { WORK_KINDS, type Goal, type KindRef, type WorkRow, type WorkView } from "./types.js";
 
 export const DAY_MS = 86_400_000;
 export const CONTEXT_ROWS_MAX = 40;
@@ -78,7 +78,7 @@ export function contextText(view: WorkView, o: { cli: string; goals?: Goal[] }):
 const days = (n: number): string => `${n} day${n === 1 ? "" : "s"}`;
 
 // A label change of the user: undefined = not changed, null = cleared.
-export type LabelChange = { kind?: WorkKind | null; goal?: Pick<Goal, "id" | "name"> | null };
+export type LabelChange = { kind?: KindRef | null; goal?: Pick<Goal, "id" | "name"> | null };
 
 export const lines = {
   userAdded: (id: string, title: string): string => `[work] The user added ${id}: "${line(title)}". It is an order.`,
@@ -97,7 +97,7 @@ export const lines = {
   userTop: (id: string): string => `[work] The user moved ${id} to the top of your list.`,
   labelAsk: (n: number, cli: string): string =>
     `[work] ${n === 1 ? "1 open item has" : `${n} open items have`} no kind. Give each one a kind, and a goal where one fits: `
-    + `\`${cli} work set <id>\` with {"kind": "bug", "goal": "g2"} on stdin (kinds: ${WORK_KINDS.join(", ")}; \`${cli} work goals\` lists the goals).`,
+    + `\`${cli} work set <id>\` with {"kind": "bug", "goal": "g2"} on stdin (kinds: ${WORK_KINDS.join(", ")}; \`${cli} work kinds\` lists the rest; \`${cli} work goals\` lists the goals).`,
   merged: (id: string, pr: number): string => `[work] ${id} is done: pull request #${pr} merged. If work is left, add an item.`,
   late: (itemIds: string[], ticketIds: string[], cli: string): string => {
     const parts: string[] = [];

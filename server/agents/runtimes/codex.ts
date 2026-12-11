@@ -1,193 +1,137 @@
-// server/agents/runtimes/codex.ts — the ChatGPT Codex runtime.
+// server/agents/runtimes/codex.ts — the Codex runtime: a worker with no terminal, through the turn
+// runner (turn-runner.cjs). The console starts `node -e <runner> -- turn <json>` in the holder of
+// the worker (basic protection) or through the helper's `hspawn` (strong protection); the runner
+// starts one `codex exec --json` per turn and speaks the console's side of Claude's message stream
+// (headless/stream.ts). Codex has no hooks: the wiring posts the hooks of its status
+// (headless/wiring.ts). A Codex agent never runs in a terminal.
 //
-// Codex configures itself entirely through CODEX_HOME (see codex-home.ts), so
-// unlike Claude there is no per-agent settings FLAG — the settings are the
-// environment. `--dangerously-bypass-approvals-and-sandbox` is the counterpart
-// of Claude's `--dangerously-skip-permissions`: the console is already the trust
-// boundary (loopback bind, tailnet-only reach), so the inner sandbox is
-// redundant and would only block the agent from its own worktree.
-import { constants } from "node:fs";
-import { lstat, open, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
-import type { AgentRuntime, ArgOpts, Preset, PrepareResult } from "./types.js";
-import { buildCodexHome } from "./codex-home.js";
-import { parseRolloutPlan } from "./codex-plan.js";
+// The program: the vendor's npm package, pinned in package.json and the lockfile. The console
+// starts the binary of its platform part by its absolute path (codexBin). Only the part of the
+// server's platform installs (each part has its "os" and "cpu"). CODEX_EXECUTABLE (an absolute
+// path) is for tests: the made-up program of testdata/fake-codex.cjs. Only with it, CODEX_TEST_HOME (an
+// absolute path) gives the Codex folder of a test instance (else: ~/.codex-agents of the account).
+//
+// RESTS ON THE PACKAGE LISTING, NOT ON A REAL RUN (the real-tool tests C1-C8 come later): the
+// folder of the binary in a platform part (vendor/<target>/bin/codex), the folder of its search
+// tool (vendor/<target>/codex-path), and that the agents' account can read the release's
+// node_modules (C4).
+import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join } from "node:path";
 import { hookToStatus } from "../hooks.js";
-import { hardenedDeployment } from "../../chief/hardened.js";
-import { names } from "../../names.mjs";
-import { isClone } from "../agentclone.js";
+import type { AgentRuntime, ArgOpts, Preset } from "./types.js";
 
-const BYPASS = "--dangerously-bypass-approvals-and-sandbox";
-// Required, not optional. Measured against an identically installed hook
-// plugin: with the flag the hooks fire, without it they are SILENTLY skipped —
-// no warning, no error, a run that looks normal. Status reporting depends on it.
-const HOOK_TRUST = "--dangerously-bypass-hook-trust";
+// The runner's code: one argument of `hspawn`. The helper takes an argument of at most 131071
+// bytes with no control character but LF and TAB (deploy/choibot-agent-exec TEXT_MAX, text_ok).
+export const ARG_MAX = 131_071;
+export const RUNNER_CODE = readFileSync(new URL("./turn-runner.cjs", import.meta.url), "utf8");
+// The JSON of the runner is a second argument: the agent's own text is in it. A longer one is
+// refused with one line (a limit of this cut: the text goes in the argument, not in a file).
+export const RUNNER_JSON_MAX = 120_000;
+export const RUNNER_JSON_TOO_LARGE = "The instructions of this agent are too long for a Codex worker.";
+// The id of the sign-in's run on the host of the workers (wiring.ts loginHost): never an agent id
+// (an agent id is a UUID).
+export const CODEX_LOGIN_ID = "codex-login";
 
-export function buildCodexArgs(preset: Preset, opts: ArgOpts = {}): string[] {
-  const args: string[] = [];
-  // `resume` is a SUBCOMMAND, not a flag, so it and its session id must lead.
-  if (opts.resume) args.push("resume", opts.resume);
-  if (opts.cwd) args.push("-C", opts.cwd);
-  if (preset.model) args.push("--model", preset.model);
-  args.push(BYPASS, HOOK_TRUST);
-  if (opts.prompt && opts.prompt.trim()) args.push(opts.prompt);
-  return args;
+const TARGETS: Record<string, string> = {
+  "linux-x64": "x86_64-unknown-linux-musl",
+  "linux-arm64": "aarch64-unknown-linux-musl",
+  "darwin-x64": "x86_64-apple-darwin",
+  "darwin-arm64": "aarch64-apple-darwin",
+};
+
+export type CodexProgram = { bin: string; version: string | null; pathDir: string | null; home?: string };
+
+let found: { key: string; prog: CodexProgram | null } | null = null;
+
+// The Codex program of this console, or null (no part for this platform, or not installed).
+// Read once per value of CODEX_EXECUTABLE.
+export function codexProgram(env: Record<string, string | undefined> = process.env): CodexProgram | null {
+  const over = env.CODEX_EXECUTABLE?.trim() ?? "";
+  const home = over ? env.CODEX_TEST_HOME?.trim() ?? "" : "";
+  const key = `${over}|${home}|${process.platform}-${process.arch}`;
+  if (found?.key === key) return found.prog;
+  found = { key, prog: over ? overrideProgram(over, home) : packageProgram() };
+  return found.prog;
 }
 
-// The transcript path arrives inside a hook payload, is persisted to the agent
-// record, and is later opened and parsed (canResume stats it, readPlan reads
-// it). Whoever holds the agent's hook token therefore names a file the console
-// will read on its own behalf, so "absolute" is the floor and not the whole
-// check — /proc/self/environ and /dev/urandom are absolute too. Narrow it to
-// what a Codex rollout actually looks like, at this single write site, the same
-// way hooks.ts narrows the session id. A future rollout format that breaks the
-// suffix costs a cold start, never a bad read.
-const MAX_PATH = 4096; // PATH_MAX; longer is a payload trying something, not a path
-// Same 1 MB ceiling server/files/api.ts puts on a file preview: one number for
-// "the most of a file this console will ever pull into memory for the UI".
-const MAX_PLAN_BYTES = 1024 * 1024;
-function isRollout(p: unknown): p is string {
-  return typeof p === "string" && p.length > 0 && p.length <= MAX_PATH
-    && !p.includes("\0") && isAbsolute(p) && p.endsWith(".jsonl");
+function overrideProgram(bin: string, home: string): CodexProgram | null {
+  if (!isAbsolute(bin) || !isFile(bin)) return null;
+  return { bin, version: null, pathDir: null, ...(isAbsolute(home) ? { home } : {}) };
 }
 
-function sessionsRoot(rec: Parameters<AgentRuntime["readPlan"]>[0]): string {
-  return rec.repo
-    ? join(rec.worktree, names().repoFolder, "codex-home", "sessions")
-    : join(rec.worktree, names().agentsFolder, rec.id, "codex-home", "sessions");
-}
-
-async function safeRolloutPath(rec: Parameters<AgentRuntime["readPlan"]>[0]): Promise<string | null> {
-  // Never a path in an agent's own clone (strong protection; a Codex agent has none: spawn refuses).
-  if (isClone(rec)) return null;
-  if (!rec.transcriptPath || !isRollout(rec.transcriptPath)) return null;
+function packageProgram(): CodexProgram | null {
+  const target = TARGETS[`${process.platform}-${process.arch}`];
+  if (!target) return null;
   try {
-    // Resolve both paths before comparing them. This rejects parent-directory
-    // symlinks that leave the agent's own Codex session directory.
-    const root = await realpath(sessionsRoot(rec));
-    const target = await realpath(rec.transcriptPath);
-    const rel = relative(root, target);
-    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-      return null;
-    }
-    // The resolved-parent check protects containment. Reject the final symlink
-    // too, so a rollout name cannot act as an alias for another file.
-    if ((await lstat(rec.transcriptPath)).isSymbolicLink()) return null;
-    return target;
+    const req = createRequire(import.meta.url);
+    const main = req.resolve("@openai/codex/package.json");
+    const version = versionOf(main);
+    const part = createRequire(main).resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`);
+    const vendor = join(dirname(part), "vendor", target);
+    const bin = join(vendor, "bin", "codex");
+    if (!isFile(bin)) return null;
+    const pathDir = join(vendor, "codex-path");
+    return { bin, version, pathDir: isDir(pathDir) ? pathDir : null };
   } catch {
     return null;
   }
 }
 
-// `preset.effort` and `preset.systemPrompt` are deliberately dropped: Codex
-// takes reasoning effort from config, not argv, and has no system-prompt flag —
-// the system prompt travels through the generated AGENTS.md instead.
+function versionOf(file: string): string | null {
+  try {
+    const v = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
+    return typeof v === "string" ? v : null;
+  } catch { return null; }
+}
+
+function isFile(p: string): boolean { try { return statSync(p).isFile(); } catch { return false; } }
+function isDir(p: string): boolean { try { return statSync(p).isDirectory(); } catch { return false; } }
+
+// The runner's JSON (turn-runner.cjs reads it from argv). `id` names the agent's profile.
+export function runnerJson(cfg: Record<string, unknown>): string {
+  const json = JSON.stringify(cfg);
+  if (Buffer.byteLength(json, "utf8") > RUNNER_JSON_MAX) throw new Error(RUNNER_JSON_TOO_LARGE);
+  return json;
+}
+
+// The args of `node` for one mode of the runner.
+export function runnerArgs(mode: "turn" | "login" | "status" | "logout", cfg: Record<string, unknown>): string[] {
+  return ["-e", RUNNER_CODE, "--", mode, runnerJson(cfg)];
+}
+
+export function buildCodexArgs(preset: Preset, opts: ArgOpts = {}): string[] {
+  const prog = codexProgram();
+  if (!prog) throw new Error(CODEX_MISSING);
+  return runnerArgs("turn", {
+    bin: prog.bin,
+    ...(prog.pathDir ? { pathDir: prog.pathDir } : {}),
+    ...(prog.home ? { home: prog.home } : {}),
+    ...(opts.id ? { id: opts.id } : {}),
+    ...(preset.model ? { model: preset.model } : {}),
+    ...(opts.resume ? { thread: opts.resume } : {}),
+    ...(preset.systemPrompt ? { instructions: preset.systemPrompt } : {}),
+    ...(prog.version ? { version: prog.version } : {}),
+  });
+}
+
+export const CODEX_MISSING = "The Codex program is not on this server.";
+
+// A Codex thread id (the runner says it at each init): as the runner's THREAD_RE.
+const THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+
 export const codexRuntime: AgentRuntime = {
   id: "codex",
-  bin: () => process.env.CODEX_EXECUTABLE ?? "codex",
-  async prepare(rec, ctx): Promise<PrepareResult> {
-    // Hardened (ruling 2c-7-a): buildCodexHome writes by path inside the
-    // agent-writable worktree, and its console-owned 0700 home could not be
-    // read by the agent uid anyway. Refused before any write.
-    if (hardenedDeployment()) {
-      throw new Error(`[chief] ${rec.id}: codex agents are not supported in a hardened deployment yet`);
-    }
-    const { home, skills, skippedMcp, hooks } = await buildCodexHome(rec, ctx);
-    if (skippedMcp.length) {
-      console.log(`[codex] ${rec.id}: skipped unsupported mcp servers: ${skippedMcp.join(", ")}`);
-    }
-    // A failed registration is not fatal — the agent runs, but reports no
-    // status — so say so loudly rather than leaving a silent idle agent.
-    if (!hooks) console.error(`[codex] ${rec.id}: hook plugin did NOT register; status will not update`);
-    console.log(`[codex] ${rec.id}: ${skills} skills shared into ${home}`);
-    // Codex has no settings flag: CODEX_HOME *is* the settings.
-    return { env: { CODEX_HOME: home } };
-  },
+  // The runner is plain Node. The helper starts the bare word from the agents' PATH; the wiring
+  // gives the local holder the console's own node (process.execPath).
+  bin: () => "node",
+  // Nothing to place: the runner makes the Codex folder of the account and the agent's profile.
+  async prepare() { return {}; },
   buildArgs: buildCodexArgs,
-
-  // Codex emits the same hook event names and payload fields as Claude Code —
-  // verified against a live run, payloads captured in the hooks-findings spec —
-  // so the mapping is shared rather than duplicated, including its
-  // filename-shaped session-id guard. The one addition is transcript_path,
-  // which Codex hands us outright: no directory walk needed to find the
-  // session's rollout file.
-  hookToStatus(payload) {
-    const base = hookToStatus(payload);
-    // An unrecognized event yields nothing at all; do not smuggle a path in
-    // through one.
-    if (!Object.keys(base).length) return base;
-    const p = payload.transcript_path;
-    return isRollout(p) ? { ...base, transcriptPath: p } : base;
-  },
-
-  async canResume(rec) {
-    // `codex resume <id>` needs both the id and its rollout still on disk.
-    // Missing either means cold-start in the worktree, where the diffs survive —
-    // the same trade the Claude path makes with a missing transcript.
-    if (!rec.sessionId) return false;
-    // Resolve containment before checking the target type. A FIFO or device at
-    // the path would otherwise exist but could hang or flood a later reader.
-    const rollout = await safeRolloutPath(rec);
-    if (!rollout) return false;
-    try { return (await stat(rollout)).isFile(); } catch { return false; }
-  },
-
-  async readPlan(rec) {
-    // The rollout path comes from the hook payload (Task 8), so there is nothing
-    // to search for. No path yet — the agent has not started a turn — is a
-    // normal empty state, exactly like a Claude agent with no tasks dir.
-    const rollout = await safeRolloutPath(rec);
-    if (!rollout) return [];
-    let fh: Awaited<ReturnType<typeof open>> | null = null;
-    try {
-      // O_NONBLOCK, then fstat the HANDLE rather than stat'ing the path: the
-      // `.jsonl` suffix check at the write site vets a name, never the target,
-      // so a symlink to a FIFO clears it. That is not merely a slow request —
-      // fsPromises.open runs on the libuv threadpool (4 threads by default) and
-      // an open() blocked on a writer-less FIFO holds its slot forever. The
-      // Plan rail polls, so four polls of one poisoned transcriptPath exhaust
-      // the pool and every unrelated fs, dns and crypto call in the process
-      // stalls behind it — one bad hook payload takes the whole console down.
-      // Non-blocking open returns straight away, fstat then rejects anything
-      // that is not a regular file (FIFO, device, directory). Fstat'ing the
-      // handle also leaves no stat→open window for the path to be swapped.
-      fh = await open(
-        rollout,
-        constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
-      );
-      const st = await fh.stat();
-      if (!st.isFile()) return [];
-      // Read the TAIL, not a prefix: each update_plan replaces the whole plan,
-      // so a capped prefix would pin the rail to the agent's first guess while
-      // the tail always holds the current one.
-      //
-      // The window is backed up ONE byte past the cap when it truncates, so the
-      // byte before the window is visible inside it. Without that, a window that
-      // happens to open exactly on a record boundary looks identical to one that
-      // opens mid-record, and the partial-line drop below would throw away a
-      // complete record — losing the plan outright when that record is the last
-      // update_plan. With it, a boundary-aligned window starts with "\n", so the
-      // drop consumes just that byte and keeps the record.
-      const over = st.size > MAX_PLAN_BYTES;
-      const start = over ? st.size - MAX_PLAN_BYTES - 1 : 0;
-      const buf = Buffer.allocUnsafe(over ? MAX_PLAN_BYTES + 1 : st.size);
-      // read() may come up short; a short read would truncate the END of the
-      // buffer, which on a tail read is the newest plan — the exact thing this
-      // design exists to keep. Loop until the window is full or the file ends.
-      let filled = 0;
-      while (filled < buf.length) {
-        const { bytesRead } = await fh.read(buf, filled, buf.length - filled, start + filled);
-        if (bytesRead <= 0) break; // EOF, or the file shrank under us
-        filled += bytesRead;
-      }
-      const text = buf.subarray(0, filled).toString("utf8");
-      // A truncated window may start mid-record; drop that partial first line
-      // (parseRolloutPlan would skip it anyway, this just says so out loud).
-      return parseRolloutPlan(start === 0 ? text : text.slice(text.indexOf("\n") + 1));
-    } catch {
-      return [];
-    } finally {
-      await fh?.close().catch(() => {});
-    }
-  },
+  // The wiring posts SessionStart (a new thread), UserPromptSubmit (a turn takes a message) and
+  // Stop (the end of a turn): the same map as Claude's hooks.
+  hookToStatus,
+  async canResume(rec) { return typeof rec.sessionId === "string" && THREAD_RE.test(rec.sessionId); },
+  // No plan rail in this cut (the `todo_list` lines show in the thread).
+  async readPlan() { return []; },
 };

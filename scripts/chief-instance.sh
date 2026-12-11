@@ -16,7 +16,8 @@
 # up and restart write instance.env from these in the caller's env (give them
 # again on every restart that needs them; an unset one is dropped):
 # CHIEF_ENABLED (default 1), CHIEF_USER_AUTH (default log), CHIEF_FAKE_DISTILL,
-# CHIEF_FAKE_SELFTEST, CHIEF_AGENT_UID, AGENT_HEADLESS (=1 only), CHIEF_REAL_CLAUDE (with
+# CHIEF_FAKE_SELFTEST, CHIEF_AGENT_UID, AGENT_HEADLESS (=1 only), CODEX_EXECUTABLE (absolute: the
+# made-up codex of the tests; its Codex folder is <root>/codex-home), AGENT_RUNTIMES, CHIEF_REAL_CLAUDE (with
 # CLAUDE_CONFIG_DIR), and for a test bot CHIEF_TEST_BOT_TOKEN with
 # CHIEF_TEST_USER_ID, CHIEF_TEST_MASTER_CHAT_ID, CHIEF_TEST_MASTER_THREAD_ID,
 # CHIEF_TEST_CRON_CHAT_ID, CHIEF_TEST_CRON_THREAD_ID (the topic of the recurring results),
@@ -24,6 +25,8 @@
 # from the root path, see unit_tag),
 # and CHIEF_TEST_QUIET_PRESENT_MS, CHIEF_TEST_QUIET_BLOCKED_MS (shorter
 # windows of the quiet master, server/master/quiet.ts; test only), and
+# CHOIBOT_SLACK_API=http://127.0.0.1:<port> with CHOIBOT_SLACK_CLIENT_ID (a made-up Slack server
+# for the Slack add-on), and
 # CHIEF_TEST_TELEGRAM_API=http://127.0.0.1:<port> (a fake Bot API for every
 # Telegram client of the instance; give it with a made-up CHIEF_TEST_BOT_TOKEN), and
 # CHIEF_TEST_ENV_FILE=<root>/<file> (the .env the Settings form writes and the server reads), and
@@ -288,6 +291,18 @@ render_env() {
     # instance's data dir (XDG_DATA_HOME above).
     if [ "${AGENT_HEADLESS:-}" = 1 ]; then put AGENT_HEADLESS 1; fi
     if [ -n "${AGENT_HOME_ROOT:-}" ]; then put AGENT_HOME_ROOT "$AGENT_HOME_ROOT"; fi
+    # Codex workers (server/agents/runtimes/codex.ts): the made-up program of the tests (an absolute
+    # path of a file), its Codex folder inside <root>, and the list of runtimes.
+    if [ -n "${CODEX_EXECUTABLE:-}" ]; then
+      case "$CODEX_EXECUTABLE" in /*) ;; *) die "refusing CODEX_EXECUTABLE '$CODEX_EXECUTABLE': it must be an absolute path" ;; esac
+      [ -f "$CODEX_EXECUTABLE" ] || die "refusing CODEX_EXECUTABLE '$CODEX_EXECUTABLE': no such file"
+      put CODEX_EXECUTABLE "$CODEX_EXECUTABLE"
+      put CODEX_TEST_HOME "$ROOT/codex-home"
+    fi
+    if [ -n "${AGENT_RUNTIMES:-}" ]; then
+      [[ $AGENT_RUNTIMES =~ ^[a-z,]+$ ]] || die "refusing AGENT_RUNTIMES '$AGENT_RUNTIMES'"
+      put AGENT_RUNTIMES "$AGENT_RUNTIMES"
+    fi
     # The second account of strong protection (server/chief/chiefaccount.ts), for the test of its
     # sign-in: its uid, and the Claude and dtach folders inside <root> only.
     local ck
@@ -325,6 +340,13 @@ render_env() {
       [[ $CHIEF_TEST_TELEGRAM_API =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || die "refusing CHIEF_TEST_TELEGRAM_API '$CHIEF_TEST_TELEGRAM_API': it must be http://127.0.0.1:<port>"
       put CHIEF_TEST_TELEGRAM_API "$CHIEF_TEST_TELEGRAM_API"
     fi
+    # A made-up Slack server for the Slack add-on (server/slack/app.ts slackConfig), and its
+    # test Client ID (a public value; an empty one is not passed: the built-in ID stays).
+    if [ -n "${CHOIBOT_SLACK_API:-}" ]; then
+      [[ $CHOIBOT_SLACK_API =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || die "refusing CHOIBOT_SLACK_API '$CHOIBOT_SLACK_API': it must be http://127.0.0.1:<port>"
+      put CHOIBOT_SLACK_API "$CHOIBOT_SLACK_API"
+    fi
+    if [ -n "${CHOIBOT_SLACK_CLIENT_ID:-}" ]; then put CHOIBOT_SLACK_CLIENT_ID "$CHOIBOT_SLACK_CLIENT_ID"; fi
     # The Settings page's Telegram form writes this file instead of the console's .env, and the
     # instance reads its Telegram keys at start (server/settings/envfile.ts). Inside <root> only.
     if [ -n "${CHIEF_TEST_ENV_FILE:-}" ]; then

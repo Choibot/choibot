@@ -111,7 +111,7 @@ export function whereParts(i: Pick<QueueItem, "repo" | "area">, hasLead: boolean
 const prWord = (i: QueueItem): string => (i.kind === "pr" && !!i.pr && "local" in i.pr ? "branch" : isNotice(i) ? NOTICE_WORD : i.kind);
 
 export function rowMeta(i: QueueItem, now: number, hasLead = false): MetaPart[] {
-  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : prWord(i) }, ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "limit" || i.kind === "service" ? [] : whereParts(i, hasLead))];
+  const out: MetaPart[] = [{ text: i.kind === "deploy" && i.deploy?.release ? "update" : prWord(i) }, ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "limit" || i.kind === "service" || i.slack ? [] : whereParts(i, hasLead))];
   if (notMerged(i)) out.push({ text: "not merged", warn: true });
   // The console's own deploy ticket: where its run is.
   const run = i.kind === "deploy" ? i.deploy?.run : undefined;

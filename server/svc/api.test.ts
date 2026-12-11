@@ -1,5 +1,6 @@
 // server/svc/api.test.ts — the routes of the services on the real gate, the real manager and the
-// real stores. An agent only proposes and reads; the person alone starts, stops and removes.
+// real stores. An agent proposes, reads and may ask for the restart of a running service (D2);
+// the person alone starts, stops and removes.
 // No test calls the real systemctl, journalctl or sudo: SvcCtl gets the fake user manager
 // (testdata/fake-user-manager.ts), and every folder (units, cgroups, store, queue, data, the
 // agents' work folders) is in a temp folder.
@@ -12,10 +13,10 @@ import { CHIEF_ERR, makeGate, type ChiefGate } from "../chief/gate.js";
 import { QueueStore } from "../chief/queue/store.js";
 import { COORDINATOR_ID } from "../coordinator/paths.js";
 import { OLD_NAMES } from "../names.mjs";
-import { registerSvcApi } from "./api.js";
+import { registerSvcApi, SVC_ERR } from "./api.js";
 import { SvcCtl } from "./control.js";
 import type { SvcHelper } from "./helper.js";
-import { SvcManager } from "./manager.js";
+import { RESTART_ERR, SvcManager } from "./manager.js";
 import { packDir } from "./pack.js";
 import { SvcStore } from "./store.js";
 import { FakeUserManager } from "./testdata/fake-user-manager.js";
@@ -42,6 +43,7 @@ const ROUTES = [
   "POST /api/svc/proposals",
   "POST /api/svc/proposals/:id/not-now",
   "POST /api/svc/proposals/:id/start",
+  "POST /api/svc/services/:name/agent-restart",
   "POST /api/svc/services/:name/remove",
   "POST /api/svc/services/:name/restart",
   "POST /api/svc/services/:name/start-again",
@@ -151,12 +153,9 @@ async function running(name = "web"): Promise<void> {
 const unitFiles = (): string[] => (existsSync(unitDir) ? readdirSync(unitDir).filter((f) => f.endsWith(".service")) : []);
 
 describe("the routes of the services: the list of routes", () => {
-  it("registers exactly these routes, and none for a restart that is not the person's", () => {
+  it("registers exactly these routes; agent-restart is the one route of a restart that is not the person's", () => {
     expect([...routes].sort()).toEqual(ROUTES);
-    for (const r of routes) {
-      expect(r).not.toContain("agent-restart");
-      expect(r).not.toContain("restart-not");
-    }
+    expect(routes.filter((r) => r.includes("restart") && !r.endsWith("/:name/restart"))).toEqual(["POST /api/svc/services/:name/agent-restart"]);
   });
 });
 
@@ -233,8 +232,8 @@ describe("the routes of the services: only the person starts, stops and removes 
   });
 });
 
-describe("the routes of the services: no route for a restart that is not the person's (Lead Q4)", () => {
-  it("one call of every route, as the person and as an agent, never reaches it", async () => {
+describe("the routes of the services: only agent-restart reaches a restart that is not the person's (Lead Q4)", () => {
+  it("one call of every other route, as the person and as an agent, never reaches it", async () => {
     const spy = vi.spyOn(mgr, "restartNotByPerson");
     for (const headers of [WORKER, LEAD, PERSON]) {
       // What each call needs is made new for each caller: a service that runs and an open proposal.
@@ -242,7 +241,7 @@ describe("the routes of the services: no route for a restart that is not the per
       const p = store.proposals()[0] ?? await proposed("other");
       const sha256 = store.proposal(p.id)!.sha256;
       // Start and Not now are for one proposal: the Start goes first, and "remove" last.
-      const order = [...routes].sort((a, b) => Number(a.endsWith("/remove")) - Number(b.endsWith("/remove")) || Number(a.endsWith("/not-now")) - Number(b.endsWith("/not-now")));
+      const order = routes.filter((r) => !r.endsWith("/agent-restart")).sort((a, b) => Number(a.endsWith("/remove")) - Number(b.endsWith("/remove")) || Number(a.endsWith("/not-now")) - Number(b.endsWith("/not-now")));
       for (const r of order) {
         const [method, path] = r.split(" ");
         const url = path.replace(":name", "web").replace(":id", p.id);
@@ -251,6 +250,59 @@ describe("the routes of the services: no route for a restart that is not the per
       }
     }
     expect(spy).not.toHaveBeenCalled();
+    expect(fake.verbs("try-restart")).toEqual([]);
+  });
+});
+
+describe("the routes of the services: an agent asks for a restart (D2)", () => {
+  const ask = (headers: Record<string, string>, name = "web") => post(`/api/svc/services/${name}/agent-restart`, headers);
+
+  it("a worker's ask is a try-restart of the running service; a second one in 10 minutes, also by a lead, is 429", async () => {
+    await running("web");
+    fake.calls.length = 0;
+    const r = await ask(WORKER);
+    expect([r.statusCode, r.json()]).toEqual([200, { ok: true }]);
+    expect(fake.verbs("try-restart")).toEqual([`try-restart ${N.svcUnitPrefix}web.service`]);
+    expect(fake.verbs("reset-failed")).toEqual([]);
+    const again = await ask(LEAD);
+    expect([again.statusCode, again.json()]).toEqual([429, { error: RESTART_ERR["too-soon"] }]);
+    expect(fake.verbs("try-restart")).toHaveLength(1);
+    expect(logs.slice(-2)).toEqual(["[services] agent-restart web by w1: restarted", "[services] agent-restart web by lead-app: too-soon"]);
+  });
+  it("a lead's ask goes through for a running service", async () => {
+    await running("web");
+    const r = await ask(LEAD);
+    expect([r.statusCode, r.json()]).toEqual([200, { ok: true }]);
+  });
+  it("a stopped or a failed service is refused with 409 and stays down; no such service is 404", async () => {
+    await running("web");
+    await running("other");
+    expect((await post("/api/svc/services/web/stop", PERSON)).statusCode).toBe(200);
+    for (let i = 0; i < 5; i++) fake.crash("other");
+    await mgr.watch();
+    fake.calls.length = 0;
+    for (const name of ["web", "other"]) {
+      const r = await ask(WORKER, name);
+      expect([name, r.statusCode, r.json()]).toEqual([name, 409, { error: RESTART_ERR["not-running"] }]);
+    }
+    expect([fake.verbs("try-restart"), fake.verbs("restart"), fake.verbs("start"), fake.verbs("reset-failed")]).toEqual([[], [], [], []]);
+    expect([fake.state("web").active, fake.state("other").active]).toEqual(["inactive", "failed"]);
+    // A refused ask does not use the agent's one restart: the person starts it again, and the ask goes through.
+    expect((await post("/api/svc/services/web/start-again", PERSON)).statusCode).toBe(200);
+    expect((await ask(WORKER, "web")).statusCode).toBe(200);
+    const gone = await ask(WORKER, "nosuch");
+    expect([gone.statusCode, gone.json()]).toEqual([404, { error: RESTART_ERR["no-service"] }]);
+  });
+  it("the person, the master, the Coordinator, the console's own token and no credential cannot use it", async () => {
+    await running("web");
+    fake.calls.length = 0;
+    for (const headers of [PERSON, MASTER, COORDINATOR]) {
+      const r = await ask(headers);
+      expect([r.statusCode, r.json()]).toEqual([403, { error: SVC_ERR.agentRestart }]);
+    }
+    for (const headers of [CONSOLE, {}] as Record<string, string>[]) {
+      expect((await ask(headers)).statusCode).toBe(403);
+    }
     expect(fake.verbs("try-restart")).toEqual([]);
   });
 });

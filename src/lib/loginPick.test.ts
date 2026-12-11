@@ -19,7 +19,7 @@ describe("loginPickRows", () => {
       { id: "b", name: "b@example.com", state: "5-hour window 20%", current: false, pick: true },
       { id: "a", name: "a@example.com", state: "5-hour window 80%", current: false, pick: true },
       { id: "c", name: "c@example.com", state: "at its limit until 14:00", current: false, pick: true },
-      { id: "d", name: "d@example.com", state: "not logged in", current: false, pick: false },
+      { id: "d", name: "d@example.com", state: "not signed in", current: false, pick: false },
       { id: "e", name: "e@example.com", state: "signed out", current: false, pick: false },
     ]);
   });
@@ -50,10 +50,10 @@ describe("moveGate: can the user move the agent now", () => {
     expect(moveGate("running", acct("default", { use: null }))).toEqual({ on: false, note: msg.working });
   });
   it("on a login that cannot work: yes, also while the agent works (a turn cannot go on there), and the note says why", () => {
-    expect(moveGate("running", acct("default", { loggedIn: false, signedOut: true }))).toEqual({ on: true, note: "This login is signed out. Move the agent to a login that works." });
-    expect(moveGate("idle", acct("default", { loggedIn: false, signedOut: true }))).toEqual({ on: true, note: "This login is signed out. Move the agent to a login that works." });
-    expect(moveGate("running", acct("default", { loggedIn: false }))).toEqual({ on: true, note: "This login is not logged in. Move the agent to a login that works." });
-    expect(moveGate("running", acct("default", { use: use(100, { atLimit: true }) }))).toEqual({ on: true, note: "This login is at its limit. Move the agent to a login with room." });
+    expect(moveGate("running", acct("default", { loggedIn: false, signedOut: true }))).toEqual({ on: true, note: "This account is signed out. Move the agent to an account that works." });
+    expect(moveGate("idle", acct("default", { loggedIn: false, signedOut: true }))).toEqual({ on: true, note: "This account is signed out. Move the agent to an account that works." });
+    expect(moveGate("running", acct("default", { loggedIn: false }))).toEqual({ on: true, note: "This account is not signed in. Move the agent to an account that works." });
+    expect(moveGate("running", acct("default", { use: use(100, { atLimit: true }) }))).toEqual({ on: true, note: "This account is at its limit. Move the agent to an account with room." });
   });
   it("its login is not known (gone): the rule of a login that works", () => {
     expect(moveGate("running", undefined)).toEqual({ on: false, note: msg.working });
@@ -64,8 +64,8 @@ describe("moveGate: can the user move the agent now", () => {
 describe("the words of the control", () => {
   it("the short name of a login on the button", () => {
     expect(loginShort(acct("default"))).toBe("default");
-    expect(loginShort(acct("default", { email: null }))).toBe("Main login");
-    expect(loginShort(acct("login-2", { email: null }))).toBe("login-2");
+    expect(loginShort(acct("default", { email: null }))).toBe("Main account");
+    expect(loginShort(acct("login-2", { email: null }))).toBe("Account 2");
     expect(loginShort(undefined, "old")).toBe("old");
   });
 
@@ -83,8 +83,8 @@ describe("the move of one agent", () => {
     expect(await switchAgentAccount("fleet-master", "work", (async () => json(202, { id: "fleet-master", outcome: "waits" })) as never)).toBe("waits");
     await expect(switchAgentAccount("fleet-master", "work", (async () => json(403, { error: "pair-required", userAuth: "log" })) as never))
       .rejects.toThrow(/^A move of this agent needs a paired device/);
-    await expect(switchAgentAccount("lead-app", "work", (async () => json(409, { error: "That login is signed out. Log in to it again first." })) as never))
-      .rejects.toThrow("That login is signed out. Log in to it again first.");
+    await expect(switchAgentAccount("lead-app", "work", (async () => json(409, { error: "That account is signed out. Sign in to it again first." })) as never))
+      .rejects.toThrow("That account is signed out. Sign in to it again first.");
   });
 });
 

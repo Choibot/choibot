@@ -3,7 +3,7 @@
 // rail (AccountBar). The move is POST /api/agents/:id/account (the paired user only for these
 // agents): a lead and the fleet master move through the relaunch of the chief of staff and keep
 // their conversations.
-import { DEFAULT_ACCOUNT, limitText, loginName, moveChoices, type AccountInfo, type SwitchOutcome } from "./accounts";
+import { accountWord, DEFAULT_ACCOUNT, limitText, loginName, moveChoices, type AccountInfo, type SwitchOutcome } from "./accounts";
 
 // One login in the control: its name, and its state in a few words (the row shows them on two
 // lines, so the state always shows). `current`: the login of the agent now. `pick`: the user can
@@ -12,7 +12,7 @@ export type LoginPickRow = { id: string; name: string; state: string; current: b
 
 // The state of a login in a few words, for its row (the words of the pick in moveChoices).
 function stateOf(a: AccountInfo, now: number): string {
-  if (!a.loggedIn) return a.signedOut ? "signed out" : "not logged in";
+  if (!a.loggedIn) return a.signedOut ? "signed out" : "not signed in";
   if (!a.use) return "use not known";
   if (a.use.atLimit) return limitText(a.use, now).replace(/^At/, "at");
   return a.use.session !== null ? `5-hour window ${a.use.session}%` : a.use.week !== null ? `week ${a.use.week}%` : "has room";
@@ -46,8 +46,8 @@ export function showsLoginControl(accounts: AccountInfo[], current: string): boo
 // (the rule of "Move all" in Settings). On a login that works not while the agent works: a move
 // then would cut its turn. `own`: the agent's login (undefined: not known).
 export function moveGate(status: string, own: AccountInfo | undefined): { on: boolean; note: string | null } {
-  if (own && !own.loggedIn) return { on: true, note: `This login is ${own.signedOut ? "signed out" : "not logged in"}. Move the agent to a login that works.` };
-  if (own?.use?.atLimit) return { on: true, note: "This login is at its limit. Move the agent to a login with room." };
+  if (own && !own.loggedIn) return { on: true, note: `This account is ${own.signedOut ? "signed out" : "not signed in"}. Move the agent to an account that works.` };
+  if (own?.use?.atLimit) return { on: true, note: "This account is at its limit. Move the agent to an account with room." };
   if (status === "running") return { on: false, note: "The agent works now. Wait until it is quiet: a move now would cut its turn." };
   return { on: true, note: null };
 }
@@ -55,7 +55,7 @@ export function moveGate(status: string, own: AccountInfo | undefined): { on: bo
 // The name of a login on the button: the first part of its e-mail, else "Main login" or its id.
 export function loginShort(a: Pick<AccountInfo, "id" | "email" | "isDefault"> | undefined, id = DEFAULT_ACCOUNT): string {
   if (!a) return id;
-  return a.email ? a.email.split("@")[0] : a.isDefault ? "Main login" : a.id;
+  return a.email ? a.email.split("@")[0] : a.isDefault ? "Main account" : accountWord(a.id);
 }
 
 // The line after a move of one agent. `to`: the name of the login.

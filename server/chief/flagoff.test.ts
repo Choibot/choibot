@@ -7,6 +7,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// The master prompt names the retired cron master's notes only when the file exists: pretend it does.
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  return { ...real, existsSync: (p: Parameters<typeof real.existsSync>[0]) => String(p).endsWith("/cron/memory/MEMORY.md") || real.existsSync(p) };
+});
 import { claudeRuntime } from "../agents/runtimes/claude.js";
 import { spawnAgent, type SpawnDeps } from "../agents/spawn.js";
 import { resumeAgent, type RecoveryCtx } from "../agents/recovery.js";
@@ -29,7 +35,7 @@ import { setupReminders, type SetupRemindersDeps } from "./remind/setup.js";
 const run = promisify(execFile);
 const golden = (name: string) => readFileSync(join(__dirname, "testdata", "golden", name), "utf8").replaceAll("<CLI>", chiefCli(process.cwd()));
 const REC = { id: "11111111-2222-3333-4444-555555555555", repo: "/ws/app-shop" };
-const FLEET = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
+const FLEET = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC", fileExists: () => true };
 
 describe("flag-off golden fixtures", () => {
   it("worker agent prompt", () => {

@@ -662,7 +662,7 @@ async function pathA() {
   });
 
   await S.step("a2", "A · The install asks for no Claude login: it says that the page does it", async () => {
-    must(!/Log in to Claude\n|Paste code here|claude\.com\//.test(out), "The install line started a Claude login in the terminal.");
+    must(!/(?:Log|Sign) in to Claude\n|Paste code here|claude\.com\//.test(out), "The install line started a Claude login in the terminal.");
     must(!A.has("home/.claude/.credentials.json"), "A Claude login is on the server after the install.");
     mustHave(out, "the page of ChoiBot shows the next step: log in to Claude. You do it in the browser.", "The end of the install line");
   }, { needs: ["a1"] });
@@ -716,23 +716,23 @@ async function pathA() {
     await see(page.locator("body"), "Set up ChoiBot", "The console did not open after the pairing");
   }, { needs: ["a5"] });
 
-  await S.step("a8", "A · The Set-up page is the home, with the step to do now: Log in to Claude", async () => {
+  await S.step("a8", "A · The Set-up page is the home, with the step to do now: Sign in to Claude", async () => {
     await page.reload({ waitUntil: "load" });
     await see(page.locator("body"), /Step \d of 9/, "The Set-up page has no line with the step to do now");
     must((await api(page, "/api/setup/home")).body?.home === true, "The console does not say that the Set-up page is its home.");
     for (const id of ["install", "access", "pair"]) await f.state(id, "done", `The step “${id}” is not done on a new install`);
     // A tour step: the line has no title (the card has it).
     await f.stageLine(2);
-    await see(onStage("claude"), "Log in to Claude", "The card of the stage is not Log in to Claude");
-    await f.state("claude", "turn", "Log in to Claude is not the user's turn");
+    await see(onStage("claude"), "Sign in to Claude", "The card of the stage is not Sign in to Claude");
+    await f.state("claude", "turn", "Sign in to Claude is not the user's turn");
     // No login yet: the guide cannot answer, and one plain line says so (after its first read of
     // the login). The list works.
     await see(page.locator("body"), /The guide is not available now/, "The Set-up page with no Claude login has no line that says the guide cannot answer");
   }, { needs: ["a7"] });
 
-  await S.step("a8l", "A · Log in to Claude on the Set-up page: the sign-in link and the code, no terminal", async () => {
+  await S.step("a8l", "A · Sign in to Claude on the Set-up page: the sign-in link and the code, no terminal", async () => {
     const r = await f.open("claude");
-    await r.getByRole("button", { name: "Log in to Claude", exact: true }).click();
+    await r.getByRole("button", { name: "Sign in to Claude", exact: true }).click();
     const card = r.locator("[data-part=claude-login]");
     await card.locator("input").waitFor({ timeout: 20_000 });
     const href = await card.getByRole("link", { name: /Open the sign-in page/ }).getAttribute("href");
@@ -745,7 +745,7 @@ async function pathA() {
     await card.locator("input").waitFor({ timeout: 20_000 });
     await card.locator("input").fill("good-code-1234#state");
     await r.getByRole("button", { name: "Finish", exact: true }).click();
-    await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
+    await f.state("claude", "done", "The step Sign in to Claude is not done after the login on the page");
     must(A.has("home/.claude/.credentials.json"), "No Claude login is on the server after the login on the page.");
     const log = A.read("state/choibot.log");
     must(!log.includes("good-code-1234") && !log.includes("a-wrong-code-0000"), "The log of the console holds the code of the login.");
@@ -1172,7 +1172,7 @@ async function pathA() {
     S.pages.delete("work panel");
   }, { needs: ["a25"] });
 
-  await S.step("a25s", "A · A helper whose turn ended with sub-agents at work does not look idle, and its panel lists them all", async () => {
+  await S.step("a25s", "A · A helper whose turn ended with sub-agents at work does not look idle, and its chat shows each one that runs", async () => {
     // The turn of the helper ends while two sub-agents go on: the test writes the files that Claude
     // Code writes for them, and posts the same hooks.
     const tab = await page.context().newPage();
@@ -1209,33 +1209,36 @@ async function pathA() {
     await hook("Stop", left(one, two));
     await until(async () => (await now()).bg?.length === 2, "The console does not know the two sub-agents");
 
-    // The side bar row, the head and the panel say it, with no reload.
+    // The side bar row, the head and the chat say it, with no reload.
     const row = tab.locator(`[data-open-agent="${helper.id}"] button`, { hasText: "First task" }).first();
     const sign = () => row.locator("[role=img]").first().getAttribute("aria-label", { timeout: 5000 });   // its state, in words
     const says = (re, what) => until(async () => { const w = await sign(); return re.test(w); }, what);
     await says(/^2 sub-agents work$/, "The row of the helper does not say that two sub-agents work");
-    const word = tab.getByRole("button", { name: "2 sub-agents work", exact: true });
+    const word = tab.locator('span[data-tone="run"]', { hasText: /^2 sub-agents work$/ });
     await press(row, async () => (await word.count()) > 0, "The head of the helper does not say that two sub-agents work");
-    const panel = tab.getByRole("complementary", { name: "Sub-agents" });
-    await press(word, async () => panel.isVisible(), "The state word did not open the panel");
-    const said = await see(panel, "Count the pages", "The panel does not list the sub-agents");
-    must(said.includes("Working") && said.includes("Read the old texts") && !said.includes("Done"), `The panel does not show two sub-agents at work:\n${said}`);
+    must((await tab.getByRole("complementary", { name: "Sub-agents" }).count()) === 0, "The page still has a side panel of sub-agents.");
+    const view = tab.getByRole("group", { name: "Agent view" }).getByRole("button", { name: "Thread", exact: true });
+    if ((await view.count()) > 0 && (await view.getAttribute("aria-pressed")) !== "true") await view.click();
+    // The chat shows a line for each sub-agent that runs, at its end, with no press. The session file
+    // has no launch of them (as a launch in a part of the thread that is not loaded): the lines come
+    // from the server's list of the sub-agents.
+    const runs = tab.locator("[data-sub-live]");
+    const said = await see(runs, "Count the pages", "The chat does not show the sub-agents that run");
+    must(said.includes("Read the old texts"), `The chat does not show both sub-agents at work:\n${said}`);
+    must((await runs.locator("[data-sub]").count()) === 2, "The chat does not show one line for each sub-agent at work.");
 
-    // One ends: it stays in the list. Then the other one: the helper is idle again.
+    // One ends: its line goes. Then the other one: no line is left, the helper is idle again.
     const end = async (id, ...rest) => {
       appendFileSync(file(id), line(id, 1, { role: "assistant", model: "fake", stop_reason: "end_turn", content: [{ type: "text", text: "It is done." }] }));
       await hook("SubagentStop", { agent_id: id, agent_type: "general-purpose", ...left(...rest) });
     };
     await end(one, two);
     await says(/^1 sub-agent works$/, "The row of the helper does not say that one sub-agent works");
-    await see(panel, /Working[\s\S]*Count the pages[\s\S]*Done[\s\S]*Read the old texts/, "The panel does not show one sub-agent at work and one that is done");
+    await until(async () => { const t = await text(runs); return t.includes("Count the pages") && !t.includes("Read the old texts"); }, "The chat does not show only the sub-agent that still works");
     await end(two);
     await says(/^(?!.*sub-agent)/, "The row of the helper still says that a sub-agent works");
-    await see(panel, /Done[\s\S]*Count the pages/, "The panel does not keep the sub-agents that are done");
-    must(!(await text(panel)).includes("Working"), "The panel still shows a sub-agent at work.");
+    await until(async () => (await runs.count()) === 0, "The chat still shows a sub-agent at work");
     must((await now()).bg?.length === 0, "The console still has background work of the helper.");
-    await panel.getByRole("button", { name: "Close the sub-agents" }).click();
-    await until(async () => !(await panel.isVisible()), "The panel did not close");
     await tab.close();
     S.pages.delete("sub-agents");
   }, { needs: ["a14", "a25"] });
@@ -1861,7 +1864,7 @@ async function pathB() {
   await S.step("b7", "B · No Claude login: one plain line says that the guide is off, and the list works", async () => {
     const r = await B.sh("$HOME/.local/bin/claude auth logout");
     must(r.code === 0, `The fake logout failed:\n${r.out}`);
-    await f.recheck("claude", "turn", "The step Log in to Claude is not open after the logout");
+    await f.recheck("claude", "turn", "The step Sign in to Claude is not open after the logout");
     const said = await body(pg);
     must((await pg.locator("section[aria-label=Guide]").count()) === 0 && (await pg.getByLabel("Ask the guide").count()) === 0, "The chat of the guide is on the page with no Claude login.");
     mustHave(said, /guide/i, "The Set-up page with no Claude login");
@@ -1875,7 +1878,7 @@ async function pathB() {
   await S.step("b11", "B · The plan limit: the guide closes with the time it comes back, and the list works", async () => {
     const r = await B.cli("login");
     must(r.code === 0 && r.out.includes("Logged in as"), `The login did not work:\n${r.out.slice(-400)}`);
-    await f.recheck("claude", "done", "The step Log in to Claude is not done after the login");
+    await f.recheck("claude", "done", "The step Sign in to Claude is not done after the login");
     const guide = await openGuide(pg, 30_000);   // the guide is back with the login
     await guide.getByLabel("Ask the guide").waitFor({ timeout: 30_000 });
     B.set("guide-fail", `limit:${Math.floor(Date.now() / 1000) + 2 * 3600}`);
@@ -2268,12 +2271,12 @@ async function pathC() {
     await pg.getByRole("button", { name: "Open ChoiBot" }).click();
     await see(pg.locator("body"), "Set up ChoiBot", "The console did not open after the pairing");
     const r = await f.open("claude");
-    await r.getByRole("button", { name: "Log in to Claude", exact: true }).click();
+    await r.getByRole("button", { name: "Sign in to Claude", exact: true }).click();
     const card = r.locator("[data-part=claude-login]");
     await card.locator("input").waitFor({ timeout: 20_000 });
     await card.locator("input").fill("good-code-1234#state");
     await r.getByRole("button", { name: "Finish", exact: true }).click();
-    await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
+    await f.state("claude", "done", "The step Sign in to Claude is not done after the login on the page");
     await f.stageLine(5);
     await see(pg.locator("section[data-step=github]").first(), "Connect GitHub", "After the login the step to do now is not Connect GitHub");
   }, { needs: ["c1"] });
@@ -2764,12 +2767,12 @@ async function pathL() {
     await pg.getByRole("button", { name: "Open ChoiBot" }).click();
     await see(pg.locator("body"), "Set up ChoiBot", "The console did not open after the pairing");
     const r = await f.open("claude");
-    await r.getByRole("button", { name: "Log in to Claude", exact: true }).click();
+    await r.getByRole("button", { name: "Sign in to Claude", exact: true }).click();
     const card = r.locator("[data-part=claude-login]");
     await card.locator("input").waitFor({ timeout: 20_000 });
     await card.locator("input").fill("good-code-1234#state");
     await r.getByRole("button", { name: "Finish", exact: true }).click();
-    await f.state("claude", "done", "The step Log in to Claude is not done after the login on the page");
+    await f.state("claude", "done", "The step Sign in to Claude is not done after the login on the page");
     await see(pg.locator("section[data-step=github]").first(), "Connect GitHub", "After the login the step to do now is not Connect GitHub");
     // The made-up login has an e-mail address, and the side footer shows it. The pictures of L show
     // no e-mail address: take it out of the login of the test home (the footer then says "Claude").

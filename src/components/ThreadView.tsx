@@ -14,7 +14,7 @@ import { viewMemory } from "../lib/viewCache";
 import DOMPurify from "dompurify";
 import { MESSAGE_PURIFY, renderMessageMarkdown } from "../lib/markdown";
 import {
-  emptyLine, fmtClock, fmtDay, fmtElapsed, fmtSpan, liveStep, newerSub, newerSubs, quietLabel, stepsSummary, subSteps, subView, subsLive, toBlocks,
+  emptyLine, fmtClock, fmtDay, fmtElapsed, fmtSpan, liveStep, newerSub, newerSubs, quietLabel, stepsSummary, subSteps, subView, subsLive, subsOffPage, toBlocks,
   type Block, type Message, type Step, type SubagentState, type ThreadState,
 } from "../lib/thread";
 import { threadRows, type Row } from "../lib/threadTickets";
@@ -29,6 +29,7 @@ import { cardHasFocus, useTicketLine, type TicketAsk } from "../lib/useTicketLin
 import { TicketCard, TicketLine, TicketSmall, TicketZoom, useTicketCards } from "./ThreadTicket";
 import { SentFiles } from "./SentFiles";
 import { TicketBar } from "./TicketBar";
+import { useSubAgents } from "../lib/useSubAgents";
 import { useSubThread } from "../lib/useSubThread";
 import { ArrowDownIcon, ChevronIcon } from "./SideIcons";
 import s from "./ThreadView.module.css";
@@ -266,7 +267,7 @@ const SubRow = memo(function SubRow({ agentId, blockKey, step, sub, status, skew
         onClick={() => onToggle(blockKey)}
       >
         <span className={s.subIcon} aria-hidden>
-          {running ? <i className={s.liveDot} /> : v.state === "done"
+          {running ? <i className={s.runDot} /> : v.state === "done"
             ? <svg viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7" /></svg>
             : v.state === "failed" ? <svg viewBox="0 0 16 16"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7" /></svg> : <Chev open={open} />}
         </span>
@@ -375,14 +376,42 @@ function SubsLine({ text, since, skew }: { text: string; since: number; skew: nu
   );
 }
 
+// A sub-agent that runs: one line in the live place of the chat (its line in its turn waits until
+// it ends). The title, its current step and its time; a press opens its steps under the line.
+const SubLive = memo(function SubLive({ agentId, blockKey, step, sub, status, skew, open, onToggle, onRead }: {
+  agentId: string; blockKey: string; step: Step; sub: SubagentState | undefined; status: string; skew: number;
+  open: boolean; onToggle: (key: string) => void; onRead: () => void;
+}) {
+  const v = subView(step, sub, status);
+  const now = useNow(true);
+  const time = v.since ? fmtSpan(now + skew - v.since) : "";
+  const canOpen = v.id !== null && agentId !== "";
+  return (
+    <div className={s.run} data-sub={v.id ?? undefined}>
+      <button
+        type="button" className={s.runHead} aria-expanded={canOpen ? open : undefined} disabled={!canOpen}
+        title={v.agentType ? `${v.title} (${v.agentType})` : v.title} onClick={() => onToggle(blockKey)}
+      >
+        <i className={s.runDot} aria-hidden />
+        <span className={s.runTitle}>{v.title}</span>
+        {v.step && <span className={s.runStep}>{v.step}</span>}
+        {time && <span className={s.runTime}>{time}</span>}
+      </button>
+      {open && canOpen && v.id && <SubBody agentId={agentId} subId={v.id} running skew={skew} depth={1} onRead={onRead} />}
+    </div>
+  );
+});
+
 // `queue` is the page's one useQueue(); `agentId` picks this agent's tickets.
 // With no queue (the chief queue is off) the thread has no tickets.
 // `hideActivity`: the fleet master's chat with "Show activity" off (MasterView): the event
 // digests and its "(quiet)" replies are not shown (lib/quietChecks.ts).
 // `outbox`: what was sent and is not an entry of the agent's yet (lib/useOutbox):
 // its rows come after the last row of the thread, before the live line.
+// `subsList`: a sub-agent of this session may run (AgentPane): the chat reads the server's list of
+// them, so that one whose launch is in a part of the thread that is not loaded shows at its end too.
 const NO_OUT: OutRow[] = [];
-export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null, ask = null, waitsFirst = false }: {
+export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, quiet = null, agentId, queue, hideActivity = false, outbox, ack = null, ask = null, waitsFirst = false, subsList = false, who = "Claude" }: {
   state: ThreadState | null; status: string | null; skew: number; loadingOlder: boolean; onLoadOlder: () => void;
   // An agent with no terminal that waits for its first message (no session file yet): lib/thread.ts emptyLine.
   waitsFirst?: boolean;
@@ -391,12 +420,19 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   ack?: "sending" | "sent" | null;
   // A press on one of this agent's open tickets in another place (the Work list): it opens here.
   ask?: TicketAsk | null;
+  subsList?: boolean;
+  // The name of the program that answers ("Claude", "Codex").
+  who?: string;
 }) {
   const items = state?.items;
+  const listOn = subsList && !!agentId;
+  const listed = useSubAgents(agentId ?? "", listOn);
+  const listRows = listOn ? listed?.rows : undefined;
+  const listSubs = useMemo(() => (listRows ? Object.fromEntries(listRows.map((r) => [r.id, r])) : null), [listRows]);
   const [fresh, setFresh] = useState(NO_FRESH);
   const report = useCallback((st: SubagentState) => setFresh((p) => (p[st.id] === st ? p : { ...p, [st.id]: st })), []);
   const subFresh = useMemo(() => ({ fresh, report }), [fresh, report]);
-  const subs = useMemo(() => newerSubs(state?.subs, fresh), [state?.subs, fresh]);
+  const subs = useMemo(() => newerSubs(listSubs ? newerSubs(state?.subs, listSubs) : state?.subs, fresh), [state?.subs, listSubs, fresh]);
   const tix = useThreadTickets(queue ?? NO_QUEUE, agentId);
   const { tickets, clock, now: queueNow } = tix;
   const bar = useTicketLine({ tix, items, sent: outbox?.lastLocal ?? null, ask });
@@ -416,6 +452,14 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   const live = useMemo(() => (items ? liveStep(items, status ?? "") : null), [items, status]);
   // The agent is between turns (or waits) and subagents of it still work.
   const subsLine = useMemo(() => (items && !live ? subsLive(items, subs) : null), [items, subs, live]);
+  // The sub-agents that run: their lines leave their turns for the live place until they end.
+  const runSubs = useMemo(() => rows.filter((r): r is Extract<Row, { type: "sub" }> =>
+    r.type === "sub" && subView(r.item, r.item.agent ? subs?.[r.item.agent] : undefined, status ?? "").state === "running"), [rows, subs, status]);
+  const runKeys = useMemo(() => new Set(runSubs.map((r) => r.key)), [runSubs]);
+  // Running ones of the server's list that started before the loaded part: first, oldest first.
+  const offPage = useMemo(() => subsOffPage(items, listRows), [items, listRows]);
+  // The agent's own live line does not name a sub-agent launch that has a line of its own.
+  const liveLabel = live && runSubs.some((r) => r.item.end === undefined && r.item.label === live.label) ? null : live?.label ?? null;
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const [unseen, setUnseen] = useState(false);
 
@@ -531,7 +575,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
   // The rows of the outbox are message rows after the last row: the speaker's
   // name shows above the first one when another speaker was before it.
   const tail = useMemo((): Row[] => outRows.map((r) => ({ type: "msg", key: r.key, item: r.item })), [outRows]);
-  const heads = useMemo(() => speakerHeads(tail.length ? [...rows, ...tail] : rows), [rows, tail]);
+  const heads = useMemo(() => speakerHeads(tail.length ? [...rows, ...tail] : rows, who), [rows, tail, who]);
   // The row of the user's last message, for the ack line.
   const ackKey = useMemo(() => {
     if (!ack) return null;
@@ -555,7 +599,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
         <TicketCard
           key={b.key} item={b.item} nowTs={nowTs} readOnly={tix.readOnly} draft={tix.draft(b.item.id)}
           error={tix.error?.id === b.item.id ? tix.error.text : null}
-          act={tix.act} setDraft={tix.setDraft} dismissError={tix.dismissError}
+          act={tix.act} setDraft={tix.setDraft} dismissError={tix.dismissError} saveSecret={tix.saveSecret}
           movedAt={cards.movedAt} onZoom={cards.onZoom} onToggle={release}
         />
       ) : (
@@ -572,6 +616,7 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     if (b.type === "note") return <div key={b.key} className={s.note}>{b.item.text}<i>{fmtClock(b.item.ts)}</i></div>;
     if (b.type === "day") return <div key={b.key} className={s.day}>{fmtDay(b.ts)}</div>;
     if (b.type === "sub") {
+      if (runKeys.has(b.key)) return null;
       return (
         <SubRow
           key={b.key} agentId={agentId ?? ""} blockKey={b.key} step={b.item} sub={b.item.agent ? subs?.[b.item.agent] : undefined}
@@ -581,7 +626,23 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
     }
     return <StepsRow key={b.key} b={b} open={open.has(b.key)} running={!!live && b === lastSteps} onToggle={toggle} />;
   };
-  const empty = emptyLine({ read: state !== null, waitsFirst, shown: (state ? rows.length : 0) + tail.length, busy: !!live || !!subsLine });
+  const runLines = (offPage.length > 0 || runSubs.length > 0) && (
+    <div className={s.runs} data-sub-live="">
+      {offPage.map((st) => (
+        <SubLive
+          key={st.id} agentId={agentId ?? ""} blockKey={st.id} step={st} sub={st.agent ? subs?.[st.agent] : undefined}
+          status={status ?? ""} skew={skew} open={open.has(st.id)} onToggle={toggle} onRead={release}
+        />
+      ))}
+      {runSubs.map((b) => (
+        <SubLive
+          key={b.key} agentId={agentId ?? ""} blockKey={b.key} step={b.item} sub={b.item.agent ? subs?.[b.item.agent] : undefined}
+          status={status ?? ""} skew={skew} open={open.has(b.key)} onToggle={toggle} onRead={release}
+        />
+      ))}
+    </div>
+  );
+  const empty = emptyLine({ read: state !== null, waitsFirst, shown: (state ? rows.length : 0) + tail.length, busy: !!live || !!subsLine || !!runLines });
   return (
     <div className={s.root} ref={root}>
       <div className={s.view}>
@@ -598,8 +659,9 @@ export function ThreadView({ state, status, skew, loadingOlder, onLoadOlder, qui
             {empty === "loading" && <div className={`${s.empty} late`}>Loading the thread…</div>}
             {rows.map((b) => withWho(b, heads))}
             {tail.map((b) => withWho(b, heads))}
-            {subsLine && <SubsLine text={subsLine.text} since={subsLine.since} skew={skew} />}
-            {live && <LiveLine label={live.label} since={live.since} skew={skew} quiet={quiet} />}
+            {runLines}
+            {subsLine && !runLines && <SubsLine text={subsLine.text} since={subsLine.since} skew={skew} />}
+            {live && <LiveLine label={liveLabel} since={live.since} skew={skew} quiet={quiet} />}
           </div>
           </SubFresh.Provider>
         </div>

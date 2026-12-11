@@ -13,7 +13,6 @@ import { LeadAvatar } from "../components/LeadAvatar";
 import { dropAgentTerminal } from "../components/XtermTerminal";
 import { guardFileDrops } from "../lib/upload";
 import { ReconcilePanel } from "../components/ReconcilePanel";
-import { DocsPanel } from "../components/DocsPanel";
 import { ChangesRail } from "../components/ChangesRail";
 import { ServicesPanel } from "../components/ServicesPanel";
 import { CockpitPanel, type CockpitFocus } from "../components/CockpitPanel";
@@ -23,6 +22,7 @@ import { MasterView } from "../components/MasterView";
 import { QueueView } from "../components/QueueView";
 import { WorkFile } from "../components/WorkFile";
 import { ServerPage } from "../components/server/ServerPage";
+import { UsagePage } from "../components/usage/UsagePage";
 import { AllPages } from "../components/AllPages";
 import { PageView } from "../components/PageView";
 import { allCount, MAX_PAGES, pageOf, shownOf, type PageSel } from "../lib/pages";
@@ -50,6 +50,7 @@ import { AccountLine } from "../components/AccountBar";
 import { UsageMeter } from "../components/UsageMeter";
 import { FileIcon, PlusIcon } from "../components/SideIcons";
 import { PhoneHeader, PhonePillButton } from "../components/PhoneHeader";
+import { SwipeBack } from "../components/SwipeBack";
 import { agentModel, fetchAgent, type AgentSession } from "../lib/agents";
 import { limitWord } from "../lib/accounts";
 import { fetchEditorOff } from "../lib/brain";
@@ -79,19 +80,18 @@ import { DISPLAY_NAME } from "../../server/brand";
 import s from "./page.module.css";
 import { StoppedLine } from "../components/StoppedLine";
 import { WaitsForSignIn } from "../components/WaitsForSignIn";
+import { runtimeLabel } from "../lib/runtimes";
 
 // The last record of each agent opened: an agent seen before shows its name and branch at once.
 const agentRecords = agentMemory<AgentSession>();
 
 export default function Page() {
-  const [tab, setTab] = useState<"editor" | "agents" | "services" | "cockpit" | "recurring" | "server" | "settings" | "page">("agents");
+  const [tab, setTab] = useState<"editor" | "agents" | "services" | "cockpit" | "recurring" | "server" | "usage" | "settings" | "page">("agents");
   // The open Settings section (null: the last one on desktop, the list of sections on the phone).
   const [settingsAt, setSettingsAt] = useState<string | null>(null);
   const openSettings = (section: string | null = null) => { setSettingsAt(section); setTab("settings"); };
   const [agentId, setAgentId] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState(false);
-  // Third center-pane mode next to terminal/review: browse the repo's .md docs.
-  const [docsOpen, setDocsOpen] = useState(false);
   const [focusFile, setFocusFile] = useState<string | undefined>(undefined);
   const [editorFolder, setEditorFolder] = useState<string | undefined>(undefined);
   const [agentRecord, setSelectedAgent] = useState<AgentSession | null>(null);
@@ -108,7 +108,7 @@ export default function Page() {
   // their panels stay renderable for now (editor is still reached via "Open in
   // editor" on an agent's rail).
   const TAB_LABEL: Record<typeof tab, string> = {
-    agents: "Agents", editor: "Editor", services: "Services", cockpit: "GitHub", recurring: "Recurring", server: "Server", settings: "Settings", page: "Page",
+    agents: "Agents", editor: "Editor", services: "Services", cockpit: "GitHub", recurring: "Recurring", server: "Server", usage: "Usage", settings: "Settings", page: "Page",
   };
   // The Queue row in the Agents list exists only while the chief queue is on (404 hides it; 503
   // shows its misconfigured line). One useQueue() for the row, the counts and the queue view.
@@ -186,7 +186,7 @@ export default function Page() {
   };
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [masterOpen, setMasterOpen] = useState(false);
-  const selectAgent = (id: string | null) => { setMasterOpen(false); setQueueOpen(false); setWorkOpen(false); setLeadSel(null); setReviewing(false); setDocsOpen(false); setFocusFile(undefined); setAgentId(id); };
+  const selectAgent = (id: string | null) => { setMasterOpen(false); setQueueOpen(false); setWorkOpen(false); setLeadSel(null); setReviewing(false); setFocusFile(undefined); setAgentId(id); };
   const openMaster = () => { selectAgent(null); setMasterOpen(true); };
   const openQueue = () => { selectAgent(null); setQueueOpen(true); };
   const openWork = () => { selectAgent(null); setWorkOpen(true); };
@@ -302,12 +302,11 @@ export default function Page() {
     return () => window.removeEventListener("hashchange", apply);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const toggleDocs = () => { setReviewing(false); setFocusFile(undefined); setDocsOpen((v) => !v); };
   // The Changes rail (desktop): the pane header's files button hides and shows
   // it, and each browser keeps its own choice (open by default on a wide
   // screen). The rail only renders once an agent is picked, on the client, so
-  // reading storage here cannot differ from the server render. Review and Docs
-  // are run from the rail, so it stays while either is open.
+  // reading storage here cannot differ from the server render. Review is run
+  // from the rail, so it stays while the review is open.
   const [railOpen, setRailOpen] = useState(() => {
     if (typeof window === "undefined") return true;
     try { return readRailOpen(window.localStorage, window.innerWidth); } catch { return readRailOpen(null, window.innerWidth); }
@@ -316,7 +315,7 @@ export default function Page() {
     try { window.localStorage.setItem(RAIL_OPEN_KEY, v ? "0" : "1"); } catch { /* storage blocked: the choice lasts for this page */ }
     return !v;
   });
-  const railShown = railOpen || reviewing || (docsOpen && !!selectedAgent?.worktree);
+  const railShown = railOpen || reviewing;
   // Bumped whenever an agent is spawned so AgentList re-fetches deterministically
   // (the SSE `agent-status` event can be raced/dropped), then selects it.
   const [agentReload, setAgentReload] = useState(0);
@@ -399,7 +398,7 @@ export default function Page() {
     },
   };
   // The account line, not signed in: the stage card of the Claude step (the current step) on a
-  // console with the tour; Settings > Claude accounts after.
+  // console with the tour; Settings > AI accounts after.
   const onSignIn = () => { if (setupHome) { setTab("agents"); selectAgent(null); setSetupLeft(false); } else openSettings("accounts"); };
   const soloNav: SetupNav = openAll ? { ...setupNav, onOpenAll: openAll } : setupNav;
   // The stage with the sidebar: its foot has "Open all rooms", so the stage line has only the
@@ -461,23 +460,19 @@ export default function Page() {
   // A role lead's worker has no git: its review is one file of its work folder.
   const workFolder = selectedAgent?.workFolder === true;
   const closeFile = () => { setFocusFile(undefined); setReviewing(false); };
-  // The selected agent's center: its review, or its pane (with the widget strip) and docs.
-  // Docs hides the terminal instead of unmounting it, so the client-side buffer (fuller than the
-  // server's scrollback ring) survives a docs detour. `pane`: the files button's target (the
-  // desktop rail or the phone sheet) and, on the phone, the header's back arrow.
+  // The selected agent's center: its review, or its pane (with the widget strip). `pane`: the
+  // files button's target (the desktop rail or the phone sheet) and, on the phone, the header's
+  // back arrow.
   const agentWork = (pane: { filesOpen: boolean; onToggleFiles: () => void; onBack?: () => void }) => agentId && (reviewing && workFolder && selectedAgent && focusFile
     ? <WorkFile root={selectedAgent.worktree} rel={focusFile} onClose={pane.onBack ? undefined : closeFile} />
     : reviewing && !workFolder
     ? <ReconcilePanel key={agentId} agentId={agentId} focusFile={focusFile} workspace={workspaceAgent} onOpenEditor={() => selectedAgent?.worktree && openInEditor(selectedAgent.worktree)} onDone={() => selectAgent(null)} />
     : (
-      <>
-        <div className={s.termStack} style={{ display: docsOpen && selectedAgent?.worktree ? "none" : "flex" }}>
+        <div className={s.termStack}>
           <div className={s.termFill}>
-            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} headless={selectedAgent ? selectedAgent.host === "headless" : null} hostOff={selectedAgent?.hostOff === true} workFolder={workFolder} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
+            <AgentPane key={agentId} agentId={agentId} label={selectedAgent?.label} branch={selectedAgent?.head ?? selectedAgent?.branch} status={selectedAgent?.status} stateWord={selectedAgent ? limitWord(selectedAgent) : null} model={selectedAgent ? agentModel(selectedAgent) : undefined} account={selectedAgent?.account} headless={selectedAgent ? selectedAgent.host === "headless" : null} hostOff={selectedAgent?.hostOff === true} who={runtimeLabel(selectedAgent?.runtime)} workFolder={workFolder} onRenamed={(t) => onAgentRenamed(agentId, t)} canStop queue={queue} {...pane} />
           </div>
         </div>
-        {docsOpen && selectedAgent?.worktree && <DocsPanel key={agentId} root={selectedAgent.worktree} />}
-      </>
     ));
   // The deprecated tabs: no sidebar or drawer entry, but they still render when the code sets them.
   const deprecatedTab = (
@@ -546,6 +541,7 @@ export default function Page() {
               github={{ selected: side === "github", onSelect: () => setTab("cockpit") }}
               recurring={{ ...recurringRow, selected: side === "recurring" }}
               server={{ selected: side === "server", onSelect: () => setTab("server"), level: serverLevel }}
+              usage={{ selected: side === "usage", onSelect: () => setTab("usage") }}
               leads={leadRows && { selected: side === "lead" ? leadRows.selected : null, onSelect: (l) => { setTab("agents"); openLead(l); } }}
               pages={{
                 list: pages.list, selected: side === "page" && shownPage?.kind === "page" ? shownPage.page.id : null, onSelect: selectPage,
@@ -558,7 +554,7 @@ export default function Page() {
           </div>
           <div className={s.foot}>
             <div className={s.acct}><AccountLine onSignIn={onSignIn} /><SettingsGear open={tab === "settings"} onClick={() => (tab === "settings" ? setTab("agents") : openSettings())} /><ThemeToggle /></div>
-            {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
+            {rooms.open("usage") && <UsageMeter foot onOpen={() => setTab("usage")} />}
             {openAllBtn}
           </div>
         </aside>
@@ -568,6 +564,7 @@ export default function Page() {
           {tab === "cockpit" && <CockpitPanel focus={cockpitFocus} />}
           {tab === "recurring" && <RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} />}
           {tab === "server" && serverPage()}
+          {tab === "usage" && <UsagePage />}
           {tab === "settings" && <SettingsPage section={settingsAt} onSection={setSettingsAt} chief={queue.view} onOpenAgent={openFromServer} onOpenServer={() => setTab("server")} />}
           {shownPage?.kind === "all" && <AllPages list={pages.list} others={pages.others} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} />}
           {/* One element for a page and a widget: a widget pinned here keeps its frame as it turns into a page. */}
@@ -584,7 +581,7 @@ export default function Page() {
                     agentId={agentId}
                     status={selectedAgent?.status ?? "running"}
                     activeFile={reviewing ? focusFile : undefined}
-                    onSelectFile={(rel) => { setFocusFile(rel); setDocsOpen(false); setReviewing(true); }}
+                    onSelectFile={(rel) => { setFocusFile(rel); setReviewing(true); }}
                     branch={selectedAgent?.baseBranch ?? selectedAgent?.branch}
                     branchTitle={selectedAgent ? `Working on ${selectedAgent.baseBranch ?? selectedAgent.branch}${selectedAgent.baseBranch ? ` · agent branch ${selectedAgent.branch}` : ""} — click to copy` : undefined}
                     onCopyBranch={() => { const b = selectedAgent?.baseBranch ?? selectedAgent?.branch; if (b) void navigator.clipboard?.writeText(b); }}
@@ -592,9 +589,7 @@ export default function Page() {
                     onOpenEditor={() => selectedAgent?.worktree && openInEditor(selectedAgent.worktree)}
                     onSeePr={seePr}
                     reviewing={reviewing}
-                    onToggleReview={() => { setFocusFile(undefined); setDocsOpen(false); setReviewing((v) => !v); }}
-                    docs={docsOpen}
-                    onToggleDocs={toggleDocs}
+                    onToggleReview={() => { setFocusFile(undefined); setReviewing((v) => !v); }}
                     workspace={workspaceAgent}
                     workFolder={workFolder}
                     usage={false}
@@ -635,6 +630,8 @@ export default function Page() {
     <div className={s.app}>
       {pairCode && <PairCard key={pairCode} code={pairCode} onClose={() => { holdPairLink(false); setPairCode(null); }} />}
       <main className={s.phone}>
+        {/* A swipe on a screen presses its back arrow (lib/swipeBack). */}
+        <SwipeBack />
         {screen === "home" && setupHome && !setupLeft && (
           <div className={s.screen}><SetupPage setup={setup} nav={soloNav} onBack={() => setSetupLeft(true)} /></div>
         )}
@@ -655,13 +652,14 @@ export default function Page() {
                 master={masterRow} queue={queueRow} work={workRow} github={{ selected: false, onSelect: () => setTab("cockpit") }}
                 recurring={{ ...recurringRow, selected: false }}
                 server={{ selected: false, onSelect: () => setTab("server"), level: serverLevel }}
+                usage={{ selected: false, onSelect: () => setTab("usage") }}
                 leads={leadRows} pages={{ list: pages.list, selected: null, onSelect: selectPage, all: { count: pagesAll, selected: false, onSelect: openAllPages } }} reminders={reminders} selected={null} reloadSignal={agentReload} settled={listSettled} rooms={roomsProp} fresh={freshHelper}
                 onSelect={(id) => selectAgent(id)} onDeleted={onAgentDeleted}
               />
               <SettingsHomeRow onClick={() => openSettings()} />
               <div className={s.homeFoot}>
                 <div className={s.acct}><AccountLine onSignIn={onSignIn} /><ThemeToggle /></div>
-                {rooms.open("usage") && <UsageMeter foot onOpen={() => openSettings("accounts")} />}
+                {rooms.open("usage") && <UsageMeter foot onOpen={() => setTab("usage")} />}
                 {openAllBtn}
               </div>
             </div>
@@ -674,6 +672,7 @@ export default function Page() {
         )}
         {screen === "recurring" && <div className={s.screen}><RecurringPage data={recurring} spool={cronSpool} task={recurringTask} onTask={setRecurringTask} onOpenTicket={openRecurringTicket} onBack={goHome} /></div>}
         {screen === "server" && <div className={s.screen}>{serverPage(goHome)}</div>}
+        {screen === "usage" && <div className={s.screen}><UsagePage onBack={goHome} /></div>}
         {screen === "page" && shownPage?.kind === "all" && (
           <div className={s.screen}><AllPages phone list={pages.list} others={pages.others} onBack={goHome} onOpen={(id) => selectPage(id, true)} onOpenWidget={selectWidget} /></div>
         )}
@@ -696,12 +695,10 @@ export default function Page() {
         {screen === "lead" && <div className={s.screen}>{leadPane(goHome)}</div>}
         {screen === "agent" && (
           <div className={s.screen}>
-            {/* The review and the docs have no pane header: theirs goes back to the pane. */}
-            {reviewing && (!workFolder || focusFile) ? (
+            {/* The review has no pane header: its own goes back to the pane. */}
+            {reviewing && (!workFolder || focusFile) && (
               <PhoneHeader onBack={closeFile} title={agentTitle} sub={workFolder ? "File" : "Review"} right={filesBtn} />
-            ) : docsOpen && selectedAgent?.worktree ? (
-              <PhoneHeader onBack={() => setDocsOpen(false)} title={agentTitle} sub="Docs" right={filesBtn} />
-            ) : null}
+            )}
             <div className={s.screenBody}>
               {agentWork({ filesOpen: changesOpen, onToggleFiles: () => setChangesOpen((v) => !v), onBack: goHome })}
             </div>
@@ -721,7 +718,7 @@ export default function Page() {
                 agentId={agentId}
                 status={selectedAgent?.status ?? "running"}
                 activeFile={reviewing ? focusFile : undefined}
-                onSelectFile={(rel) => { setFocusFile(rel); setDocsOpen(false); setReviewing(true); setChangesOpen(false); }}
+                onSelectFile={(rel) => { setFocusFile(rel); setReviewing(true); setChangesOpen(false); }}
                 branch={selectedAgent?.baseBranch ?? selectedAgent?.branch}
                 branchTitle={selectedAgent ? `Working on ${selectedAgent.baseBranch ?? selectedAgent.branch}` : undefined}
                 onCopyBranch={() => { const b = selectedAgent?.baseBranch ?? selectedAgent?.branch; if (b) void navigator.clipboard?.writeText(b); }}
@@ -729,9 +726,7 @@ export default function Page() {
                 onOpenEditor={() => { if (selectedAgent?.worktree) { openInEditor(selectedAgent.worktree); setChangesOpen(false); } }}
                 onSeePr={(pr) => { seePr(pr); setChangesOpen(false); }}
                 reviewing={reviewing}
-                onToggleReview={() => { setFocusFile(undefined); setDocsOpen(false); setReviewing((v) => !v); setChangesOpen(false); }}
-                docs={docsOpen}
-                onToggleDocs={() => { toggleDocs(); setChangesOpen(false); }}
+                onToggleReview={() => { setFocusFile(undefined); setReviewing((v) => !v); setChangesOpen(false); }}
                 workspace={workspaceAgent}
                 workFolder={workFolder}
                 usage={false}

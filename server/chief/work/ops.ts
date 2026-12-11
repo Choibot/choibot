@@ -3,7 +3,7 @@
 import { isAgentId } from "../../ids.js";
 import { oneLine } from "../../text.js";
 import { ITEM_ID_RE } from "../queue/store.js";
-import { WORK_KINDS, type WorkFile, type WorkItem, type WorkKind, type WorkOrigin } from "./types.js";
+import { WORK_KINDS, type KindRef, type WorkFile, type WorkItem, type WorkKind, type WorkOrigin } from "./types.js";
 
 export type Res = { file: WorkFile; item?: WorkItem } | { error: string };
 
@@ -15,6 +15,7 @@ export const DONE_KEEP_MS = 60 * 86_400_000;
 export const DISMISSED_KEEP_MS = 30 * 86_400_000;
 export const ITEM_RE = /^w[1-9][0-9]{0,5}$/;
 export const GOAL_ID_RE = /^g[1-9][0-9]{0,8}$/;
+export const KIND_ID_RE = /^k[1-9][0-9]{0,8}$/;
 const PR_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 
 export const REF_ERR = "ref must be a ticket id, an agent id or a pull request address";
@@ -48,6 +49,8 @@ function lineText(s: string): string | { error: string } {
 }
 const bad = (v: unknown): v is { error: string } => typeof v === "object" && v !== null && "error" in v;
 export const isKind = (v: unknown): v is WorkKind => typeof v === "string" && (WORK_KINDS as readonly string[]).includes(v);
+// The form only: a built-in kind or an own kind id. The caller checks an own id against the list (kinds.ts).
+export const isKindRef = (v: unknown): v is KindRef => isKind(v) || (typeof v === "string" && KIND_ID_RE.test(v));
 const isGoalId = (v: unknown): v is string => typeof v === "string" && GOAL_ID_RE.test(v);
 
 function replace(f: WorkFile, item: WorkItem): WorkFile {
@@ -57,7 +60,7 @@ function replace(f: WorkFile, item: WorkItem): WorkFile {
 export function addItem(f: WorkFile, i: { title: string; note?: string; origin: WorkOrigin; from?: string; decidedAt?: number; after?: string; kind?: string; goal?: string; now: number }): Res {
   const t = title(i.title);
   if (bad(t)) return t;
-  if (i.kind !== undefined && !isKind(i.kind)) return { error: KIND_ERR };
+  if (i.kind !== undefined && !isKindRef(i.kind)) return { error: KIND_ERR };
   if (i.goal !== undefined && !isGoalId(i.goal)) return { error: GOAL_FORM_ERR };
   let n: string | undefined;
   if (i.note !== undefined) {
@@ -72,7 +75,7 @@ export function addItem(f: WorkFile, i: { title: string; note?: string; origin: 
   const order = f.items.reduce((m, x) => Math.max(m, x.order), 0) + 1;
   const item: WorkItem = {
     id, title: t, ...(n ? { note: n } : {}), origin: i.origin, ...(i.from ? { from: i.from } : {}),
-    ...(i.kind !== undefined ? { kind: i.kind as WorkKind } : {}), ...(i.goal !== undefined ? { goal: i.goal } : {}),
+    ...(i.kind !== undefined ? { kind: i.kind as KindRef } : {}), ...(i.goal !== undefined ? { goal: i.goal } : {}),
     madeAt: i.now, ...(i.decidedAt !== undefined ? { decidedAt: i.decidedAt } : {}), stepAt: i.now,
     ...(i.after ? { after: i.after } : {}), order, links: { tickets: [], agents: [], prs: [] },
   };
@@ -96,7 +99,7 @@ export function setItem(f: WorkFile, id: string, p: { title?: string; note?: str
   const next: WorkItem = { ...cur, stepAt: labelsOnly ? cur.stepAt : p.now };
   if (p.kind !== undefined) {
     if (p.kind === null) delete next.kind;
-    else if (!isKind(p.kind)) return { error: KIND_ERR };
+    else if (!isKindRef(p.kind)) return { error: KIND_ERR };
     else next.kind = p.kind;
   }
   if (p.goal !== undefined) {
@@ -261,4 +264,11 @@ export function clearGoal(f: WorkFile, goal: string): WorkFile | null {
     if (Object.keys(rest).length) out.goalDone = rest; else delete out.goalDone;
   }
   return out;
+}
+
+// A removed own kind leaves the file: its items have no kind then; nothing else of them changes.
+// null: no item has this kind.
+export function clearKind(f: WorkFile, kind: string): WorkFile | null {
+  if (!f.items.some((i) => i.kind === kind)) return null;
+  return { ...f, items: f.items.map((i) => { if (i.kind !== kind) return i; const next = { ...i }; delete next.kind; return next; }) };
 }

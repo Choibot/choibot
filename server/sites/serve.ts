@@ -25,6 +25,18 @@ export function siteHeaders(contentType?: string): Record<string, string> {
   };
 }
 
+// A copy in a tab of its own ("Open in a new tab", a tab key of preview.ts): the sandbox of the
+// frame (an opaque origin, script runs) and also no fetch and no outside file. The page loads only
+// files of the console's own host ('self': its copy, and other paths that refuse it with no key)
+// and data: pictures and fonts; fetch, forms, frames and every outside file are refused. No page
+// may frame it. A CSP cannot stop all traffic: the page can still move its own tab to another
+// address (as in the frame), and the browser can look up names; no cookie and no referrer go.
+export const SITE_TAB_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+export function siteTabHeaders(contentType?: string): Record<string, string> {
+  return { ...siteHeaders(contentType), "content-security-policy": SITE_TAB_CSP, "x-frame-options": "DENY", "x-dns-prefetch-control": "off" };
+}
+
 // A site at the top of an own name (sharing.ts, spec item 5): the page has its own origin (the
 // name), so no sandbox and no Access-Control-Allow-Origin. Only a page of the same name may frame
 // it. Search engines are told not to list it unless the person ticked "Let search engines find it".

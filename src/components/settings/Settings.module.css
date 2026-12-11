@@ -68,6 +68,11 @@
 .rowMeta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: var(--text-xs); }
 .mono { font-family: var(--font-mono); font-size: var(--text-xs); }
 .tag { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 10px; background: var(--bg-2); color: var(--ink-1); font-size: var(--text-xs); white-space: nowrap; }
+/* An account row: the name, its badge and the buttons at the right end, also with no quiet text.
+   The quiet text has a line of its own under them, so that it is never cut. */
+.loginRow { flex-wrap: wrap; row-gap: 2px; }
+.loginRow [data-part="acts"] { margin-left: auto; }
+.loginRow .rowMeta { order: 3; flex: 1 0 100%; font-size: var(--text-sm); white-space: normal; }
 .tagBtn { border: 0; font-family: inherit; cursor: pointer; }
 .tagBtn:hover { color: var(--ink-0); }
 .empty { padding: 8px 12px; color: var(--ink-2); }
@@ -97,6 +102,8 @@
 .howtoBody p { margin: 0; }
 .tagOff { background: none; border: 1px solid var(--line-2); color: var(--ink-2); }
 .note { margin: 6px 2px 0; color: var(--ink-2); font-size: var(--text-xs); }
+/* The notes at the end of one part of a page: the gap of a block before the next part. */
+.partEnd { margin-bottom: 22px; }
 .update { margin: 8px 2px 0; color: var(--ink-1); font-size: var(--text-sm); line-height: 1.45; }
 .note a { color: var(--ink-1); text-underline-offset: 2px; }
 .note.flush { margin-left: 0; margin-right: 0; }
@@ -301,7 +308,7 @@
 .phoneBody .coordRow { flex-wrap: wrap; row-gap: 0; padding-top: 6px; padding-bottom: 8px; }
 .phoneBody .coordRow .rowName { flex: 1; max-width: none; }
 .phoneBody .coordRow .rowMeta { order: 3; flex: none; width: 100%; padding-left: 17px; white-space: normal; }
-/* Claude accounts on the phone: the name and its tags keep the first line, the use and the count
+/* AI accounts on the phone: the name and its tags keep the first line, the use and the count
    of agents go under them, and the buttons have a line of their own. A long button text wraps:
    no button is cut and the page never scrolls sideways. */
 .phoneBody .loginRow { flex-wrap: wrap; row-gap: 6px; padding-top: 8px; padding-bottom: 10px; }
@@ -348,3 +355,15 @@
 }
 .homeRow:active { background: var(--bg-2); }
 .homeRow .navIc { width: 18px; }
+
+/* Slack (Settings › Add-ons): the one help line, the manifest of an own Slack app with its Copy
+   button, the Client ID and code fields, and where new to-dos go. */
+.slackLine { margin: 10px 2px 0; color: var(--ink-2); font-size: var(--text-sm); line-height: 1.5; }
+.slackLine a { color: var(--ink-1); text-underline-offset: 2px; }
+.slackManifest { position: relative; margin-top: 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-1); }
+.slackManifest pre { margin: 0; padding: 12px 14px; overflow-x: auto; color: var(--ink-0); font-size: var(--text-xs); line-height: 1.55; white-space: pre; }
+.slackCopy { position: absolute; top: 8px; right: 8px; background: var(--bg-0); }
+.slackCode { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.slackMeta { text-align: right; font-size: var(--text-sm); color: var(--ink-1); }
+.slackTo { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; color: var(--ink-1); font-size: var(--text-sm); }
+.phoneBody .slackCode { flex-wrap: wrap; }

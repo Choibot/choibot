@@ -629,7 +629,7 @@ describe("a press: the server checks it again at press time", () => {
     expect(filled.statusCode).toBe(409);
     expect(filled.json()).toMatchObject({ error: "spare has no room now." });
     logins![2] = login("spare", "spare", roomy(20), { signedOut: true });
-    expect((await press(t.id, { row: tag2, act: "move", to: "spare" })).json()).toMatchObject({ error: "spare is not logged in now." });
+    expect((await press(t.id, { row: tag2, act: "move", to: "spare" })).json()).toMatchObject({ error: "spare is not signed in now." });
     // A login that does not exist.
     const made = await press(t.id, { row: tag2, act: "move", to: "nobody" });
     expect(made.statusCode).toBe(400);

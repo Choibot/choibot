@@ -386,6 +386,23 @@ describe("a pin ticket on a card", () => {
   });
 });
 
+// A secret ticket (server/secrets): the value is typed only in the console. Telegram has no
+// answer button for it, and no card names more than the secret's name.
+describe("a secret ticket on a card", () => {
+  const sec = (over: Partial<QueueItem> = {}) => item({ kind: "question", choice: undefined, recommend: undefined, secret: { name: "WEATHER_API_KEY", note: "For the daily digest" }, ...over });
+  it("has no answer button, only Snooze and Backlog, and sends the person to the console", () => {
+    const kb = queueCardKeyboard(sec(), "https://console.example");
+    expect(buttons(kb).map((b) => b.text)).toEqual(["Snooze 1h", "Backlog"]);
+    expect(queueCardText(sec(), { now: NOW }).endsWith(`\n${PIN_NOTE}`)).toBe(true);
+  });
+  it("the answered card says saved or no", () => {
+    const at = NOW;
+    const saved = answeredCardText(sec({ status: "answered", answer: { value: "saved", text: "Saved WEATHER_API_KEY", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" });
+    expect(saved).toMatch(/\n✓ saved · you · 14:02$/);
+    expect(answeredCardText(sec({ status: "answered", answer: { value: "no", by: "user", via: "tab", at } }), { now: NOW, tz: "UTC" })).toMatch(/\n✓ no · you · 14:02$/);
+  });
+});
+
 // A site ticket (server/sites): only the person's press in the console keeps a site. Telegram
 // shows the text only.
 describe("a site ticket on a card", () => {

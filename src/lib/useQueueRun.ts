@@ -7,6 +7,7 @@ import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { sortOpen } from "../../server/chief/queue/priority";
 import { answer, type QueueResult } from "./queue";
 import type { PersonValue } from "./queueActions";
+import { postSecret, type SecretSave } from "./secretAsk";
 import { bindPrAutoCheck, prAutoCheck, type CheckSource } from "./prAutoCheck";
 import type { UseQueue } from "./useQueue";
 import { reloadPages } from "./usePages";
@@ -33,6 +34,10 @@ export type QueueRun = {
   // One answer per ticket at a time. A refusal shows at the ticket's buttons (usePinAnswer), not as
   // the queue's error line. After a Pin the pages list reloads. Resolves true when the server took it.
   pin(item: QueueItem, value: PersonValue): Promise<boolean>;
+  // Save secret (or Replace secret) on a secret ticket (lib/queueDetail isSecret): the value goes in
+  // the body of one POST and stays nowhere here. Not optimistic, as `pin`: the same busy state and
+  // refusal text at the buttons (usePinAnswer). A refusal keeps the ticket open.
+  secret(item: QueueItem, value: string, replace: boolean): Promise<SecretSave>;
 };
 
 // The pr tickets with a check in flight that the user started: their button says so.
@@ -70,7 +75,7 @@ export function usePinAnswer(id: string): PinAnswerState {
 
 type Live = { current: Pick<UseQueue, "dispatch" | "now" | "refresh"> };
 // `reload`: the pages list after a Pin (default: lib/usePages reloadPages, the same read as usePages().reload).
-type RunDeps = { answer: typeof answer; stamp(id: string): void; reload?: () => void };
+type RunDeps = { answer: typeof answer; stamp(id: string): void; reload?: () => void; postSecret?: typeof postSecret };
 
 // The path itself, with no React (the hook below keeps one per view).
 export function makeQueueRun(live: Live, d: RunDeps = { answer, stamp: (id) => prAutoCheck.stamp(id) }): QueueRun {
@@ -138,7 +143,24 @@ export function makeQueueRun(live: Live, d: RunDeps = { answer, stamp: (id) => p
     setPin(id, false, r.error ?? `HTTP ${r.status}`);
     return false;
   };
-  return { run, respond, checkPr, pin };
+  const save = d.postSecret ?? postSecret;
+  const secret: QueueRun["secret"] = async (item, value, replace) => {
+    const id = item.id;
+    if (pinBusy.has(id)) return { ok: false, status: 0, error: "" };
+    setPin(id, true, null);
+    const r = await save(id, value, replace);
+    const { dispatch, now: clock } = live.current;
+    if (r.ok) {
+      dispatch({ t: "confirmed", item: r.item, now: clock() });
+      setPin(id, false, null);
+      return r;
+    }
+    // A 409 with the item: answered elsewhere. The list takes it.
+    if (r.item) dispatch({ t: "confirmed", item: r.item, now: clock() });
+    setPin(id, false, r.error);
+    return r;
+  };
+  return { run, respond, checkPr, pin, secret };
 }
 
 // What lib/prAutoCheck asks of a view: its selected pr ticket, and a quiet check of a ticket.

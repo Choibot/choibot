@@ -173,7 +173,7 @@ describe("lines", () => {
   });
   it("has the exact text of the label order", () => {
     const tail = " Give each one a kind, and a goal where one fits: `choibot work set <id>` with {\"kind\": \"bug\", \"goal\": \"g2\"} on stdin"
-      + " (kinds: feature, bug, infra, chore; `choibot work goals` lists the goals).";
+      + " (kinds: feature, bug, infra, chore, marketing, research, design, admin; `choibot work kinds` lists the rest; `choibot work goals` lists the goals).";
     expect(lines.labelAsk(1, "choibot")).toBe(`[work] 1 open item has no kind.${tail}`);
     expect(lines.labelAsk(4, "choibot")).toBe(`[work] 4 open items have no kind.${tail}`);
   });

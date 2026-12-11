@@ -1,7 +1,7 @@
 // server/origin.ts — refuse cross-origin writes and WebSocket upgrades.
 // Why: auth.ts trusts loopback peers with no cookie, and remote access reaches
-// the console as 127.0.0.1 through `tailscale serve`. So a sandboxed widget
-// frame or Docs artifact (opaque origin, `Origin: null`) or any other page
+// the console as 127.0.0.1 through `tailscale serve`. So a widget frame
+// (opaque origin, `Origin: null`) or any other page
 // could POST to the API with a simple text/plain request (no CORS preflight),
 // or open an agent/shell terminal WebSocket. Browsers send Origin on those
 // requests; curl, agent hooks and the CLI send none and pass as before.

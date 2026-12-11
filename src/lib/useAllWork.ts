@@ -1,5 +1,5 @@
 // src/lib/useAllWork.ts — the data of the Work page: one read of GET /api/work when enabled (off: no
-// request, no stream). A `work` event of any lead and a `work-goals` event read again at once;
+// request, no stream). A `work` event of any lead, a `work-goals` and a `work-kinds` event read again at once;
 // `queue` and agent events read again after 1 s (one timer, reset by each event); a stream (re)open
 // reads again at once. A failed read keeps the last view; a refused read with no view of its own
 // yet gives its sentence. The page that opens again starts with the last view and reads again.
@@ -57,7 +57,7 @@ export function useAllWork(enabled: boolean): UseAllWork {
   }, [enabled, load]);
   useEvents((e) => {
     if (!on.current) return;
-    if (e.type === "work" || e.type === "work-goals") void load();
+    if (e.type === "work" || e.type === "work-goals" || e.type === "work-kinds") void load();
     else if (e.type === "queue" || e.type === "agent-status" || e.type === "agent-bg" || e.type === "agent-closed" || e.type === "agent-reopened" || e.type === "agent-renamed" || e.type === "leads-changed") {
       clearTimeout(timer.current);
       timer.current = setTimeout(() => { if (on.current) void load(); }, SETTLE_MS);

@@ -13,11 +13,13 @@
 // whole open order.
 "use client";
 import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactElement, type ReactNode } from "react";
-import type { NotWorkRow, PrMark, SortRow, WorkRow, WorkView } from "../../server/chief/work/types";
+import type { NotWorkRow, OwnKind, PrMark, SortRow, WorkRow, WorkView } from "../../server/chief/work/types";
 import { addWork, backWork, dropWork, lateWord, makeItem, moveId, orderWork, renameWork, settledOrder, shownIds, sortWord, topWork, type WriteResult } from "../lib/work";
 import { answeredStrips, cardFace, heldStrips, laterOpen, nestPrs, stripLine, waitingStrips, workerWord, type CardFace } from "../lib/workRow";
 import { ArrowRightIcon, CheckIcon, ChevronIcon, ExternalIcon, GripIcon, MinusIcon, PlusIcon } from "./SideIcons";
+import { FilterIcon, GoneIcon, KindPill, StageMark } from "./WorkAllParts";
 import s from "./WorkList.module.css";
+import wa from "./WorkAll.module.css";
 
 export type WorkActions = { area: string; openAgent: (id: string) => void; openTicket: (id: string) => void };
 
@@ -30,6 +32,13 @@ type StackKind = "sort" | "later" | "done" | "notwork";
 const STACK_MARK: Record<StackKind, string> = {
   sort: "data-sort-fold", later: "data-next-fold", done: "data-done-fold", notwork: "data-notwork-fold",
 };
+// The mark before a stack's label: the marks of the Work page ("Later" is its "Next", "Done" its "Done").
+// Made at render time (no JSX runs when the module loads).
+function stackIcon(kind: StackKind): ReactNode {
+  if (kind === "later") return <StageMark stage="next" />;
+  if (kind === "done") return <StageMark stage="done" />;
+  return <span className={wa.mk} data-tone="ink2">{kind === "sort" ? <FilterIcon /> : <GoneIcon />}</span>;
+}
 
 // A state dot. The colour is not the only sign: each dot has a name for a screen reader.
 export type DotWord = "turn" | "snoozed" | "runs" | "held" | "idle" | "error" | "done";
@@ -153,8 +162,11 @@ type PartLine = { id: string; text: string; dot: DotWord | null; dotName?: strin
 // owns the state and passes it in. Closed: the title button (its ::after covers the whole item) and,
 // on a card, line 2. Open: the part under the title, in this order: tickets, workers, pull
 // requests, the note, the late mark, "N answered today", actions; an error at the end.
+const NO_KINDS: readonly OwnKind[] = [];
+
 export function ItemRow(p: {
   row: WorkRow; group: WorkRow["group"]; now: number; opened: boolean; answeredOpen: boolean; quick: boolean; dragging: boolean; error: string | null;
+  kinds?: readonly OwnKind[]; // the added kinds of the console (the view of the area)
   onToggle: () => void; onAnswered: () => void; openTicket: (id: string) => void; openAgent: (id: string) => void;
   acts: Act[];
   onGripDown?: (e: ReactPointerEvent) => void;
@@ -193,6 +205,7 @@ export function ItemRow(p: {
     <>
       {g === "done" && <DoneMark dropped={!!r.dropped} />}
       <b className={s.title}>{r.title}</b>
+      {r.kind && <KindPill kind={r.kind} kinds={p.kinds ?? NO_KINDS} />}
     </>
   );
   const line = (t: PartLine, kind: "ticket" | "answered" | "worker", onClick: () => void): ReactNode => (
@@ -203,7 +216,7 @@ export function ItemRow(p: {
   return (
     <div
       className={card ? s.card : s.srow} data-work-row={r.id} data-work-group={g} data-card={card ? "" : undefined}
-      data-open={opened ? "" : undefined} data-done={g === "done" ? "" : undefined} data-drag={p.dragging ? "" : undefined}
+      data-open={opened ? "" : undefined} data-done={g === "done" ? "" : undefined} data-dropped={r.dropped ? "" : undefined} data-drag={p.dragging ? "" : undefined}
     >
       {canOpen ? (
         <button type="button" className={s.pick} data-pick="" aria-expanded={opened} aria-controls={opened ? partId : undefined} onClick={p.onToggle}>{title}</button>
@@ -211,7 +224,7 @@ export function ItemRow(p: {
         <div className={s.pick} data-pick="">{title}</div>
       )}
       {p.onGripDown && (
-        <span className={s.grip} title="Drag to reorder" aria-hidden onPointerDown={p.onGripDown}><GripIcon size={14} /></span>
+        <span className={s.grip} title="Drag to reorder" aria-hidden onPointerDown={p.onGripDown} data-swipe-back="off"><GripIcon size={14} /></span>
       )}
       {card && !opened && <Face face={cardFace(r, now)} openTicket={openTicket} />}
       {opened ? (
@@ -263,6 +276,7 @@ function Stack({ kind, label, count, open, onToggle, idBase, children }: {
     <section className={s.stack} data-stack={kind} data-open={open ? "" : undefined}>
       <div className={s.stackCard}>
         <button type="button" className={s.stackHead} {...{ [STACK_MARK[kind]]: "" }} aria-expanded={open} aria-controls={open ? id : undefined} onClick={onToggle}>
+          {stackIcon(kind)}
           <span className={s.stackLabel}>{label}</span>
           <span className={s.count}>{count}</span>
           <span className={s.cv} aria-hidden><ChevronIcon dir="right" /></span>
@@ -392,7 +406,7 @@ export function WorkList({ view, refusal, actions, quick }: { view: WorkView | n
     const opened = openRow === r.id;
     return (
       <ItemRow
-        key={r.id} row={r} group={g} now={now} opened={opened} answeredOpen={opened && answeredOpen} quick={!!quick}
+        key={r.id} row={r} group={g} now={now} kinds={view.kinds} opened={opened} answeredOpen={opened && answeredOpen} quick={!!quick}
         dragging={r.id === dragId} error={rowErr?.id === r.id ? rowErr.text : null}
         onToggle={() => { setOpenRow(opened ? null : r.id); setAnsweredOpen(false); }}
         onAnswered={() => setAnsweredOpen((v) => !v)} openTicket={openTicket} openAgent={openAgent} acts={acts}

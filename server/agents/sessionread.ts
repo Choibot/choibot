@@ -16,6 +16,7 @@ import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { chiefAccount } from "../chief/chiefaccount.js";
 import { helperSpawn } from "../chief/hardened.js";
+import { isCodexThread } from "./codexthread.js";
 import { helperArgv, helperEnv, type AgentExec } from "./terminal.js";
 
 type Env = Record<string, string | undefined>;
@@ -222,5 +223,7 @@ export function ensureSessionAsAgent(path: string, env: Env = process.env): Prom
 
 // A session file (or a subagent's, or its meta file) for reading; null when it cannot be read.
 export function openTranscript(path: string, first?: { pos: number; len: number }, env: Env = process.env): Promise<Transcript | null> {
+  // The thread file of a Codex worker is the console's own file (codexthread.ts), in each place.
+  if (isCodexThread(path, env)) return ownTranscript(path);
   return helperSpawn(env) ? helperTranscript(path, first, env) : ownTranscript(path);
 }

@@ -72,13 +72,16 @@ import {
 import { modelWord, type AgentModel } from "../models.js";
 import { isPersistentKind, type AgentRecord, type SessionStore } from "../store.js";
 import { writeFileNoFollow } from "../nofollow.js";
-import { resolveAppDataDir } from "../../defaults.js";
+import { CodexThreads, headlessRoot } from "../codexthread.js";
+import { CODEX_LOGIN_ID } from "../runtimes/codex.js";
+import { runtimesOn } from "../runtimes/index.js";
 import { DEFAULT_ACCOUNT } from "../accounts.js";
 import { hasRoom } from "../loginuse.js";
 import type { LimitAgents } from "../../chief/limit/service.js";
 import { classifyStop } from "../stopwhy.js";
 import { TURN_ENDED } from "../../events.js";
 import { DISPLAY_NAME } from "../../brand.js";
+import { resolveWorkspaceDir } from "../../defaults.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -108,7 +111,7 @@ export const QUICK_END_MS = 60_000;
 // The hosts' folders: AGENT_HEADLESS_DIR, else <the console's data dir>/headless. The second
 // account's host keeps its run marks in its own state folder (never in the helper's folders).
 export function headlessDirs(env: Env = process.env): { runDir: string; stateDir: string; chiefStateDir: string } {
-  const root = env.AGENT_HEADLESS_DIR?.trim() || join(resolveAppDataDir(env), "headless");
+  const root = headlessRoot(env);
   return { runDir: join(root, "run"), stateDir: join(root, "state"), chiefStateDir: join(root, "chief-state") };
 }
 
@@ -206,6 +209,8 @@ export type WiringDeps = {
   // The agent's program runs on another model than the record says: the record and the page get
   // the word (runModel, the agent-model event).
   runsOn?: (id: string, model: AgentModel) => Promise<void>;
+  // tests: the thread files of the Codex workers (default: the headless folder of env).
+  threads?: CodexThreads;
 };
 
 type State = {
@@ -223,6 +228,10 @@ type State = {
   lead?: { login: string; init: boolean; errorText?: string; errBefore: string };
   // The time of the start of this console's launch (none for a program that it took back).
   startedAt?: number;
+  // A Codex worker (its record says so, or its runner's init): the console writes its thread file
+  // and posts the hooks of its status (Codex has no hooks), one after the other (hooks).
+  synth?: boolean;
+  hooks?: Promise<void>;
 };
 
 // The holder's exit code when the agent account has no Claude sign-in (the helper contract): it
@@ -270,6 +279,10 @@ export const WHY_TERMINAL = {
   clone: "An agent with its own clone runs with no terminal only through the helper of strong protection.",
   secondAccount: "Leads of the second account keep their terminal for now.",
   needsOneSignIn: "This agent keeps its terminal until you sign in to Claude once for your agents.",
+  codexOff: "Codex is not on for this server (the switch AGENT_RUNTIMES).",
+  codexKind: "Only workers can run on Codex for now.",
+  codexTerminal: "A Codex worker always runs with no terminal.",
+  codexWorkersOff: "Codex workers run with no terminal, and the switch of headless workers is off.",
 } as const;
 
 // A persistent agent of the second account (a lead, the fleet master, the Coordinator) on a helper
@@ -305,6 +318,11 @@ export class HeadlessWiring {
   // taken back yet, for WALK_MS at most.
   private walking = new Set<string>();
   private log: (line: string) => void;
+  private readonly threads: CodexThreads;
+  // The Codex sign-in (codexlogin.ts) runs on the workers' host with the id CODEX_LOGIN_ID: its
+  // lines and its end go to the sign-in that reads them now, never to a thread file, an event or
+  // the exit of an agent. A run that an earlier console left has no record: boot() removes it.
+  loginSink: { line: (line: string) => void; exit: (code: number | null) => void } | null = null;
 
   constructor(private d: WiringDeps) {
     this.log = d.log ?? ((l) => console.warn(l));
@@ -318,12 +336,20 @@ export class HeadlessWiring {
     // every other call is hostFor).
     const make = (transport: HolderTransport, dir: string, accepts: (id: string) => boolean) => new HeadlessHost({
       ...d.host, runDir, stateDir: dir, transport, accepts,
-      onEvent: (id, e) => this.onEvent(id, e),
-      onExit: (id, code, killed) => this.onExit(id, code, killed),
+      onEvent: (id, e) => { if (id !== CODEX_LOGIN_ID) this.onEvent(id, e); },
+      onRaw: (id, line) => {
+        if (id === CODEX_LOGIN_ID) this.loginSink?.line(line);
+        else if (this.states.get(id)?.synth) this.threads.append(id, line, this.log);
+      },
+      onExit: (id, code, killed) => {
+        if (id === CODEX_LOGIN_ID) this.loginSink?.exit(code);
+        else this.onExit(id, code, killed);
+      },
       onNotResent: (id, items) => this.notResent(id, items),
     });
     this.chiefHost = chief ? make(chief, chiefStateDir, (id) => this.chiefOf(id)) : null;
     this.host = make(d.accounts.agent, stateDir, (id) => !(chief && this.chiefOf(id)));
+    this.threads = d.threads ?? new CodexThreads(d.env ?? process.env);
     this.seam = this.seamOf(this.host);
     this.chiefSeam = this.chiefHost ? this.seamOf(this.chiefHost) : null;
   }
@@ -384,8 +410,10 @@ export class HeadlessWiring {
   // active (leadNeedsOneSignIn); an own clone only through a helper (the local transport has no
   // clone launcher).
   whyTerminal(rec: Pick<AgentRecord, "runtime" | "kind" | "clone" | "terminal">): string | null {
+    const runtime = rec.runtime ?? "claude";
+    if (runtime === "codex") return this.codexWhy(rec);
     if (this.streamCheckFailed()) return WHY_TERMINAL.checkFailed;
-    if ((rec.runtime ?? "claude") !== "claude") return WHY_TERMINAL.notClaude;
+    if (runtime !== "claude") return WHY_TERMINAL.notClaude;
     if (rec.terminal === true) return WHY_TERMINAL.chosen;
     const off = this.switchOff(rec.kind);
     if (off) return off;
@@ -398,6 +426,21 @@ export class HeadlessWiring {
     const needs = leadNeedsOneSignIn(chief, t, { canSignIn: oneSignInSwitch(this.d.env ?? process.env) && mode.available, active: mode.active });
     if (needs) return needs;
     if (rec.clone && t.kind !== "helper") return WHY_TERMINAL.clone;
+    return null;
+  }
+
+  // A Codex agent has no terminal: this answer is why it cannot start, or null. A worker only (no
+  // kind, or "issue"); Codex on in AGENT_RUNTIMES; the workers' switch on; no hold of the boot that
+  // stops its transport (the local transport with no user scope, a helper that did not answer).
+  // The stream check and the Claude version do not count: the turn runner is not Claude. An own
+  // clone runs on both transports (the runner works in its cwd).
+  private codexWhy(rec: Pick<AgentRecord, "kind" | "terminal">): string | null {
+    if (rec.kind !== undefined && rec.kind !== "issue") return WHY_TERMINAL.codexKind;
+    if (!runtimesOn(this.d.env ?? process.env).includes("codex")) return WHY_TERMINAL.codexOff;
+    if (rec.terminal === true) return WHY_TERMINAL.codexTerminal;
+    if (!this.d.workers) return WHY_TERMINAL.codexWorkersOff;
+    if (this.d.accounts.agent.kind === "local" && this.hold === "noScope") return WHY_TERMINAL.noScope;
+    if (this.hold === "noAnswer") return this.holdWhy();
     return null;
   }
 
@@ -474,7 +517,12 @@ export class HeadlessWiring {
       this.state(id).lead = { login: rec.account ?? DEFAULT_ACCOUNT, init: false, errBefore };
     }
     this.state(id).startedAt = this.now();
-    const r = await this.hostFor(id).spawn({ id, cwd: o.cwd, command: "command" in l ? l.command : "", args: l.args, env, ...(claude ? { claude } : {}) });
+    const codex = (rec.runtime ?? "claude") === "codex";
+    if (codex) this.state(id).synth = true;
+    // The turn runner is plain Node: the local holder gets the console's own node (the helper
+    // starts the bare word from the agents' PATH).
+    const command = codex && this.hostFor(id).transportKind === "local" ? process.execPath : "command" in l ? l.command : "";
+    const r = await this.hostFor(id).spawn({ id, cwd: o.cwd, command, args: l.args, env, ...(claude ? { claude } : {}) });
     // The helper's 78 before any start: no throw (the record stays), and no program to watch.
     if (!r.ok && claude && r.code === HOLDER_NO_SIGN_IN) { this.forget(id); return "no-sign-in"; }
     if (!r.ok) throw new Error(r.why);
@@ -512,7 +560,8 @@ export class HeadlessWiring {
     const h = this.hostFor(id);
     // The same msgId again: the host writes nothing, so no init or ack can come for it.
     if (msgId !== undefined && h.hasMsgId(id, msgId)) return h.send(id, text, msgId);
-    const check = s.known && !s.busy && !s.watch && !text.trimStart().startsWith("/") && h.has(id);
+    // No stream check for a Codex worker: its runner is not Claude.
+    const check = !s.synth && s.known && !s.busy && !s.watch && !text.trimStart().startsWith("/") && h.has(id);
     const uuid = randomUUID();
     if (check) this.armWatch(id, s, uuid);
     s.lastSend = this.now();
@@ -565,13 +614,18 @@ export class HeadlessWiring {
     if (e.kind === "init") {
       if (s.lead) s.lead.init = true;
       s.busy = true;
+      if (e.runtime === "codex") s.synth = true;
+      // A new Codex thread: the record gets its id (the resume of the next start).
+      if (s.synth && e.sessionId && e.sessionId !== s.sessionId) this.hook(id, s, { hook_event_name: "SessionStart", session_id: e.sessionId, source: "startup" });
       if (e.sessionId) s.sessionId = e.sessionId;
-      if (e.version) { s.version = e.version; this.lastVersion = e.version; }
+      // lastVersion is the version of claude; a Codex version must not take its place.
+      if (e.version) { s.version = e.version; if (e.runtime !== "codex") this.lastVersion = e.version; }
       if (s.watch) { s.watch.init = true; clearTimeout(s.watch.timer); s.watch.timer = undefined; }
       this.checkModel(id, s, e.model);
     } else if (e.kind === "ack" && !e.local) {
       s.busy = true;
       if (s.watch) s.watch.ack = true;
+      if (s.synth) this.hook(id, s, { hook_event_name: "UserPromptSubmit", ...(s.sessionId ? { session_id: s.sessionId } : {}), prompt: e.text });
     } else if (e.kind === "thinking" || e.kind === "assistant") {
       // A line of the message: only a program that took it writes it. After the init only, so "no
       // init within the limit of a send" keeps its meaning.
@@ -586,6 +640,11 @@ export class HeadlessWiring {
       s.busy = false;
       s.known = true;
       if (e.sessionId) s.sessionId = e.sessionId;
+      if (s.synth) {
+        this.hook(id, s, { hook_event_name: "Stop", ...(s.sessionId ? { session_id: s.sessionId } : {}), last_assistant_message: e.text ?? "" });
+        // A sign-in or a limit of Codex: the user must act (the thread has the note too).
+        if (e.end === "login" || e.end === "limit") this.d.tellUser(id, e.text ?? "Codex stopped.");
+      }
       const w = s.watch;
       if (w && w.init && (w.ack || w.proof)) { this.endWatch(s); this.passed(id, w); }
       else if (w?.started) {
@@ -606,6 +665,39 @@ export class HeadlessWiring {
     if (s.settle) { clearTimeout(s.settle); s.settle = undefined; }
     const w = s.watch;
     if (w?.init && w.ack) { this.endWatch(s); this.passed(id, w); }
+  }
+
+  // A hook of a Codex worker, posted by the console after the ones before it (the route keeps the
+  // order of a turn: Stop, then the next turn's UserPromptSubmit).
+  private hook(id: string, s: State, body: Record<string, unknown>): void {
+    s.hooks = (s.hooks ?? Promise.resolve()).then(async () => {
+      const rec = await this.d.load(id);
+      if (!rec) return;
+      await this.d.postHook(id, rec.hookToken, body);
+    }).catch((err: unknown) => this.log(`[headless] ${id}: the ${String(body.hook_event_name)} hook failed: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  // The full delete of an agent: its Codex thread file goes too.
+  dropThread(id: string): void { this.threads.remove(id); }
+
+  // The Codex sign-in (codexlogin.ts): one mode of the turn runner on the workers' host, in the
+  // workspace, with the env of an agent. A run before it goes first, with its folder (its lines can
+  // hold the device code). Null: it runs; else why not.
+  async codexRun(args: string[], sink: NonNullable<HeadlessWiring["loginSink"]>): Promise<string | null> {
+    await this.codexRunEnd();
+    this.loginSink = sink;
+    const { env } = streamEnv(this.d.agentEnv(CODEX_LOGIN_ID));
+    const command = this.host.transportKind === "local" ? process.execPath : "node";
+    const r = await this.host.spawn({ id: CODEX_LOGIN_ID, cwd: resolveWorkspaceDir(this.d.env), command, args, env });
+    if (r.ok) return null;
+    if (this.loginSink === sink) this.loginSink = null;
+    return r.why;
+  }
+
+  // The end of the sign-in's run: the program and its folder go.
+  async codexRunEnd(): Promise<void> {
+    this.loginSink = null;
+    await this.host.remove(CODEX_LOGIN_ID);
   }
 
   // The program says its model before each turn. The record can have another word: the answer to a
@@ -723,7 +815,7 @@ export class HeadlessWiring {
   // (also one whose program ended: its last lines and exit code come). A folder with no record
   // (deleted while the console was down) goes. One folder after the other; all at the same time
   // with `together` (the hold "noAnswer": each call of a quiet helper waits for its time limit).
-  async boot(store: Pick<SessionStore, "exists">, together = false): Promise<void> {
+  async boot(store: Pick<SessionStore, "exists"> & Partial<Pick<SessionStore, "load">>, together = false): Promise<void> {
     const one = async (h: HeadlessHost, id: string): Promise<void> => {
       // Only a record file that is gone (ENOENT): one that cannot be read now (cut by a crash,
       // EMFILE) keeps its worker.
@@ -733,6 +825,8 @@ export class HeadlessWiring {
         return;
       }
       this.state(id).known = false;
+      // A Codex worker: before its lines come again (they go on in its thread file).
+      if ((await store.load?.(id).catch(() => null))?.runtime === "codex") this.state(id).synth = true;
       await h.reattach(id);
     };
     const all = this.hosts().flatMap((h) => h.owned().map((id) => [h, id] as const));

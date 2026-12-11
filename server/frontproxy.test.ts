@@ -414,6 +414,8 @@ describe("deny by default without a paired device", () => {
     expect(allow("DELETE", "/api/chief/pair/first", "/api/chief/pair/first")).toBe(false);
     expect(allow("GET", "/api/chief/pair/claim", "/api/chief/pair/claim")).toBe(false);
     expect(allow("GET", "/healthz", "/healthz")).toBe(false);
+    // Save secret on a secret ticket: a paired device only, never on the allow-list.
+    expect(allow("POST", "/api/queue/q1/secret", "/api/queue/:id/secret")).toBe(false);
     expect(allow("GET", "/", "/*", true)).toBe(false);
     for (const u of ["/a/../api/x", "/a/./b", "/%2e%2e/x", "/a%2Fb", "/a%5cb"]) expect(allow("GET", u, "/*"), u).toBe(false);
   });

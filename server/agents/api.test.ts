@@ -561,98 +561,6 @@ describe("agents api", () => {
     expect((await store.load("h2"))?.sessionId).toBe("sess-new");
   });
 
-  it("POST /api/agents/:id/hook persists the transcript path for a codex agent only", async () => {
-    const { default: Fastify } = await import("fastify");
-    const app = Fastify();
-    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
-    const roll = "/home/u/.codex/sessions/2026/08/13/rollout-x-s1.jsonl";
-    await store.save({
-      id: "h3", label: "G", repo: "/tmp", worktree: "/tmp/w",
-      branch: "agent/abc12345", baseBranch: "main", sessionId: null, hookToken: "sekret",
-      status: "idle", createdAt: 1, runtime: "codex",
-    });
-    const res = await app.inject({
-      method: "POST", url: "/api/agents/h3/hook?token=sekret",
-      payload: { hook_event_name: "SessionStart", session_id: "s1", transcript_path: roll },
-    });
-    expect(res.statusCode).toBe(200);
-    expect((await store.load("h3"))?.transcriptPath).toBe(roll);
-
-    // Claude derives its transcript path from cwd + session id, so the shared
-    // route must NOT start persisting one for it just because the field exists.
-    await store.save({
-      id: "h4", label: "G", repo: "/tmp", worktree: "/tmp/w",
-      branch: "agent/abc12345", baseBranch: "main", sessionId: null, hookToken: "sekret",
-      status: "idle", createdAt: 1, runtime: "claude",
-    });
-    const cl = await app.inject({
-      method: "POST", url: "/api/agents/h4/hook?token=sekret",
-      payload: { hook_event_name: "SessionStart", session_id: "s1", transcript_path: roll },
-    });
-    expect(cl.statusCode).toBe(200);
-    expect((await store.load("h4"))?.transcriptPath).toBeUndefined();
-  });
-
-  it("POST /api/agents/:id/hook drops a stale transcript path when the session id changes", async () => {
-    const { default: Fastify } = await import("fastify");
-    const app = Fastify();
-    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
-    const old = "/home/u/.codex/sessions/2026/08/13/rollout-old-s1.jsonl";
-    const fresh = "/home/u/.codex/sessions/2026/08/14/rollout-new-s2.jsonl";
-    await store.save({
-      id: "h5", label: "G", repo: "/tmp", worktree: "/tmp/w",
-      branch: "agent/abc12345", baseBranch: "main", sessionId: "s1", hookToken: "sekret",
-      status: "idle", createdAt: 1, runtime: "codex", transcriptPath: old,
-    });
-
-    // /clear: a new session id arrives, but this payload's path is rejected by
-    // the .jsonl guard. Keeping the old one would let canResume restore the
-    // PREVIOUS conversation and the Plan rail render its plan.
-    const cleared = await app.inject({
-      method: "POST", url: "/api/agents/h5/hook?token=sekret",
-      payload: { hook_event_name: "SessionStart", session_id: "s2", transcript_path: "/tmp/not-a-rollout" },
-    });
-    expect(cleared.statusCode).toBe(200);
-    let rec = await store.load("h5");
-    expect(rec?.sessionId).toBe("s2");
-    expect(rec?.transcriptPath).toBeUndefined();
-
-    // A usable path in the same payload still wins over the clearing.
-    await store.patch("h5", { sessionId: "s2", transcriptPath: old });
-    const swapped = await app.inject({
-      method: "POST", url: "/api/agents/h5/hook?token=sekret",
-      payload: { hook_event_name: "SessionStart", session_id: "s3", transcript_path: fresh },
-    });
-    expect(swapped.statusCode).toBe(200);
-    rec = await store.load("h5");
-    expect(rec?.sessionId).toBe("s3");
-    expect(rec?.transcriptPath).toBe(fresh);
-  });
-
-  it("POST /api/agents/:id/hook keeps an unchanged transcript path across a session id change", async () => {
-    const { default: Fastify } = await import("fastify");
-    const app = Fastify();
-    registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
-    const roll = "/home/u/.codex/sessions/2026/08/14/rollout-same-s1.jsonl";
-    await store.save({
-      id: "h6", label: "G", repo: "/tmp", worktree: "/tmp/w",
-      branch: "agent/abc12345", baseBranch: "main", sessionId: "s1", hookToken: "sekret",
-      status: "idle", createdAt: 1, runtime: "codex", transcriptPath: roll,
-    });
-
-    // A new id arriving with the SAME rollout path: the id change clears the
-    // path, so the reinstating line must fire on the id change too — otherwise
-    // the record keeps a session with no path and canResume cold-starts it.
-    const res = await app.inject({
-      method: "POST", url: "/api/agents/h6/hook?token=sekret",
-      payload: { hook_event_name: "SessionStart", session_id: "s2", transcript_path: roll },
-    });
-    expect(res.statusCode).toBe(200);
-    const rec = await store.load("h6");
-    expect(rec?.sessionId).toBe("s2");
-    expect(rec?.transcriptPath).toBe(roll);
-  });
-
   it("GET /api/agents/:id/changed 404s for an unknown agent", async () => {
     const app = Fastify();
     registerAgentApi(app, { terminals: fakeTerminals() as any, store, hub: new EventHub(), workspaceDir: "/tmp" });
@@ -804,8 +712,14 @@ describe("agents api", () => {
     expect(ok.statusCode).toBe(200);
     expect(ok.json().path).toMatch(/^\.choibot\/uploads\/file-\d+-\d+\.pdf$/);
     expect((await stat(join(repo, ok.json().path))).size).toBe(8);
+    // A short video: the same way, with the extension of its name.
+    for (const ext of ["mp4", "MOV", "webm"]) {
+      const res = await post(ext);
+      expect(res.statusCode, ext).toBe(200);
+      expect(res.json().path, ext).toMatch(new RegExp(`^\\.choibot/uploads/file-\\d+-\\d+\\.${ext.toLowerCase()}$`));
+    }
     // Not in the list, and a path in place of an extension: refused, with the reason.
-    for (const ext of ["exe", "html", "../../x.pdf", ""]) {
+    for (const ext of ["exe", "html", "svg", "mkv", "../../x.pdf", ""]) {
       const res = await post(ext);
       expect(res.statusCode, ext).toBe(415);
       expect(res.json().error, ext).toMatch(/^file type not allowed \(allowed: png, jpg, .*pdf/);
@@ -821,11 +735,20 @@ describe("agents api", () => {
       branch: "", baseBranch: "", sessionId: null, hookToken: "t",
       status: "idle", createdAt: 1,
     });
+    // A picture: 10 MB. A PDF or a video: 25 MB.
     const big = await app.inject({
       method: "POST", url: "/api/agents/up4/upload",
       headers: { "content-type": "image/png" }, payload: Buffer.alloc(10 * 1024 * 1024 + 1),
     });
     expect(big.statusCode).toBe(413);
+    expect(big.json().error).toBe("too large (max 10 MB)");
+    const file = (ext: string, size: number) => app.inject({
+      method: "POST", url: `/api/agents/up4/upload?ext=${ext}`,
+      headers: { "content-type": "application/octet-stream" }, payload: Buffer.alloc(size),
+    });
+    // Over 10 MB but in the limit of a PDF: it gets past the size check (here to the missing worktree).
+    expect((await file("pdf", 10 * 1024 * 1024 + 1)).statusCode).toBe(409);
+    expect((await file("mp4", 25 * 1024 * 1024 + 1)).statusCode).toBe(413);
     const gone = await app.inject({
       method: "POST", url: "/api/agents/up4/upload",
       headers: { "content-type": "image/png" }, payload: Buffer.from([1]),
@@ -837,28 +760,27 @@ describe("agents api", () => {
   // The runtime is chosen at creation time and lives on the record, which is what
   // every later call (resume, plan, hooks) dispatches on via pick().
   describe("runtime selection", () => {
-    // Point the codex binary at a path that does not exist. `prepare` still runs
-    // and still writes the whole CODEX_HOME, but its `codex plugin add` calls
-    // fail closed (registerHookPlugin returns false rather than throwing), so
-    // these tests never shell out to the real CLI. The path keeps "codex" in its
-    // basename because the spawn assertion below matches on it.
+    // Point the codex binary at a path that does not exist: no test here runs a Codex program.
     beforeEach(() => { vi.stubEnv("CODEX_EXECUTABLE", "/nonexistent/bin/codex"); });
     afterEach(() => { vi.unstubAllEnvs(); });
 
-    it("records the requested runtime on a new agent", async () => {
+    // A Codex agent runs only with no terminal. With no wiring of agents with no terminal, the
+    // start is refused before any side effect: no record, no worktree, no spawn.
+    it("refuses a Codex agent with no wiring of agents with no terminal, before creating anything", async () => {
       const { workspaceDir, repo, cleanup } = await makeWorkspaceWithRepo();
+      const terminals = fakeTerminals();
+      const worktreeRoot = join(workspaceDir, ".wt");
       const app = Fastify();
-      registerAgentApi(app, {
-        terminals: fakeTerminals() as any, store, hub: new EventHub(),
-        workspaceDir, worktreeRoot: join(workspaceDir, ".wt"),
-      });
+      registerAgentApi(app, { terminals: terminals as any, store, hub: new EventHub(), workspaceDir, worktreeRoot });
       const res = await app.inject({
         method: "POST", url: "/api/agents",
         payload: { repo, prompt: "hi there", runtime: "codex" },
       });
-      expect(res.statusCode).toBe(202);
-      const { id } = res.json();
-      expect((await store.load(id))?.runtime).toBe("codex");
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe(WHY_TERMINAL.codexWorkersOff);
+      expect(await store.list()).toEqual([]);
+      expect(terminals.spawned).toEqual([]);
+      expect(existsSync(worktreeRoot)).toBe(false);
       await cleanup();
     });
 
@@ -912,30 +834,24 @@ describe("agents api", () => {
       await cleanup();
     });
 
-    it("records the runtime on a workspace agent too (no repo, no worktree)", async () => {
+    it("refuses a Codex workspace agent the same way (no repo, no worktree)", async () => {
       const { workspaceDir, cleanup } = await makeWorkspaceWithRepo();
       const terminals = fakeTerminals();
       const app = Fastify();
-      registerAgentApi(app, {
-        terminals: terminals as any, store, hub: new EventHub(), workspaceDir,
-      });
+      registerAgentApi(app, { terminals: terminals as any, store, hub: new EventHub(), workspaceDir });
       const res = await app.inject({
         method: "POST", url: "/api/agents",
         payload: { repo: "__workspace__", prompt: "tidy up", runtime: "codex" },
       });
-      expect(res.statusCode).toBe(202);
-      const { id } = res.json();
-      const rec = await store.load(id);
-      expect(rec?.repo).toBe("");
-      expect(rec?.runtime).toBe("codex");
-      // A workspace agent has no worktree, so its CODEX_HOME lives under
-      // .choibot-agents/<id>/ in the workspace — still never the user's ~/.codex.
-      const call = terminals.spawned.find((s) => s.id === id)!;
-      expect(call.env?.CODEX_HOME).toBe(join(workspaceDir, ".choibot-agents", id, "codex-home"));
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe(WHY_TERMINAL.codexWorkersOff);
+      expect(await store.list()).toEqual([]);
+      expect(terminals.spawned).toEqual([]);
       await cleanup();
     });
 
-    it("spawns codex with the codex binary and CODEX_HOME set", async () => {
+    it("refuses a Codex agent when the switch AGENT_RUNTIMES leaves Codex out", async () => {
+      vi.stubEnv("AGENT_RUNTIMES", "claude");
       const { workspaceDir, repo, cleanup } = await makeWorkspaceWithRepo();
       const terminals = fakeTerminals();
       const app = Fastify();
@@ -947,14 +863,10 @@ describe("agents api", () => {
         method: "POST", url: "/api/agents",
         payload: { repo, prompt: "hi there", runtime: "codex" },
       });
-      expect(res.statusCode).toBe(202);
-      const { id } = res.json();
-      const call = terminals.spawned.find((s) => s.id === id)!;
-      expect(call.command).toMatch(/codex/);
-      // CODEX_HOME is the agent's own, inside its worktree — never the user's ~/.codex.
-      expect(call.env?.CODEX_HOME).toBeTruthy();
-      expect(call.env!.CODEX_HOME.startsWith(workspaceDir)).toBe(true);
-      expect(call.args).toContain("--dangerously-bypass-approvals-and-sandbox");
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe(WHY_TERMINAL.codexOff);
+      expect(await store.list()).toEqual([]);
+      expect(terminals.spawned).toEqual([]);
       await cleanup();
     });
   });

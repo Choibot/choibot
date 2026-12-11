@@ -18,16 +18,16 @@ export type AgentRecord = {
   sessionId: string | null; hookToken: string;
   status: "running" | "idle" | "done" | "error"; createdAt: number;
   prUrl?: string; prNumber?: number;
-  // ms: when the console recorded this prUrl (its pull request route, gh/pr.ts prRecord). Absent on
-  // a record from before this field and on a PR the console found by itself (issues/relay.ts).
+  // ms: when the console recorded this prUrl (its pull request route, gh/pr.ts prRecord; or a PR
+  // that a lead's worker opened itself, found at the end of that turn, gh/turnpr.ts). Absent on a
+  // record from before this field and on a PR of an issue agent (issues/relay.ts).
   prAt?: number;
   kind?: "issue" | "fleet-master" | "lead" | "coordinator"; // absent = normal worker agent; "issue" = started from the Issues subsystem
   issueId?: string;        // kind "issue" only: the Issue (server/issues/store.ts) this agent works on
   cwd?: string;           // explicit spawn/resume dir; falls back to repo?worktree:workspaceDir
   runtime?: AgentRuntimeId; // absent = "claude"
-  // Absolute path of the runtime's session transcript, captured from the hook
-  // payload's `transcript_path`. Codex uses it to resume and to read its plan;
-  // Claude ignores it (it derives the path from cwd + session id instead).
+  // Old records only: the rollout path of the terminal Codex agent of an earlier console. Not
+  // read or written now.
   transcriptPath?: string;
   // Strong protection (design B, agentclone.ts): the agent works in its own clone (worktree =
   // AGENT_HOME_ROOT/clones/<id>). Set at spawn only.

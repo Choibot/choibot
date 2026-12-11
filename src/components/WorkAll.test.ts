@@ -279,7 +279,7 @@ describe("WorkAll: one task", () => {
       "App", "Send a bill by mail", "Next", "Build", "Review", "For you", "Done",
       "2nd in the line of App. No worker runs on it yet.",
       "The order of App", "1", "Clean the old price table", "2", "Send a bill by mail", "Move up", "Move to top",
-      "Kind", "No kind", "Feature", "Bug", "Infra", "Chore", "Goal", "No goal", "Paid plans live", "A fast first page", "The phone app", "More visitors",
+      "Kind", "No kind", "Feature", "Bug", "Infra", "Chore", "Marketing", "Research", "Design", "Admin", "Goal", "No goal", "Paid plans live", "A fast first page", "The phone app", "More visitors",
       "Drop this task", "Open App",
     ]);
     expect(pane).toMatch(/<li data-at="now" aria-current="step"><i><\/i><span>Next<\/span>/);
@@ -373,6 +373,63 @@ describe("WorkAll on a phone", () => {
   });
 });
 
+describe("WorkAll with added kinds", () => {
+  const kinds = [{ id: "k1", name: "Sales", color: 2, madeAt: 1 }, { id: "k3", name: "<b>Legal</b>", color: 4, madeAt: 2 }];
+  const OWN: AllWork = {
+    goals: [], kinds,
+    areas: [view("App", [
+      row("o1", "build", "Call the first buyers", { kind: "k1", openWorkers: 1 }),
+      row("o2", "next", "Read the shop terms", { order: 1, kind: "k3" }),
+      row("o3", "next", "A kind that is gone", { order: 2, kind: "k2" }),
+      row("o4", "next", "Plan the launch post", { order: 3, kind: "marketing" }),
+    ])],
+  };
+  const html = draw({}, { all: OWN });
+  it("a row shows an added kind with its name and colour slot; the name is text, never markup", () => {
+    const r = part(html, 'data-task="App/o1"');
+    expect(visible(r)).toContain("Sales");
+    expect(r).toMatch(/data-kc="2" title="Sales">Sales</);
+    const l = part(html, 'data-task="App/o2"');
+    expect(l).toContain("&lt;b&gt;Legal&lt;/b&gt;");
+    expect(l).not.toContain("<b>");
+    expect(part(html, 'data-task="App/o4"')).toMatch(/data-kind="marketing"[^>]*>Marketing</);
+  });
+  it("a kind that is gone shows no kind, and a filter on it is no filter", () => {
+    const r = part(html, 'data-task="App/o3"');
+    expect(r).not.toContain("data-kc");
+    expect(r).not.toContain("data-kind");
+    expect(tasksIn(draw({ filter: { kind: "k2" } }, { all: OWN }))).toHaveLength(4);
+    // On a phone the row has no empty pill in its line under the title.
+    expect(part(draw({}, { all: OWN, phone: true }), 'data-task="App/o3"')).not.toContain("<span></span>");
+  });
+  it("a filter on an added kind: the chip says its name, the list follows", () => {
+    const f = draw({ filter: { kind: "k1" } }, { all: OWN });
+    expect(tasksIn(f)).toEqual(["App/o1"]);
+    expect(visible(part(f, 'aria-label="Filters"')).slice(-2)).toEqual(["Sales", "Goal"]);
+  });
+  it("the pane lists the added kinds after the eight, and marks the kind of the task", () => {
+    const pane = part(draw({ sel: "App/o1" }, { all: OWN }), "<aside");
+    const v = visible(pane);
+    expect(v.slice(v.indexOf("No kind"), v.indexOf("No kind") + 11)).toEqual(["No kind", "Feature", "Bug", "Infra", "Chore", "Marketing", "Research", "Design", "Admin", "Sales", "&lt;b&gt;Legal&lt;/b&gt;"]);
+    expect(pane).toMatch(/<option value="k1" selected="">Sales</);
+  });
+  it("the dialogs: a new kind, and to remove one the page asks first", () => {
+    const n = part(draw({ dlg: { t: "kind" } }, { all: OWN }), 'role="dialog"');
+    expect(n).toContain('aria-label="New kind"');
+    expect(visible(n)).toEqual(["New kind", "All leads see it and can give it to their tasks.", "Kind", "Cancel", "Add the kind"]);
+    expect(n).toMatch(/<input(?=[^>]*name="name")(?=[^>]*maxLength="20")[^>]*placeholder="For example: Sales"/);
+    const r = part(draw({ dlg: { t: "unkind", id: "k1" } }, { all: OWN }), 'role="dialog"');
+    expect(r).toContain('aria-label="Remove the kind"');
+    expect(visible(r)).toEqual(["Remove “Sales”?", "Its tasks get no kind. Nothing else changes.", "Cancel", "Remove the kind"]);
+    expect(draw({ dlg: { t: "unkind", id: "k2" } }, { all: OWN })).not.toContain('role="dialog"');
+  });
+  it("a new task offers the added kinds after the eight", () => {
+    const d = part(draw({ dlg: { t: "task" } }, { all: OWN }), 'role="dialog"');
+    const v = visible(d);
+    expect(v.slice(v.indexOf("Kind"), v.indexOf("Goal"))).toEqual(["Kind", "Feature", "Bug", "Infra", "Chore", "Marketing", "Research", "Design", "Admin", "Sales", "&lt;b&gt;Legal&lt;/b&gt;"]);
+  });
+});
+
 describe("WorkAll dialogs", () => {
   const dlg = (start: WorkAllStart, o?: Parameters<typeof draw>[1]) => {
     const html = draw(start, o);
@@ -383,7 +440,7 @@ describe("WorkAll dialogs", () => {
     expect(d).toMatch(/<form[^>]*role="dialog" aria-modal="true" aria-label="New task"/);
     expect(visible(d)).toEqual([
       "New task", "It goes to the lead as an order. The lead puts it last in its line.",
-      "Task", "Lead", "App", "Server", "Phone", "Kind", "Feature", "Bug", "Infra", "Chore",
+      "Task", "Lead", "App", "Server", "Phone", "Kind", "Feature", "Bug", "Infra", "Chore", "Marketing", "Research", "Design", "Admin",
       "Goal", "No goal", "Paid plans live", "A fast first page", "The phone app", "More visitors", "Note", "Cancel", "Send to the lead",
     ]);
     expect(d).toMatch(/<input(?=[^>]*name="title")[^>]*maxLength="120"/);
@@ -533,7 +590,7 @@ const withoutBlocks = (css: string, head: string): string => {
 describe("WorkAll css", () => {
   const css = readFileSync(new URL("./WorkAll.module.css", import.meta.url), "utf8");
   const globals = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
-  const code = ["WorkAll", "WorkAllParts", "WorkAllPane", "WorkAllGoals"].map((f) => readFileSync(new URL(`./${f}.tsx`, import.meta.url), "utf8")).join("\n");
+  const code = ["WorkAll", "WorkAllParts", "WorkAllPane", "WorkAllGoals", "WorkAllKinds"].map((f) => readFileSync(new URL(`./${f}.tsx`, import.meta.url), "utf8")).join("\n");
 
   it("tokens only: no colour value, and each variable is a token of globals.css", () => {
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -544,12 +601,20 @@ describe("WorkAll css", () => {
     // No colour in the code of the page.
     expect(code).not.toMatch(/#[0-9a-fA-F]{6}\b|\b(rgb|hsl)a?\(/);
   });
-  it("the four kind colours are tokens, for dark and for light", () => {
-    for (const k of ["feature", "bug", "infra", "chore"]) {
+  it("the eight kind colours and the four colours of the added kinds are tokens, for dark and for light", () => {
+    for (const k of ["feature", "bug", "infra", "chore", "marketing", "research", "design", "admin"]) {
       expect(count(globals, `--k-${k}:`), k).toBe(2);
-      expect(css, k).toContain(`[data-kind="${k}"]`);
+      expect(css, k).toContain(`.kd[data-kind="${k}"]`);
+      expect(css, k).toContain(`.kdot[data-kind="${k}"]`);
       expect(css, k).toContain(`var(--k-${k})`);
     }
+    for (const n of [1, 2, 3, 4]) {
+      expect(count(globals, `--k-c${n}:`), `c${n}`).toBe(2);
+      expect(css).toContain(`.kd[data-kc="${n}"]`);
+      expect(css).toContain(`.kdot[data-kc="${n}"]`);
+      expect(css).toContain(`var(--k-c${n})`);
+    }
+    expect(css).not.toContain('[data-kc="5"]');
   });
   it("the ground of the list is the canvas, as the Queue", () => {
     expect(block(css, ".body {")).toMatch(/background: var\(--canvas\)/);

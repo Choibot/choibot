@@ -34,25 +34,6 @@ beforeAll(async () => {
   await writeFile(join(ws, "bin.dat"), Buffer.from([0x68, 0x00, 0x69]));
   await writeFile(join(outside, "secret.txt"), "top secret");
 
-  // Shared-docs fixture: <ws>/proj with a manifest referencing a doc, an
-  // artifact, and several invalid entries (missing file, traversal, symlink
-  // escaping the workspace).
-  await mkdir(join(ws, "proj", ".choibot", "docs"), { recursive: true });
-  await writeFile(join(ws, "proj", "spec.md"), "# spec");
-  await writeFile(join(ws, "proj", ".choibot", "docs", "mock.html"), "<h1>mock</h1>");
-  await symlink(join(outside, "secret.txt"), join(ws, "proj", "leak.md"));
-  await writeFile(
-    join(ws, "proj", ".choibot", "docs.json"),
-    JSON.stringify([
-      { path: "spec.md", title: "The Spec" },
-      ".choibot/docs/mock.html",
-      "missing.md",
-      "../a.txt",
-      "leak.md",
-    ]),
-  );
-  await mkdir(join(ws, "empty-proj"));
-
   app = Fastify();
   registerFilesApi(app, { workspaceDir: ws });
   await app.ready();
@@ -77,7 +58,7 @@ describe("files list", () => {
     expect(names).not.toContain(".git");
     // dirs must come before a.txt/big.bin/bin.dat (files)
     expect(items[0].type).toBe("dir");
-    expect(names).toEqual(["empty-proj", "proj", "src", "a.txt", "big.bin", "bin.dat"]);
+    expect(names).toEqual(["src", "a.txt", "big.bin", "bin.dat"]);
   });
 
   it("rejects a `..` traversal out of the workspace", async () => {
@@ -316,33 +297,6 @@ describe("files definition", () => {
   });
 });
 
-const docs = (root: string) =>
-  app.inject({ method: "GET", url: `/api/files/docs?root=${encodeURIComponent(root)}` });
-
-describe("files docs (shared manifest)", () => {
-  it("returns valid entries with kind, title fallback, and mtime; drops broken ones", async () => {
-    const res = await docs(join(ws, "proj"));
-    expect(res.statusCode).toBe(200);
-    const got = res.json().docs as { path: string; title: string; kind: string; mtime: number; size: number }[];
-    expect(got.map((d) => d.path)).toEqual(["spec.md", ".choibot/docs/mock.html"]);
-    expect(got[0].title).toBe("The Spec");
-    expect(got[0].kind).toBe("md");
-    expect(got[1].title).toBe("mock.html"); // basename fallback
-    expect(got[1].kind).toBe("html");
-    expect(got[0].mtime).toBeGreaterThan(0);
-    expect(got[0].size).toBeGreaterThan(0);
-  });
-  it("returns an empty list when there is no manifest", async () => {
-    const res = await docs(join(ws, "empty-proj"));
-    expect(res.statusCode).toBe(200);
-    expect(res.json().docs).toEqual([]);
-  });
-  it("rejects a root outside the workspace", async () => {
-    const res = await docs(outside);
-    expect(res.statusCode).toBe(400);
-  });
-});
-
 // The files guard's runner (ruling 2c-3-b): the run stays in the directory
 // that was opened and checked, whatever is swapped in at its path after.
 describe("runInDir", () => {
@@ -458,8 +412,8 @@ describe("files refusal of console secrets", () => {
     }
   });
 
-  it("search, all, definition, docs and changes refuse a secret root", async () => {
-    for (const route of ["search", "all", "definition", "docs", "changes"]) {
+  it("search, all, definition and changes refuse a secret root", async () => {
+    for (const route of ["search", "all", "definition", "changes"]) {
       const extra = route === "search" ? "&q=x" : route === "definition" ? "&symbol=x" : "";
       const r = await sapp.inject({ method: "GET", url: `/api/files/${route}?root=${encodeURIComponent(at("data/chief"))}${extra}` });
       expect(r.statusCode, route).toBe(403);

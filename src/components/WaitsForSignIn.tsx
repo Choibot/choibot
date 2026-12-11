@@ -46,12 +46,12 @@ export function WaitsForSignIn({ who, keep = false, login = false, one, onBack }
   return (
     <div className={s.root}>
     {/* The phone screen of a lead has no header here: the way back is above the card. */}
-    {onBack && <button type="button" className={s.back} onClick={onBack} aria-label="Back" title="Back"><BackIcon /></button>}
+    {onBack && <button type="button" className={s.back} onClick={onBack} aria-label="Back" title="Back" data-back-arrow=""><BackIcon /></button>}
     <div className={s.wait} data-flat="" data-part="waits-sign-in">
       <p className={s.line}><span className={s.dot} aria-hidden />{card.head}</p>
       {signIn
         ? <p className={s.help}>{card.line}</p>
-        : <p className={s.help}>{who} starts again by itself when you log in again: Settings, Claude accounts.</p>}
+        : <p className={s.help}>{who} starts again by itself when you log in again: Settings, AI accounts.</p>}
       {signIn && !approving && <div className={s.acts}><button type="button" className={s.btn} onClick={() => setApproving(true)}>{card.press}</button></div>}
       {signIn && approving && <ClaudeLogin account={card.account} auto onClose={() => setApproving(false)} />}
       {keep && (

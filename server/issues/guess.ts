@@ -3,9 +3,7 @@
 // kept, even when jev is unsure: the card marks it and the Fix tap confirms it.
 // A failure degrades to "no guess" and never blocks the card.
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { jevPath } from "../jev/jev.js";
 
 export type RepoGuess = { repo: string | null; confidence: number };
 export type JevRunner = (args: string[]) => Promise<string>;
@@ -15,15 +13,9 @@ export const GUESS_MIN_CONFIDENCE = 0.7;
 export const JEV_TEXT_MAX = 4000; // keeps argv far below the kernel's per-arg limit
 const QUESTION = "Which workspace repository does this issue report belong to?";
 
-// The console runs as a systemd user service whose PATH may lack ~/.local/bin.
-function jevBin(): string {
-  const p = join(homedir(), ".local", "bin", "jev");
-  return existsSync(p) ? p : "jev";
-}
-
 export const defaultJev: JevRunner = (args) =>
   new Promise((resolve, reject) => {
-    execFile(jevBin(), args, { timeout: 15_000, maxBuffer: 1024 * 1024 }, (err, stdout) =>
+    execFile(jevPath() ?? "jev", args, { timeout: 15_000, maxBuffer: 1024 * 1024 }, (err, stdout) =>
       err ? reject(err) : resolve(String(stdout)));
   });
 

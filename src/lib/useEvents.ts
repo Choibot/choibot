@@ -40,7 +40,9 @@ export type ConsoleEvent =
   // Mirrors BacklogEvent in server/events.ts: the user's ideas in the Backlog changed.
   | { type: "backlog" }
   // Mirrors WorkGoalsEvent in server/events.ts: the goals of the user changed (the Work page).
-  | { type: "work-goals" };
+  | { type: "work-goals" }
+  // Mirrors WorkKindsEvent in server/events.ts: the added kinds changed (the Work page).
+  | { type: "work-kinds" };
 
 export type EventListener = { event: (e: ConsoleEvent) => void; open: () => void };
 

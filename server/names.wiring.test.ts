@@ -14,11 +14,11 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PROBE = `(async () => {
 const env = { HOME: "/h" };
 const rec = { id: "a1", kind: "agent", repo: "/ws/demo", worktree: "/wt/a1", hookToken: "t" };
-const [units, cronspec, defaults, client, terminal, paths, claude, codexHome, runner, agentEnv, chiefCron, argv, queuePrompt, deploy] = await Promise.all([
+const [units, cronspec, defaults, client, terminal, paths, claude, runner, agentEnv, chiefCron, queuePrompt, deploy] = await Promise.all([
   import("./bin/lib/units.ts"), import("./bin/lib/cronspec.ts"), import("./server/defaults.ts"), import("./bin/lib/client.ts"),
   import("./server/agents/terminal.ts"), import("./server/chief/paths.ts"), import("./server/agents/runtimes/claude.ts"),
-  import("./server/agents/runtimes/codex-home.ts"), import("./server/widgets/runner.ts"), import("./bin/lib/agent-env.mjs"),
-  import("./bin/lib/chief-cron.mjs"), import("./server/agents/argv.ts"), import("./server/chief/queue/prompt.ts"),
+  import("./server/widgets/runner.ts"), import("./bin/lib/agent-env.mjs"),
+  import("./bin/lib/chief-cron.mjs"), import("./server/chief/queue/prompt.ts"),
   import("./server/chief/deploy/config.ts"),
 ]);
 const cut = (s) => s.replaceAll(process.env.HOME, "~");
@@ -44,9 +44,6 @@ console.log("TABLE " + JSON.stringify({
   cli: paths.chiefCli("/repo"),
   hooksFile: claude.claudeHooksPath(rec, "/ws"),
   hooksFileNoRepo: claude.claudeHooksPath({ ...rec, repo: null, worktree: "/ws" }, "/ws"),
-  codexHome: codexHome.codexHomeFor(rec, "/ws"),
-  codexHomeNoRepo: codexHome.codexHomeFor({ ...rec, repo: null, worktree: "/ws" }, "/ws"),
-  docsPrompt: argv.SHARED_DOCS_PROMPT.match(/\`[^\`]*docs[^\`]*\`/g),
   queuePrompt: queuePrompt.queueAgentPrompt("CLI").match(/[.\\w-]+\\/previews\\/<topic>-<n>\\.png/)[0],
 }));
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -90,9 +87,6 @@ const NEW = {
   cli: "/repo/node_modules/.bin/tsx /repo/bin/choibot.ts",
   hooksFile: "/wt/a1/.choibot-hooks.json",
   hooksFileNoRepo: "/ws/.choibot-agents/a1/.choibot-hooks.json",
-  codexHome: "/wt/a1/.choibot/codex-home",
-  codexHomeNoRepo: "/ws/.choibot-agents/a1/codex-home",
-  docsPrompt: ["`.choibot/docs.json`", "`.choibot/docs/`"],
   queuePrompt: ".choibot/previews/<topic>-<n>.png",
 };
 

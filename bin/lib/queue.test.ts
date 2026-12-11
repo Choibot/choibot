@@ -42,6 +42,13 @@ describe("choibot queue add", () => {
     expect(Object.keys(w.calls[0].headers).some((k) => k.toLowerCase() === "x-choibot-user")).toBe(false);
     expect(JSON.parse(w.out.join(""))).toEqual({ id: "q7k2m9x1a" });
   });
+  it("prints a refusal of the console (a TypeSafe check, 409) as its plain text, exit 1", async () => {
+    const why = "Not added (TypeSafe check): The page repeats the body: the page should hold only what the body does not say. Fix the ticket, or send the same JSON with \"asIs\": true to add it as it is.";
+    const w = world({ "POST /api/queue": () => ({ status: 409, body: { error: why } }) }, { readStdin: async () => '{"kind":"question","title":"t","body":"b"}' });
+    expect(await runQueue("add", [], w.deps)).toBe(1);
+    expect(w.err.join("")).toBe(why);
+    expect(w.out).toEqual([]);
+  });
   it("exits 1 with no request on invalid JSON", async () => {
     const w = world({}, { readStdin: async () => "{nope" });
     expect(await runQueue("add", [], w.deps)).toBe(1);
@@ -130,6 +137,45 @@ describe("choibot queue add: a site", () => {
     const w = world({ "POST /api/queue": () => ({ status: 400, body: { error: "site: is only for site items" } }) }, { readStdin: async () => raw, cwd: () => tmp });
     expect(await runQueue("add", [], w.deps)).toBe(1);
     expect(w.calls[0].body).toEqual(JSON.parse(raw));
+  });
+});
+
+// A live example on a ticket of another kind: the CLI walks its folder the same way.
+describe("choibot queue add: a live example", () => {
+  let tmp: string;
+  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "queue-live-")); });
+  afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
+  const put = (rel: string, text = "x") => { mkdirSync(join(tmp, rel, ".."), { recursive: true }); writeFileSync(join(tmp, rel), text); };
+  const run = async (body: object) => {
+    const w = world({ "POST /api/queue": () => ({ body: { id: "q7k2m9x1a" } }) }, { readStdin: async () => JSON.stringify(body), cwd: () => tmp });
+    const code = await runQueue("add", [], w.deps);
+    return { code, ...w };
+  };
+
+  it("on a question: the walk's list replaces the agent's; the rest is sent unchanged", async () => {
+    put("demo/index.html"); put("demo/js/app.js");
+    const r = await run({ kind: "question", title: "t", body: "b", live: { dir: "demo", files: ["../secret.txt"] } });
+    expect(r.code).toBe(0);
+    expect(r.calls[0].body).toEqual({ kind: "question", title: "t", body: "b", live: { dir: "demo", files: ["index.html", "js/app.js"] } });
+  });
+
+  it("refusals name the live example, no request", async () => {
+    put("page.html");
+    for (const [live, why] of [
+      [{ dir: "nope" }, "live: nope is not found"],
+      [{ dir: "page.html" }, "live: page.html is not a folder"],
+      [{}, 'live: needs "dir", the folder of the live example'],
+    ] as const) {
+      const r = await run({ kind: "choice", title: "t", live });
+      expect([r.code, r.calls, r.err], why).toEqual([1, [], [why]]);
+    }
+  });
+
+  it("a site ticket with a live example: both folders are walked; the console refuses the live part", async () => {
+    put("dist/index.html"); put("demo/index.html");
+    const r = await run({ kind: "site", title: "t", body: "b", site: { dir: "dist" }, live: { dir: "demo" } });
+    expect(r.calls[0].body.site.files).toEqual(["index.html"]);
+    expect(r.calls[0].body.live.files).toEqual(["index.html"]);
   });
 });
 

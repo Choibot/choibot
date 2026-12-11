@@ -1,7 +1,7 @@
-// src/lib/useSubAgents.test.ts — the pure parts of the sub-agents panel's state.
+// src/lib/useSubAgents.test.ts — the pure rules for the answers of the sub-agents list.
 import { describe, expect, it } from "vitest";
 import { SUBS_PAGE } from "./subAgents";
-import { applyAnswer, earlierLeft, groupRows, needsPoll, type SubsAnswerOk } from "./useSubAgents";
+import { applyAnswer, needsPoll, type SubsAnswerOk } from "./useSubAgents";
 import type { SubagentState } from "./thread";
 
 const sub = (id: string, over: Partial<SubagentState> = {}): SubagentState => ({ id, description: id, agentType: "t", state: "done", last: 1, ...over });
@@ -58,29 +58,11 @@ describe("applyAnswer", () => {
   });
 });
 
-describe("earlierLeft", () => {
-  it("shows while the ids given are fewer than the total", () => {
-    expect(earlierLeft(null)).toBe(false);
-    expect(earlierLeft(applyAnswer(null, ans([sub("a")], { total: 2 })))).toBe(true);
-    expect(earlierLeft(applyAnswer(null, ans([sub("a")], { total: 1 })))).toBe(false);
-  });
-});
-
 describe("needsPoll", () => {
   it("polls with no answer yet, with a running row, or when the server said later", () => {
     expect(needsPoll(null)).toBe(true);
     expect(needsPoll(applyAnswer(null, ans([sub("a", { state: "running" })])))).toBe(true);
     expect(needsPoll(applyAnswer(null, ans([sub("a")], { later: true })))).toBe(true);
     expect(needsPoll(applyAnswer(null, ans([sub("a")])))).toBe(false);
-  });
-});
-
-describe("groupRows", () => {
-  it("splits running and ended, keeps the order, leaves out an empty group", () => {
-    const rows = [sub("r", { state: "running" }), sub("d"), sub("s", { state: "stopped" })];
-    const g = groupRows(rows);
-    expect(g.working.map((r) => r.id)).toEqual(["r"]);
-    expect(g.done.map((r) => r.id)).toEqual(["d", "s"]);
-    expect(groupRows([sub("d")]).working).toEqual([]);
   });
 });

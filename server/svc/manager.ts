@@ -43,6 +43,45 @@ export type SvcView = {
 };
 export type ProposalView = { id: string; name: string; ticketId: string; update: boolean };
 
+/**
+ * What a widget with `"service": "<name>"` in its meta.json gets (spec section 9): to its refresh
+ * script on stdin under the key `service`, or as its data.json. "waiting": a proposal of the name
+ * waits for the person; "none": no service and no proposal of that name. The log lines are plain
+ * text (cleaned), at most 50 lines and 16384 bytes.
+ */
+export type SvcSnapshot = {
+  name: string;
+  state: SvcView["state"] | "waiting" | "none";
+  since?: string;
+  restarts: number;
+  lastExit?: { at?: string; reason: "exit" | "signal" | "oom"; code?: number };
+  /** When the person approved the program that the service runs (the start or the last update). */
+  approvedAt?: string;
+  log: string[];
+};
+
+/** Who asks for a restart that is not the person's press on the Server page. */
+export type RestartBy = "widget" | { agentId: string };
+/**
+ * "too-soon": an agent's second restart of the service in AGENT_RESTART_MS. "unfinished": the last
+ * update is not complete; only the person's Restart on the Server page completes it.
+ */
+export type RestartResult = "restarted" | "no-service" | "not-running" | "unfinished" | "too-soon" | "error";
+
+export const RESTART_ERR = {
+  "no-service": "no such service",
+  "not-running": "the service does not run; only the person starts it, on the Server page",
+  unfinished: "the last update of the service is not complete; the person restarts it on the Server page",
+  "too-soon": "an agent restarts a service at most once in 10 minutes",
+  error: "the user manager did not restart the service",
+} as const;
+/** The answer of a route to a RestartResult: the one map for the widget's and the agent's route. */
+export function restartReply(r: RestartResult): { status: number; body: { ok: true } | { error: string } } {
+  if (r === "restarted") return { status: 200, body: { ok: true } };
+  const status = r === "no-service" ? 404 : r === "not-running" || r === "unfinished" ? 409 : r === "too-soon" ? 429 : 500;
+  return { status, body: { error: RESTART_ERR[r] } };
+}
+
 export type ProposeInput = {
   name: string;
   /** The folder of the agent to copy. */
@@ -91,6 +130,8 @@ const WATCH_MS = 30_000;
 const KILL_WAIT_MS = 1000;
 const VERSION_AGAIN_MS = 10_000;
 const STILL_RUNS = "processes of the service still run; stop it first";
+/** An agent gets one restart of a service in this time (spec section 9, decision D2). */
+export const AGENT_RESTART_MS = 10 * 60_000;
 
 const isOpen = (i: QueueItem): boolean => i.status === "open" || i.status === "snoozed";
 const isUp = (u: UnitState): boolean => u.active === "active" || u.active === "activating" || u.active === "deactivating";
@@ -111,11 +152,25 @@ function failureOf(u: UnitState): FailedInfo {
   return { reason: "down" };
 }
 
+/** How the program of a unit ended the last time, when the user manager or the record knows it. */
+function lastExitOf(u: UnitState, failed: SvcRecord["failed"]): SvcSnapshot["lastExit"] | undefined {
+  const at = failed?.at ? { at: failed.at } : {};
+  if (u.result === "oom-kill") return { ...at, reason: "oom" };
+  if (u.exitCode !== undefined && u.exitCode !== 0) return { ...at, reason: "exit", code: u.exitCode };
+  if (u.exitSignal !== undefined) return { ...at, reason: "signal", code: u.exitSignal };
+  if (failed && (failed.reason === "oom" || failed.reason === "exit" || failed.reason === "signal")) {
+    return { ...at, reason: failed.reason, ...(failed.code !== undefined ? { code: failed.code } : {}) };
+  }
+  return undefined;
+}
+
 export class SvcManager {
   private timer: ReturnType<typeof setInterval> | null = null;
   private watching = false;
   private helperOk = false;
   private helperAgainAt = 0;
+  /** The time of the last agent restart of each service (in memory). */
+  private readonly agentRestarts = new Map<string, number>();
 
   constructor(private readonly o: SvcManagerOpts) {}
 
@@ -278,6 +333,25 @@ export class SvcManager {
   async logs(name: string): Promise<string[]> {
     this.need(name);
     return this.o.ctl.journal(name);
+  }
+
+  /** The snapshot of a service for a widget (SvcSnapshot). Reads the user manager; no helper. */
+  async snapshot(name: string): Promise<SvcSnapshot> {
+    const bad = checkName(name);
+    if (bad) throw new SvcError(400, bad);
+    const r = this.o.store.record(name);
+    if (!r || r.removing) {
+      const waits = this.o.store.proposals().some((p) => p.name === name);
+      return { name, state: waits ? "waiting" : "none", restarts: 0, log: [] };
+    }
+    const u = await this.o.ctl.show(name);
+    const v = this.viewOf(r, u);
+    const lastExit = lastExitOf(u, r.failed);
+    return {
+      name, state: v.state, ...(v.since ? { since: v.since } : {}), restarts: v.restarts,
+      ...(lastExit ? { lastExit } : {}), ...(typeof r.approvedAt === "string" ? { approvedAt: r.approvedAt } : {}),
+      log: await this.o.ctl.journal(name),
+    };
   }
 
   // ---- an agent's proposal ----
@@ -489,23 +563,34 @@ export class SvcManager {
   }
 
   /**
-   * A restart that is not a press of the person (no route and no command reaches it). It never
+   * The one check of a restart that is not the person's press on the Server page: a widget's
+   * Restart (after the console's own confirm bar) and an agent's `choibot service restart`. It never
    * brings a stopped or a failed service up and never resets a unit: a try-restart, and only of
-   * a unit that runs.
+   * a unit that runs, and not in the middle of an update (its files can be half new). An agent
+   * gets one restart of a service in AGENT_RESTART_MS (each start counts toward the unit's start
+   * limit). A refused ask does not count; a try-restart that fails counts, because a call that ends
+   * by time-out can still restart the unit.
    */
-  async restartNotByPerson(name: string): Promise<"restarted" | "refused"> {
-    if (checkName(name) !== null) return "refused";
+  async restartNotByPerson(name: string, by: RestartBy): Promise<RestartResult> {
+    if (checkName(name) !== null) return "no-service";
     return this.withLock(name, async () => {
       const r = this.o.store.record(name);
-      if (!r || r.removing || r.desired !== "running") return "refused";
+      if (!r || r.removing) return "no-service";
+      if (r.desired !== "running") return "not-running";
+      if (r.unfinished) return "unfinished";
+      const now = (this.o.now?.() ?? new Date()).getTime();
+      const last = this.agentRestarts.get(name);
+      if (by !== "widget" && last !== undefined && now - last < AGENT_RESTART_MS) return "too-soon";
       try {
-        if ((await this.o.ctl.show(name)).active !== "active") return "refused";
+        if ((await this.o.ctl.show(name)).active !== "active") return "not-running";
+        if (by !== "widget") this.agentRestarts.set(name, now);
         await this.o.ctl.tryRestart(name);
-        return "restarted";
       } catch (e) {
         this.log(`${name}: no restart: ${errLine(e)}`);
-        return "refused";
+        return "error";
       }
+      this.log(`${name}: restarted by ${by === "widget" ? "a widget, after the person's press" : `agent ${by.agentId}`}`);
+      return "restarted";
     });
   }
 

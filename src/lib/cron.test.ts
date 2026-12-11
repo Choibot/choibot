@@ -357,7 +357,7 @@ describe("the form's calls", () => {
     const limit = await draftTask("x", { fetch: f(200, { ok: false, why: "limit", until: Date.UTC(2026, 10, 20, 21, 0) }) as never, now });
     expect(limit).toEqual({ ok: false, error: expect.stringMatching(/^Your Claude plan is at its limit\. It comes back today \d\d:00\. Fill in the form by hand\.$/) });
     expect(await draftTask("x", { fetch: f(200, { ok: false, why: "limit" }) as never })).toEqual({ ok: false, error: "Your Claude plan is at its limit. Fill in the form by hand." });
-    expect((await draftTask("x", { fetch: f(200, { ok: false, why: "login" }) as never }) as { error: string }).error).toBe("Claude is not logged in on your server. Fill in the form by hand.");
+    expect((await draftTask("x", { fetch: f(200, { ok: false, why: "login" }) as never }) as { error: string }).error).toBe("Claude is not signed in on your server. Fill in the form by hand.");
     expect((await draftTask("x", { fetch: f(200, { ok: false, why: "unclear" }) as never }) as { error: string }).error).toMatch(/by hand/);
     expect((await draftTask("x", { fetch: f(200, { ok: false, why: "down" }) as never }) as { error: string }).error).toBe("\"Fill in\" did not work this time. Fill in the form by hand.");
     expect((await draftTask("x", { fetch: f(429, { error: "Wait for the answer of the first press." }) as never }) as { error: string }).error).toBe("Wait for the answer of the first press.");

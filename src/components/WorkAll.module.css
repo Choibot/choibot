@@ -72,15 +72,15 @@
 .dot { position: relative; display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; }
 .dot[data-tone="turn"] { background: var(--turn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--turn) 22%, transparent); }
 .dot[data-tone="warn"] { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
-.dot[data-tone="run"] { background: var(--run); }
-.dot[data-tone="run"]::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; background: var(--run); opacity: 0.24; animation: live 2.6s ease-in-out infinite; }
+.dot[data-tone="run"] { background: var(--ok); }
+.dot[data-tone="run"]::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; background: var(--ok); opacity: 0.24; animation: live 2.6s ease-in-out infinite; }
 @keyframes live { 50% { transform: scale(1.35); opacity: 0.07; } }
 .rank { display: grid; place-items: center; width: 17px; height: 17px; border-radius: 50%; box-shadow: inset 0 0 0 1.3px var(--line-2); color: var(--ink-1); font: var(--weight-medium) 10.5px var(--font-mono); font-style: normal; }
 .ring { flex: none; color: var(--ink-1); }
 .ringBase { stroke: color-mix(in srgb, var(--ink-0) 14%, transparent); }
 .goal { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; color: var(--ink-1); font-size: var(--text-sm); white-space: nowrap; }
 .goal > span { overflow: hidden; text-overflow: ellipsis; }
-.kd { display: inline-flex; align-items: center; justify-self: start; flex: none; height: 22px; padding: 0 8px; border-radius: 6px; font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+.kd { display: inline-block; justify-self: start; flex: none; max-width: 100%; height: 22px; padding: 0 8px; overflow: hidden; border-radius: 6px; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 22px; white-space: nowrap; text-overflow: ellipsis; }
 .kdot { flex: none; width: 8px; height: 8px; border-radius: 3px; }
 .kd[data-kind="feature"] { color: var(--k-feature); background: color-mix(in srgb, var(--k-feature) 14%, transparent); }
 .kd[data-kind="bug"] { color: var(--k-bug); background: color-mix(in srgb, var(--k-bug) 14%, transparent); }
@@ -90,6 +90,22 @@
 .kdot[data-kind="bug"] { background: var(--k-bug); }
 .kdot[data-kind="infra"] { background: var(--k-infra); }
 .kdot[data-kind="chore"] { background: var(--k-chore); }
+.kd[data-kind="marketing"] { color: var(--k-marketing); background: color-mix(in srgb, var(--k-marketing) 14%, transparent); }
+.kd[data-kind="research"] { color: var(--k-research); background: color-mix(in srgb, var(--k-research) 14%, transparent); }
+.kd[data-kind="design"] { color: var(--k-design); background: color-mix(in srgb, var(--k-design) 14%, transparent); }
+.kd[data-kind="admin"] { color: var(--k-admin); background: color-mix(in srgb, var(--k-admin) 14%, transparent); }
+.kd[data-kc="1"] { color: var(--k-c1); background: color-mix(in srgb, var(--k-c1) 14%, transparent); }
+.kd[data-kc="2"] { color: var(--k-c2); background: color-mix(in srgb, var(--k-c2) 14%, transparent); }
+.kd[data-kc="3"] { color: var(--k-c3); background: color-mix(in srgb, var(--k-c3) 14%, transparent); }
+.kd[data-kc="4"] { color: var(--k-c4); background: color-mix(in srgb, var(--k-c4) 14%, transparent); }
+.kdot[data-kind="marketing"] { background: var(--k-marketing); }
+.kdot[data-kind="research"] { background: var(--k-research); }
+.kdot[data-kind="design"] { background: var(--k-design); }
+.kdot[data-kind="admin"] { background: var(--k-admin); }
+.kdot[data-kc="1"] { background: var(--k-c1); }
+.kdot[data-kc="2"] { background: var(--k-c2); }
+.kdot[data-kc="3"] { background: var(--k-c3); }
+.kdot[data-kc="4"] { background: var(--k-c4); }
 .warnT { color: var(--warn); font-size: var(--text-sm); white-space: nowrap; }
 .when { color: var(--ink-2); font: var(--weight-regular) var(--text-xs) var(--font-mono); text-align: right; white-space: nowrap; }
 .when[data-late] { color: var(--warn); }
@@ -234,6 +250,10 @@
 .mi .rg { flex: none; width: 14px; }
 .mi .rg[data-k] { width: 8px; }
 .root .mi:active { background: color-mix(in srgb, var(--ink-0) 6%, transparent); }
+/* An added kind in the Kind menu: its item, then its remove button. */
+.mrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.root .mx { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--ink-2); transition: background-color 0.12s ease, color 0.12s ease; }
+.root .mx:active { background: color-mix(in srgb, var(--ink-0) 6%, transparent); }
 .scrim { position: fixed; inset: 0; z-index: 40; background: var(--scrim); animation: fade 0.18s ease; }
 .dlgAt { position: fixed; inset: 0; z-index: 41; display: grid; place-items: center; padding: 12px; pointer-events: none; }
 .dlg { display: grid; gap: 14px; width: min(460px, 100%); max-height: 100%; margin: 0; padding: 22px; overflow: auto; border-radius: 14px; background: var(--bg-1); box-shadow: var(--shadow), var(--shadow-pop); pointer-events: auto; animation: dlgIn 0.2s cubic-bezier(0.23, 1, 0.32, 1); }
@@ -285,6 +305,7 @@
 .root[data-phone] .gh h2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 1.25; }
 .root[data-phone] .gm { width: 36px; height: 36px; }
 .root[data-phone] .mi { height: 44px; font-size: var(--text-phone-body); }
+.root[data-phone] .mx { width: 44px; height: 44px; }
 .root[data-phone] .btn { height: 40px; }
 .root[data-phone] .btn.sm { height: 36px; }
 .root[data-phone] .ff input, .root[data-phone] .ff textarea, .root[data-phone] .selw, .root[data-phone] .pv select { font-size: var(--text-lg); }
@@ -300,7 +321,8 @@
 @media (hover: none) { .pv > svg:last-child { opacity: 1; } }
 @media (hover: hover) and (pointer: fine) {
   .root .seg button:hover, .root .chip:hover, .root .more:hover, .root .mi:hover, .root .x:hover, .root .gm:hover, .root .btn.ghost:hover { color: var(--ink-0); }
-  .root .btn:hover, .root .mi:hover, .root .x:hover, .root .gm:hover { background: color-mix(in srgb, var(--ink-0) 5%, var(--bg-1)); }
+  .root .btn:hover, .root .mi:hover, .root .x:hover, .root .gm:hover, .root .mx:hover { background: color-mix(in srgb, var(--ink-0) 5%, var(--bg-1)); }
+  .root .mx:hover { color: var(--ink-0); }
   .root .btn.ghost:hover { background: color-mix(in srgb, var(--ink-0) 5%, transparent); }
   .root .btn.pri:hover { background: var(--inv-hover); color: var(--inv-ink); }
   .root .btn.danger:hover { color: var(--err); }

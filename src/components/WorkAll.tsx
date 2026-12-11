@@ -6,26 +6,27 @@
 // comes again from the server on its event. Escape closes a dialog, then a menu, then the pane.
 "use client";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ArrowRightIcon, ChevronIcon, PlusIcon } from "./SideIcons";
+import { ArrowRightIcon, ChevronIcon, CloseIcon, PlusIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { PhoneHeader } from "./PhoneHeader";
 import { BulbIcon, Dialog, FilterIcon, GoalIcon, KindDot, Menu, Ring, StageMark, TaskRow, TickIcon, type RowCtx } from "./WorkAllParts";
 import { GoalDialog, GoalView, RemoveGoalDialog, type GoalFolds } from "./WorkAllGoals";
+import { KindDialog, RemoveKindDialog } from "./WorkAllKinds";
 import { TaskPane, type PaneActs } from "./WorkAllPane";
 import { ensureLeadLooks } from "../lib/leads";
 import { useIdeas } from "../lib/useIdeas";
 import type { UseAllWork } from "../lib/useAllWork";
 import type { WriteResult } from "../lib/work";
 import {
-  KIND_NAME, NO_FILTER, NO_GOAL, NOTE_MAX, OPEN_STAGES, STAGE_NAME, TITLE_MAX, WORK_KINDS,
-  addGoal, addTask, backTask, counts, doneTasks, dropTask, goalOf, goalSum, labelTask, leadsOf, nextLine, openCount, orderTasks, places,
-  removeGoal, renameGoal, stageTasks, taskKey, tasksOf, topTask, upIds,
-  type Filter, type Goal, type GoalSum, type NewTask, type OpenStage, type Task, type WorkKind, type WorkStage,
+  NO_FILTER, NO_GOAL, NOTE_MAX, OPEN_STAGES, STAGE_NAME, TITLE_MAX,
+  addGoal, addKind, addTask, allKinds, backTask, counts, doneTasks, dropTask, goalOf, goalSum, kindLook, labelTask, leadsOf, nextLine, openCount,
+  orderTasks, places, removeGoal, removeKind, renameGoal, stageTasks, taskKey, tasksOf, topTask, upIds,
+  type Filter, type Goal, type GoalSum, type KindRef, type NewTask, type OpenStage, type OwnKind, type Task, type WorkStage,
 } from "../lib/allWork";
 import s from "./WorkAll.module.css";
 
 type View = "stage" | "goal";
-type Dlg = { t: "task" } | { t: "goal" } | { t: "rename"; id: string } | { t: "remove"; id: string };
+type Dlg = { t: "task" } | { t: "goal" } | { t: "rename"; id: string } | { t: "remove"; id: string } | { t: "kind" } | { t: "unkind"; id: string };
 type MenuState = { k: "kind" | "goal" | "act"; goal?: string; at: CSSProperties };
 type Toast = { n: number; text: string; undo?: Task; bad?: boolean };
 type Folds = GoalFolds & { done: boolean };
@@ -44,6 +45,7 @@ const PHONE_LIMITS: Record<OpenStage, number> = { you: 5, review: 2, build: 3, n
 const ONE_LEAD_LIMIT = 8;
 const SHORT_NAME: Partial<Record<WorkStage, string>> = { you: "For you", done: "Done" };
 const NO_GOALS: Goal[] = [];
+const NO_KINDS: OwnKind[] = [];
 
 // A window of middle width: the rows are narrow and the pane lies over the list.
 function useSmall(start: boolean): boolean {
@@ -63,8 +65,8 @@ const Select = ({ value, onChange, children }: { value: string; onChange(v: stri
 );
 
 // A new task: an order to one lead. `onSend` gives null when it is sent, else the sentence to show.
-function TaskDialog({ leads, goals, area, goal, onClose, onSend }: {
-  leads: string[]; goals: Goal[]; area: string; goal: string; onClose(): void; onSend(area: string, t: NewTask): Promise<string | null>;
+function TaskDialog({ leads, goals, kinds, area, goal, onClose, onSend }: {
+  leads: string[]; goals: Goal[]; kinds: readonly OwnKind[]; area: string; goal: string; onClose(): void; onSend(area: string, t: NewTask): Promise<string | null>;
 }) {
   const [title, setTitle] = useState("");
   const [lead, setLead] = useState(area);
@@ -78,7 +80,7 @@ function TaskDialog({ leads, goals, area, goal, onClose, onSend }: {
     if (busy) return;
     if (!title.trim()) { setErr("Write the task first."); input.current?.focus(); return; }
     setBusy(true);
-    const fail = await onSend(lead, { title, note, kind: WORK_KINDS.find((k) => k === kind) ?? null, goal: under || null });
+    const fail = await onSend(lead, { title, note, kind: allKinds(kinds).find((k) => k === kind) ?? null, goal: under || null });
     if (fail !== null) { setBusy(false); setErr(fail); }
   };
   return (
@@ -96,7 +98,7 @@ function TaskDialog({ leads, goals, area, goal, onClose, onSend }: {
       <div className={s.two}>
         <label className={s.ff}>
           <span>Kind</span>
-          <Select value={kind} onChange={setKind}>{WORK_KINDS.map((k) => <option key={k} value={k}>{KIND_NAME[k]}</option>)}</Select>
+          <Select value={kind} onChange={setKind}>{allKinds(kinds).map((k) => <option key={k} value={k}>{kindLook(k, kinds)?.name}</option>)}</Select>
         </label>
         <label className={s.ff}>
           <span>Goal</span>
@@ -172,13 +174,14 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
   const tasks = all ? tasksOf(all) : [];
   const leads = all ? leadsOf(all) : [];
   const goals = all?.goals ?? NO_GOALS;
+  const kinds = all?.kinds ?? NO_KINDS;
   const byKey = new Map(tasks.map((t) => [t.key, t]));
   const place = places(tasks);
   const sums = new Map<string, GoalSum>(all ? goals.map((g) => [g.id, goalSum(all, tasks, g.id)]) : []);
-  // A filter on a lead or a goal that is gone is no filter.
+  // A filter on a lead, a goal or an added kind that is gone is no filter.
   const f: Filter = {
     area: filter.area !== null && leads.includes(filter.area) ? filter.area : null,
-    kind: filter.kind,
+    kind: filter.kind !== null && kindLook(filter.kind, kinds) ? filter.kind : null,
     goal: filter.goal === NO_GOAL || goalOf(goals, filter.goal ?? undefined) ? filter.goal : null,
   };
   const picked = sel ? byKey.get(sel) ?? null : null;
@@ -230,7 +233,7 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
     const box = root.current?.getBoundingClientRect();
     if (!box) return;
     const r = btn.getBoundingClientRect();
-    const rows = k === "kind" ? WORK_KINDS.length + 1 : k === "goal" ? goals.length + 2 : 2;
+    const rows = k === "kind" ? allKinds(kinds).length + 2 : k === "goal" ? goals.length + 2 : 2;
     const max = Math.max(120, box.height - 16);
     const h = Math.min(rows * (phone ? 44 : 34) + 10, max);
     const top = Math.max(8, Math.min(r.bottom - box.top + 6, box.height - h - 8));
@@ -288,8 +291,9 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
   }, [sheetKey]);
 
   // Escape closes the thing on top: a dialog, then a menu, then the task.
-  // A dialog of a goal that is gone (removed on another device) does not show: it is not on top.
-  const dlgShown = dlg !== null && ((dlg.t !== "rename" && dlg.t !== "remove") || goalOf(goals, dlg.id) !== undefined);
+  // A dialog of a goal or a kind that is gone (removed on another device) does not show: it is not on top.
+  const dlgShown = dlg !== null && ((dlg.t !== "rename" && dlg.t !== "remove" && dlg.t !== "unkind") || (dlg.t === "unkind"
+    ? kinds.some((k) => k.id === dlg.id) : goalOf(goals, dlg.id) !== undefined));
   const top = useRef({ dlg: dlgShown, menu, sel: picked });
   top.current = { dlg: dlgShown, menu, sel: picked };
   useEffect(() => {
@@ -327,7 +331,7 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
   };
 
   const c: RowCtx = {
-    now, phone, narrow, one: f.area !== null, sel: picked?.key ?? null, place,
+    now, phone, narrow, one: f.area !== null, sel: picked?.key ?? null, place, kinds,
     goal: (id) => goalOf(goals, id),
     frac: (id) => sums.get(id)?.frac ?? 0,
     title: (area, id) => byKey.get(taskKey(area, id))?.row.title ?? null,
@@ -373,7 +377,7 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
       {phone ? <span className={s.vr} /> : <span className={s.sp} />}
       <button type="button" className={s.chip} data-menu-btn="" data-set={f.kind ? "" : undefined} aria-haspopup="menu" aria-expanded={menu?.k === "kind"}
         onClick={(e) => openMenu("kind", e.currentTarget)}>
-        {f.kind ? <KindDot kind={f.kind} /> : !phone && <FilterIcon />}{f.kind ? KIND_NAME[f.kind] : "Kind"}<ChevronIcon dir="down" />
+        {f.kind ? <KindDot kind={f.kind} kinds={kinds} /> : !phone && <FilterIcon />}{f.kind ? kindLook(f.kind, kinds)?.name : "Kind"}<ChevronIcon dir="down" />
       </button>
       {view === "stage" && (
         <button type="button" className={s.chip} data-menu-btn="" data-set={f.goal ? "" : undefined} aria-haspopup="menu" aria-expanded={menu?.k === "goal"}
@@ -460,12 +464,13 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
     ) : stageView();
 
   const taskPane = picked && (
-    <TaskPane t={picked} tasks={tasks} goals={goals} place={place.get(picked.key) ?? 0} frac={c.frac} now={now} phone={phone} a={pane} />
+    <TaskPane t={picked} tasks={tasks} goals={goals} kinds={kinds} place={place.get(picked.key) ?? 0} frac={c.frac} now={now} phone={phone} a={pane} />
   );
-  const setKind = (kind: WorkKind | null) => { setFilter({ ...filter, kind }); closeMenu(true); };
+  const setKind = (kind: KindRef | null) => { setFilter({ ...filter, kind }); closeMenu(true); };
   const setGoal = (goal: string | null) => { setFilter({ ...filter, goal }); closeMenu(true); };
   const menuGoal = menu?.k === "act" ? goalOf(goals, menu.goal) : undefined;
   const dlgGoal = dlg && (dlg.t === "rename" || dlg.t === "remove") ? goalOf(goals, dlg.id) : undefined;
+  const dlgKind = dlg?.t === "unkind" ? kinds.find((k) => k.id === dlg.id) : undefined;
 
   return (
     <div ref={root} className={s.root} data-work-all="" data-phone={phone ? "" : undefined}>
@@ -484,7 +489,19 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
       {menu?.k === "kind" && (
         <Menu at={menu.at} label="Kind" onClose={closeMenu}>
           <Item on={f.kind === null} onClick={() => setKind(null)}><i className={s.rg} data-k="" /><span>All kinds</span></Item>
-          {WORK_KINDS.map((k) => <Item key={k} on={f.kind === k} onClick={() => setKind(k)}><KindDot kind={k} /><span>{KIND_NAME[k]}</span></Item>)}
+          {allKinds(kinds).map((k) => {
+            const own = kinds.find((x) => x.id === k);
+            const item = <Item key={k} on={f.kind === k} onClick={() => setKind(k)}><KindDot kind={k} kinds={kinds} /><span>{kindLook(k, kinds)?.name}</span></Item>;
+            if (!own) return item;
+            return (
+              <div key={k} className={s.mrow}>
+                {item}
+                <button type="button" className={s.mx} role="menuitem" aria-label={`Remove ${own.name}`} title="Remove"
+                  onClick={() => { closeMenu(); setDlg({ t: "unkind", id: own.id }); }}><CloseIcon size={12} /></button>
+              </div>
+            );
+          })}
+          <Item radio={false} onClick={() => { closeMenu(); setDlg({ t: "kind" }); }}><PlusIcon size={14} /><span>New kind</span></Item>
         </Menu>
       )}
       {menu?.k === "goal" && (
@@ -501,7 +518,7 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
         </Menu>
       )}
       {dlg?.t === "task" && ready && (
-        <TaskDialog leads={leads} goals={goals} area={f.area ?? leads[0] ?? ""} goal={view === "stage" && goalF ? goalF.id : ""} onClose={() => setDlg(null)}
+        <TaskDialog leads={leads} goals={goals} kinds={kinds} area={f.area ?? leads[0] ?? ""} goal={view === "stage" && goalF ? goalF.id : ""} onClose={() => setDlg(null)}
           onSend={(area, t) => send(() => addTask(area, t), `Sent to ${area} as an order.`, () => {
             setView("stage");
             if (f.area !== null && f.area !== area) setFilter({ ...filter, area });
@@ -515,6 +532,12 @@ export function WorkAll({ data, backlog = 0, phone = false, onBack, onOpenTicket
       )}
       {dlg?.t === "remove" && dlgGoal && (
         <RemoveGoalDialog goal={dlgGoal} sum={sums.get(dlgGoal.id)} onClose={() => setDlg(null)} onRemove={() => send(() => removeGoal(dlgGoal.id), "Goal removed.")} />
+      )}
+      {dlg?.t === "kind" && (
+        <KindDialog kinds={kinds} onClose={() => setDlg(null)} onSave={(name) => send(() => addKind(name), "Kind added. All leads see it now.")} />
+      )}
+      {dlg?.t === "unkind" && dlgKind && (
+        <RemoveKindDialog kind={dlgKind} onClose={() => setDlg(null)} onRemove={() => send(() => removeKind(dlgKind.id), "Kind removed.")} />
       )}
       <div className={s.toastAt} role="status">
         {toast && (

@@ -94,8 +94,10 @@ describe("shortName", () => {
     expect(shortName("a.very.long.name@example.com")).toHaveLength(12);
     expect(shortName("twelve.chars@example.com")).toBe("twelve.chars");
   });
-  it("keeps the id of a login with no address", () => {
-    expect(shortName("login-2")).toBe("login-2");
+  it("gives an account with no address the name of the Settings page, never its id", () => {
+    expect(shortName("default")).toBe("Main account");
+    expect(shortName("login-2")).toBe("Account 2");
+    expect(shortName("spare")).toBe("spare");
     expect(shortName("@odd")).toBe("@odd");
   });
 });
@@ -103,13 +105,19 @@ describe("shortName", () => {
 describe("usageLines", () => {
   it("gives one line per login, with the id of the login, its short name and its fullest window", () => {
     const list = [...login("default", "ada@example.com", 51, 14), ...login("login-2", "team@example.org", 3, 0)];
-    const { logins, codex } = usageLines(list);
+    const { logins } = usageLines(list);
     expect(logins.map((l) => [l.id, l.name, l.full, l.window.label, l.window.percent, l.isDefault])).toEqual([
       ["default", "ada", "ada@example.com", "Session", 51, true],
       ["login-2", "team", "team@example.org", "Session", 3, false],
     ]);
     expect(logins[0].windows).toHaveLength(2);
-    expect(codex).toBeNull();
+  });
+  it("names an account with no address as the Settings page does, in the line and its tooltip", () => {
+    const list = [...login("default", "default", 24, 11), ...login("login-2", "login-2", 38, 17)];
+    expect(usageLines(list).logins.map((l) => [l.id, l.name, l.full])).toEqual([
+      ["default", "Main account", "Main account"],
+      ["login-2", "Account 2", "Account 2"],
+    ]);
   });
   it("marks the login that new agents start on", () => {
     const list = [...login("default", "ada@example.com", 1, 1), ...login("login-2", "team@example.org", 1, 1)];
@@ -122,15 +130,6 @@ describe("usageLines", () => {
   it("shows the address of two logins with the same short name", () => {
     const list = [...login("default", "ada@example.com", 1, 1), ...login("login-2", "ada@example.org", 1, 1), ...login("login-3", "ops@example.net", 1, 1)];
     expect(usageLines(list).logins.map((l) => l.name)).toEqual(["ada@example.com", "ada@example.org", "ops"]);
-  });
-  it("has a line for Codex only when Codex is in use", () => {
-    const claude = [uw("session", 20, { label: "Session" })];
-    expect(usageLines([...claude, uw("codex:weekly", 0, { label: "Codex \u00b7 30d" })]).codex).toBeNull();
-    const used = usageLines([...claude, uw("codex:session", 4, { label: "Codex \u00b7 5h" }), uw("codex:weekly", 37, { label: "Codex \u00b7 7d" })]);
-    expect(used.logins).toHaveLength(1);
-    expect(used.codex && [used.codex.id, used.codex.name, used.codex.window.percent, used.codex.windows.length]).toEqual(["codex", "Codex", 37, 2]);
-    // Codex only: no line of a Claude login.
-    expect(usageLines([uw("codex:weekly", 5)]).logins).toEqual([]);
   });
 });
 

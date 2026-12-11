@@ -63,6 +63,14 @@ describe("the files of a message before the send", () => {
     expect(look(s)).toEqual([["c.png", "ok", "p/c.png"]]);
     expect(boxReady("", s.get("a1"))).toBe(true);
   });
+  it("files with the same reason share one part of the line", async () => {
+    const b = browser(), s = b.open();
+    s.add("a1", [png("a.png"), png("b.png"), png("c.png")]);
+    await b.end("c.png", { error: "too large (max 10 MB)" });
+    await b.end("b.png", { error: "HTTP 502" });
+    await b.end("a.png", { error: "too large (max 10 MB)" });
+    expect(s.note("a1")).toBe("Not uploaded — a.png, c.png: too large (max 10 MB); b.png: HTTP 502");
+  });
   it("remove takes the file out, also while its upload runs: its end then does nothing", async () => {
     const b = browser(), s = b.open();
     s.add("a1", [png("a.png"), png("b.png")]);

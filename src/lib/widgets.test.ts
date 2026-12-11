@@ -1,8 +1,8 @@
 import { afterEach, describe, it, expect } from "vitest";
 import vm from "node:vm";
 import {
-  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, frameDoc, framePolicy, handleFrameCall,
-  injectBootstrap, mergeHistory, newNonce, onFrameLoad, PAGE_POLICY, readCollapsed, stripVisible, writeCollapsed,
+  acceptFrameMessage, autoRefreshSeconds, bootstrapScript, CONFIRM_ARM_MS, frameDoc, framePolicy, handleFrameCall,
+  injectBootstrap, mergeHistory, newNonce, onFrameLoad, PAGE_POLICY, pressArmed, readCollapsed, stripVisible, writeCollapsed,
   WidgetApiError, widgetAction, type RefreshReply, type WidgetApi, type WidgetInfo,
 } from "./widgets";
 import { faultScript } from "./widgetFaults";
@@ -338,6 +338,7 @@ function fakeApi(over: Partial<WidgetApi> = {}) {
     refresh: async (_a, _w, body) => { log.push(["refresh", body]); return { mode: "script", data: { n: 1 }, status: { at: 1, ok: true, mode: "script" } }; },
     action: async (_a, _w, name, args) => { log.push(["action", name, args]); return { r: 1 }; },
     ask: async (_a, _w, body) => { log.push(["ask", body]); },
+    service: async (_a, _w, body) => { log.push(["service", body]); },
     putState: async (_a, _w, state) => { log.push(["state", state]); },
     putUi: async (_a, _w, ui) => { log.push(["ui", ui]); },
     ...over,
@@ -417,6 +418,64 @@ describe("handleFrameCall", () => {
   });
 });
 
+describe("choibot.service: a widget's restart needs the person's press (R10)", () => {
+  // The fake console: with no `confirmed` it answers 428 with its own text and the name of its record.
+  const consoleApi = () => {
+    const bodies: unknown[] = [];
+    const { api } = fakeApi({
+      service: async (_a, _w, body) => {
+        bodies.push(body);
+        if (!body.confirmed) throw new WidgetApiError(428, "confirm", { needsConfirm: true, text: "Restart price-bot?", name: "price-bot" });
+      },
+    });
+    return { api, bodies };
+  };
+  it("no restart call without the bar: the first call has no confirmed, the bar shows the console's text with Restart", async () => {
+    const { api, bodies } = consoleApi();
+    const bars: [string, string | undefined][] = [];
+    const reply = await handleFrameCall({ reqId: 1, method: "service", args: "restart" }, deps(api, {
+      confirm: async (text: string, press?: string) => { bars.push([text, press]); return true; },
+    }));
+    expect(reply).toEqual({ choibot: 1, type: "reply", reqId: 1, ok: true, value: undefined });
+    expect(bars).toEqual([["Restart price-bot?", "Restart"]]);
+    // The confirmed call names the service from the console's answer, not from the frame.
+    expect(bodies).toEqual([{ verb: "restart" }, { verb: "restart", name: "price-bot", confirmed: true }]);
+  });
+  it("Cancel rejects with cancelled and sends nothing more", async () => {
+    const { api, bodies } = consoleApi();
+    const reply = await handleFrameCall({ reqId: 2, method: "service", args: "restart" }, deps(api, { confirm: async () => false }));
+    expect(reply).toEqual({ choibot: 1, type: "reply", reqId: 2, ok: false, error: "cancelled" });
+    expect(bodies).toEqual([{ verb: "restart" }]);
+  });
+  it("only restart: stop, start, a name or an object from the frame call nothing", async () => {
+    const { api, bodies } = consoleApi();
+    let bars = 0;
+    for (const args of ["stop", "start", "remove", { verb: "restart", name: "other", confirmed: true }, undefined]) {
+      const reply = await handleFrameCall({ reqId: 3, method: "service", args }, deps(api, { confirm: async () => { bars++; return true; } }));
+      expect(reply).toMatchObject({ ok: false, error: 'only choibot.service("restart")' });
+    }
+    expect(bodies).toEqual([]);
+    expect(bars).toBe(0);
+  });
+  it("a console answer that is not a 428 goes to the widget with no bar", async () => {
+    let bars = 0;
+    const { api } = fakeApi({ service: async () => { throw new WidgetApiError(409, "the service does not run; only the person starts it, on the Server page", {}); } });
+    const reply = await handleFrameCall({ reqId: 4, method: "service", args: "restart" }, deps(api, { confirm: async () => { bars++; return true; } }));
+    expect(reply).toMatchObject({ ok: false, error: "the service does not run; only the person starts it, on the Server page" });
+    expect(bars).toBe(0);
+  });
+  it("the bar's press takes no click before the delay of the Send bar", () => {
+    expect(CONFIRM_ARM_MS).toBe(600);
+    expect(pressArmed(1000, 1000)).toBe(false);
+    expect(pressArmed(1000, 1000 + CONFIRM_ARM_MS - 1)).toBe(false);
+    expect(pressArmed(1000, 1000 + CONFIRM_ARM_MS)).toBe(true);
+  });
+  it("the frame's choibot has service, and it sends the verb as the call's args", () => {
+    const js = bootstrapScript("n");
+    expect(js).toContain('service: function (verb) { return call("service", verb).then(function () {}); }');
+  });
+});
+
 describe("handleFrameCall confirm hardening", () => {
   it("a 428 without text is rejected, not shown as an empty bar", async () => {
     let asked = false;
@@ -451,6 +510,9 @@ describe("small helpers", () => {
     expect(autoRefreshSeconds(info({ hasRefresh: true, autoRefresh: 60 }), false)).toBeNull();
     expect(autoRefreshSeconds(info({ hasRefresh: false, autoRefresh: 60 }), true)).toBeNull();
     expect(autoRefreshSeconds(info({ hasRefresh: true, autoRefresh: null }), true)).toBeNull();
+    // A widget with a service and no script: the console reads the service at each refresh.
+    expect(autoRefreshSeconds(info({ hasRefresh: false, service: "price-bot", autoRefresh: 60 }), true)).toBe(60);
+    expect(autoRefreshSeconds(info({ hasRefresh: false, service: null, autoRefresh: 60 }), true)).toBeNull();
   });
   it("stripVisible only with at least one widget", () => {
     expect(stripVisible(null)).toBe(false);

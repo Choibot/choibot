@@ -14,7 +14,7 @@ import { touchScrollStart, touchScrollMove, flingVelocity, type TouchScrollState
 import { TermSocket } from "../lib/termSocket";
 import { TermPool, poolCap } from "../lib/termPool";
 import { forgetComposer } from "../lib/composer";
-import { uploadFile, UPLOAD_ACCEPT } from "../lib/upload";
+import { pastedFile, uploadFile, UPLOAD_ACCEPT } from "../lib/upload";
 import { geistMono } from "../app/fonts";
 
 // Terminal glyph metrics per breakpoint. A phone gets a larger, looser font so
@@ -187,9 +187,9 @@ function wireCopy(host: HTMLDivElement, term: Terminal): () => void {
   };
 }
 
-// Wire image paste / file drop / attach-button capture onto a terminal host.
-// Returns a cleanup fn. Text paste is left untouched — we only act when an
-// image is present. The uploaded file's path is typed at the cursor (no Enter).
+// Wire file paste / file drop / attach-button capture onto a terminal host.
+// Returns a cleanup fn. Text paste is left untouched — we only act when a
+// file is present (a picture, a PDF, a video). The uploaded file's path is typed at the cursor (no Enter).
 // The upload itself is lib/upload.ts, shared with the composer.
 function wireUploads(host: HTMLDivElement, term: Terminal, sendInput: (data: string) => void, uploadPath: string): () => void {
   const uploadAndInject = async (file: File) => {
@@ -199,15 +199,9 @@ function wireUploads(host: HTMLDivElement, term: Terminal, sendInput: (data: str
   };
 
   const onPaste = (e: ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const it of items) {
-      if (it.kind === "file" && it.type.startsWith("image/")) {
-        const file = it.getAsFile();
-        if (file) { e.preventDefault(); void uploadAndInject(file); return; }
-      }
-    }
-    // no image → let xterm handle the (text) paste normally
+    const file = pastedFile(e.clipboardData?.items);
+    if (file) { e.preventDefault(); void uploadAndInject(file); }
+    // no file → let xterm handle the (text) paste normally
   };
   const onDragOver = (e: DragEvent) => { e.preventDefault(); };
   const onDrop = (e: DragEvent) => {
@@ -529,7 +523,7 @@ class TermSession {
   }
 
   // On screen now? False while parked, and inside any display:none parent (the
-  // Shell tab while off-tab, the terminal behind the Docs panel).
+  // Shell tab while off-tab).
   private visible(): boolean {
     return !this.parked && this.host.clientWidth > 0;
   }

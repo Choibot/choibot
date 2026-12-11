@@ -101,7 +101,7 @@ describe("the tour order", () => {
   it("the lead waits for a repo and for Claude", async () => {
     const none = { leads: async () => ({ on: true, live: 0 }) };
     expect(await tour("lead", { ...none, repos: async () => ({ onBox: 0, canPush: null, local: 0, firstLocal: null }) })).toMatchObject({ state: "blocked", text: "First: Pick a repo." });
-    expect(await tour("lead", { ...none, claude: async () => ({ installed: true, loggedIn: false }) })).toMatchObject({ state: "blocked", text: "First: Log in to Claude." });
+    expect(await tour("lead", { ...none, claude: async () => ({ installed: true, loggedIn: false }) })).toMatchObject({ state: "blocked", text: "First: Sign in to Claude." });
   });
 });
 
@@ -301,15 +301,15 @@ describe("the first mission from its ticket to the rooms", () => {
 describe("a Claude login read that failed (three states)", () => {
   const failed = { claude: async () => ({ installed: true, loggedIn: false, unknown: true }) };
 
-  it("reads as 'could not check', never as 'not logged in', in both lists", async () => {
+  it("reads as 'could not check', never as 'not signed in', in both lists", async () => {
     for (const s of [await old("claude", failed), await tour("claude", failed)]) {
       expect(s).toMatchObject({ state: "todo", text: CLAUDE_UNCHECKED });
-      expect(s.text).not.toMatch(/not logged in/);
+      expect(s.text).not.toMatch(/not signed in/);
     }
   });
 
-  it("a known sign-out still reads as not logged in; a missing program comes first", async () => {
-    expect(await old("claude", { claude: async () => ({ installed: true, loggedIn: false }) })).toMatchObject({ text: "Claude is not logged in on your server." });
+  it("a known sign-out still reads as not signed in; a missing program comes first", async () => {
+    expect(await old("claude", { claude: async () => ({ installed: true, loggedIn: false }) })).toMatchObject({ text: "Claude is not signed in on your server." });
     expect(await old("claude", { claude: async () => ({ installed: false, loggedIn: false, unknown: true }) })).toMatchObject({ text: "The Claude program is not on your server." });
   });
 
@@ -325,7 +325,7 @@ describe("tour copy and step 9 (round 3)", () => {
     expect(tourOf("agent")).toMatchObject({ title: "Ask your lead for a page", why: "A helper of your lead makes the page." });
     // The card of a pull request ticket (a task of the person's own, or the old mission) keeps today's title.
     expect(MERGE_TITLE_PR).toBe("Answer your first ticket");
-    expect(stepOf("claude")).toMatchObject({ title: "Log in to Claude", why: "Your agents work with your Claude plan." });
+    expect(stepOf("claude")).toMatchObject({ title: "Sign in to Claude", why: "Your agents work with your Claude plan." });
     expect(stepOf("merge")).toMatchObject({ title: "Merge the first PR", why: "Read what your agent did, then merge it here." });
     expect(stepOf("access").title).toMatch(/from your devices$/);
   });
@@ -356,15 +356,15 @@ describe("tour copy and step 9 (round 3)", () => {
 describe("one sign-in for your lead and your helpers (piece S)", () => {
   const ALL = { active: true, agent: true, chief: true, chiefLoggedIn: true } as const;
   const active = (over: Partial<Extract<OneSignInFacts, { active: true }>> = {}) => ({ oneSignIn: async (): Promise<OneSignInFacts> => ({ ...ALL, ...over }) });
-  const NOT_IN = "Claude is not logged in on your server.";
+  const NOT_IN = "Claude is not signed in on your server.";
 
   it("active: step claude done with both tokens and the status", async () => {
     // The agents' own login read is not the rule while active: the tokens and the chief's status are.
     const claude = vi.fn(async () => ({ installed: true, loggedIn: false }));
     for (const s of [await old("claude", { ...active(), claude }), await tour("claude", { ...active(), claude })]) {
-      expect(s).toMatchObject({ state: "done", text: "Logged in · your lead and your helpers" });
+      expect(s).toMatchObject({ state: "done", text: "Signed in · your lead and your helpers" });
     }
-    expect(ONE_SIGN_IN_NOTE).toBe("Logged in · your lead and your helpers");
+    expect(ONE_SIGN_IN_NOTE).toBe("Signed in · your lead and your helpers");
     expect(claude).not.toHaveBeenCalled();
   });
 
@@ -424,6 +424,6 @@ describe("one sign-in for your lead and your helpers (piece S)", () => {
       }
     }
     // A caller of the check alone, with no such probe (the CLI: bin/lib/login.ts, repair.ts).
-    expect(await stepOf("claude").check({ claude: async () => ({ installed: true, loggedIn: true }) } as unknown as Probes)).toEqual({ done: true, note: "Logged in" });
+    expect(await stepOf("claude").check({ claude: async () => ({ installed: true, loggedIn: true }) } as unknown as Probes)).toEqual({ done: true, note: "Signed in" });
   });
 });

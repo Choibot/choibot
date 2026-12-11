@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { isPersistentAgentId } from "../kinds.js";
 import { newItemId, type QueueItem } from "./types.js";
-import { BODY_MAX, bodyLength, isHttpUrl, parseAddInput, parseRecommend, validateUserAnswer } from "./schema.js";
+import { BODY_MAX, bodyLength, isHttpUrl, parseAddInput, parseRecommend, SECRET_SAVE_ROUTE, validateUserAnswer } from "./schema.js";
+import { SECRET_ERR } from "../../secrets/rules.js";
 import { RICH_BODY_MAX } from "./rich.js";
 
 const noPreview = { previewEnabled: false };
@@ -210,7 +211,7 @@ describe("validateUserAnswer of a notice", () => {
       expect(validateUserAnswer(notice, { value }), value).toEqual({ ok: false, error: "value must be approve or reply" });
     }
     for (const value of ["approve", "reply"]) {
-      expect(validateUserAnswer(notice, { value, text: "x", images: ["d-0123456789abcdef.png"] }), value).toEqual({ ok: false, error: "a notice takes no images" });
+      expect(validateUserAnswer(notice, { value, text: "x", images: ["d-0123456789abcdef.png"] }), value).toEqual({ ok: false, error: "a notice takes no files" });
     }
   });
   it("a question of an agent still takes only a reply", () => {
@@ -341,6 +342,49 @@ describe("the pin ticket", () => {
   });
 });
 
+// A secret ticket (server/secrets): an agent asks the person for the value of a secret. The part
+// holds the name and a note only; the person types the value in the console (its own route).
+describe("the secret ticket", () => {
+  const secQ = { kind: "question", title: "Weather key", body: "The digest reads the weather." };
+  const secItem: QueueItem = { ...item("question"), secret: { name: "WEATHER_API_KEY", note: "For the daily digest" } };
+
+  it("parses a question with a name and a note, or a name alone", () => {
+    expect(parseAddInput({ ...secQ, secret: { name: "WEATHER_API_KEY", note: "For the daily digest" } }, noPreview)).toEqual({
+      ok: true, value: { ...secQ, secret: { name: "WEATHER_API_KEY", note: "For the daily digest" } },
+    });
+    expect(parseAddInput({ ...secQ, secret: { name: "WEATHER_API_KEY" } }, noPreview)).toEqual({ ok: true, value: { ...secQ, secret: { name: "WEATHER_API_KEY" } } });
+  });
+  it("refuses a value, or any other key, in the part", () => {
+    for (const k of ["value", "replace", "by", "extra"]) {
+      expect(parseAddInput({ ...secQ, secret: { name: "WEATHER_API_KEY", [k]: "example-value" } }, noPreview).ok, k).toBe(false);
+    }
+    for (const secret of ["WEATHER_API_KEY", ["WEATHER_API_KEY"], null, {}]) expect(parseAddInput({ ...secQ, secret }, noPreview).ok).toBe(false);
+  });
+  it("the name and the note have the rules of the secrets store", () => {
+    for (const name of ["weather", "1KEY", "A B", "", 5]) expect(err(parseAddInput({ ...secQ, secret: { name } }, noPreview)), String(name)).toBe(`secret.name: ${SECRET_ERR.namePattern}`);
+    expect(err(parseAddInput({ ...secQ, secret: { name: "PATH" } }, noPreview))).toBe(`secret.name: ${SECRET_ERR.nameReserved}`);
+    for (const note of ["x".repeat(121), "two\nlines", 5]) expect(err(parseAddInput({ ...secQ, secret: { name: "WEATHER_API_KEY", note } }, noPreview))).toBe(`secret.note: ${SECRET_ERR.note}`);
+    expect(parseAddInput({ ...secQ, secret: { name: "WEATHER_API_KEY", note: "x".repeat(120) } }, noPreview).ok).toBe(true);
+  });
+  it("is only for question items, with no page, files, live example or pin", () => {
+    expect(err(parseAddInput({ kind: "choice", title: "t", body: "b", options: opts, secret: { name: "WEATHER_API_KEY" } }, noPreview))).toBe("secret: secret is only for question items");
+    const secret = { name: "WEATHER_API_KEY" };
+    expect(err(parseAddInput({ ...secQ, secret, html: { file: "a.html" } }, noPreview))).toBe("html: is not for secret tickets");
+    expect(err(parseAddInput({ ...secQ, secret, files: [{ file: "a.zip" }] }, noPreview))).toBe("files: is not for secret tickets");
+    expect(err(parseAddInput({ ...secQ, secret, pin: { widget: "sales" } }, noPreview))).toMatch(/is not for (secret|pin) tickets/);
+  });
+  it("the answer here is No only: no text, no image, no saved value", () => {
+    expect(validateUserAnswer(secItem, { value: "no" })).toEqual({ ok: true, value: "no" });
+    expect(validateUserAnswer(secItem, { value: "saved" })).toEqual({ ok: false, error: SECRET_SAVE_ROUTE });
+    expect(validateUserAnswer(secItem, { value: "example-value" })).toEqual({ ok: false, error: SECRET_SAVE_ROUTE });
+    expect(validateUserAnswer(secItem, { value: "reply", text: "example-value" }).ok).toBe(false);
+    expect(validateUserAnswer(secItem, { value: "no", images: ["d-0123456789abcdef.png"] }).ok).toBe(false);
+  });
+  it("a secret item takes no recommend", () => {
+    expect(err(parseRecommend(secItem, { value: "no", why: "w", ruleIds: ["r_abc12"] }))).toBe("a secret item takes no recommend");
+  });
+});
+
 // A site ticket (server/sites): the agent offers a folder of web files; the console keeps a copy.
 describe("the site ticket", () => {
   const siteQ = { kind: "site", title: "Landing page", body: "The new landing page, ready to look at." };
@@ -392,6 +436,33 @@ describe("the site ticket", () => {
   });
   it("a site item takes no recommend", () => {
     expect(err(parseRecommend(siteItem, { value: "keep", why: "w", ruleIds: ["r_abc12"] }))).toBe("a site item takes no recommend");
+  });
+});
+
+// A live example: a folder like a site's on an item of another kind; it never answers the ticket.
+describe("the live example", () => {
+  const live = { dir: "demo", files: ["index.html", "app.js"] };
+  it("is taken on each kind but site, with the folder and its file list", () => {
+    expect(parseAddInput({ kind: "question", title: "t", body: "b", live }, noPreview)).toEqual({ ok: true, value: { kind: "question", title: "t", body: "b", live } });
+    for (const extra of [
+      { kind: "choice", options: opts }, { kind: "pr", pr: { url: "https://github.com/o/r/pull/3" } },
+      { kind: "preview", preview: { images: ["a.png"] } }, { kind: "doc", doc: { file: "a.md" } },
+    ]) {
+      const r = parseAddInput({ title: "t", body: "b", ...extra, live }, { previewEnabled: true });
+      expect(r.ok && r.value.live, extra.kind).toEqual(live);
+    }
+  });
+  it("has the checks of a site's folder and no replaces", () => {
+    const q = { kind: "question", title: "t", body: "b" };
+    for (const bad of [{ dir: "", files: ["index.html"] }, { dir: "demo", files: [] }, { dir: "demo" }, { dir: "de\0mo", files: ["index.html"] }, { dir: "demo", files: ["a\0b"] }]) {
+      expect(parseAddInput({ ...q, live: bad }, noPreview).ok, JSON.stringify(bad)).toBe(false);
+    }
+    expect(parseAddInput({ ...q, live: { ...live, replaces: "sabcdefgh" } }, noPreview).ok).toBe(false);
+  });
+  it("is refused on a site ticket, a pin ticket and a Slack ticket", () => {
+    expect(err(parseAddInput({ kind: "site", title: "t", body: "b", site: live, live }, noPreview))).toBe("live: is not for site tickets");
+    expect(err(parseAddInput({ kind: "question", title: "t", body: "b", pin: { widget: "sales" }, live }, noPreview))).toBe("live: is not for pin tickets");
+    expect(err(parseAddInput({ kind: "choice", title: "t", body: "b", options: [opts[0]], slack: { todo: "sk_abcdef" }, live }, noPreview))).toBe("live: is not for Slack tickets");
   });
 });
 

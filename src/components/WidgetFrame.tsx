@@ -35,8 +35,8 @@ import { consoleFontFace } from "../lib/consoleFont";
 import { agentKey, agentMemory } from "../lib/viewCache";
 import { useTheme } from "../lib/theme";
 import {
-  ASK_TIMEOUT_MS, acceptFrameMessage, autoRefreshSeconds, deleteWidget, frameDoc,
-  getWidget, handleFrameCall, mergeHistory, newNonce,
+  ASK_TIMEOUT_MS, CONFIRM_ARM_MS, acceptFrameMessage, autoRefreshSeconds, deleteWidget, frameDoc,
+  getWidget, handleFrameCall, mergeHistory, newNonce, pressArmed,
   onFrameLoad, putWidgetFaults, refreshWidget, widgetAction, type HistoryEntry, type RefreshReply, type WidgetInfo,
   type WidgetKit, type WidgetPayload,
 } from "../lib/widgets";
@@ -90,10 +90,10 @@ function HeadTime({ agentName, agentGone, lastAt, asked }: { agentName?: string;
     </>
   );
 }
-// shownAt: Send ignores clicks in the first CONFIRM_ARM_MS, so a widget cannot
-// open the bar under a click it baited and have that click land on Send.
-type Pending = { text: string; resolve: (ok: boolean) => void; shownAt: number };
-const CONFIRM_ARM_MS = 600;
+// shownAt: the press ignores clicks in the first CONFIRM_ARM_MS (lib/widgets pressArmed), so a widget
+// cannot open the bar under a click it baited and have that click land on the press.
+// press: the label of the bar's one press: "Send" (to the agent) or "Restart" (a service).
+type Pending = { text: string; press: string; resolve: (ok: boolean) => void; shownAt: number };
 // One mount = one srcdoc load with its own nonce and load counter.
 type Mount = { key: string; nonce: string; loads: number; navigated: boolean };
 
@@ -269,21 +269,21 @@ export function WidgetFrame({
   }, [notice]);
 
   // Confirm bar: one question at a time; a second one is refused (Cancel).
-  const askConfirm = useCallback((text: string) => new Promise<boolean>((resolve) => {
+  const askConfirm = useCallback((text: string, press = "Send") => new Promise<boolean>((resolve) => {
     if (pendingRef.current) { resolve(false); return; }
-    const p = { text, resolve, shownAt: Date.now() };
+    const p = { text, press, resolve, shownAt: Date.now() };
     pendingRef.current = p;
     setPending(p);
   }), []);
   const answer = useCallback((ok: boolean) => {
     const p = pendingRef.current;
-    if (ok && p && Date.now() - p.shownAt < CONFIRM_ARM_MS) return;
+    if (ok && p && !pressArmed(p.shownAt, Date.now())) return;
     pendingRef.current = null;
     setPending(null);
     p?.resolve(ok);
   }, []);
 
-  // Send is enabled CONFIRM_ARM_MS after the bar opens (the timer belongs to
+  // The press is enabled CONFIRM_ARM_MS after the bar opens (the timer belongs to
   // this pending question only).
   useEffect(() => {
     setArmed(false);
@@ -405,9 +405,9 @@ export function WidgetFrame({
   // The actions of the parts: one object while the agent and the widget stay the same (a parent that
   // draws again keeps it). The reload is read at the time of the run.
   const act = useMemo(() => partsAct({
-    agentId, widgetId: info.id, hasRefresh: info.hasRefresh, agentName, agentGone,
+    agentId, widgetId: info.id, hasRefresh: info.hasRefresh || !!info.service, agentName, agentGone,
     reload: () => onChangedRef.current(),
-  }), [agentId, info.id, info.hasRefresh, agentName, agentGone]);
+  }), [agentId, info.id, info.hasRefresh, info.service, agentName, agentGone]);
 
   const remove = async () => {
     setMenuOpen(false);
@@ -512,9 +512,9 @@ export function WidgetFrame({
         )}
       </div>
       {pending && (
-        <div className={s.confirm} role="alertdialog" aria-label="Send to agent?">
+        <div className={s.confirm} role="alertdialog" aria-label={pending.press === "Send" ? "Send to agent?" : pending.text}>
           <span className={s.confirmText}>{pending.text}</span>
-          <button type="button" className={`${s.confirmBtn} ${s.confirmPrimary}`} disabled={!armed} onClick={() => answer(true)}>Send</button>
+          <button type="button" className={`${s.confirmBtn} ${s.confirmPrimary}`} disabled={!armed} onClick={() => answer(true)}>{pending.press}</button>
           <button type="button" className={s.confirmBtn} onClick={() => answer(false)}>Cancel</button>
         </div>
       )}

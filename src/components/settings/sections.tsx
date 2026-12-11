@@ -17,6 +17,9 @@ import { DiamondIcon } from "../SideIcons";
 import { GitHubIcon, SendIcon } from "../SideIcons";
 import { TelegramSettings } from "./TelegramSettings";
 import { GitHubSettings } from "./GitHubSettings";
+// Slack (its own lines).
+import { HashIcon } from "../SideIcons";
+import { SlackSettings } from "./SlackSettings";
 // Share outside (its own lines).
 import { ExternalIcon } from "../SideIcons";
 import { ShareSettings } from "./ShareSettings";
@@ -38,6 +41,9 @@ import { SecretsSettings } from "./SecretsSettings";
 // Sites (its own lines).
 import { PageIcon } from "../SideIcons";
 import { SitesSettings } from "./SitesSettings";
+// TypeSafe checks (its own lines).
+import { LinkIcon } from "../SideIcons";
+import { TypeSafeSettings } from "./TypeSafeSettings";
 
 export type SettingsSection = {
   id: string;          // the page's key for it: lowercase, stable (a link opens it by id)
@@ -49,7 +55,7 @@ export type SettingsSection = {
 
 export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: "leads", label: "Leads", group: "Agents", icon: <FlagIcon />, Body: LeadsSettings },
-  { id: "accounts", label: "Claude accounts", group: "Agents", icon: <PersonIcon />, Body: AccountsSettings },
+  { id: "accounts", label: "AI accounts", group: "Agents", icon: <PersonIcon />, Body: AccountsSettings },
   { id: "repos", label: "Repos", group: "Agents", icon: <FolderIcon />, Body: ReposSettings },
   { id: "secrets", label: "Secrets", group: "Agents", icon: <KeyIcon />, Body: SecretsSettings },
   { id: "model", label: "Model", group: "Agents", icon: <DiamondIcon />, Body: ModelSettings },
@@ -59,8 +65,10 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   // Add-ons (Telegram, GitHub) come here.
   { id: "telegram", label: "Telegram", group: "Add-ons", icon: <SendIcon />, Body: TelegramSettings },
   { id: "github", label: "GitHub", group: "Add-ons", icon: <GitHubIcon />, Body: GitHubSettings },
+  { id: "slack", label: "Slack", group: "Add-ons", icon: <HashIcon />, Body: SlackSettings },
   { id: "share", label: "Share outside", group: "Add-ons", icon: <ExternalIcon size={16} />, Body: ShareSettings },
   { id: "sites", label: "Sites", group: "Add-ons", icon: <PageIcon />, Body: SitesSettings },
+  { id: "typesafe", label: "TypeSafe checks", group: "Add-ons", icon: <LinkIcon />, Body: TypeSafeSettings },
 
   // Brain (Rules, Devices) comes here.
   { id: "rules", label: "Rules", group: "Brain", icon: <RulesIcon />, Body: RulesSettings },

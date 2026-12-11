@@ -2,7 +2,7 @@
 // stage, the sums of a goal, the short words) and the calls to the server.
 import { describe, expect, it, vi } from "vitest";
 import {
-  NO_FILTER, NO_GOAL, addGoal, addTask, afterId, backTask, counts, dayText, doneTasks, dropTask, fetchAllWork, fits, goalNameError, goalOf,
+  NO_FILTER, NO_GOAL, addGoal, addKind, addTask, allKinds, isBuiltInKind, kindLook, kindNameError, removeKind, afterId, backTask, counts, dayText, doneTasks, dropTask, fetchAllWork, fits, goalNameError, goalOf,
   goalSum, isDone, isOpen, labelTask, leadsOf, nextLine, openCount, openTasks, ord, orderTasks, places, prOf, reached, removeGoal, renameGoal,
   rowWhen, sentence, stageTasks, taskKey, tasksOf, topTask, upIds, waitsForYou, webUrl, whenText, whyText, workersText,
   type AllWork, type Goal, type Task,
@@ -34,6 +34,7 @@ const view = (area: string, rows: WorkRow[], goalDone: Record<string, number> = 
 const goals: Goal[] = [{ id: "g1", name: "Paid plans live", madeAt: 1 }, { id: "g2", name: "A fast first page", madeAt: 2 }, { id: "g3", name: "The phone app", madeAt: 3 }];
 const ALL: AllWork = {
   goals,
+  kinds: [],
   areas: [
     view("App", [
       row("a1", "you", { kind: "feature", goal: "g1", ticket: { id: "q1", title: "Pick the price" } }),
@@ -286,6 +287,32 @@ describe("a goal name", () => {
   });
 });
 
+describe("the kinds", () => {
+  const own = [{ id: "k2", name: "Sales", color: 3, madeAt: 1 }, { id: "k5", name: "Legal", color: 1, madeAt: 2 }];
+  it("the menu order: the old four, then marketing, research, design, admin, then the added kinds, oldest first", () => {
+    expect(allKinds([])).toEqual(["feature", "bug", "infra", "chore", "marketing", "research", "design", "admin"]);
+    expect(allKinds(own).slice(8)).toEqual(["k2", "k5"]);
+    expect(isBuiltInKind("admin")).toBe(true);
+    expect(isBuiltInKind("k2")).toBe(false);
+  });
+  it("a look: a built-in kind has its name and data-kind; an added kind its name and slot; a gone kind none", () => {
+    expect(kindLook("research", own)).toEqual({ name: "Research", kind: "research" });
+    expect(kindLook("k2", own)).toEqual({ name: "Sales", slot: 3 });
+    expect(kindLook("k9", own)).toBeNull();
+  });
+  it("a kind name: 1 to 20 characters, not an id, not a name of a kind, at most 24 added", () => {
+    expect(kindNameError("  ", own)).toBe("Write the kind first.");
+    expect(kindNameError("x".repeat(21), own)).toBe("A kind name has 20 characters at most.");
+    expect(kindNameError("x".repeat(20), own)).toBeNull();
+    expect(kindNameError(`ab${" ".repeat(9)}cdefghijkl`, own)).toBeNull(); // the server makes a space run one space
+    expect(kindNameError("K3", own)).toBe("A kind name cannot be a kind id (k1, k2, ...).");
+    expect(kindNameError(" marketing ", own)).toBe("There is a kind with this name.");
+    expect(kindNameError("SALES", own)).toBe("There is a kind with this name.");
+    expect(kindNameError("Support", own)).toBeNull();
+    const many = Array.from({ length: 24 }, (_, i) => ({ id: `k${i + 1}`, name: `Kind ${i + 1}`, color: 1, madeAt: i }));
+    expect(kindNameError("One more", many)).toBe("There are 24 added kinds. Remove one first.");
+  });
+});
 describe("fetchAllWork", () => {
   it("reads GET /api/work", async () => {
     const d = deps(json(ALL));
@@ -294,8 +321,8 @@ describe("fetchAllWork", () => {
   });
   it("fills what an older server leaves out", async () => {
     const { goalDone: _gone, ...old } = view("App", []);
-    expect(await fetchAllWork(deps(json({ areas: [old] })))).toEqual({ areas: [view("App", [])], goals: [] });
-    expect(await fetchAllWork(deps(json({})))).toEqual({ areas: [], goals: [] });
+    expect(await fetchAllWork(deps(json({ areas: [old] })))).toEqual({ areas: [view("App", [])], goals: [], kinds: [] });
+    expect(await fetchAllWork(deps(json({})))).toEqual({ areas: [], goals: [], kinds: [] });
   });
   it("keeps the names of the live leads; a lead with no list is a lead of the page", async () => {
     const all = await fetchAllWork(deps(json({ areas: [view("App", [])], goals: [], leads: ["App", "Server", 7] })));
@@ -352,6 +379,16 @@ describe("the writes", () => {
     expect(d.calls.map((c) => c[0])).toEqual(["/api/work-goals", "/api/work-goals/g1", "/api/work-goals/g1/remove"]);
     expect(sent(d.calls[0])).toEqual({ name: "New shop" });
     expect(sent(d.calls[1])).toEqual({ name: "Paid plans" });
+  });
+  it("the kinds: new and remove; a refused name shows the sentence of the server", async () => {
+    const d = ok();
+    await addKind("  Sales ", d);
+    await removeKind("k2", d);
+    expect(d.calls.map((c) => c[0])).toEqual(["/api/work-kinds", "/api/work-kinds/k2/remove"]);
+    expect(sent(d.calls[0])).toEqual({ name: "Sales" });
+    expect(d.calls[1]?.[1]?.body).toBeUndefined();
+    expect(await addKind("Bug", deps(json({ error: "there is a kind with this name" }, 400)))).toEqual({ ok: false, text: "There is a kind with this name." });
+    expect(await removeKind("k9", deps(json({ error: "no kind with this id" }, 404)))).toEqual({ ok: false, text: NOT_SAVED });
   });
   it("a lead name and an id are one part of the path", async () => {
     const d = ok();

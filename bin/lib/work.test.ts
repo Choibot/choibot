@@ -97,12 +97,35 @@ describe("choibot work", () => {
     expect(await runWork("goals", [], n.deps)).toBe(0);
     expect(n.out).toEqual(["There is no goal yet: only the user makes one."]);
   });
+  it("kinds prints the built-in kinds, then one added kind per line; kinds add sends the name and prints the id", async () => {
+    const kinds = [{ id: "k1", name: "Sales", color: 1, madeAt: 1 }, { id: "k4", name: "Two\nlines", color: 2, madeAt: 2 }];
+    const builtIn = ["feature", "bug", "infra", "chore", "marketing", "research", "design", "admin"];
+    const w = world({ "GET /api/lead-work/kinds": () => ({ body: { builtIn, kinds } }) });
+    expect(await runWork("kinds", [], w.deps)).toBe(0);
+    expect(w.out).toEqual(["built in: feature, bug, infra, chore, marketing, research, design, admin\nk1  Sales\nk4  Two lines"]);
+    expect(w.calls[0]!.headers["x-choibot-agent"]).toBe("lead-console");
+    const n = world({ "GET /api/lead-work/kinds": () => ({ body: { builtIn, kinds: [] } }) });
+    expect(await runWork("kinds", [], n.deps)).toBe(0);
+    expect(n.out[0]).toMatch(/\nno added kind yet$/);
+    const a = world({ "POST /api/lead-work/kinds": () => ({ body: { kind: { id: "k5", name: "Sales", color: 1, madeAt: 3 } } }) }, { readStdin: async () => '{"name":"Sales"}' });
+    expect(await runWork("kinds", ["add"], a.deps)).toBe(0);
+    expect(a.calls[0]!.body).toEqual({ name: "Sales" });
+    expect(a.out).toEqual(["k5"]);
+    const r = world({ "POST /api/lead-work/kinds": () => ({ status: 400, body: { error: "there is a kind with this name" } }) }, { readStdin: async () => '{"name":"Bug"}' });
+    expect(await runWork("kinds", ["add"], r.deps)).toBe(1);
+    expect(r.err).toEqual(["there is a kind with this name"]);
+    const u = world({});
+    expect(await runWork("kinds", ["remove"], u.deps)).toBe(1);
+    expect(u.err[0]).toMatch(/^usage: \S+ work kinds \[add\]$/);
+    expect(u.calls).toEqual([]);
+  });
   it("the help names goals, kind and goal", async () => {
     const h = world({});
     expect(await runWork("help", [], h.deps)).toBe(2);
     expect(h.out[0]).toContain("goals  ");
     expect(h.out[0]).toContain('"kind"?, "goal"?');
-    expect(h.out[0]).toContain("kind: feature, bug, infra or chore");
+    expect(h.out[0]).toContain("kind: feature, bug, infra, chore, marketing, research, design or admin, or an added kind (its id or its name).");
+    expect(h.out[0]).toContain("kinds add  ");
   });
   it("link needs an id and a ref", async () => {
     const w = world({ "POST /api/lead-work/items/w4/link": () => ({ body: { item } }) });

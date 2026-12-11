@@ -54,11 +54,13 @@ export function queueAgentPrompt(cli: string): string {
   );
 }
 
-// A site for the user (kind site) and the rule that an agent never makes a port or a site public itself.
+// A site for the user (kind site), a live example on an item of another kind, and the rule that an
+// agent never makes a port or a site public itself.
 export const SITE_ITEM_RULE =
   `Do not make a port or a site public yourself. To show a site to the user, add a site ticket: {"kind":"site","title":"…","body":"…","site":{"dir":"<folder with index.html>"}}; ` +
   `a new version of a kept site: "site":{"dir":"…","replaces":"<site id>"}. ` +
-  `The console keeps a frozen copy: build the site with relative links (style.css, not /style.css).`;
+  `The console keeps a frozen copy: build the site with relative links (style.css, not /style.css). ` +
+  `An item of any other kind can carry a live example: "live":{"dir":"<folder with index.html>"}; the ticket shows one line that opens the copy in a new tab, it never answers the ticket, and the rules of a site apply (relative links).`;
 
 // The doc item form (kind doc, the queue's document ticket): its body is the summary.
 export const DOC_ITEM_RULE =

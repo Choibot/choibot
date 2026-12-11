@@ -13,7 +13,7 @@ export function secretsBrief(cli) {
     "runs the command with each NAME as an env variable. Use `$NAME` inside the command's script,",
     "or in `sh -c '…'` with single quotes: your own shell does not have the value. Never print a",
     "value, never write it to a file, a commit, a ticket or a message. If a secret is missing, ask",
-    "the user with a ticket to add it in Settings › Secrets. Never ask for a value in the chat.",
+    'for it in a question ticket with `"secret":{"name":"NAME"}`. Never ask for a value in the chat.',
   ].join("\n");
 }
 

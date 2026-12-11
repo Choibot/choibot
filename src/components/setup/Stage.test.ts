@@ -235,7 +235,7 @@ describe("the tour's cards of the lead and its page", () => {
     expect(parts(stage(at.agent(m("helper"))))).toEqual(["Step 8 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", "All steps · 7 of 9 done"]);
     // The login's first frame (it reads the login's state; then its one button "Log in to Claude").
     expect(parts(stage(at.agent(m("waits")))))
-      .toEqual(["Step 8 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the login…", "All steps · 7 of 9 done"]);
+      .toEqual(["Step 8 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the sign-in…", "All steps · 7 of 9 done"]);
     expect(parts(stage(at.agent(m("stopped"))))).toEqual(["Step 8 of 9", SKIP, "Ask your lead for a page", "Your lead stopped with no page.", "Try again", "All steps · 7 of 9 done"]);
     expect(parts(stage(at.merge(m("page", pinT))))).toEqual(["Step 9 of 9", SKIP, "Pin your first page", "Pin", "All steps · 8 of 9 done"]);
     expect(parts(stage(tour(opt, m("page", { ...pinT, answer: "pin" })), true, { onOpenPage: () => {} })))
@@ -260,7 +260,7 @@ describe("the tour's cards of the lead and its page", () => {
 
   it("no ticket on the pin step: the card of S8 in its state, never an empty card", () => {
     expect(parts(stage(at.merge(m("waits")))))
-      .toEqual(["Step 9 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the login…", "All steps · 8 of 9 done"]);
+      .toEqual(["Step 9 of 9", SKIP, "Your lead makes your page", "Sent", "Helper started", "Page ready", HELPER_WAITS.replace("'", "&#x27;"), "Reading the state of the sign-in…", "All steps · 8 of 9 done"]);
     expect(parts(stage(at.merge(m("stopped")))))
       .toEqual(["Step 9 of 9", SKIP, "Ask your lead for a page", "Your lead stopped with no page.", "Try again", "All steps · 8 of 9 done"]);
   });

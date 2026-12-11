@@ -79,13 +79,15 @@ export function frame(id: string, json: string): Buffer {
 }
 
 export type StreamEvent =
-  | { kind: "init"; sessionId: string | null; model: string | null; version: string | null }
+  // runtime: "codex" for the turn runner (runtimes/turn-runner.cjs); version: its Codex version.
+  | { kind: "init"; sessionId: string | null; model: string | null; version: string | null; runtime?: "codex" }
   // local: the stdout of a local command (/compact), not a message of the user.
   | { kind: "ack"; uuid: string | null; text: string; local: boolean }
   | { kind: "thinking"; userUuid: string | null }
   | { kind: "assistant"; userUuid: string | null }
   | { kind: "lifecycle"; commandUuid: string | null; state: string | null }
-  | { kind: "result"; subtype: string | null; isError: boolean; sessionId: string | null; text: string | null; turns: number | null }
+  // end: the end class of a Codex turn (the turn runner): ok, interrupted, limit, login or error.
+  | { kind: "result"; subtype: string | null; isError: boolean; sessionId: string | null; text: string | null; turns: number | null; end?: string }
   // error: the text of a refusal. model: the model that a set_model gave (its full name).
   | { kind: "control"; requestId: string | null; ok: boolean; error?: string; model?: string };
 
@@ -114,6 +116,8 @@ export function parseEvent(line: unknown): StreamEvent | null {
     case "system":
       if (v.subtype === "thinking_tokens") return { kind: "thinking", userUuid: str(v.user_message_uuid) };
       if (v.subtype !== "init") return null;
+      // The turn runner of a Codex worker says the same init, with its runtime (no Claude version).
+      if (v.runtime === "codex") return { kind: "init", sessionId: str(v.session_id) || null, model: str(v.model), version: str(v.codex_version), runtime: "codex" };
       return { kind: "init", sessionId: str(v.session_id), model: str(v.model), version: str(v.claude_code_version) };
     case "assistant":
       return { kind: "assistant", userUuid: str(v.user_message_uuid) };
@@ -125,7 +129,7 @@ export function parseEvent(line: unknown): StreamEvent | null {
     case "result":
       return {
         kind: "result", subtype: str(v.subtype), isError: v.is_error === true, sessionId: str(v.session_id),
-        text: str(v.result), turns: num(v.num_turns),
+        text: str(v.result), turns: num(v.num_turns), ...(typeof v.end === "string" ? { end: v.end } : {}),
       };
     case "command_lifecycle":
       return { kind: "lifecycle", commandUuid: str(v.command_uuid), state: str(v.state) };

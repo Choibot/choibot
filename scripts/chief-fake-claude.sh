@@ -9,6 +9,10 @@
 # transcript where canResume looks for it (so the next launch resumes), posts
 # SessionStart to the hook URL of its --settings file, turns bracketed paste
 # on like the real TUI, then appends each input line to <who>.input.
+# With CHIEF_FAKE_TURNS=1 (env only), an input line `turn: <command>` is also one made-up turn of
+# the model: the UserPromptSubmit hook, <command> run once as a Bash call (bash -c, in its cwd),
+# the four transcript lines of that turn (the prompt, the call, its output, the last text
+# "Done."), then the Stop hook (server/gh/turnpr.e2e.test.ts, with a fake gh on PATH).
 #
 # With -p (the distill child, server/chief/brain/distill.ts) it reads stdin and
 # prints one `--output-format json` envelope: for the self-test prompt
@@ -220,6 +224,30 @@ if [ -n "$settings" ] && [ -f "$settings" ]; then
   done
 fi
 
+# One made-up turn (CHIEF_FAKE_TURNS=1, a line `turn: <command>`). Each hook post as above.
+post_hook() {
+  if [ -n "$url" ]; then
+    curl -s -m 10 -o /dev/null -X POST "$url" -H 'content-type: application/json' --data-binary "$1" || true
+  fi
+}
+fake_turn() {
+  local cmd=$1 out
+  post_hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$sid\"}"
+  out=$(bash -c "$cmd" 2>&1 </dev/null) || true
+  node -e '
+    const [file, sid, cmd, out] = process.argv.slice(1);
+    const { randomUUID } = require("crypto");
+    const line = (o) => JSON.stringify({ uuid: randomUUID(), sessionId: sid, timestamp: new Date().toISOString(), ...o }) + "\n";
+    const id = "toolu_fake" + Date.now();
+    require("fs").appendFileSync(file,
+      line({ type: "user", message: { role: "user", content: "turn: " + cmd } }) +
+      line({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd, description: "Run the command" } }] } }) +
+      line({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: out }] } }) +
+      line({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } }));
+  ' "$HOME/.claude/projects/$project/$sid.jsonl" "$sid" "$cmd" "$out"
+  post_hook "{\"hook_event_name\":\"Stop\",\"session_id\":\"$sid\",\"last_assistant_message\":\"Done.\"}"
+}
+
 # No echo, like the raw-mode TUI: an echoed paste would count as output and
 # hold the console's 10 s output guard on relaunch. Off before the paste-ready
 # signal, so no paste can arrive while echo is still on.
@@ -227,4 +255,5 @@ stty -echo 2>/dev/null || true
 printf '\033[?2004h'
 while IFS= read -r line || [ -n "$line" ]; do
   printf '%s\n' "$line" >>"$log/$who.input"
+  if [ "${CHIEF_FAKE_TURNS:-}" = 1 ] && [[ $line == "turn: "* ]]; then fake_turn "${line#turn: }"; fi
 done

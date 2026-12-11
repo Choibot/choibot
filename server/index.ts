@@ -24,7 +24,12 @@ import {
 import { registerAgentApi, makeRecoveryCtx } from "./agents/api.js";
 import { SubList, settleBg } from "./agents/sublist.js";
 import { subagentStates } from "./agents/subagents.js";
+import { isCodexThread } from "./agents/codexthread.js";
 import { sessionFileFor } from "./agents/threadfile.js";
+import { registerTokensApi } from "./tokens/api.js";
+import { CheckCounts } from "./tokens/checks.js";
+import { projectRoots } from "./tokens/finder.js";
+import { TokenRollup, type WorkList } from "./tokens/rollup.js";
 import { WidgetStore } from "./widgets/store.js";
 import { AgentTyper } from "./widgets/agent.js";
 import { registerWidgetsApi } from "./widgets/api.js";
@@ -83,11 +88,22 @@ import { makeSpawnDeps, spawnAgent } from "./agents/spawn.js";
 import { listRepos } from "./agents/repos.js";
 import { removeWorktree, worktreeHeadBranch } from "./agents/worktree.js";
 import { agentOpenPr, fetchPrMergeFacts } from "./gh/status.js";
+import { makeTurnPr } from "./gh/turnpr.js";
 import { gh, ghJson } from "./gh/exec.js";
 import { listRepos as listGhRepos } from "./gh/repos.js";
 import { registerSettingsApi } from "./settings/api.js";
+import { slackConfig } from "./slack/app.js";
+import { SlackApi } from "./slack/api.js";
+import { SlackLinker } from "./slack/link.js";
+import { registerSlackOff, registerSlackRoutes } from "./slack/routes.js";
+import { SlackRunner } from "./slack/runner.js";
+import { SlackStore } from "./slack/store.js";
 import { registerShareSettings, shareToolFromEnv } from "./settings/share.js";
 import { registerMethodSettings } from "./settings/method.js";
+import { registerTypeSafeSettings } from "./settings/typesafe.js";
+import { jevReady } from "./jev/jev.js";
+import { jevRuleFit } from "./jev/rulefit.js";
+import { jevTicketCheck } from "./jev/ticketcheck.js";
 import { noTerminalReady, registerNoTerminalSettings } from "./settings/noterminal.js";
 import { registerModelSettings, wrongModelLine } from "./settings/model.js";
 import { registerVersionApi, registerVersionHeader, versionInfo } from "./release.js";
@@ -141,7 +157,7 @@ import { ensureFleetMaster, ensureFleetMasterAtBoot, FLEET_MASTER_ID } from "./m
 import { AgentLoginStatus, agentAuthOf, agentClaudeRun, agentGitIdentity, agentLoginStatus, chiefAuthOf, agentGitSafe, leadHomeRemoveVia, signinHold } from "./agents/agentlogin.js";
 import { shareCommitName } from "./setup/commitname.js";
 import { cloneFolders, isClone, setCloneExec } from "./agents/agentclone.js";
-import { setTranscriptReaders } from "./agents/sessionread.js";
+import { openTranscript, setTranscriptReaders } from "./agents/sessionread.js";
 import { masterPaths, resolveMasterDataDir } from "./master/paths.js";
 import { registerCoordinatorApi } from "./coordinator/api.js";
 import { ensureCoordinator } from "./coordinator/coordinator.js";
@@ -161,6 +177,7 @@ import { registerBacklogApi } from "./chief/backlog/api.js";
 import { IDEAS_FILE, IdeaStore } from "./chief/backlog/ideas.js";
 import { startWorkSweep } from "./chief/work/sweep.js";
 import { GOALS_FILE, GoalStore } from "./chief/work/goals.js";
+import { KINDS_FILE, KindStore } from "./chief/work/kinds.js";
 import { checkItemOfLead, linkOnCreate, startWorkWatch } from "./chief/work/watch.js";
 import { WorkStore } from "./chief/work/store.js";
 import { oneLineTitle } from "./chief/messages/lines.js";
@@ -265,7 +282,7 @@ async function main() {
   const hub = new EventHub();
   const store = new SessionStore(agentDataDir(process.env, process.cwd()));
   const subList = new SubList(join(agentDataDir(process.env, process.cwd()), "subs"));
-  // The default login that the user picked on the page (Settings, Claude accounts): read before
+  // The default login that the user picked on the page (Settings, AI accounts): read before
   // any agent starts. The agent routes write the same file.
   await loadDefaultLogin(join(resolveAppDataDir(), "default-login.json"));
   // The logins that Claude reported as signed out (accounts.ts): not picked for an agent.
@@ -592,8 +609,11 @@ async function main() {
   // (the runner of recurring tasks) and the widget scripts. A widget run gets a pass only on an
   // active chief core (the use routes are the chief's).
   const runPasses = new RunPassStore();
+  // The services (server/svc): programs that the person approved, run by this account's user manager.
+  // Made with the chief, below; a widget with "service" in its meta.json reads them through a getter.
+  let svcManager: SvcManager | undefined;
   const widgets = new WidgetStore(resolveWidgetsDataDir(), {
-    agentExec, keep: (id) => pages.pinnedOf(id), ...(chief?.active ? { runPass: runPasses } : {}),
+    agentExec, keep: (id) => pages.pinnedOf(id), ...(chief?.active ? { runPass: runPasses } : {}), services: () => svcManager,
   });
   // The copies of the sites that agents offer (server/sites, spec item 4b): private to the console
   // account; a site is the answer of a ticket, so only with the chief. With strong protection a
@@ -698,7 +718,7 @@ async function main() {
   });
   registerWidgetsApi(app, {
     agents: store, widgets, typer: new AgentTyper({ terminals, checkReady: chief?.active }),
-    workspaceDir: resolveWorkspaceDir(), pages, pagesOn: !!chief,
+    workspaceDir: resolveWorkspaceDir(), pages, pagesOn: !!chief, services: () => svcManager, gate: chief?.gate,
   });
   // The pages of the sidebar: for the paired person only (with no gate, 403).
   registerPagesApi(app, { gate: chief?.gate, pages, agents: store, widgets });
@@ -793,6 +813,37 @@ async function main() {
     } : undefined,
   });
   registerUsageApi(app);
+  // The Usage page (server/tokens): a day roll-up of the numbers of the session records (its first
+  // pass starts 30 s after the start), and the counts of the TypeSafe checks.
+  const usageDir = join(resolveAppDataDir(), "usage");
+  const checkCounts = new CheckCounts(join(usageDir, "checks.json"));
+  const tokenRollup = new TokenRollup({
+    file: join(usageDir, "rollup.json"),
+    records: () => store.list(),
+    work: async () => {
+      const out: WorkList = [];
+      for (const area of workStore ? await workStore.areas() : []) {
+        const f = await workStore?.peek(area);
+        if (f) out.push({ area, items: f.items.map((i) => ({ id: i.id, title: i.title, agents: i.links.agents })) });
+      }
+      return out;
+    },
+    areas: async () => (areas ? [...Object.keys(await areas.read()), ...(await areas.removed()).map((r) => r.area)] : []),
+    sessionFile: async (rec) => {
+      const f = await sessionFileFor(rec, { workspaceDir: resolveWorkspaceDir() });
+      return f.ok ? f.path : null;
+    },
+    isCodex: (path) => isCodexThread(path),
+    workspaceDir: resolveWorkspaceDir(),
+    worktreeRoot: process.env.AGENT_WORKTREE_ROOT ?? ".agent-worktrees",
+    strong: helperSpawn(),
+    roots: () => projectRoots(process.env),
+    subs: async (id, session) => (await subList.read(id, session)).map((e) => e.id),
+    helperOpen: (path, first) => openTranscript(path, first),
+    log: (line) => console.warn(`[usage] ${line}`),
+  });
+  tokenRollup.start();
+  registerTokensApi(app, { rollup: tokenRollup, counts: checkCounts, checksOn: () => jevReady(process.env) });
   // The layout of the agents' homes folder (chief/homes.ts homesLayoutNow): one line at boot, and a
   // warning of the Server page with each sample.
   const homesAtBoot = homesLayoutNow();
@@ -960,6 +1011,7 @@ async function main() {
   registerModelSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
   // The build method switch (agents/method.ts): a save applies at once.
   registerMethodSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
+  registerTypeSafeSettings(app, { envFile: envFilePath(process.env, process.cwd()), gate: chief?.gate });
   // The one button of an install from before: the three switches of the agents with no terminal
   // (agents/switches.mjs), after the same machine check as the boot, then the restart.
   registerNoTerminalSettings(app, {
@@ -1208,6 +1260,8 @@ async function main() {
           queue: chief.queue,
           workspaceDir: resolveWorkspaceDir(),
           messages: chief.messages,
+          // A PR that a worker opened itself: one per console, for every lead (gh/turnpr.ts).
+          turnPr: makeTurnPr({ store, ghJson, workspaceDir: resolveWorkspaceDir() }),
         },
       } : {}),
     });
@@ -1228,6 +1282,10 @@ async function main() {
         queueEcho: masterQueueEcho({ queue: chief.queue, rules: chief.rules }),
       },
     } : {}),
+    // Settings > Add-ons > TypeSafe checks (server/jev/rulefit.ts): before the line of a choice or a
+    // question wakes the Coordinator and the lead, jev says whether an active rule settles it.
+    // Off, absent, slow or not sure: the line goes as before.
+    ...(chief ? { ruleCheck: jevRuleFit({ queue: chief.queue, rules: chief.rules, ready: () => jevReady(process.env), count: () => checkCounts.add("wake") }) } : {}),
   });
   // ensureLead's deps (spec §13): the boot repair below and the lead routes.
   const leadDeps: LeadDeps | undefined = chief && areas && leads ? {
@@ -1317,8 +1375,9 @@ async function main() {
   // limit blocks. It starts after the boot, with the deploy watch.
   let limitTicket: LimitTicket | undefined;
   let stopLimit: (() => void) | undefined;
-  // The services (server/svc): programs that the person approved, run by this account's user manager.
-  let svcManager: SvcManager | undefined;
+  let slackRunner: SlackRunner | undefined;
+  let stopSlack: (() => void) | undefined;
+  if (!chief) registerSlackOff(app);
   if (chief) {
     // The queue Deliverer (spec §5.4). runChiefBoot starts it, after its boot
     // scan; until then an answer's kick only marks the item.
@@ -1334,7 +1393,36 @@ async function main() {
     // A pin ticket (server/pages/pin.ts): the agent's ask is checked here; the person's Pin keeps
     // the widget as a page before the answer is committed.
     const pinDeps = { agents: store, widgets, pages };
-    const addDeps = { ...queueAddDeps(chief, queueEnv), pinCheck: pinAskCheck(pinDeps), ...(sites ? { sites } : {}) };
+    // The Slack add-on (server/slack): the link of Settings › Add-ons › Slack, and the runner that
+    // reads the new to-dos once a minute, gives each to the fleet master (as a reminder goes), and
+    // marks a to-do done in Slack after the person's own yes on its ticket. The tokens stay in
+    // chief/slack.json (0600): never in a view, a log line, an agent's env, a message or a ticket.
+    const slackCfg = slackConfig(process.env);
+    const slackStore = new SlackStore(join(chief.paths.root, "slack.json"));
+    const slackApi = new SlackApi(slackCfg);
+    const runner = new SlackRunner({
+      store: slackStore, api: slackApi, inbox, queue: chief.queue, undoMs: chief.tunables.undoMs,
+      isLive: () => isLiveAgent(FLEET_MASTER_ID), revive: () => ensureFleet(),
+    });
+    slackRunner = runner;
+    registerSlackRoutes(app, {
+      gate: chief.gate, cfg: slackCfg, store: slackStore, api: slackApi, runner,
+      linker: new SlackLinker({ cfg: slackCfg, env: process.env, api: slackApi, store: slackStore }),
+    });
+    const addDeps = {
+      ...queueAddDeps(chief, queueEnv), pinCheck: pinAskCheck(pinDeps), ...(sites ? { sites } : {}),
+      slack: { reserve: (ref: string) => runner.reserve(ref), bind: (ref: string, id: string) => runner.bind(ref, id), release: (ref: string) => runner.release(ref) },
+      // Settings > Add-ons > TypeSafe checks (server/jev/ticketcheck.ts): a sure flag refuses the add
+      // with one sentence (409); the agent fixes the ticket or sends it again with "asIs": true.
+      ticketCheck: jevTicketCheck({
+        ready: () => jevReady(process.env),
+        count: () => checkCounts.add("back"),
+        open: async () => (await chief.queue.list())
+          .filter((i) => i.status === "open" || i.status === "snoozed")
+          .map((i) => ({ id: i.id, agentId: i.agentId, kind: i.kind, title: i.title, createdAt: i.createdAt })),
+        hardened: () => hardenedDeployment(),
+      }),
+    };
     // One QueueActions for the queue routes and the Telegram item taps.
     const queueActions = new QueueActions({
       store: chief.queue, rules: chief.rules, decisions: chief.decisions, agents: store,
@@ -1546,6 +1634,8 @@ async function main() {
     configureMask(secrets.dir);
     registerSecretsApi(app, {
       gate: chief.gate, store: secrets, passes: runPasses, agents: store,
+      // Save secret on a secret ticket: the value to the store, then the answer, in one item lock.
+      ticket: queueActions,
       runner: {
         devices: chief.devices, token: () => chief.noticeToken,
         // The route checked the name's pattern (no path part): the spec file of the task.
@@ -1581,12 +1671,15 @@ async function main() {
     const workApiStore = workStore ?? new WorkStore({ leadsDir: chief.paths.leadsDir, onChange: (area) => hub.emitEvent({ type: "work", area }) });
     // The goals of the user (one file in the chief root): ONE store for the routes and the sweep.
     const workGoals = new GoalStore({ file: join(chief.paths.root, GOALS_FILE), onChange: () => hub.emitEvent({ type: "work-goals" }) });
+    // The added kinds of the console (one file in the chief root, next to the goals).
+    const workKinds = new KindStore({ file: join(chief.paths.root, KINDS_FILE), onChange: () => hub.emitEvent({ type: "work-kinds" }) });
     registerWorkApi(app, {
       gate: chief.gate, agents: store, queue: chief.queue, cli: CLI_NAME,
       store: workApiStore,
       areas: workAreas,
       notify: notifyLead,
       goals: workGoals,
+      kinds: workKinds,
     });
     // The Backlog's ideas (the user's alone) and Give to a lead: an idea, or the ticket on hold of an
     // agent that is gone, becomes one item of a lead's work list.
@@ -1790,6 +1883,7 @@ async function main() {
     try { stopUploadSweep(); } catch { /* best effort */ }
     try { stopDeployWatch?.(); } catch { /* best effort */ }
     try { stopLimit?.(); } catch { /* best effort */ }
+    try { stopSlack?.(); } catch { /* best effort */ }
     try { stopCardPoster?.(); } catch { /* best effort */ }
     try { terminals.shutdown(); } catch { /* best effort */ }
     try { stopHeadlessContinue?.(); headless()?.shutdown(); } catch { /* best effort */ }
@@ -2059,6 +2153,7 @@ async function main() {
         await deploy?.afterBoot(r);
         stopDeployWatch = deploy?.startWatch();
         if (chief.active) stopLimit = limitTicket?.start(hub);
+        if (chief.active) stopSlack = slackRunner?.start();
       });
     },
   }).finally(() => {

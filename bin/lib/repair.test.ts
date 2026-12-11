@@ -83,7 +83,7 @@ describe("when the install agent starts", () => {
     expect(await run).toBe(1);
     expect(asked).toEqual({ offer: 1, login: 0 });
     expect(text()).toContain("It is Claude Code, so it needs your Claude login.");
-    expect(text()).toContain("No install agent: Claude is not logged in on your server. You can log in later on the page of");
+    expect(text()).toContain("No install agent: Claude is not signed in on your server. You can log in later on the page of");
     expect(text()).toContain("goes on where it stopped");
     expect(session()).toBeUndefined();
   });
@@ -101,7 +101,7 @@ describe("when the install agent starts", () => {
     const { run, asked } = withOffer({ yes: true });
     expect(await run).toBe(1);
     expect(asked.login).toBe(1);
-    expect(text()).toContain("No install agent: Claude is not logged in on your server.");
+    expect(text()).toContain("No install agent: Claude is not signed in on your server.");
     expect(session()).toBeUndefined();
   });
 

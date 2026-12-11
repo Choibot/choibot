@@ -107,16 +107,11 @@
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--run); }
 .dot[data-tone="turn"] { background: var(--turn); }
-.dot[data-tone="done"] { background: var(--ok); }
+.dot[data-tone="done"] { background: transparent; border: 1.5px solid var(--ok); }
 .dot[data-tone="err"] { background: var(--err); }
 .dot[data-tone="warn"] { background: var(--warn); }
-.dot[data-tone="run"] { box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 28%, transparent); }
+.dot[data-tone="run"] { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 28%, transparent); }
 .state { flex: none; }
-/* The word that names sub-agents is a button: the same look, a hit area of 44 px on a touch screen. */
-button.state { position: relative; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: left; }
-button.state:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 2px; border-radius: 2px; }
-@media (hover: hover) { button.state:hover { text-decoration: underline; } }
-@media (pointer: coarse) { button.state::after { content: ""; position: absolute; inset: -14px -8px; } }
 /* A long state ("No output 1 h 20 min") stays whole while the line has room for it: the branch
    gives way first (a long branch name must not cut the amber mark). 13 px: the dot and its gap. */
 .state[data-tone="warn"] { min-width: 0; max-width: calc(100% - 13px); overflow: hidden; text-overflow: ellipsis; }

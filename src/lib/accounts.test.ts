@@ -30,7 +30,7 @@ describe("the calls of the Claude login", () => {
 
   it("a device that is not paired gets the pairing sentence", async () => {
     await expect(startClaudeLogin("default", false, (async () => json(403, { error: "pair-required", userAuth: "log" })) as never))
-      .rejects.toThrow(/A Claude login needs a paired device/);
+      .rejects.toThrow(/A Claude sign-in needs a paired device/);
   });
 });
 
@@ -45,8 +45,8 @@ describe("the words of the Claude login", () => {
   });
 
   it("says who is logged in, with the plan when Claude names it", () => {
-    expect(claudeLoginDone({ email: "ada@example.com", plan: "Max" })).toBe("Logged in as ada@example.com. Plan: Max.");
-    expect(claudeLoginDone({ email: null, plan: null })).toBe("Logged in.");
+    expect(claudeLoginDone({ email: "ada@example.com", plan: "Max" })).toBe("Signed in as ada@example.com. Plan: Max.");
+    expect(claudeLoginDone({ email: null, plan: null })).toBe("Signed in.");
   });
 });
 
@@ -81,13 +81,13 @@ describe("a login at its limit: the words", () => {
     // A login that works: an agent that works now stays, so its turn is not cut.
     expect(movedText({ moved: 2, waits: 0, failed: 0, working: 1 }, "x")).toBe("2 agents moved to x. They keep their conversations. 1 agent works now, so it did not move. Move it when it is quiet.");
     expect(movedText({ moved: 0, waits: 0, failed: 0, working: 2 }, "x")).toBe("No agent moved yet. 2 agents work now, so they did not move. Move them when they are quiet.");
-    expect(movedText({ moved: 0, waits: 0, failed: 0 }, "x")).toBe("No open agent was on this login.");
+    expect(movedText({ moved: 0, waits: 0, failed: 0 }, "x")).toBe("No open agent was on this account.");
     // An older server gives no name: the line has none.
     expect(movedText({ moved: 2, waits: 0, failed: 0 })).toBe("2 agents moved. They keep their conversations.");
   });
 });
 
-describe("the move of all agents of a login (Settings, Claude accounts)", () => {
+describe("the move of all agents of a login (Settings, AI accounts)", () => {
   const NOW = new Date(2026, 10, 24, 12, 0).getTime();
   const acct = (id: string, over: Partial<AccountInfo> = {}): AccountInfo => ({ id, label: id, email: `${id}@example.com`, loggedIn: true, isDefault: id === "default", agents: 0, ...over });
   const use = (session: number, over: Partial<NonNullable<AccountInfo["use"]>> = {}) => ({ session, week: 0, atLimit: false, until: null, models: [], ...over });
@@ -216,8 +216,8 @@ describe("the calls of the default login and of the move", () => {
     expect(f).toHaveBeenCalledWith("/api/accounts/default", expect.objectContaining({ body: JSON.stringify({ id: "work" }) }));
     expect(await moveAllAgents("default", "work", (async () => json(200, { moved: 3, waits: 1, failed: 0 })) as never)).toEqual({ ok: true, moved: 3, waits: 1, failed: 0, working: 0 });
     expect(await moveAllAgents("default", "work", (async () => json(200, { moved: 1, waits: 0, failed: 0, working: 2 })) as never)).toEqual({ ok: true, moved: 1, waits: 0, failed: 0, working: 2 });
-    expect(await moveAllAgents("default", "work", (async () => json(409, { error: "That login is not logged in. Log in to it first." })) as never))
-      .toEqual({ ok: false, error: "That login is not logged in. Log in to it first." });
+    expect(await moveAllAgents("default", "work", (async () => json(409, { error: "That account is not signed in. Sign in to it first." })) as never))
+      .toEqual({ ok: false, error: "That account is not signed in. Sign in to it first." });
     expect(await makeDefaultLogin("work", (async () => { throw new Error("net"); }) as never)).toEqual({ ok: false, error: "The console did not answer. Try again." });
   });
 });
@@ -262,9 +262,9 @@ describe("an agent with a limit in its way: the words", () => {
   it("the word of the list: not “your turn” for an agent that was cut or that waits", () => {
     expect(limitWord({ status: "idle", stop: { why: "limit", text: FABLE } })).toBe("stopped at a limit");
     expect(limitWord({ status: "idle", stop: { why: "model", text: "x" } })).toBe("stopped: model error");
-    expect(limitWord({ status: "idle", stop: { why: "login", text: "OAuth token revoked · Please run /login" } })).toBe("its Claude login is signed out");
+    expect(limitWord({ status: "idle", stop: { why: "login", text: "OAuth token revoked · Please run /login" } })).toBe("its Claude account is signed out");
     expect(limitTag({ status: "idle", stop: { why: "login", text: "x" } })).toBe("signed out");
-    expect(limitWord({ status: "idle", waitsLogin: { until: null } })).toBe("waits for a login");
+    expect(limitWord({ status: "idle", waitsLogin: { until: null } })).toBe("waits for an account with room");
     expect(limitWord({ status: "idle", waitsLogin: { until: null, signin: true } })).toBe("waits for your Claude sign-in");
     expect(limitTag({ status: "idle", waitsLogin: { until: null, signin: true } })).toBe("waits");
     expect(limitWord({ status: "running", stop: { why: "limit", text: FABLE } })).toBeNull();   // it works again
@@ -282,39 +282,39 @@ describe("an agent with a limit in its way: the words", () => {
     expect(signin).toEqual({ head: "This agent starts when you sign in to Claude again in Settings.", quiet: "", act: null, models: [] });
     expect(signin.head + signin.quiet).not.toMatch(/room/);
     const l = limitLine({ agent: { status: "idle", waitsLogin: { until: at(2) } }, login: login({ ...room, atLimit: true, until: at(2) }), others: 1, now: NOW })!;
-    expect(l.head).toBe("No Claude login has room now, so this agent did not start.");
-    expect(l.quiet).toBe("It starts by itself when a login has room again (about 14:00). You can also start it now on the login you pick.");
+    expect(l.head).toBe("No Claude account has room now, so this agent did not start.");
+    expect(l.quiet).toBe("It starts by itself when an account has room again (about 14:00). You can also start it now on the account you pick.");
     expect(l.act).toBe("start");
   });
 
   it("the login is at its limit: an agent that was cut goes on by itself after a move", () => {
     const lim = login({ ...room, atLimit: true, until: at(2) });
     const cut = limitLine({ agent: { status: "idle", stop: { why: "limit", text: FABLE } }, login: lim, others: 1, now: NOW })!;
-    expect(cut.head).toBe("The Claude login of this agent (ada@example.com) is at its limit until 14:00.");
+    expect(cut.head).toBe("The Claude account of this agent (ada@example.com) is at its limit until 14:00.");
     expect(cut.quiet).toBe("Its last turn was cut. After a move the agent goes on by itself.");
     expect(limitLine({ agent: { status: "idle" }, login: lim, others: 1, now: NOW })!.quiet).toBe("The agent cannot work on it now.");
-    expect(limitLine({ agent: { status: "idle" }, login: lim, others: 0, now: NOW })!.quiet).toMatch(/No other login is logged in\. Add a login in Settings, Claude accounts\.$/);
+    expect(limitLine({ agent: { status: "idle" }, login: lim, others: 0, now: NOW })!.quiet).toMatch(/No other account is signed in\. Add an account in Settings, AI accounts\.$/);
   });
 
   it("the login is signed out: the line says so, and what the user can do", () => {
     const l = limitLine({ agent: { status: "idle", stop: { why: "login", text: "OAuth token revoked · Please run /login" } }, login: { ...login(null), loggedIn: false, signedOut: true, use: null }, others: 1, now: NOW })!;
-    expect(l.head).toBe("This agent stopped: its Claude login (ada@example.com) is signed out.");
-    expect(l.quiet).toBe("Claude said: “OAuth token revoked · Please run /login”. Sign in to that login again in Settings, Claude accounts, or move the agent to another login. After a move the agent goes on by itself.");
+    expect(l.head).toBe("This agent stopped: its Claude account (ada@example.com) is signed out.");
+    expect(l.quiet).toBe("Claude said: “OAuth token revoked · Please run /login”. Sign in to that account again in Settings, AI accounts, or move the agent to another account. After a move the agent goes on by itself.");
     expect(l.act).toBe("move");
   });
 
   it("the usage does not show a limit, but the agent itself was cut: the line of Claude says why", () => {
     const l = limitLine({ agent: { status: "idle", stop: { why: "limit", text: FABLE } }, login: login(null), others: 1, now: NOW })!;
-    expect(l.head).toBe("This agent stopped: its Claude login (ada@example.com) has no room.");
+    expect(l.head).toBe("This agent stopped: its Claude account (ada@example.com) has no room.");
     expect(l.quiet).toContain(`Claude said: “${FABLE}”.`);
     expect(l.act).toBe("move");
     expect(limitLine({ agent: { status: "idle", stop: { why: "model", text: "no access" } }, login: login(room), others: 1, now: NOW })!.head)
-      .toBe("This agent stopped: the model of its session does not work for its Claude login (ada@example.com).");
+      .toBe("This agent stopped: the model of its session does not work for its Claude account (ada@example.com).");
   });
 
   it("an agent that started on another login than the default one: a quiet line with no button; no limit: no line", () => {
     const l = limitLine({ agent: { status: "running", startedOn: { from: "ada@example.com", until: at(3) } }, login: { ...login(room), id: "login-2", email: "ada.work@example.com", isDefault: false }, others: 1, now: NOW })!;
-    expect(l.head).toBe("The default login (ada@example.com) had no room until 15:00, so this agent started on ada.work@example.com.");
+    expect(l.head).toBe("The default account (ada@example.com) had no room until 15:00, so this agent started on ada.work@example.com.");
     expect(l.act).toBeNull();
     expect(limitLine({ agent: { status: "idle" }, login: login(room), others: 1, now: NOW })).toBeNull();
     // An agent that works again shows no stop line.
@@ -349,15 +349,15 @@ describe("sign out of a login: the facts, the confirm text, the call and the res
     expect(signOutFacts(second, [acct("default"), second], undefined, NOW)).toMatchObject({ mode: "stop", n: 3, choices: [] });
   });
 
-  it("signOutNote: says what the press does; the main login of basic protection adds the sentence of the server's user", () => {
-    expect(signOutNote({}, { n: 0, mode: "none" })).toBe("Your server forgets this login. To use it again, log in again on this page.");
+  it("signOutNote: one short line on what the press does; the main login of basic protection adds the sentence of the terminal", () => {
+    expect(signOutNote({}, { n: 0, mode: "none" })).toBe("Your server forgets this account until you sign in again.");
     expect(signOutNote({}, { n: 2, mode: "move" }, "work@example.com"))
-      .toBe("First its 2 agents move to work@example.com. They keep their conversations. Then your server forgets this login. An agent that works now does not move, and then nothing signs out: sign out when it is quiet.");
-    expect(signOutNote({}, { n: 1, mode: "stop" }))
-      .toBe("No other login works, so its agent stops. It keeps its conversation. Then your server forgets this login. When you log in again, your assistant (the fleet master), the leads and the helper for tickets start again by themselves; you start a worker again from its pane. While an agent works, nothing signs out: sign out when it is quiet.");
+      .toBe("Its 2 agents move to work@example.com and keep their conversations. While an agent works, nothing signs out.");
+    expect(signOutNote({}, { n: 1, mode: "move" })).toBe("Its agent moves and keeps its conversation. While an agent works, nothing signs out.");
+    expect(signOutNote({}, { n: 1, mode: "stop" })).toBe("Its agent stops and keeps its conversation. While an agent works, nothing signs out.");
     expect(signOutNote({ persistent: true }, { n: 3, mode: "stop" }))
-      .toBe("Your assistant (the fleet master), the leads and the helper for tickets stop. They start again by themselves after your next second sign-in. Your server forgets this sign-in.");
-    expect(signOutNote({ userLogin: true }, { n: 0, mode: "none" })).toMatch(/This is the Claude login of your server's user: Claude also signs out there, for example in a terminal on your server/);
+      .toBe("The fleet master, the leads and the helper for tickets stop until your next second sign-in.");
+    expect(signOutNote({ userLogin: true }, { n: 0, mode: "none" })).toMatch(/Claude also signs out in a terminal on your server, and the guide stops/);
     expect(signOutNote({}, { n: 0, mode: "none" })).not.toMatch(/token|Anthropic|revoke/i);
   });
 
@@ -370,32 +370,32 @@ describe("sign out of a login: the facts, the confirm text, the call and the res
     expect(await signOutLogin("work", undefined, (async () => json(409, { ...R, signedOut: false, working: 1, why: "busy" })) as never))
       .toEqual({ ok: true, ...R, signedOut: false, working: 1, why: "busy" });
     expect(await signOutLogin("work", undefined, (async () => json(502, { ...R, signedOut: false, why: "old-helper" })) as never)).toMatchObject({ ok: true, signedOut: false, why: "old-helper" });
-    expect(await signOutLogin("work", undefined, (async () => json(409, { error: "This login is not signed in on your server." })) as never))
-      .toEqual({ ok: false, error: "This login is not signed in on your server." });
+    expect(await signOutLogin("work", undefined, (async () => json(409, { error: "This account is not signed in on your server." })) as never))
+      .toEqual({ ok: false, error: "This account is not signed in on your server." });
     expect((await signOutLogin("work", undefined, (async () => json(403, { error: "pair-required", userAuth: "log" })) as never)).ok).toBe(false);
     expect(await signOutLogin("work", undefined, (async () => { throw new Error("net"); }) as never)).toEqual({ ok: false, error: "The console did not answer. Try again." });
   });
 
   it("signedOutText: each part only says what happened", () => {
-    expect(signedOutText(R, "work@example.com")).toBe("work@example.com is signed out: your server forgot this login.");
-    expect(signedOutText({ ...R, moved: 2 }, "Main login", "work@example.com"))
-      .toBe("2 agents moved to work@example.com. They keep their conversations. Main login is signed out: your server forgot this login.");
+    expect(signedOutText(R, "work@example.com")).toBe("work@example.com is signed out: your server forgot this account.");
+    expect(signedOutText({ ...R, moved: 2 }, "Main account", "work@example.com"))
+      .toBe("2 agents moved to work@example.com. They keep their conversations. Main account is signed out: your server forgot this account.");
     // A worker stopped, the fleet master waits, one agent did not stop, a Recurring run started.
-    expect(signedOutText({ ...R, stopped: 2, waiting: ["fleet-master"], notEnded: 1, recurring: ["nightly"] }, "Main login"))
-      .toBe("Main login is signed out: your server forgot this login. 1 agent stopped and keeps its conversation: start it again from its pane after you log in again. The fleet master waits and starts again by itself when you log in again. 1 agent did not stop: it works now. Stop it when it is quiet, else Claude can sign this login in again. The Recurring task \"nightly\" started on this login during the sign-out. If the login shows here again, sign out again.");
+    expect(signedOutText({ ...R, stopped: 2, waiting: ["fleet-master"], notEnded: 1, recurring: ["nightly"] }, "Main account"))
+      .toBe("Main account is signed out: your server forgot this account. 1 agent stopped and keeps its conversation: start it again from its pane after you sign in again. The fleet master waits and starts again by itself when you sign in again. 1 agent did not stop: it works now. Stop it when it is quiet, else Claude can sign this account in again. The Recurring task \"nightly\" started on this account during the sign-out. If the account shows here again, sign out again.");
     // The second sign-in: its agents start after the next one.
     expect(signedOutText({ ...R, stopped: 3, waiting: ["fleet-master", "lead-web", "coordinator"] }, "Your assistant's sign-in", undefined, true))
-      .toBe("Your assistant's sign-in is signed out: your server forgot this login. The fleet master, the lead for web and the helper for tickets wait and start again by themselves after your next second sign-in.");
+      .toBe("Your assistant's sign-in is signed out: your server forgot this account. The fleet master, the lead for web and the helper for tickets wait and start again by themselves after your next second sign-in.");
     // Not signed out: the moves that happened, then "not signed out" and why. Never "signed out".
-    const moves = signedOutText({ ...R, signedOut: false, moved: 1, working: 1, why: "moves" }, "Main login", "work@example.com");
-    expect(moves).toBe("1 agent moved to work@example.com. It keeps its conversation. 1 agent works now, so it did not move. Move it when it is quiet. Main login is not signed out. Sign out again when each agent has moved.");
-    expect(signedOutText({ ...R, signedOut: false, working: 2, why: "busy" }, "Main login")).toBe("Main login is not signed out. 2 agents work now. Sign out when they are quiet: a sign-out now would cut their turns.");
-    expect(signedOutText({ ...R, signedOut: false, waits: 1, why: "busy" }, "Main login")).toBe("Main login is not signed out. 1 agent moved off this login a moment ago and runs on it until it is quiet. Sign out after that.");
-    expect(signedOutText({ ...R, signedOut: false, recurring: ["a", "b"], why: "recurring" }, "x")).toBe("x is not signed out. The Recurring tasks \"a\", \"b\" run on this login now. Sign out when they end.");
-    expect(signedOutText({ ...R, signedOut: false, why: "old-helper" }, "x")).toBe("x is not signed out. Your server needs its update before this login can sign out. Nothing changed.");
+    const moves = signedOutText({ ...R, signedOut: false, moved: 1, working: 1, why: "moves" }, "Main account", "work@example.com");
+    expect(moves).toBe("1 agent moved to work@example.com. It keeps its conversation. 1 agent works now, so it did not move. Move it when it is quiet. Main account is not signed out. Sign out again when each agent has moved.");
+    expect(signedOutText({ ...R, signedOut: false, working: 2, why: "busy" }, "Main account")).toBe("Main account is not signed out. 2 agents work now. Sign out when they are quiet: a sign-out now would cut their turns.");
+    expect(signedOutText({ ...R, signedOut: false, waits: 1, why: "busy" }, "Main account")).toBe("Main account is not signed out. 1 agent moved off this account a moment ago and runs on it until it is quiet. Sign out after that.");
+    expect(signedOutText({ ...R, signedOut: false, recurring: ["a", "b"], why: "recurring" }, "x")).toBe("x is not signed out. The Recurring tasks \"a\", \"b\" run on this account now. Sign out when they end.");
+    expect(signedOutText({ ...R, signedOut: false, why: "old-helper" }, "x")).toBe("x is not signed out. Your server needs its update before this account can sign out. Nothing changed.");
     // still-there: the agents had stopped already, and the text says it; the fleet master started again.
     expect(signedOutText({ ...R, signedOut: false, why: "still-there", stopped: 2, restarted: ["fleet-master"], notEnded: 1 }, "x"))
-      .toBe("x is not signed out. Claude signed out, but the login was back on your server after two tries. Stop the agents and the Recurring tasks on it, then try again. 1 agent stopped and keeps its conversation: start it again from its pane. The fleet master stopped and started again at once. 1 agent did not stop: it works now.");
+      .toBe("x is not signed out. Claude signed out, but the account was back on your server after two tries. Stop the agents and the Recurring tasks on it, then try again. 1 agent stopped and keeps its conversation: start it again from its pane. The fleet master stopped and started again at once. 1 agent did not stop: it works now.");
     // A failure after a move that did happen: the move is said, and never "Nothing changed".
     for (const why of ["failed", "old-helper", "no-claude"] as const) {
       const t = signedOutText({ ...R, signedOut: false, moved: 2, why }, "x", "work@example.com");
@@ -406,7 +406,7 @@ describe("sign out of a login: the facts, the confirm text, the call and the res
     for (const why of ["busy", "moves", "recurring", "still-there", "no-claude", "old-helper", "failed"] as const) {
       for (const over of [{}, { stopped: 1 }, { moved: 1 }, { notEnded: 1 }]) {
         const t = signedOutText({ ...R, signedOut: false, why, ...over }, "x");
-        expect(t, why).not.toMatch(/is signed out|forgot this login/);
+        expect(t, why).not.toMatch(/is signed out|forgot this account/);
         if (over.stopped) expect(t, why).toMatch(/1 agent stopped/);
         if (over.notEnded) expect(t, why).toMatch(/1 agent did not stop/);
       }
@@ -486,11 +486,11 @@ describe("the one sign-in (piece S): the answer, the words, no move", () => {
       expect(l!.act).toBeNull();
       expect(`${l!.head} ${l!.quiet}`).not.toMatch(/move|Move|Add a login|login you pick/);
     }
-    expect(lines[0]).toEqual({ head: "The Claude login of this agent (ada@example.com) is at its limit.", quiet: "The agent cannot work on it now.", act: null, models: [] });
+    expect(lines[0]).toEqual({ head: "The Claude account of this agent (ada@example.com) is at its limit.", quiet: "The agent cannot work on it now.", act: null, models: [] });
     expect(lines[1]!.quiet).toBe("Its last turn was cut.");
-    expect(lines[3]!.quiet).toBe("Claude said: “OAuth token revoked”. Sign in to Claude again in Settings, Claude accounts.");
+    expect(lines[3]!.quiet).toBe("Claude said: “OAuth token revoked”. Sign in to Claude again in Settings, AI accounts.");
     expect(lines[4]!.quiet).toBe("Claude said: “x”.");
-    expect(lines[5]!.quiet).toBe("It starts by itself when a login has room again.");
+    expect(lines[5]!.quiet).toBe("It starts by itself when an account has room again.");
     // The hold of the one sign-in keeps its line.
     expect(limitLine({ agent: { status: "idle", waitsLogin: { until: null, signin: true, one: true } }, login: null, others: 0, now: NOW, one: true }))
       .toEqual({ head: "This agent starts when you sign in to Claude again in Settings.", quiet: "", act: null, models: [] });
@@ -499,8 +499,8 @@ describe("the one sign-in (piece S): the answer, the words, no move", () => {
   it("the limit line without the one sign-in: today's line", () => {
     const full = { ...acct("default"), use: { session: 100, week: 40, atLimit: true, until: null } };
     expect(limitLine({ agent: { status: "idle" }, login: full, others: 0, now: NOW })).toEqual({
-      head: "The Claude login of this agent (default@example.com) is at its limit.",
-      quiet: "The agent cannot work on it now. No other login is logged in. Add a login in Settings, Claude accounts.", act: "move", models: [],
+      head: "The Claude account of this agent (default@example.com) is at its limit.",
+      quiet: "The agent cannot work on it now. No other account is signed in. Add an account in Settings, AI accounts.", act: "move", models: [],
     });
   });
 });

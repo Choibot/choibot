@@ -115,7 +115,7 @@ describe("coordinatorSystemPrompt", () => {
     expect(part).toContain("- `cron <name> needs-you`: read the run with `CLI cron show <name>`.");
     expect(part).toContain("then link it to the run with `cron note`.");
     // A broken task: one ticket, and how the Coordinator knows that it has one.
-    expect(part).toContain("One ticket for the broken TASK, never one for each run. Run `CLI cron show <name>` and `CLI queue list --open`.");
+    expect(part).toContain("One ticket for the broken task, never one for each run. Run `CLI cron show <name>` and `CLI queue list --open`.");
     expect(part).toContain("the task already has its ticket: add nothing, and link this run to that same ticket with `cron note`.");
     expect(part).toContain("`CLI cron note <name> --ticket <id>` links a ticket to the last run");
     // A run from before: as before.

@@ -94,7 +94,7 @@ describe("formatAnswerLine", () => {
     expect(formatAnswerLine(d, ans({ value: "approve" }))).toBe("[queue q7k2m9x1a] doc: looks good");
     expect(formatAnswerLine(d, ans({ value: "changes", text: "add the sources" }))).toBe("[queue q7k2m9x1a] doc: changes requested: add the sources");
     expect(formatAnswerLine(d, ans({ value: "changes", text: "shorter\r\nand a table" }))).toBe("[queue q7k2m9x1a] doc: changes requested: shorter\n  and a table");
-    expect(formatAnswerLine(d, ans({ value: "changes", images: [{ name: "1.png", path: "/x/1.png" }] }))).toBe("[queue q7k2m9x1a] doc: changes requested: (1 image)\n  /x/1.png");
+    expect(formatAnswerLine(d, ans({ value: "changes", images: [{ name: "1.png", path: "/x/1.png" }] }))).toBe("[queue q7k2m9x1a] doc: changes requested: (1 file)\n  /x/1.png");
   });
   it("doc: approve only on the exact value \"approve\"; any other value throws", () => {
     const d = mk({ kind: "doc", choice: undefined });

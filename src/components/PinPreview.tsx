@@ -166,9 +166,11 @@ export function PinButtons({ item, readOnly, phone, cls, onAnswer }: { item: Que
 
 // The pane's part for a pin ticket. `children`: the agent's text (the Queue's markdown). The
 // buttons show only with `answer` (a paired device).
-export function PinPreview({ item, phone, agentTitle, answer, children }: {
+export function PinPreview({ item, phone, agentTitle, answer, children, buttons = true }: {
   item: QueueItem; phone: boolean; agentTitle?: string; children?: ReactNode;
   answer?: { readOnly: boolean; cls: PinCls; onAnswer: (v: PersonValue) => void };
+  /** false: the pane shows the buttons in its own foot, as for any other ticket. */
+  buttons?: boolean;
 }) {
   const fetched = useAgentTitle(item.agentId, agentTitle !== undefined);
   const visible = useDocVisible();
@@ -178,7 +180,7 @@ export function PinPreview({ item, phone, agentTitle, answer, children }: {
       <h2 className={s.head}>{pinHead(agentTitle ?? fetched ?? shortId(item.agentId))}</h2>
       <PinFrame agentId={item.agentId} look={look} visible={visible} onChanged={reload} />
       {children && <div className={s.summary}>{children}</div>}
-      {answer && <PinButtons item={item} readOnly={answer.readOnly} phone={phone} cls={answer.cls} onAnswer={answer.onAnswer} />}
+      {answer && buttons && <PinButtons item={item} readOnly={answer.readOnly} phone={phone} cls={answer.cls} onAnswer={answer.onAnswer} />}
     </div>
   );
 }

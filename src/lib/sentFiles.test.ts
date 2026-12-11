@@ -31,7 +31,7 @@ describe("the names are the server's", () => {
     for (const ext of [...Object.values(server.EXT_BY_TYPE), ...server.FILE_EXTS]) {
       const path = await server.saveAgentUpload({ id: ID, worktree: dir, repo: dir }, Buffer.from("x"), ext);
       const picture = !server.FILE_EXTS.has(ext);
-      const want = { path, name: path.split("/").pop(), picture, label: picture ? "Sent picture" : `${ext.toUpperCase()} file` };
+      const want = { path, name: path.split("/").pop(), picture, label: picture ? "Sent picture" : `${ext.toUpperCase()} ${server.VIDEO_EXTS.has(ext) ? "video" : "file"}` };
       expect(split(insertPaths("look", 4, 4, [path]).text)).toEqual({ text: "look", files: [want] });
     }
   });

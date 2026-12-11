@@ -1,12 +1,13 @@
 /* src/components/SiteAsk.module.css — a site ticket in the Queue (SiteAsk.tsx): who offers it, the
-   ask, the files, the things to check, then Keep · No. Quiet, centred, monochrome, on the console
+   ask, the files, the things to check, then Keep · No. Quiet, left-aligned as any ticket, monochrome, on the console
    tokens, as a pin ticket (PinPreview.module.css). No frame: the lines sit in the pane. */
-.site { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; min-width: 0; font-family: var(--font-sans); color: var(--ink-0); text-align: center; }
-.head { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-semibold); letter-spacing: -0.01em; line-height: 1.35; overflow-wrap: anywhere; }
-.ask, .files, .check { margin: 0; max-width: 60ch; font-size: var(--text-base); line-height: 1.55; overflow-wrap: anywhere; white-space: pre-line; }
+.site { display: flex; flex-direction: column; align-items: stretch; gap: 10px; width: 100%; min-width: 0; font-family: var(--font-sans); color: var(--ink-0); text-align: left; }
+.head { margin: 0; font-size: var(--text-xl); font-weight: var(--weight-semibold); letter-spacing: -0.01em; line-height: 1.35; overflow-wrap: anywhere; }
+.ask, .files, .check { margin: 0; font-size: var(--text-base); line-height: 1.55; overflow-wrap: anywhere; white-space: pre-line; }
 .ask { color: var(--ink-0); }
 .files { color: var(--ink-1); }
 .check { color: var(--warn); }
 .site > :last-child { margin-top: 6px; }
-.look { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 6px; }
+.look { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.newTab { display: inline-flex; align-items: center; gap: 5px; }
 .phone .ask, .phone .files, .phone .check { font-size: var(--text-phone-body); }

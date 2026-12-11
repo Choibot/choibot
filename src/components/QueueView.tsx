@@ -23,7 +23,7 @@ import type { UseQueue } from "../lib/useQueue";
 import { usePrChecking, useQueueRun } from "../lib/useQueueRun";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { isTypingTarget, useQueueKeys, type QueueAction } from "../lib/useQueueKeys";
-import { branchOf, detailActions, isPin, isReview, isSite, openLinkAttrs, type DetailAction, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { branchOf, detailActions, isPin, isReview, isSecret, isSite, openLinkAttrs, type DetailAction, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { deliverySlot, optimisticDelivery, planAction, runAnswer, undeliveredText } from "../lib/queueActions";
 import {
   HOLD_QUIET_MS, enterGuardBlocks, holdBlocks, holdOnKey, holdOnLeave, holdOnReturn, isHeld, mayTakeFocus, pageAway, replyBlurEnds,
@@ -36,13 +36,16 @@ import { LeadPicker } from "./LeadPicker";
 import { ensureLeadLooks, useLeadLooks } from "../lib/leads";
 import { LeadAvatar } from "./LeadAvatar";
 import { PhoneHeader } from "./PhoneHeader";
-import { BackIcon, CheckIcon, ChevronIcon, DiamondIcon, ExternalIcon, Mark } from "./SideIcons";
+import { BackIcon, ChatIcon, CheckIcon, ChevronIcon, DiamondIcon, ExternalIcon, Mark } from "./SideIcons";
+import { slackDueWords, slackLink } from "../lib/slackTodo";
 import { PrDiffPanel } from "./PrDiffPanel";
 import { DeployPanel } from "./DeployPanel";
 import { QueueDoc } from "./QueueDoc";
 import { QueueFiles } from "./QueueFiles";
-import { PinPreview } from "./PinPreview";
+import { PinButtons, PinPreview } from "./PinPreview";
+import { SecretAsk, SecretButtons } from "./SecretAsk";
 import { SiteAsk } from "./SiteAsk";
+import { pressSecretSave, type SecretSave } from "../lib/secretAsk";
 import { LimitPanel } from "./LimitPanel";
 import { ServicePanel } from "./ServicePanel";
 import { askMerge, MergeButton, MergeHooksContext, MergeLine, MoreMenu, useMergeOff, type MoreItem } from "./QueueMerge";
@@ -53,6 +56,9 @@ import { appendTranscript, browserSpeech, pushToTalk, type PushToTalk, type Voic
 import { linkParts } from "../lib/linkify";
 import { MESSAGE_PURIFY, renderMessageMarkdown } from "../lib/markdown";
 import { RichPart } from "./QueueRich";
+import { OpenSiteTab } from "./SitePreview";
+import { KindPill } from "./WorkAllParts";
+import { kindTone, useTicketWork } from "../lib/ticketLook";
 import { ShareHead, SharePanel } from "./QueueShare";
 import {
   ageText, agentWord, backlogTickets, checksWord, clockText, countsLine, doneToday, inboxGroups, kindChip, mergeableWord, openOrder, rowMeta,
@@ -66,8 +72,7 @@ import { ChecksFact, ChecksList, PreviewLinks } from "./PrCi";
 import s from "./QueueView.module.css";
 import { AuthedImg } from "./AuthedImg";
 import { AnswerThumbs, AttachedRow, AttachImages } from "./AnswerImages";
-import { answerImages, filesOf, useAnswerImages } from "../lib/answerImages";
-import { hasFiles } from "../lib/upload";
+import { answerImages, filesOf, ticketDrop, useAnswerImages, watchDragEnd } from "../lib/answerImages";
 
 // Agent text stays plain text; only its http(s) URLs become links that open in a new tab.
 function Linked({ text }: { text: string }) {
@@ -88,10 +93,29 @@ export function Md({ text }: { text: string }) {
 }
 
 // The title and the text of a ticket. A notice is the text of a script: it shows as its signs, with
-// its own line ends, and nothing in it is a link or a format.
-function TicketText({ item: i }: { item: QueueItem }) {
-  if (isNotice(i)) return <><h2 className={s.title}>{i.title}</h2>{i.body && <p className={s.plain}>{i.body}</p>}</>;
-  return <><h2 className={s.title}><Linked text={i.title} /></h2>{i.body && <Md text={i.body} />}</>;
+// its own line ends, and nothing in it is a link or a format. `noBody`: the ticket has a page that
+// shows, so the pane says the title, then the page; the body stays for Telegram, the search and a
+// page that cannot be shown.
+function TicketText({ item: i, noBody }: { item: QueueItem; noBody?: boolean }) {
+  const body = noBody ? "" : i.body;
+  if (isNotice(i)) return <><h2 className={s.title}>{i.title}</h2>{body && <p className={s.plain}>{body}</p>}</>;
+  if (i.slack) return <><h2 className={s.title}>{i.title}</h2><SlackQuote slack={i.slack} />{body && <Md text={body} />}</>;
+  return <><h2 className={s.title}><Linked text={i.title} /></h2>{body && <Md text={body} />}</>;
+}
+
+// The Slack to-do of the fleet master's ticket: its own text (other people's text, shown as its
+// signs: no link, no format), its due day, and the link to it in Slack.
+function SlackQuote({ slack }: { slack: NonNullable<QueueItem["slack"]> }) {
+  const href = slackLink(slack.permalink);
+  return (
+    <figure className={s.slackQuote}>
+      <blockquote className={s.slackText}>{slack.text}</blockquote>
+      <figcaption className={s.slackFoot}>
+        <span className={s.slackFrom}><ChatIcon size={14} />Slack to-do{slack.due ? ` · ${slackDueWords(slack.due)}` : ""}</span>
+        {href && <a className={s.slackOpen} href={href} target="_blank" rel="noreferrer noopener"><ExternalIcon size={12} />Open in Slack</a>}
+      </figcaption>
+    </figure>
+  );
 }
 
 // The reading pane's head in words: "PR · For review", with the kind word of the thread's ticket
@@ -389,7 +413,7 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
   // One POST for one item: optimistic update, then confirmed or failed (lib/useQueueRun; the
   // ticket cards in an agent's thread use the same path). The selected ticket, while it is a pr
   // ticket, is also checked when the user comes back to this tab (lib/prAutoCheck).
-  const { run, respond, checkPr, pin } = useQueueRun(q, () => live.current.state.focusId);
+  const { run, respond, checkPr, pin, secret } = useQueueRun(q, () => live.current.state.focusId);
 
   // [Resend] / [Mark delivered]: the same optimistic -> POST -> settle path; one POST per item at a time.
   const deliver = (i: QueueItem, action: "resend" | "mark-delivered") => {
@@ -524,6 +548,8 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
         if (plan.sent || fromDetail) afterDetailCommit();
         void runAnswer(plan, { respond, clearDraft, pin }); // the draft goes only once the answer landed (I2)
         return;
+      // A secret ticket's Save: the ticket's own field reads its value and saves (SecretAsk).
+      case "saveSecret": pressSecretSave(plan.item.id); return;
       // "I merged it" pressed in the pane: when the ticket closes, its button goes with it (F3).
       case "checkPr": if (fromDetail) afterDetailCommit(); void checkPr(plan.item); return;
       case "snooze": {
@@ -674,6 +700,12 @@ export function QueueView({ q, onOpenAgent, onExit }: { q: UseQueue; onOpenAgent
         void run(it, { ...withoutBacklog(it), status: "withdrawn" }, () => withdraw(it.id));
       }}
       onSend={() => onAction({ t: "send" }, "detail")} {...pane}
+      onSaveSecret={async (value, replace) => {
+        const fromDetail = focusInDetail();
+        const r = await secret(it, value, replace);
+        if (r.ok && fromDetail) afterDetailCommit();
+        return r;
+      }}
       {...(held ? { onToQueue: () => backToQueue(it) } : {})}
     />
   );
@@ -1059,7 +1091,7 @@ function Row({ item: i, now, open }: { item: QueueItem; now: number; open?: bool
   const star = !!i.recommend && !isPersistentAgentId(i.agentId); // decision 39: no ★ on a master's or lead's own item
   return (
     <>
-      <span className={s.mark}><span className={s.dot} data-tone={rowTone(i, now, open)} title={i.blocking ? "blocks its agent" : undefined} /></span>
+      <span className={s.mark}><span className={`${s.q} ${s.kq}`} data-q={kindTone(i)} data-tone={rowTone(i, now, open)} aria-hidden /></span>
       <div className={s.rowT}>
         <b title={i.title}>{i.title}</b>
         {star && <span className={s.star} title="recommended" role="img" aria-label="recommended"><DiamondIcon size={12} /></span>}
@@ -1076,18 +1108,26 @@ function Row({ item: i, now, open }: { item: QueueItem; now: number; open?: bool
 // "lead <area>" and the area is not said twice.
 function HeadInfo({ item: i, now }: { item: QueueItem; now: number }) {
   const hasLead = useLeadLooks().has(i.area);
+  const work = useTicketWork().get(i.id);
   const own = hasLead && i.agentId === `lead-${i.area}`;
   const from: MetaPart = own ? { text: agentWord(i.agentId), lead: true } : { text: agentWord(i.agentId) };
+  const chip = kindChip(i, now);
+  const [kind, state, ...restWords] = headWords(i, chip.text);
+  const live = i.status === "open" || snoozeDue(i, now);
   const parts: MetaPart[] = [
-    ...headWords(i, kindChip(i, now).text).map((text) => ({ text })),
+    ...(chip.block ? restWords : [state, ...restWords]).filter((t): t is string => !!t).map((text) => ({ text })),
     // A service belongs to no repo. Its ticket is the console's own, and names the agent that asks.
     // A notice is of no repo and no agent: its head says what made it.
-    ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "service" ? serviceFrom(i).map((text) => ({ text })) : [...whereParts(i, hasLead && !own), from]),
+    // A Slack to-do is of no repo: its head names only the fleet master that made the ticket.
+    ...(isNotice(i) ? [{ text: NOTICE_FROM }] : i.kind === "service" ? serviceFrom(i).map((text) => ({ text })) : i.slack ? [from] : [...whereParts(i, hasLead && !own), from]),
     { text: ageText(now - i.createdAt) },
   ];
   return (
     <div className={s.topInfo}>
-      <span className={s.dot} data-tone={headTone(i, now)} aria-hidden />
+      {!live && <span className={s.dot} data-tone={headTone(i, now)} aria-hidden />}
+      <span className={`${s.q} ${s.kt}`} data-q={kindTone(i)}>{kind}</span>
+      {work && <KindPill kind={work.kind} kinds={work.kinds} />}
+      {chip.block && state && <span className={s.blk}>{state}</span>}
       <span className={s.meta} title={parts.map((p) => p.text).join(" · ")}><MetaParts parts={parts} area={i.area} /></span>
     </div>
   );
@@ -1114,7 +1154,7 @@ function paneBar({ item: i, now, onOpenAgent, children }: Omit<PaneProps, "onBac
 function BackBar({ onBack, children }: { onBack: () => void; children?: ReactNode }) {
   return (
     <div className={s.backBar}>
-      <button type="button" className={s.backBtn} onClick={onBack} aria-label="Back to the Queue"><BackIcon /> Queue</button>
+      <button type="button" className={s.backBtn} onClick={onBack} aria-label="Back to the Queue" data-back-arrow=""><BackIcon /> Queue</button>
       {children}
     </div>
   );
@@ -1144,15 +1184,22 @@ type DetailProps = PaneProps & {
   diffPath: string | null; onDiff(path: string | null): void; onPick(key: PickKey): void; onAct(id: DetailAction["id"] | "hold"): void;
   onSend(): void;
   onToQueue?: () => void; // a ticket on hold: Back to the Queue
+  // A secret ticket: the value goes from its field to this one POST (lib/useQueueRun secret).
+  onSaveSecret?: (value: string, replace: boolean) => Promise<SecretSave>;
 };
 
 // The reading pane of an open ticket (spec §8b). Its footer stays in place: the reply box and the
 // main action. Every item string but the body renders as a React text node. (Exported for the tests.)
 // Also the pane of a ticket on hold (server/chief/queue/backlog): it is answered as usual, and a
 // line above the footer has Back to the Queue (its head says On hold: the line does not say it again).
-export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom, onToQueue }: DetailProps) {
+export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, draft, onDraft, replyRef, onReplyFocus, onReplyBlur, diffPath, onDiff, onPick, onAct, onSend, onZoom, onToQueue, onSaveSecret }: DetailProps) {
   const facts = prFacts(i);
   const rec = recommendLine(i);
+  // The ticket's page: while it shows (or loads), the pane says the title, then the page.
+  const [pageFailed, setPageFailed] = useState(false);
+  // A Slack to-do's ticket: the avatar of option A's lead (a known lead only).
+  const looks = useLeadLooks();
+  const slackLead = i.slack?.lead && looks.has(i.slack.lead) ? i.slack.lead : null;
   const actions = detailActions(i, readOnly);
   const held = onHold(i);
   const canSnooze = !held && actions.some((a) => a.id === "snooze");
@@ -1184,6 +1231,12 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
   const pinCls = { b: s.b, pri: s.pri, key: s.key, err: s.why, acts: s.footActs };
   // A site ticket: the same, its buttons under its lines (SiteAsk), no foot.
   const siteAsk = isSite(i);
+  // A secret ticket: the value field and Save secret · No (SecretAsk). On it, s is Save secret.
+  const secretAsk = isSecret(i);
+  const secretAnswer = !readOnly && onSaveSecret
+    ? { readOnly, cls: pinCls, onNo: () => onAct("no"), onSave: onSaveSecret, onPress: () => onAct("save") }
+    : undefined;
+  const snoozeKbd = !onBack && !secretAsk;
   // An open pr item (decision 60): its state in place of Approve, and the one action that takes
   // the user to where the merge is made. Shown read-only too: it answers nothing.
   const wait = prWait(i);
@@ -1209,6 +1262,13 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
   // The reply's images (lib/answerImages): with them the reply is ready to send without text too.
   const imgs = useAnswerImages(i.id);
   const addImages = (files: File[]) => { if (files.length > 0) answerImages.add(i.id, files); };
+  // A file dragged over any part of the ticket: the pane shows where it goes (lib/answerImages ticketDrop).
+  const [dragIn, setDragIn] = useState(0);
+  const paneRef = useRef<HTMLElement>(null);
+  useEffect(() => { setDragIn(0); }, [i.id]);
+  const dragging = dragIn > 0;
+  useEffect(() => (dragging ? watchDragEnd(() => paneRef.current, () => setDragIn(0)) : undefined), [dragging]);
+  const drop = ticketDrop({ takes: takesImages && !readOnly, add: addImages, set: setDragIn });
   const answering = typed || imgs.length > 0;
   const imagesWait = imgs.some((a) => a.state !== "ok");
   // The main action of the footer: looks good (preview), accept the suggestion. A pr ticket has
@@ -1257,12 +1317,12 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
           <MenuButton
             className={`${s.b} ${s.ghost}`} label="Later" placement="below" align="end" {...(onBack ? { sheet: s.sheet } : {})}
             items={[
-              { key: "snooze", label: "Snooze 1 h", ...(onBack ? {} : { kbd: "s" }), onPick: () => onAct("snooze") },
+              { key: "snooze", label: "Snooze 1 h", ...(snoozeKbd ? { kbd: "s" } : {}), onPick: () => onAct("snooze") },
               { key: "hold", label: "Move to backlog", ...(onBack ? {} : { kbd: "b" }), onPick: () => onAct("hold") },
             ]}
           >Later<span className={s.factCaret} aria-hidden><ChevronIcon open size={10} /></span></MenuButton>
         ) : canSnooze && (
-          <button type="button" className={`${s.b} ${s.ghost}`} onClick={() => onAct("snooze")}>Snooze 1 h{!onBack && <kbd className={s.key}>s</kbd>}</button>
+          <button type="button" className={`${s.b} ${s.ghost}`} onClick={() => onAct("snooze")}>Snooze 1 h{snoozeKbd && <kbd className={s.key}>s</kbd>}</button>
         )}
         {canWithdraw && (
           <span
@@ -1305,20 +1365,44 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
     );
   }
   return (
-    <section className={s.read} aria-label="Item detail" data-queue-detail="">
+    <section
+      ref={paneRef} className={`${s.read} ${s.q}`} data-q={kindTone(i)} aria-label="Item detail" data-queue-detail=""
+      onDragEnter={drop.onDragEnter} onDragLeave={drop.onDragLeave} onDragOver={drop.onDragOver} onDrop={drop.onDrop}
+    >
+      {dragIn > 0 && (
+        <div className={s.dropCover} data-takes={takesImages && !readOnly ? "" : undefined} aria-hidden>
+          {takesImages && !readOnly
+            ? <><b>Drop to add to your answer</b><span>A picture, a PDF or a video: at most 4 files.</span></>
+            : <b>This ticket takes no files</b>}
+        </div>
+      )}
       {onBack ? <BackBar onBack={onBack}>{bar.acts}</BackBar> : <div className={s.rh}>{bar.info}{bar.acts}</div>}
       <div className={s.in}>
         {onBack && <div className={s.top}>{bar.info}{canShare(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
         {canShare(i) && <SharePanel item={i} readOnly={readOnly} />}
         {/* A pin ticket: the ask, the live widget, the agent's text, then Pin · No (PinPreview). */}
         {pinAsk ? (
-          <PinPreview item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })}>
+          <PinPreview item={i} phone={!!onBack} buttons={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })}>
             {i.body && <Md text={i.body} />}
           </PinPreview>
         ) : siteAsk ? (
-          <SiteAsk item={i} phone={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })} />
-        ) : <TicketText item={i} />}
-        {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
+          <SiteAsk item={i} phone={!!onBack} buttons={!!onBack} {...(readOnly ? {} : { answer: { readOnly, cls: pinCls, onAnswer: onAct } })} />
+        ) : secretAsk ? (
+          <>
+            <TicketText item={i} noBody={false} />
+            <SecretAsk item={i} phone={!!onBack} buttons={!!onBack} {...(secretAnswer ? { answer: secretAnswer } : {})} />
+          </>
+        ) : <TicketText item={i} noBody={!!i.html && !pageFailed} />}
+        {i.html && <RichPart key={i.id} item={i} className={s.rich} onFailed={() => setPageFailed(true)} />}
+        {/* A live example: one line. It opens the agent's copy in a new tab with the limits of a
+            site preview (SitePreview.tsx OpenSiteTab); it never answers the ticket. The person only. */}
+        {i.live && !readOnly && (
+          <div className={s.live} data-queue-live="">
+            <span className={s.liveWord}>Live example</span>
+            <span className={s.liveFiles}>{i.live.files === 1 ? "1 file" : `${i.live.files} files`}</span>
+            <OpenSiteTab key={i.live.id} siteId={i.live.id} className={`${s.fact} ${s.factLink}`} errClass={s.liveErr} />
+          </div>
+        )}
         {i.doc && <QueueDoc item={i} />}
         {i.files && <QueueFiles item={i} />}
         {/* The console's own deploy ticket: its state and its one button. Shown read-only too
@@ -1381,8 +1465,10 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
                   data-suggested={suggested ? "" : undefined} onClick={() => onPick(o.key as PickKey)}
                 >
                   <kbd className={s.key}>{o.key}</kbd>
+                  {slackLead && o.key === i.choice!.options[0].key && <span className={s.optAv}><LeadAvatar area={slackLead} size={24} /></span>}
                   <span className={s.optText}>{o.label}{o.detail ? <span className={s.optDetail}> — {o.detail}</span> : null}</span>
-                  {suggested && <em className={s.optMark}><DiamondIcon size={10} />{i.recommend?.by === "coordinator" ? "the Coordinator suggests" : "the master suggests"}</em>}
+                  {/* The words are in the advice line under the options: here only the mark. */}
+                  {suggested && <em className={s.optMark} role="img" aria-label={i.recommend?.by === "coordinator" ? "the Coordinator suggests" : "the master suggests"}><DiamondIcon size={12} /></em>}
                 </button>
               );
             })}
@@ -1395,18 +1481,26 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
           <div className={s.footActs}><button type="button" className={s.b} onClick={onToQueue}>Back to the Queue</button></div>
         </div>
       )}
-      {isConsoleTicket(i) || ((pinAsk || siteAsk) && !readOnly) ? null : readOnly ? (
+      {/* A pin or site ticket on desktop: its buttons in the foot, where every ticket has its own. */}
+      {(pinAsk || siteAsk) && !readOnly && !onBack && (
+        <div className={s.foot} data-closed="">
+          <span className={s.grow} />
+          <PinButtons item={i} readOnly={false} phone={false} cls={pinCls} onAnswer={onAct} />
+        </div>
+      )}
+      {secretAsk && secretAnswer && !onBack && (
+        <div className={s.foot} data-closed="">
+          <span className={s.grow} />
+          <SecretButtons item={i} cls={pinCls} keys phone={false} onNo={() => onAct("no")} onPress={() => onAct("save")} />
+        </div>
+      )}
+      {isConsoleTicket(i) || ((pinAsk || siteAsk || secretAsk) && !readOnly) ? null : readOnly ? (
         <div className={s.foot} data-closed="">
           <span className={`${s.why} ${s.grow}`}>Read-only. Pair this device to answer.</span>
           {wait && <div className={s.footActs}>{waitLink(s.b)}{merges && <MergeButton item={i} readOnly userAuth={userAuth} phone={!!onBack} />}</div>}
         </div>
       ) : (
-        <div
-          className={s.foot}
-          // A dropped image goes with the reply (a dropped file elsewhere is stopped: lib/upload guardFileDrops).
-          onDragOver={takesImages ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } } : undefined}
-          onDrop={takesImages ? (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); addImages(filesOf(e.dataTransfer)); } } : undefined}
-        >
+        <div className={s.foot}>
           {merges && !answering && <MergeLine item={i} />}
           {hasReply && (
             <div className={s.replyWrap}>
@@ -1417,7 +1511,7 @@ export function Detail({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
                   ref={replyRef} data-queue-reply="" className={s.reply} rows={1} value={draft} maxLength={REPLY_MAX}
                   aria-label="Reply" placeholder={placeholder}
                   onChange={(e) => onDraft(e.target.value)} onFocus={(e) => onReplyFocus(e.currentTarget)}
-                  // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
+                  // A pasted file (a screenshot, a copied picture or PDF) goes with the reply; text stays a normal paste.
                   onPaste={takesImages ? (e) => { const files = filesOf(e.clipboardData); if (files.length > 0) { e.preventDefault(); addImages(files); } } : undefined}
                   // Checked after the current task: a browser may fire blur while it removes the box, and a
                   // removal is the hold's case (I1). A window or browser-tab switch is not a real blur either:
@@ -1513,6 +1607,8 @@ type ClosedProps = PaneProps & {
 // actions when the answer did not reach the agent. A ticket on hold whose agent is gone has Give
 // to a lead and Delete…. (Exported for the tests.)
 export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, canUndo, onUndo, onDeliver, onZoom, onClose, give, onForget }: ClosedProps) {
+  // As in the open pane: a page that shows (or loads) holds the text; the body comes back when it fails.
+  const [pageFailed, setPageFailed] = useState(false);
   const snoozed = i.status === "snoozed";
   const gone = goneHeld(i) && !readOnly;
   // Delete… takes a second, deliberate press, as Withdraw… does. Focus never falls to body: the
@@ -1542,13 +1638,13 @@ export function Closed({ item: i, now, onBack, onOpenAgent, readOnly, userAuth, 
     ),
   });
   return (
-    <section className={s.read} aria-label="Item detail">
+    <section className={`${s.read} ${s.q}`} data-q={kindTone(i)} aria-label="Item detail">
       {onBack ? <BackBar onBack={onBack}>{bar.acts}</BackBar> : <div className={s.rh}>{bar.info}{bar.acts}</div>}
       <div className={s.in}>
         {onBack && <div className={s.top}>{bar.info}{canShare(i) && <ShareHead item={i} readOnly={readOnly} phone />}</div>}
         {canShare(i) && <SharePanel item={i} readOnly={readOnly} />}
-        <TicketText item={i} />
-        {i.html && <RichPart key={i.id} item={i} className={s.rich} />}
+        <TicketText item={i} noBody={!!i.html && !pageFailed} />
+        {i.html && <RichPart key={i.id} item={i} className={s.rich} onFailed={() => setPageFailed(true)} />}
         {i.doc && <QueueDoc item={i} />}
         {i.files && <QueueFiles item={i} />}
         {i.kind === "deploy" && <DeployPanel item={i} readOnly={readOnly} userAuth={userAuth} />}

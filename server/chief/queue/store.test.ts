@@ -473,6 +473,18 @@ describe("QueueStore: the mask of secrets", () => {
     expect(JSON.stringify(events)).not.toContain(V);
   });
 
+  it("add masks the note of a secret ticket (a save copies it to Settings), keeps the name, and cuts a note that the token makes long", async () => {
+    configureMask(secrets);
+    const s = mkStore();
+    const ask = (note: string): NewItem => ({ ...choice({ choice: undefined }), kind: "question", secret: { name: "NEW_KEY", note } });
+    const { id } = await s.add(ask(`Like ${V}`));
+    expect(readFileSync(join(qdir, `${id}.json`), "utf8")).not.toContain(V);
+    expect((await s.get(id))!.secret).toEqual({ name: "NEW_KEY", note: `Like ${TOKEN}` });
+    // 100 + 19 characters: in the limit of 120; with the token, 123: the store's limit cuts it.
+    const long = await s.add(ask(`${"x".repeat(100)}${V}`));
+    expect((await s.get(long.id))!.secret!.note).toBe(`${"x".repeat(100)}${TOKEN}`.slice(0, 120));
+  });
+
   it("write masks a recommendation and the master's answer, never the user's own answer", async () => {
     configureMask(secrets);
     const s = mkStore();

@@ -74,6 +74,10 @@ export type EventQueueDeps = {
   // A lead's queue (leads with a role): the label of its workers with no repo, its area. Absent:
   // "workspace". It must pass REPO_RE.
   noRepoLabel?: string;
+  // The TypeSafe rule check (jev/rulefit.ts), for choice and question items only: false drops the
+  // item's line here and the copy for its lead. One call serves both lines; it holds only this item's
+  // lines (every other line and event goes in at once). A rejection passes the lines. Absent: no check.
+  ruleCheck?: (itemId: string) => Promise<boolean>;
   cap?: number;
   log?: (s: string) => void;
 };
@@ -280,8 +284,15 @@ export class EventQueue {
     // background work runs: the 15-minute rule, which reads that work again. Also not for an idle
     // with no turn behind it (a resume, a worker that waits for a login).
     const lead = this.d.quiet.lead;
-    const pr = lead ? prOfTurn(rec) : null;
+    let pr = lead ? prOfTurn(rec) : null;
     const turned = !resumed && rec.turnAt !== undefined && !rec.waitsLogin;
+    // No PR that the console recorded in this turn: the worker may have opened one itself
+    // (`gh pr create` with its own login). turnPr records it (gh/turnpr.ts); a failed look is none.
+    if (lead?.turnPr && !pr && turned) {
+      const found = await lead.turnPr(rec).catch(() => null);
+      if (this.held.get(agentId) !== h) return;
+      if (found) pr = prOfTurn(found);
+    }
     const roleTurn = !pr && kind === "waiting" && turned && this.inWorkFolder(rec) && !bgWorks(rec);
     if (!lead || (!roleTurn && (!pr || this.prTold.get(agentId) === pr))) return;
     const explained = await lead.explained(agentId).catch(() => false);
@@ -378,23 +389,28 @@ export class EventQueue {
   }
 
   // Every item of a non-master agent enters this digest, synchronously (before
-  // any await). With `leads`, the item agent's record is loaded and an item of
+  // any await), unless the quiet policy or the rule check (`ruleCheck`) reads first. With `leads`, the item agent's record is loaded and an item of
   // a running lead's worker is copied into that lead's digest too (overview
   // decision 35). Rejects when the record load throws: callers .catch(log).
   // With the quiet policy the master's own line is filtered (a pr, preview or doc
   // item: none; a choice or question: only when a brain rule can match it);
-  // the lead's copy is not.
+  // the lead's copy is not. With `ruleCheck`, a choice or question waits for it
+  // and a false drops both its line and the lead's copy.
   async addQueue(itemId: string, kind: QueueKind, repo: string, agentId: string): Promise<void> {
     // Never the reader's own item: the fleet master's, or the Coordinator's (which reads this
     // digest when the chief is active, server/coordinator/feed.ts).
     if (agentId === FLEET_MASTER_ID || agentId === COORDINATOR_ID) return;
     const q = this.d.quiet;
-    if (!q) {
+    const check = this.d.ruleCheck && masterMayAnswer(kind) ? this.d.ruleCheck : undefined;
+    if (!q && !check) {
       if (!this.addQueueLine(itemId, kind, repo)) return;
     } else {
       if (this.checkedQueueLine(itemId, kind, repo) === null) return;
+      // The rule check: a sure "no rule settles it" drops this line and the lead's copy.
+      if (check && !(await check(itemId).catch(() => true))) return;
       // queueEcho never rejects in production (masterQueueEcho); a rejection passes the line.
-      if (masterMayAnswer(kind) && await q.queueEcho(itemId).catch(() => true)) this.addQueueLine(itemId, kind, repo);
+      if (!q) this.addQueueLine(itemId, kind, repo);
+      else if (masterMayAnswer(kind) && await q.queueEcho(itemId).catch(() => true)) this.addQueueLine(itemId, kind, repo);
     }
     if (!this.d.leads) return;
     const rec = await this.d.agents.load(agentId);

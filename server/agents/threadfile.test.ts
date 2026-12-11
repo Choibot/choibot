@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { readThreadAfter, readThreadBefore, sessionFileFor, type ThreadLimits } from "./threadfile.js";
 import { foldEnds, parseSessionLine, type ThreadItem } from "./thread.js";
 import type { AgentRecord } from "./store.js";
+import { codexThreadPath } from "./codexthread.js";
 
 let dir: string;
 beforeAll(async () => { dir = await mkdtemp(join(tmpdir(), "threadfile-")); });
@@ -223,8 +224,12 @@ describe("sessionFileFor", () => {
   it("finds a session filed under another project dir", async () => {
     expect(await sessionFileFor(rec({ sessionId: "sess-moved" }), ctx())).toEqual({ ok: true, path: join(root, "-other-cwd", "sess-moved.jsonl"), sessionId: "sess-moved" });
   });
+  it("a Codex worker: the console's own thread file of the agent; an id that is not filename-shaped: no file", async () => {
+    const cx = rec({ id: "cx1", runtime: "codex", sessionId: null });
+    expect(await sessionFileFor(cx, ctx())).toEqual({ ok: true, path: codexThreadPath("cx1"), sessionId: "cx1" });
+    expect(await sessionFileFor(rec({ id: "../x", runtime: "codex" }), ctx())).toEqual({ ok: false, reason: "no-file" });
+  });
   it("says why there is no file", async () => {
-    expect(await sessionFileFor(rec({ runtime: "codex" }), ctx())).toEqual({ ok: false, reason: "runtime" });
     expect(await sessionFileFor(rec({ sessionId: null }), ctx())).toEqual({ ok: false, reason: "no-session" });
     expect(await sessionFileFor(rec({ sessionId: "sess-none" }), ctx())).toEqual({ ok: false, reason: "no-file" });
     expect(await sessionFileFor(rec({}), { workspaceDir: "/ws", projectsRoot: join(dir, "nowhere") })).toEqual({ ok: false, reason: "no-file" });

@@ -1,11 +1,13 @@
-// src/components/settings/ClaudeLogin.tsx — the Claude login of one account, on the page. The
-// console runs the login of Claude Code on your server (server/agents/claudelogin.ts): this
-// card shows the sign-in link, takes the code that the page of Claude gives, and says who is
-// logged in. No terminal. The code goes to your server one time and is not kept.
-// The wait: two rows with a numeral mark (open the page; paste the code), and one state line.
+// src/components/settings/ClaudeLogin.tsx — the Claude sign-in of one account, on the page. The
+// console runs the login of Claude Code on your server (server/agents/claudelogin.ts): these
+// steps show the sign-in link, take the code that the page of Claude gives, and say who is
+// signed in. No terminal. The code goes to your server one time and is not kept.
+// The wait: two steps with a numeral mark and a label (open the page; paste the code), and one
+// state line.
 //
-// The Claude accounts section of Settings and the "Log in to Claude" row of the Set-up list
-// both draw this one part.
+// The AI accounts section of Settings (`inline`: flat in the list, under the row; the row has the
+// Cancel) and the "Sign in to Claude" row of the Set-up list (a card with its own Cancel) both
+// draw this one part.
 //
 // The one sign-in of the lead and the helpers (piece S): the server answers each account with the
 // same sign-in (`one: true` on the view). Then the card has its own first line and step, the done
@@ -28,11 +30,13 @@ const POLL_MS = 2500;
 // The confirm of "Not my account": what the sign-out of the one sign-in does, with its date.
 type NotMine = { name: string; facts: Pick<SignOutFacts, "n" | "mode">; endsAt: number | null };
 
-// `account`: the login to log in to. `auto`: start at once (the user pressed the button that
-// opened this card). `onDone`: a login ended well. `onClose`: the user closes the card.
-// `onSignedOut`: "Not my account" signed the one sign-in out.
-export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Claude", onDone, onClose, onSignedOut }: {
-  account: string; auto?: boolean; startLabel?: string; onDone?: () => void | Promise<void>; onClose?: () => void; onSignedOut?: () => void | Promise<void>;
+// `account`: the account to sign in to. `auto`: start at once (the user pressed the button that
+// opened these steps). `onDone`: a sign-in ended well. `onClose`: the user closes the card.
+// `onSignedOut`: "Not my account" signed the one sign-in out. `inline`: no card and no Cancel or
+// Done (the row above has them); `onState` tells the row the state of the steps.
+export function ClaudeLogin({ account, auto = false, startLabel = "Sign in to Claude", inline = false, onDone, onClose, onSignedOut, onState }: {
+  account: string; auto?: boolean; startLabel?: string; inline?: boolean; onDone?: () => void | Promise<void>; onClose?: () => void; onSignedOut?: () => void | Promise<void>;
+  onState?: (state: ClaudeLoginView["state"]) => void;
 }) {
   const [view, setView] = useState<ClaudeLoginView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -44,6 +48,11 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
   done.current = onDone;
   // The caller hears one time of each login that ends well.
   const told = useRef(false);
+  const tell = useRef(onState);
+  tell.current = onState;
+  useEffect(() => { if (view) tell.current?.(view.state); }, [view?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The box of the steps: a card on its own, flat in a list.
+  const box = inline ? c.flat : c.card;
   // The state of the server is for this card only when it is of this account, or of the one
   // sign-in (lib/oneSignIn.ts cardView).
   const take = useCallback((next: ClaudeLoginView) => {
@@ -100,7 +109,7 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
       const st = await fetchNotMine();
       const row = st.accounts.find((a) => a.one) ?? st.accounts.find((a) => a.id === DEFAULT_ACCOUNT) ?? null;
       setNotMine({
-        name: row ? loginName(row) : "Main login",
+        name: row ? loginName(row) : "Main account",
         facts: row ? signOutFacts(row, st.accounts, undefined, Date.now()) : { n: 0, mode: "none" },
         endsAt: st.oneSignIn?.endsAt ?? null,
       });
@@ -119,27 +128,28 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
     await onSignedOut?.();
   };
 
-  if (view === null) return <p className={c.quiet}>Reading the state of the login…</p>;
+  if (view === null) return <p className={c.quiet}>Reading the state of the sign-in…</p>;
 
   if (view.state === "waiting" || view.state === "checking") {
     const checking = view.state === "checking";
     // The main action moves with the person: open the page first, then finish with the code.
     const typed = code.trim() !== "";
     return (
-      <div className={c.card} data-box="" data-part="claude-login">
+      <div className={box} data-box={inline ? undefined : ""} data-part="claude-login">
         {view.one && <p className={c.line}>{ONE_TOP}</p>}
         <div className={c.row}>
           <span className={c.mark} aria-hidden>1</span>
           <div className={c.rowBody}>
+            <span className={c.stepLabel}>Sign in on the page of Claude.</span>
             <a className={`${k.btn} ${typed ? "" : k.primary}`} href={view.state === "waiting" ? view.url : undefined} target="_blank" rel="noopener noreferrer"
               aria-disabled={checking || undefined}>Open the sign-in page<ExternalIcon /></a>
-            <span className={c.hint}>Sign in, then copy the code.</span>
           </div>
         </div>
-        <form className={c.row} onSubmit={(e) => void send(e)} aria-label="Finish the login">
+        <form className={c.row} onSubmit={(e) => void send(e)} aria-label="Finish the sign-in">
           <span className={c.mark} aria-hidden>2</span>
           <div className={c.rowBody}>
-            <input className={`${k.input} ${c.codeInput}`} type="password" value={code} placeholder="Paste the code" aria-label="Code of the Claude page"
+            <label className={c.stepLabel} htmlFor={`claude-code-${account}`}>Paste the code that the page shows.</label>
+            <input id={`claude-code-${account}`} className={`${k.input} ${c.codeInput}`} type="password" value={code} placeholder="Code" aria-label="Code of the Claude page"
               autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={busy || checking}
               onChange={(e) => { setCode(e.target.value); setErr(""); }} />
             <button type="submit" className={`${k.btn} ${typed || checking ? k.primary : ""}`} disabled={busy || checking || !typed}>{checking ? "Checking…" : "Finish"}</button>
@@ -148,7 +158,7 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
         {err && <p className={c.bad} role="alert">{err}</p>}
         <StateLine wait text={checking ? "Claude checks the code" : "Waiting for your code"} acts={[
           ...(checking ? [] : [{ label: "New link", disabled: busy, onClick: () => void start(true) }]),
-          { label: "Cancel", disabled: busy, onClick: () => void close() },
+          ...(inline ? [] : [{ label: "Cancel", disabled: busy, onClick: () => void close() }]),
         ]} />
       </div>
     );
@@ -157,10 +167,10 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
   if (view.state === "done") {
     const d = doneCard(view);
     return (
-      <div className={c.card} data-box="" data-part="claude-login">
+      <div className={box} data-box={inline ? undefined : ""} data-part="claude-login">
         <StateLine tone="ok" text={d.line} acts={notMine ? [] : [
           { label: d.press, disabled: busy, onClick: () => void (view.one ? askNotMine() : start(true)) },
-          ...(onClose ? [{ label: "Done", onClick: () => void close() }] : []),
+          ...(onClose && !inline ? [{ label: "Done", onClick: () => void close() }] : []),
         ]} />
         {notMine && (
           <div className={c.confirm} data-box="" role="group" aria-label="Confirm" data-part="not-my-account">
@@ -193,7 +203,7 @@ export function ClaudeLogin({ account, auto = false, startLabel = "Log in to Cla
           <button type="button" className={`${k.btn} ${k.primary}`} disabled={starting} onClick={() => void start(failed !== null)}>
             {starting ? "Getting the sign-in link…" : failed ? failedPress(failed, one) : startLabel}
           </button>
-          {onClose && <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => void close()}>Cancel</button>}
+          {onClose && !inline && <button type="button" className={`${k.btn} ${k.quiet}`} disabled={busy} onClick={() => void close()}>Cancel</button>}
         </div>
       )}
     </>

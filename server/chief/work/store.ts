@@ -4,7 +4,7 @@ import { readFile, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWrite, onChain } from "../files.js";
 import { AREA_RE } from "../leads/areas.js";
-import { GOAL_ID_RE, ITEM_RE, emptyFile, isKind, prune } from "./ops.js";
+import { GOAL_ID_RE, ITEM_RE, emptyFile, isKindRef, prune } from "./ops.js";
 import type { WorkFile, WorkItem } from "./types.js";
 
 export const WORK_FILE = "work.json";
@@ -35,10 +35,10 @@ function goodItem(v: unknown): boolean {
     && (i.dropped === undefined || (!!i.dropped && num(i.dropped.at)));
 }
 
-// The labels of a good item: a kind not in the list or a goal that is no goal id is left out; the
-// item stays. null when both are good.
+// The labels of a good item: a kind of no form (not built in, no own kind id) or a goal that is no
+// goal id is left out; the item stays. null when both are good.
 function badLabels(i: WorkItem): WorkItem | null {
-  const kind = i.kind === undefined || isKind(i.kind);
+  const kind = i.kind === undefined || isKindRef(i.kind);
   const goal = i.goal === undefined || (typeof i.goal === "string" && GOAL_ID_RE.test(i.goal));
   if (kind && goal) return null;
   const next = { ...i };

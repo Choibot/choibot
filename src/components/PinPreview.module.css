@@ -1,8 +1,8 @@
 /* src/components/PinPreview.module.css — a pin ticket in the Queue (PinPreview.tsx): the ask, the
-   live widget at the size of a page, the agent's text, then Pin · No. Quiet, centred, monochrome,
-   on the console tokens. */
+   live widget at the size of a page, the agent's text, then Pin · No. Quiet, left-aligned as any
+   ticket, monochrome, on the console tokens. */
 .pin { display: flex; flex-direction: column; gap: 14px; width: 100%; min-width: 0; font-family: var(--font-sans); color: var(--ink-0); }
-.head { margin: 0; text-align: center; font-size: var(--text-lg); font-weight: var(--weight-semibold); letter-spacing: -0.01em; line-height: 1.35; overflow-wrap: anywhere; }
+.head { margin: 0; text-align: left; font-size: var(--text-xl); font-weight: var(--weight-semibold); letter-spacing: -0.01em; line-height: 1.35; overflow-wrap: anywhere; }
 /* --page-gap: the room around a paged frame (WidgetStrip.module.css .paged); none here. */
 .frame { --page-gap: 0; display: flex; height: 360px; min-height: 0; }
 .phone .frame, .phoneFrame { height: 60vh; }
@@ -15,7 +15,7 @@
 .phone .fit:has([data-part]), .phoneFrame.fit:has([data-part]) { height: auto; max-height: 60vh; }
 .wait { flex: 1; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--ink-2); }
 .phone .wait, .phoneFrame .wait { font-size: var(--text-phone-sm); }
-.summary { display: flex; flex-direction: column; align-items: center; text-align: center; color: var(--ink-1); overflow-wrap: anywhere; }
-.answer { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.btns { justify-content: center; }
-.err { text-align: center; }
+.summary { display: flex; flex-direction: column; align-items: stretch; text-align: left; color: var(--ink-1); overflow-wrap: anywhere; }
+.answer { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; margin-left: auto; }
+.btns { justify-content: flex-end; }
+.err { text-align: right; }

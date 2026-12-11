@@ -1,11 +1,18 @@
 /* The rich part of a ticket (QueueRich.tsx): a quiet frame with the console's own head. */
-.rich { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-1); overflow: hidden; }
-.head { flex: none; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 12px; border-bottom: 1px solid var(--line); background: var(--bg-2); color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; }
+/* No box: the page sits on the pane, on the same left and right edge as the text of the ticket.
+   The head line and a closing line mark where the agent's page starts and ends. */
+.rich { display: flex; flex-direction: column; min-width: 0; border-bottom: 1px solid var(--line); background: none; }
+.head { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0; border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: var(--text-xs); white-space: nowrap; }
+.head > .expand:last-child { margin-right: -8px; }
 .from { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sep { margin: 0 2px; }
-.expand { flex: none; height: 22px; padding: 0 8px; border: none; border-radius: 5px; background: none; color: var(--ink-1); font: inherit; cursor: pointer; touch-action: manipulation; transition: background-color 0.12s ease; }
+.expand { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border: none; border-radius: 5px; background: none; color: var(--ink-1); font: inherit; cursor: pointer; touch-action: manipulation; transition: background-color 0.12s ease; }
 @media (hover: hover) { .expand:hover { background: var(--bg-3); color: var(--ink-0); } }
 .expand:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
-.frame { display: block; width: 100%; border: none; background: var(--bg-1); }
+.body { position: relative; }
+.frame { display: block; width: 100%; border: none; background: transparent; }
+/* The cut of a folded page: the last 72px go to the pane's colour, so no box ends in a hard line. */
+.fade { position: absolute; left: 0; right: 0; bottom: 0; height: 72px; background: linear-gradient(to bottom, transparent, var(--bg-1)); pointer-events: none; }
+.tabFailed { margin: 6px 0 0; color: var(--err); font-size: var(--text-xs); }
 .failed { margin: 0; color: var(--ink-2); font-size: var(--text-sm); }
 @media (prefers-reduced-motion: reduce) { .expand { transition: none; } }

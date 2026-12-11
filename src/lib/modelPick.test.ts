@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "./agents";
 import { COORDINATOR_ID } from "./coordinator";
 import { FLEET_MASTER_ID } from "./queueRow";
+import { codexModelList } from "../../server/agents/models";
 import {
   canPickModel, menuPlace, modelHead, modelPicks, modelRows, panePick, pickName, shownModel,
   MODEL_NEXT_MESSAGE, MODEL_NEXT_START, MODEL_NOW, PICK_HOLD_MS, type PickAgent,
@@ -30,8 +31,32 @@ describe("who has the model control", () => {
     expect(can(worker(), "opus", false)).toBe(false);
     expect(can(lead(), "opus", false)).toBe(false);
   });
-  it("a Codex agent, the Coordinator, a closed agent and a removed lead have none", () => {
-    expect(can(worker({ record: { runtime: "codex" as AgentSession["runtime"] } }))).toBe(false);
+  it("a Codex worker has it, with the names that its account lists as its rows; a change counts from its next message", () => {
+    const cx = worker({ record: { runtime: "codex" as AgentSession["runtime"] } });
+    expect(cx).toMatchObject({ fixed: false, codex: true });
+    expect(worker().codex).toBeUndefined();
+    expect(can(cx, "gpt-5.6-luna")).toBe(true);
+    // The ids that the real account listed (2026-12-10), as the server sends them.
+    const listed = codexModelList(["gpt-6-luna", "gpt-5.6-luna"]);
+    const rows = modelRows("gpt-5.6-luna", true, listed);
+    expect(rows.map((r) => r.id)).toEqual(["default", "gpt-6-luna", "gpt-5.6-luna"]);
+    expect(rows.filter((r) => r.current).map((r) => r.id)).toEqual(["gpt-5.6-luna"]);
+    expect(rows[0]).toEqual({ id: "default", label: "Default", current: false });
+    expect(rows.slice(1).every((r) => r.label === r.id)).toBe(true);
+    expect(modelRows("default", true, listed).filter((r) => r.current).map((r) => r.id)).toEqual(["default"]);
+    // No list read yet: "default" only. The worker's own model is a row also when the list does
+    // not have it (a typed id, or an id of an older list).
+    expect(modelRows("default", true).map((r) => r.id)).toEqual(["default"]);
+    expect(modelRows("gpt-6.2-sol", true, listed).map((r) => [r.id, r.current])).toEqual([
+      ["default", false], ["gpt-6-luna", false], ["gpt-5.6-luna", false], ["gpt-6.2-sol", true],
+    ]);
+    expect(modelHead(worker({ status: "running", headless: true, record: { runtime: "codex" as AgentSession["runtime"] } }))).toBe(MODEL_NEXT_MESSAGE);
+    expect(modelHead(worker({ status: "running", headless: true }))).toBe(MODEL_NOW);
+    // A closed Codex worker and a runtime with no model list: none.
+    expect(can(worker({ record: { runtime: "codex" as AgentSession["runtime"], closedAt: 5 } }), "gpt-6.2-sol")).toBe(false);
+    expect(can(worker({ record: { runtime: "grok" as AgentSession["runtime"] } }))).toBe(false);
+  });
+  it("the Coordinator, a closed agent and a removed lead have none", () => {
     expect(can(lead({ id: COORDINATOR_ID }))).toBe(false);
     expect(can(worker({ record: { closedAt: 5 } }))).toBe(false);
     expect(can(lead({ status: "done", headless: true, record: { removedAt: 5 } }))).toBe(false);
@@ -82,7 +107,7 @@ describe("the rows and the names", () => {
   });
   it("the word on the button, and its name", () => {
     expect(pickName("Order mails", "sonnet")).toBe("Model of Order mails: Sonnet");
-    expect(pickName(undefined, "claude-opus-5-5")).toBe("Model of this agent: Opus-5-5");
+    expect(pickName(undefined, "claude-opus-5-5")).toBe("Model of this agent: Opus");
     expect(shownModel("claude-opus")).toBe("Opus");
   });
 });

@@ -7,7 +7,7 @@ import { isNotice } from "../../server/chief/queue/notice";
 import { sortOpen } from "../../server/chief/queue/priority";
 import { holdable, onHold } from "../../server/chief/queue/backlog";
 import type { QueueAction } from "./useQueueKeys";
-import { canAccept, githubUrl, isPin, isSite, localPrHref, replyValue, siteMain } from "./queueDetail";
+import { canAccept, githubUrl, isPin, isSecret, isSite, localPrHref, replyValue, siteMain } from "./queueDetail";
 
 // The answers that only the person gives, from this tab, and not optimistic (lib/useQueueRun pin).
 export type PersonValue = "pin" | "keep" | "replace" | "no";
@@ -25,6 +25,9 @@ export type ActionPlan =
   | { t: "go"; href: string }
   // `m` on a pr item (a GitHub PR or a branch): the Merge button's confirm step opens (QueueMerge.tsx).
   | { t: "mergeAsk"; item: QueueItem }
+  // Save secret on a secret ticket (the `s` key, the foot's button): the press goes to the ticket's
+  // value field (lib/secretAsk pressSecretSave), which holds the value. No value is in a plan.
+  | { t: "saveSecret"; item: QueueItem }
   | { t: "focusReply" };
 
 // `images`: the draft names of the reply's images (lib/answerImages); `imagesWait`: one still goes
@@ -54,6 +57,12 @@ export function planAction(a: QueueAction, c: Ctx): ActionPlan | null {
   // A pin ticket: only Pin or No answers it. No reply box, no typed text, no suggestion.
   if (isPin(f)) {
     if (a.t === "pin" || a.t === "no") return { t: "answer", item: f, value: a.t };
+    return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
+  }
+  // A secret ticket: only Save secret (its field) or No answers it, with no text.
+  if (isSecret(f)) {
+    if (a.t === "save") return { t: "saveSecret", item: f };
+    if (a.t === "no") return { t: "answer", item: f, value: "no" };
     return a.t === "snooze" ? { t: "snooze", item: f, minutes: c.snoozeMin } : null;
   }
   // A site ticket: only Keep (Replace for a new version) or No answers it, with no text.
@@ -117,8 +126,8 @@ export function undeliveredText(i: QueueItem): string {
 
 // Runs an answer plan. A typed reply's draft is cleared only once the server took the answer:
 // a 409 (answered elsewhere), a 400 or a network error keeps the text (I2).
-// A pin ticket's Pin or No, and a site ticket's Keep, Replace or No, go to `pin` (lib/useQueueRun:
-// not optimistic); no other value is sent.
+// A pin ticket's Pin or No, a site ticket's Keep, Replace or No, and a secret ticket's No go to
+// `pin` (lib/useQueueRun: not optimistic); no other value is sent.
 export async function runAnswer(
   plan: Extract<ActionPlan, { t: "answer" }>,
   d: {
@@ -127,6 +136,8 @@ export async function runAnswer(
   },
 ): Promise<boolean> {
   if (isPin(plan.item)) return plan.value === "pin" || plan.value === "no" ? d.pin(plan.item, plan.value) : false;
+  // A secret ticket: here only its No (the save has its own route, lib/secretAsk).
+  if (isSecret(plan.item)) return plan.value === "no" ? d.pin(plan.item, "no") : false;
   if (isSite(plan.item)) return plan.value === siteMain(plan.item) || plan.value === "no" ? d.pin(plan.item, plan.value as PersonValue) : false;
   const ok = await d.respond(plan.item, plan.value, plan.text, plan.images);
   if (ok && plan.sent) d.clearDraft(plan.item.id);

@@ -7,36 +7,17 @@ import { msgPrompt, workerMsgLineFor } from "../chief/messages/prompt.js";
 import { queueAgentPrompt, queueRolePrompt } from "../chief/queue/prompt.js";
 import { remindAgentPrompt } from "../chief/remind/prompt.js";
 import { join } from "node:path";
-import { envKey, names } from "../names.mjs";
+import { envKey } from "../names.mjs";
 import { buildMethodWorker } from "./method.js";
 import { chiefCli } from "../chief/paths.js";
 import { secretsBrief, widgetKeyLine } from "../../bin/lib/secret-brief.mjs";
 
-// Standing instruction appended to every worktree (repo) agent's system
-// prompt: how to surface docs/artifacts in the console's Docs view. Workspace
-// agents and the fleet master have no worktree, hence no Docs view — skip them.
-// Shared by every runtime, so it lives outside the adapters.
-export const SHARED_DOCS_PROMPT =
-  `Console docs sharing: to show the user a document or UI, list it in \`${names().repoFolder}/docs.json\` at the repo root — ` +
-  'a JSON array of entries like {"path":"docs/plan.md","title":"Plan"} (path repo-relative, title optional). ' +
-  "Markdown (.md) renders as a doc; .html renders as a live sandboxed artifact — it must be a single " +
-  "self-contained file (inline CSS/JS, no build step, no external/CDN references). Shared files render live " +
-  `from disk, so keep editing them in place; copy files from outside the repo into \`${names().repoFolder}/docs/\` first. ` +
-  "Share a spec/plan/report this way whenever the user asks to see one, or when a visual would help.";
-
-// Appended after SHARED_DOCS_PROMPT for agents started from an issue
-// (kind "issue"). Their text replies are relayed to the user's phone, so a
-// question must be plain text that ends the turn — AskUserQuestion draws a
-// TUI menu nobody on Telegram can answer.
+// The start of the system prompt of an agent started from an issue (kind "issue"), without the
+// chief. Its text replies are relayed to the user's phone, so a question must be plain text that
+// ends the turn — AskUserQuestion draws a TUI menu nobody on Telegram can answer.
 export const ISSUE_AGENT_PROMPT =
   "If the issue is unclear, ask one short question in plain text and end your turn. " +
   "Never use the AskUserQuestion tool. Your text replies are relayed to the user over Telegram.";
-
-// The system prompt of a repo (worktree) agent. A constant chosen by kind, so
-// nothing is stored on the record and create + resume always agree.
-export function repoAgentPrompt(kind?: string): string {
-  return kind === "issue" ? `${SHARED_DOCS_PROMPT}\n\n${ISSUE_AGENT_PROMPT}` : SHARED_DOCS_PROMPT;
-}
 
 // Standing instruction for every non-master agent: how to put live widgets in
 // the strip above its terminal (spec 2026-10-22-agent-widgets-design.md). It
@@ -55,7 +36,8 @@ export function widgetsPrompt(dir: string, opts: { cli: string; pin?: boolean; s
     "Console widgets: you can show the user small live UIs in a strip above your terminal. Your widget folder is " +
       dir + "/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars).",
     "Files in a widget folder:",
-    '- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.',
+    '- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script or a service),"order":1,"historyMax":500,"service":"<name>"}.',
+    '- A widget of a service ("service" in meta.json): at each refresh the console reads the service and gives {name, state ("running"|"starting"|"stopped"|"failed"|"still-running"|"waiting"|"none"), since?, restarts, lastExit?, approvedAt?, log (the last 50 lines)} to the refresh script on stdin under the key "service", or writes it as data.json when the widget has no refresh script. Do not send an args key "service".',
     `- refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, ${envKey("WIDGET_DIR")}, ${envKey("AGENT_ID")}): ${opts.secrets ? widgetKeyLine(cli) : "read keys from files, not from env"}.`,
     "- data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json, status.json or faults.json: the console owns them.",
     "Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.",
@@ -79,7 +61,7 @@ export const TOKEN_RULES = [
 
 // The whole system prompt of a non-master agent. spawn.ts (create) and
 // recovery.ts (relaunch) both call it, so they always agree. Without the chief of
-// staff, repo agents keep the Docs text (plus the issue text for kind "issue") in front of it.
+// staff, an issue agent has the issue text in front of it.
 export type ChiefPromptOpts = { brain: string; cli: string };
 
 // An agent with its own copy of the repo (strong protection, design B): no GitHub login there.
@@ -132,12 +114,12 @@ export function agentPrompt(
   const noRemote = repo?.noRemote === true && !!rec.repo;
   const widgets = widgetsPrompt(join(widgetsRoot, rec.id), { cli: chief?.cli ?? chiefCli(process.cwd()), pin: !!chief, secrets: !!chief });
   const withMethod = method === true && !!rec.repo;
-  // With the chief of staff a page for the user goes in a ticket (queue paragraph): no Docs text.
-  const withDocs = rec.repo && !chief ? `${repoAgentPrompt(rec.kind)}\n\n${widgets}` : widgets;
+  // With the chief of staff the queue paragraph replaces the issue text.
+  const withIssue = rec.repo && !chief && rec.kind === "issue" ? `${ISSUE_AGENT_PROMPT}\n\n${widgets}` : widgets;
   const baseBranch = rec.baseBranch || "main";
   const pushBase = rec.repo && rec.clone === true && chief
-    ? `${withDocs}\n\n${noRemote ? cloneLocalPrompt(chief.cli, baseBranch) : clonePushPrompt(chief.cli, baseBranch)}`
-    : noRemote && chief && rec.repo ? `${withDocs}\n\n${localRepoPrompt(chief.cli, baseBranch)}` : withDocs;
+    ? `${withIssue}\n\n${noRemote ? cloneLocalPrompt(chief.cli, baseBranch) : clonePushPrompt(chief.cli, baseBranch)}`
+    : noRemote && chief && rec.repo ? `${withIssue}\n\n${localRepoPrompt(chief.cli, baseBranch)}` : withIssue;
   // The issues paragraph: only with the chief, a repo, and a remote.
   const base = chief && rec.repo && !noRemote ? `${pushBase}\n\n${issuesPrompt(chief.cli)}` : pushBase;
   // Chief of staff: base -> token rules -> merge rule -> queue paragraph -> reminders -> messages

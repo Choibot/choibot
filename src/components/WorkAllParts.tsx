@@ -7,7 +7,7 @@
 import { useEffect, useRef, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowRightIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
-import { KIND_NAME, afterId, prOf, rowWhen, workersText, type Goal, type Task, type WorkKind, type WorkStage } from "../lib/allWork";
+import { afterId, kindLook, prOf, rowWhen, workersText, type Goal, type KindRef, type OwnKind, type Task, type WorkStage } from "../lib/allWork";
 import s from "./WorkAll.module.css";
 
 function Svg({ size = 14, w = 1.5, children }: { size?: number; w?: number; children: ReactNode }) {
@@ -60,8 +60,17 @@ export function TaskMark({ t, place }: { t: Task; place: number }) {
   return <StageMark stage={r.stage} />;
 }
 
-export const KindPill = ({ kind }: { kind: WorkKind }) => <span className={s.kd} data-kind={kind}>{KIND_NAME[kind]}</span>;
-export const KindDot = ({ kind }: { kind: WorkKind }) => <i className={s.kdot} data-kind={kind} title={KIND_NAME[kind]} />;
+// A kind as a pill or a dot: a built-in kind has its own colour (data-kind), an added kind the
+// colour of its slot (data-kc); the name is plain text. An added kind that is not in the list: an
+// empty cell.
+export function KindPill({ kind, kinds }: { kind: KindRef; kinds: readonly OwnKind[] }) {
+  const l = kindLook(kind, kinds);
+  return l ? <span className={s.kd} data-kind={l.kind} data-kc={l.slot} title={l.slot ? l.name : undefined}>{l.name}</span> : <span />;
+}
+export function KindDot({ kind, kinds }: { kind: KindRef; kinds: readonly OwnKind[] }) {
+  const l = kindLook(kind, kinds);
+  return l ? <i className={s.kdot} data-kind={l.kind} data-kc={l.slot} title={l.name} /> : <span />;
+}
 export const GoalTag = ({ goal, frac }: { goal: Goal; frac: number }) => (
   <span className={s.goal}><Ring frac={frac} /><span>{goal.name}</span></span>
 );
@@ -73,6 +82,7 @@ export type RowCtx = {
   now: number; phone: boolean; narrow: boolean;
   one: boolean;                 // one lead is picked: a row shows no lead
   sel: string | null;           // the key of the task in the pane
+  kinds: readonly OwnKind[];    // the added kinds of the console
   place: Map<string, number>;   // lib/allWork places()
   goal(id: string | undefined): Goal | undefined;
   frac(id: string): number;     // how far a goal is
@@ -126,7 +136,7 @@ export function TaskRow({ t, c, noGoal }: { t: Task; c: RowCtx; noGoal?: boolean
     if (!c.one) parts.push(<Face key="a" area={t.area} />);
     if (r.stage === "you") parts.push(<TicketPill key="t" t={t} c={c} />);
     else {
-      if (r.kind) parts.push(<KindPill key="k" kind={r.kind} />);
+      if (r.kind && kindLook(r.kind, c.kinds)) parts.push(<KindPill key="k" kind={r.kind} kinds={c.kinds} />);
       if ((r.stage === "review" || (r.stage === "done" && !r.dropped)) && pr && pr.number !== null) parts.push(<span key="p" className={s.mono}>#{pr.number}</span>);
       if (r.held && (r.stage === "build" || r.stage === "review")) parts.push(<span key="h" className={s.warnT}>At a limit</span>);
       if (g && !noGoal) parts.push(<GoalTag key="g" goal={g} frac={c.frac(g.id)} />);
@@ -141,7 +151,8 @@ export function TaskRow({ t, c, noGoal }: { t: Task; c: RowCtx; noGoal?: boolean
   const cols = ["18px", "minmax(0,1fr)", c.narrow ? "minmax(0,176px)" : "minmax(0,232px)"];
   const goalCell = !c.narrow && !noGoal;
   if (goalCell) cols.push("minmax(0,184px)");
-  cols.push(c.narrow ? "8px" : "68px");
+  // The kind: 76 px holds the longest built-in name ("Marketing"); a longer added name ends in "…".
+  cols.push(c.narrow ? "8px" : "76px");
   if (!c.one) cols.push("24px");
   cols.push("42px");
   return (
@@ -149,7 +160,7 @@ export function TaskRow({ t, c, noGoal }: { t: Task; c: RowCtx; noGoal?: boolean
       {pick}
       <Detail t={t} c={c} />
       {goalCell && (g ? <GoalTag goal={g} frac={c.frac(g.id)} /> : <span />)}
-      {!r.kind ? <span /> : c.narrow ? <KindDot kind={r.kind} /> : <KindPill kind={r.kind} />}
+      {!r.kind ? <span /> : c.narrow ? <KindDot kind={r.kind} kinds={c.kinds} /> : <KindPill kind={r.kind} kinds={c.kinds} />}
       {!c.one && <Face area={t.area} />}
       {when}
     </div>

@@ -2,7 +2,7 @@
 // lead, the helper for tickets) on its pane, and its move to another login. A worker has the same
 // control in its Changes rail (AccountBar). On the desktop a button in the pane header shows the
 // short name of the login; on the phone the header has no room for it, so the "more" menu has one
-// row ("Claude login: <name>"). Both open the same list of logins (lib/loginPick.ts).
+// row ("Claude account: <name>"). Both open the same list of logins (lib/loginPick.ts).
 // The move is the paired user's (POST /api/agents/:id/account): a lead and the fleet master move
 // through the relaunch of the chief of staff and keep their conversations. moveGate says when a
 // move is on: not while the agent works on a login that works (a move then would cut its turn).
@@ -60,7 +60,7 @@ export function LoginPick({ agentId, status, className }: { agentId: string; sta
       <button
         type="button" className={s.btn} aria-haspopup="menu" aria-expanded={open} data-part="login-pick"
         onClick={() => { if (!open) void login.load(); setOpen((v) => !v); }}
-        title={`Claude login of this agent: ${name}${out ? (login.mine?.signedOut ? " (signed out)" : " (not logged in)") : ""}. Press to move it to another login.`}
+        title={`Claude account of this agent: ${name}${out ? (login.mine?.signedOut ? " (signed out)" : " (not signed in)") : ""}. Press to move it to another account.`}
       >
         {out && <i className={s.dot} aria-hidden />}
         <span className={s.name}>{loginButtonText(login)}</span>
@@ -115,17 +115,17 @@ export function LoginList({ agentId, status, login, within, onClose }: {
       setBusy(false);
     }
   };
-  const says = busy ? "Moving… The session starts again on the new login."
+  const says = busy ? "Moving… The session starts again on the new account."
     : note ? note.text
     : gate.note ?? "A move keeps the conversation of the agent.";
   return (
-    <div className={s.menu} ref={menuRef} role="menu" aria-label="Claude login of this agent">
-      <div className={s.head}>Claude login</div>
+    <div className={s.menu} ref={menuRef} role="menu" aria-label="Claude account of this agent">
+      <div className={s.head}>Claude account</div>
       {login.rows.map((r) => (
         <button
           key={r.id} type="button" role="menuitemradio" aria-checked={r.current} className={s.item}
           disabled={!r.pick || !gate.on || busy} onClick={() => void move(r.id)}
-          title={r.current ? "The login of this agent now" : r.pick ? "Move this agent to this login" : "Log in to it first in Settings, Claude accounts"}
+          title={r.current ? "The account of this agent now" : r.pick ? "Move this agent to this account" : "Sign in to it first in Settings, AI accounts"}
         >
           <span className={s.check} aria-hidden>{r.current && <CheckIcon size={12} />}</span>
           <span className={s.text}>

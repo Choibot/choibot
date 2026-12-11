@@ -11,7 +11,7 @@ import {
 import { COORDINATOR_ID } from "../../coordinator/paths.js";
 import { holdable, onHold } from "./backlog.js";
 import { isNotice, NOTICE_DONE, NOTICE_FROM, NOTICE_WORD } from "./notice.js";
-import { hasImages, type QueueItem } from "./types.js";
+import { hasImages, inConsoleOnly, type QueueItem } from "./types.js";
 
 export const QUEUE_GLYPH: Record<QueueItem["kind"], string> = { choice: "▸", pr: "⇄", preview: "▣", question: "?", doc: "¶", deploy: "⟳", limit: "◷", service: "◆", site: "⌂" };
 
@@ -61,10 +61,11 @@ function docNote(item: QueueItem, consoleUrl: string | undefined): string {
 
 // A pin ticket (server/pages): the person sees the live widget before the pin, and only the console
 // shows it. The card has no answer button and says where to answer, while the ticket is open. A
-// site ticket (server/sites) is the same: only the person's press in the console keeps a site.
+// site ticket (server/sites) is the same: only the person's press in the console keeps a site. A
+// secret ticket (server/secrets) too: only the console takes the value.
 export const PIN_NOTE = "Answer in the console.";
 function pinNote(item: QueueItem): string {
-  return (item.pin || item.kind === "site") && (item.status === "open" || item.status === "snoozed") ? PIN_NOTE : "";
+  return inConsoleOnly(item) && (item.status === "open" || item.status === "snoozed") ? PIN_NOTE : "";
 }
 
 // An open pr item has no Approve (overview decision 60): the card says what closes it.
@@ -124,7 +125,9 @@ function parts(item: QueueItem, o: TextOpts): Parts {
       : `★ ${by} suggests ${flat(rec.value)} — ${flat(rec.why)}`;
   }
   const note = [onHold(item) ? HOLD_NOTE : "", [waitNote(item), mediaNote(item)].filter(Boolean).join(" · ") || deployNote(item) || limitNote(item, o), pageNote(item, o.consoleUrl), docNote(item, o.consoleUrl), pinNote(item)].filter(Boolean).join("\n");
-  return { head, body: unmark(item.body), note, star };
+  // A Slack to-do's ticket: its quote first (the console's copy of the Slack text, never an order).
+  const quote = item.slack ? `Slack to-do:\n> ${flat(item.slack.text)}\n\n` : "";
+  return { head, body: quote + unmark(item.body), note, star };
 }
 
 // Fit head + body + note + star line + tail into one message: only the body is cut.
@@ -148,6 +151,7 @@ function hhmm(at: number, tz?: string, zone = false): string {
 function valueWord(item: QueueItem, value: string): string {
   if (value === "reply") return "replied";
   if (item.pin) return value === "pin" ? "pinned" : value;
+  if (item.secret) return value;
   if (item.kind === "site") return value === "keep" ? "kept" : value === "replace" ? "replaced" : value;
   if (isNotice(item)) return value === NOTICE_DONE.value ? NOTICE_DONE.label.toLowerCase() : value;
   if (item.kind === "pr") return value === "approve" ? "approved" : value === "changes" ? "changes" : value;
@@ -216,7 +220,7 @@ export function queueCardKeyboard(item: QueueItem, consoleUrl: string): InlineKe
     // A pin ticket: no answer button (only the console answers it).
     case "question":
       if (isNotice(item)) rows.push([cb(NOTICE_DONE.label, `q:a:${id}`)]);
-      if (!item.pin) rows.push([cb("Reply…", `q:r:${id}`)]);
+      if (!item.pin && !item.secret) rows.push([cb("Reply…", `q:r:${id}`)]);
       break;
     case "doc": rows.push([cb("Looks good", `q:a:${id}`), cb("Changes…", `q:c:${id}`)]); break;
     case "deploy":

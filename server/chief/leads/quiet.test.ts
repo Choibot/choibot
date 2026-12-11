@@ -20,7 +20,10 @@ const W = "9c0d1e2f-0000-0000-0000-000000000003";
 const X = "1a2b3c4d-0000-0000-0000-000000000001";
 const flush = () => new Promise((r) => setImmediate(r));
 
-function setup(o: { items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?: ThreadItem[]; failQueue?: boolean; label?: string } = {}) {
+function setup(o: {
+  items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?: ThreadItem[]; failQueue?: boolean; label?: string;
+  turnPr?: (rec: AgentRecord) => Promise<AgentRecord | null>;
+} = {}) {
   let t = 1_000_000;
   const clock = { now: () => t, add: (ms: number) => { t += ms; } };
   const hub = new EventHub();
@@ -45,6 +48,7 @@ function setup(o: { items?: Partial<QueueItem>[]; messaged?: Set<string>; turn?:
         explained: leadExplained({
           agents, queue, messaged: async (r) => (o.turn ? messagedInLastTurn(o.turn) : messaged.has(r.id)),
         }),
+        ...(o.turnPr ? { turnPr: o.turnPr } : {}),
       },
     },
   });
@@ -497,6 +501,124 @@ describe("a lead's digest: a pull request with no message", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// A worker that opened its PR itself (`gh pr create`, its own login): the console records it at the
+// end of the turn (turnPr, gh/turnpr.ts), and the line is the same as for a PR of the console's route.
+describe("a lead's digest: a pull request the worker opened itself (turnPr)", () => {
+  const PR = "https://github.com/o/app-shop/pull/12";
+  const LINE = `[events] agent-9c0d1e2f app-shop "Fix login" opened pull request #12 (${PR}) and sent you no message: check it`;
+  // turnPr as gh/turnpr.ts gives it: the saved record, with prAt for a new address.
+  const finder = (recs: Record<string, Partial<AgentRecord>>, prAt: number | "turn" = "turn") => {
+    const seen: AgentRecord[] = [];
+    const fn = async (rec: AgentRecord): Promise<AgentRecord | null> => {
+      seen.push({ ...rec });
+      Object.assign(recs[W], { prUrl: PR, prNumber: 12, prAt: prAt === "turn" ? (rec.turnAt ?? 0) + 1 : prAt });
+      return recs[W] as AgentRecord;
+    };
+    return { fn, seen };
+  };
+  const worker = (recs: Record<string, Partial<AgentRecord>>, o: Partial<AgentRecord> = {}) => {
+    Object.assign(recs[W], { label: "Fix login", turnAt: 900_000, ...o });
+  };
+
+  it("the end of the turn: turnPr is asked one time, and the line comes at once", async () => {
+    let f!: ReturnType<typeof finder>;
+    const x = setup({ turnPr: (r) => f.fn(r) });
+    f = finder(x.recs);
+    worker(x.recs);
+    await x.q.start();
+    await x.status(W, "running");
+    await x.status(W, "idle");
+    expect(f.seen.map((r) => r.id)).toEqual([W]);
+    expect(x.q.hasAlert()).toBe(true);
+    expect(x.q.digest()).toBe(LINE);
+    x.q.clear();
+    // The same turn ends again (done): turnPr may be asked, and no second line comes.
+    await x.status(W, "done");
+    expect(x.q.hasAlert()).toBe(false);
+    expect(await x.digest()).toBeNull();
+  });
+  it("not asked when the console recorded a PR in this turn (the PR route: as before)", async () => {
+    let asked = 0;
+    const x = setup({ turnPr: async () => { asked++; return null; } });
+    worker(x.recs, { prUrl: PR, prNumber: 12, prAt: 950_000 });
+    await x.q.start();
+    await x.status(W, "idle");
+    expect(asked).toBe(0);
+    expect(x.q.digest()).toBe(LINE);
+  });
+  it("not asked for an idle with no turn behind it: a resumed worker, no turnAt, a worker that waits for a login", async () => {
+    for (const o of [{ before: ["done"] as const, over: {} }, { before: [], over: { turnAt: undefined } },
+      { before: [], over: { waitsLogin: { until: null, prompt: "p" } } }]) {
+      let asked = 0;
+      const x = setup({ turnPr: async () => { asked++; return null; } });
+      worker(x.recs, o.over);
+      await x.q.start();
+      // The done ends a turn (it may be asked); the idle after it is a resume.
+      for (const st of o.before) await x.status(W, st);
+      await x.digest();
+      x.q.clear();
+      asked = 0;
+      await x.status(W, "idle");
+      expect(asked).toBe(0);
+      expect(x.q.hasAlert()).toBe(false);
+    }
+  });
+  it("no PR, a failed look, or the same address as before (the old prAt): the 15-minute rule only", async () => {
+    const cases: ((recs: Record<string, Partial<AgentRecord>>) => (r: AgentRecord) => Promise<AgentRecord | null>)[] = [
+      () => async () => null,
+      () => async () => { throw new Error("read failed"); },
+      (recs) => finder(recs, 800_000).fn,
+    ];
+    for (const c of cases) {
+      let fn!: (r: AgentRecord) => Promise<AgentRecord | null>;
+      const x = setup({ turnPr: (r) => fn(r) });
+      fn = c(x.recs);
+      worker(x.recs);
+      await x.q.start();
+      await x.status(W, "idle");
+      expect(x.q.hasAlert()).toBe(false);
+      expect(await x.digest()).toBeNull();
+      x.clock.add(BLOCKED_ALERT_MS);
+      expect(await x.digest()).toBe("[events] agent-9c0d1e2f app-shop waiting");
+    }
+  });
+  it("explained (a message to the lead, an open queue item): no line, as for a PR of the console's route", async () => {
+    for (const o of [{ messaged: new Set([W]) }, { items: [{ id: "qaaaaaaaa", agentId: W, status: "open" as const }] }]) {
+      let f!: ReturnType<typeof finder>;
+      const x = setup({ ...o, turnPr: (r) => f.fn(r) });
+      f = finder(x.recs);
+      worker(x.recs);
+      await x.q.start();
+      await x.status(W, "idle");
+      expect(f.seen).toHaveLength(1);
+      expect(x.q.hasAlert()).toBe(false);
+      expect(await x.digest()).toBeNull();
+    }
+  });
+  it("a new turn starts while turnPr looks: no line (the PR is of an older turn)", async () => {
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    let f!: ReturnType<typeof finder>;
+    const x = setup({ turnPr: async (r) => { await gate; return f.fn(r); } });
+    f = finder(x.recs);
+    worker(x.recs);
+    await x.q.start();
+    await x.status(W, "idle");
+    x.recs[W].turnAt = 2_000_000;
+    await x.status(W, "running");
+    release();
+    for (let i = 0; i < 3; i++) await flush();
+    expect(x.q.hasAlert()).toBe(false);
+    expect(await x.digest()).toBeNull();
+  });
+  it("leadQuiet passes turnPr to the queue; with none, none is asked", () => {
+    const base = { agents: { load: async () => null }, userPresent: () => false, queue: { list: async () => [] }, workspaceDir: "/nonexistent", messages: { lastAt: async () => undefined } };
+    const turnPr = async () => null;
+    expect(leadQuiet({ ...base, turnPr }).lead!.turnPr).toBe(turnPr);
+    expect(leadQuiet(base).lead!.turnPr).toBeUndefined();
   });
 });
 

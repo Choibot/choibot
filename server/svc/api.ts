@@ -1,7 +1,9 @@
 // server/svc/api.ts — the routes of the services. A worker agent proposes a service and reads;
 // a lead reads. The person alone (gateUser: an agent gets "pair required") starts a proposal,
-// says Not now, and stops, restarts, starts again or removes a service. No route reaches the
-// manager's restart that is not a press of the person.
+// says Not now, and stops, restarts, starts again or removes a service. An agent (a worker or a
+// lead) may ask for the restart of a running service (agent-restart, decision D2): that route and
+// the widget's service route (widgets/api.ts) are the only callers of the manager's one check,
+// restartNotByPerson (a try-restart of a running service; one agent restart in 10 minutes).
 //
 // Each path is a literal on `app`: the route walk of strong protection (chief/access.test.ts)
 // reads them here.
@@ -11,12 +13,12 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { gateRoute, gateUser, pairRequired, type ChiefGate } from "../chief/gate.js";
 import { SvcCtlError } from "./control.js";
-import { SvcRefused, type SvcManager } from "./manager.js";
+import { restartReply, SvcRefused, type SvcManager } from "./manager.js";
 import { SvcError } from "./store.js";
 
 export type SvcApiDeps = {
   gate: ChiefGate;
-  manager: Pick<SvcManager, "list" | "view" | "logs" | "propose" | "notNow" | "start" | "stop" | "restart" | "startAgain" | "remove">;
+  manager: Pick<SvcManager, "list" | "view" | "logs" | "propose" | "notNow" | "start" | "stop" | "restart" | "startAgain" | "remove" | "restartNotByPerson">;
   /**
    * Basic protection: the work folder of an agent (null: no such agent, or it has none). The
    * console reads the folder of a proposal itself, so the folder must be in it. null (strong
@@ -30,6 +32,7 @@ export const SVC_ERR = {
   proposal: "a proposal is { name, dir, about, argv, settings, memoryMb?, update }",
   start: "a start is { sha256 }",
   worker: "only a worker agent proposes a service",
+  agentRestart: "only an agent asks for a restart here; the person restarts on the Server page",
   folder: "the folder is not in your work folder",
   internal: "internal error",
 } as const;
@@ -119,6 +122,21 @@ export function registerSvcApi(app: FastifyInstance, d: SvcApiDeps): void {
     } catch (e) {
       return failed(req, reply, e);
     }
+  });
+
+  // ---- an agent asks for a restart (decision D2) ----
+
+  app.post("/api/svc/services/:name/agent-restart", async (req, reply) => {
+    if (!gateRoute(gate, reply)) return reply;
+    const caller = await gate.caller(req);
+    if ((caller.level !== "agent" && caller.level !== "lead") || !caller.agentId) {
+      return caller.agentHeaders || caller.level === "user" ? reply.code(403).send({ error: SVC_ERR.agentRestart }) : pairRequired(gate, reply);
+    }
+    const name = nameOf(req);
+    const r = await manager.restartNotByPerson(name, { agentId: caller.agentId });
+    log(`[services] agent-restart ${JSON.stringify(name).slice(1, -1)} by ${caller.agentId}: ${r}`);
+    const a = restartReply(r);
+    return reply.code(a.status).send(a.body);
   });
 
   // ---- the person's presses ----

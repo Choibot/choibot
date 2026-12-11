@@ -81,8 +81,10 @@ export function threadRows(items: Shown[], tickets: QueueItem[], now: number, da
 const KIND_WORD: Record<QueueItem["kind"], string> = { pr: "PR", preview: "Preview", choice: "Choice", question: "Question", deploy: "Deploy", limit: "Usage limit", service: "Service", doc: "Document", site: "Site" };
 // The release variant of the console's own ticket (server/update) is an Update.
 // A branch ticket (a repo on the server, no GitHub) is a Branch: only the shown word, the kind stays "pr".
+// A question that asks for a secret (server/chief/queue/types `secret`) is a Secret.
 export const kindWord = (i: QueueItem): string =>
-  (i.kind === "deploy" && i.deploy?.release ? "Update" : i.kind === "pr" && !!i.pr && "local" in i.pr ? "Branch" : isNotice(i) ? "Notice" : KIND_WORD[i.kind] ?? i.kind);
+  (i.kind === "deploy" && i.deploy?.release ? "Update" : i.kind === "pr" && !!i.pr && "local" in i.pr ? "Branch" : isNotice(i) ? "Notice"
+    : i.kind === "question" && i.secret ? "Secret" : KIND_WORD[i.kind] ?? i.kind);
 
 // What ended a service ticket. The console closes it as withdrawn, also after the person's Start.
 const SERVICE_ENDS = new Map<string | undefined, string>([
@@ -117,12 +119,15 @@ export function closedText(i: QueueItem): string {
   }
   const a = i.answer;
   if (!a) return "Closed";
-  // An answer of images and no text says how many (lib/answerImages), as the agent's line does.
+  // An answer of files and no text says how many (lib/answerImages), as the agent's line does.
   const n = a.images?.length ?? 0;
-  const text = a.text?.trim() || (n > 0 ? `${n} ${n === 1 ? "image" : "images"}` : "");
+  const text = a.text?.trim() || (n > 0 ? `${n} ${n === 1 ? "file" : "files"}` : "");
   let said: string;
   if (i.kind === "pr" || i.kind === "preview" || i.kind === "doc") {
     said = a.value === "approve" ? (i.kind === "pr" ? "Approved" : "Looks good") : `Changes requested${text ? `: ${text}` : ""}`;
+  } else if (i.kind === "question" && i.secret) {
+    // The words the agent got (server/chief/queue/lines.ts): "Saved NAME" or "No".
+    said = a.value === "saved" ? `Saved ${i.secret.name}` : "No";
   } else if (i.kind === "choice" && a.value !== "reply") {
     const label = i.choice?.options.find((o) => o.key === a.value)?.label;
     said = `${a.value}${label ? ` · ${label}` : ""}${text ? ` — ${text}` : ""}`;
@@ -147,4 +152,12 @@ export const closedAt = (i: QueueItem): number => (i.status !== "withdrawn" && i
 // page stays, so the user unpins it in the sidebar (sections.ts isPinKept). Never for a notice: its
 // answer went to nobody, so there is nothing to take back. Never for a site ticket: Keep or Replace
 // changed the kept sites and No deleted the offered copy (the server refuses it: SITE_NO_UNDO).
-export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean => !readOnly && undoable(i, now, undoMs) && !isPinKept(i) && !isNotice(i) && i.kind !== "site";
+// Never for a saved secret: the value is in the store (the server refuses it: SECRET_NO_UNDO).
+export const canUndo = (i: QueueItem, now: number, undoMs: number, readOnly: boolean): boolean =>
+  !readOnly && undoable(i, now, undoMs) && !isPinKept(i) && !isNotice(i) && i.kind !== "site" && !(i.secret && i.answer?.value === "saved");
+
+// The reply part of a card shows: a question always; another ticket that takes a reply when the user
+// opened it, or when it holds text, files, or the line on files left out (a drop from the chat's cover).
+export function replyShows(o: { canReply: boolean; open: boolean; question: boolean; draft: string; files: number; note: string | null }): boolean {
+  return o.canReply && (o.open || o.question || o.draft !== "" || o.files > 0 || o.note !== null);
+}

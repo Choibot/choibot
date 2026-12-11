@@ -22,9 +22,16 @@ export const TYPE_BY_EXT = Object.fromEntries(Object.entries(EXT_BY_TYPE).map(([
 // Other files go by the extension of their name: the client sends them as
 // application/octet-stream with ?ext=. The list is fixed and has no type a
 // browser runs (html, svg). The extension only picks an entry of this list:
-// the server makes the file name, the client gives no path.
-export const FILE_EXTS: ReadonlySet<string> = new Set(["pdf", "txt", "md", "csv", "tsv", "json", "log", "yaml", "yml"]);
+// the server makes the file name, the client gives no path. Only a picture is
+// ever served back (readUploadPicture): a PDF or a video never.
+export const VIDEO_EXTS: ReadonlySet<string> = new Set(["mp4", "mov", "webm"]);
+export const FILE_EXTS: ReadonlySet<string> = new Set(["pdf", "txt", "md", "csv", "tsv", "json", "log", "yaml", "yml", ...VIDEO_EXTS]);
+// A picture: up to 10 MB (the chat reads it back into memory).
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+// Another file (a PDF, a short screen video): up to 25 MB. The hosted door takes at most 32 MB in one
+// request and 64 MB of bodies of one session at one time; the client sends two files at a time.
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const uploadLimit = (ext: string): number => (FILE_EXTS.has(ext) ? MAX_FILE_BYTES : MAX_UPLOAD_BYTES);
 
 // The extension to save an upload under, or null for a type that is not allowed.
 export function uploadExt(contentType: string | undefined, ext: unknown): string | null {
@@ -41,7 +48,7 @@ const stem = (ext: string): string => (FILE_EXTS.has(ext) ? "file" : "screenshot
 
 // The exact form of a name that the save functions below write, <stem>-<time>-<n>.<ext>, with the
 // stem that fits the type; null for any other name. The clean-up (uploadSweep.ts) removes by it.
-const NAME_RE = /^(screenshot|file)-\d+-\d+\.([a-z]+)$/;
+const NAME_RE = /^(screenshot|file)-\d+-\d+\.([a-z0-9]+)$/;
 const PICTURE_EXTS: ReadonlySet<string> = new Set(Object.values(EXT_BY_TYPE));
 export function uploadName(name: string): { ext: string; picture: boolean } | null {
   const [, was, ext] = NAME_RE.exec(name) ?? [];

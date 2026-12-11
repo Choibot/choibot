@@ -25,7 +25,7 @@
 .av[data-size="36"] .st { width: 10px; height: 10px; }
 .av[data-size="12"] .st { display: none; }
 .d_turn { background: var(--turn); }
-.d_run { background: var(--run); }
-.d_ok { background: var(--ok); }
+.d_run { background: var(--ok); }
+.d_ok { background: var(--av-ring, var(--bg-0)); border: 1.5px solid var(--ok); }
 .d_err { background: var(--err); }
 .d_idle { background: var(--av-ring, var(--bg-0)); border: 1.5px solid var(--idle); }

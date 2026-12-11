@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { AgentExec } from "../agents/terminal.js";
 import { hardenedDeployment } from "../chief/hardened.js";
 import { maskSecrets } from "../secrets/mask.js";
+import { SvcCtlError } from "../svc/control.js";
+import type { SvcManager } from "../svc/manager.js";
 import { WidgetError } from "./errors.js";
 import { FAULT_GAP_MS, type FaultReport } from "./faults.js";
 import { entryOf, exists, listNames, mtimeOf, readCapped, readJsonSoft, removeTree, writeAtomic } from "./files.js";
@@ -27,10 +29,11 @@ import {
 // kind: "parts" when the folder has parts.json (the console draws the parts), else "html" (widget.html).
 // htmlMtime: the mtime of the look file (parts.json for kind parts, else widget.html).
 // kit: the version of the widget kit that meta.json asks for (kit.ts); always null for kind parts.
+// service: the name of the service in meta.json ("service"), or null.
 export type WidgetInfo = {
   id: string; kind: "html" | "parts"; title: string; width: WidgetWidth; height: number; chrome: boolean;
   autoRefresh: number | null; order: number; hasRefresh: boolean;
-  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null;
+  htmlMtime: number; dataMtime: number | null; kit: 1 | null; status: WidgetStatus | null; service: string | null;
 };
 // A full GET has kind, and html (kind html) or the checked parts (kind parts); a `since` GET has neither.
 // kit: only with html, and only when meta.json asks for the kit.
@@ -42,13 +45,23 @@ export type WidgetPayload = { kind?: "html" | "parts"; html?: string; kit?: KitS
 // runPass: the run passes of the secrets (server/secrets/pass.ts), set in index.ts only when the
 // chief core is on: a script's run gets a pass for its owner "widget:<agentId>/<widgetId>" and
 // ends it after the run, so that the script can use a secret by its name.
+// services: the snapshot of a service for a widget with "service" in meta.json (server/svc). A getter,
+// because the console makes the services after the widgets; undefined: this console has no services.
 export type StoreOpts = {
   timeoutMs?: number;
   drainMs?: number;
   agentExec?: AgentExec;
   keep?: (agentId: string) => Promise<ReadonlySet<string>>;
   runPass?: { make(owner: string, ttlMs: number): string; end(pass: string): boolean };
+  services?: () => WidgetServices | undefined;
 };
+export type WidgetServices = Pick<SvcManager, "snapshot" | "view" | "restartNotByPerson">;
+/** The key of the snapshot in the stdin of a service widget's refresh script; the args cannot use it. */
+export const SERVICE_KEY = "service";
+// The status line of a read that failed for another reason: a fixed line, because the error of the
+// file system can name a path of the console, and the line goes to status.json and the page.
+export const SERVICE_NO_ANSWER = "the service manager did not answer";
+export const NO_SERVICES = "this console has no services";
 export type ScriptRefresh = { data: unknown; status: WidgetStatus };
 // Spec "Script contract": at most 2 actions run at once per widget.
 export const MAX_ACTIONS = 2;
@@ -56,6 +69,13 @@ export const MAX_ACTIONS = 2;
 const HTML = "widget.html";
 const PARTS = "parts.json";
 export const NEEDS_HELPER = "widget scripts need the agent helper";
+
+// The args of a service widget's refresh: an object (or none), with no key SERVICE_KEY.
+export function serviceArgsProblem(args: unknown): string | null {
+  if (args === undefined || args === null) return null;
+  if (typeof args !== "object" || Array.isArray(args)) return "args: an object for a widget with a service";
+  return Object.hasOwn(args, SERVICE_KEY) ? `args: the key "${SERVICE_KEY}" is the console's for a widget with a service` : null;
+}
 
 export class WidgetStore {
   private locks = new KeyedLock();
@@ -131,7 +151,7 @@ export class WidgetStore {
     return {
       id: wid, kind: src.kind, title: layout.title, width: layout.width, height: layout.height, chrome: layout.chrome,
       autoRefresh: layout.autoRefresh, order: layout.order, hasRefresh, htmlMtime: src.mtime, dataMtime,
-      kit: src.kind === "html" ? layout.kit : null, status: status.last,
+      kit: src.kind === "html" ? layout.kit : null, status: status.last, service: layout.service,
     };
   }
 
@@ -238,13 +258,57 @@ export class WidgetStore {
     return p;
   }
 
+  // A widget with a service: its script's stdin is the args with the service's snapshot under
+  // SERVICE_KEY (the args cannot hold that key: 400). The snapshot comes from the console's own read
+  // of its user manager, never from the widget. No snapshot (no services, a failed read): the run
+  // fails as a script's failure does, and data.json stays.
+  private async serviceArgs(service: string | null, args: unknown): Promise<RunResult> {
+    if (service === null) return { ok: true, value: args ?? {} };
+    const own = serviceArgsProblem(args);
+    if (own) throw new WidgetError(400, own);
+    const snap = await this.snapshot(service);
+    return snap.ok ? { ok: true, value: { ...(args as object | undefined), [SERVICE_KEY]: snap.value } } : snap;
+  }
+
+  private async snapshot(service: string): Promise<RunResult> {
+    const services = this.opts.services?.();
+    if (!services) return { ok: false, error: NO_SERVICES };
+    try {
+      return { ok: true, value: await services.snapshot(service) };
+    } catch (e) {
+      return { ok: false, error: `the state of service ${service} could not be read: ${e instanceof SvcCtlError ? e.line : SERVICE_NO_ANSWER}` };
+    }
+  }
+
   private async runRefresh(agentId: string, wid: string, cwd: string, args: unknown): Promise<ScriptRefresh> {
     if (!isAgentId(agentId) || !isWidgetId(wid)) throw new WidgetError(404, "not found");
     const dir = this.dir(agentId, wid);
     const file = await resolveRunnable(dir, "refresh");
     if (!file) throw new WidgetError(400, "not runnable");
     this.requireHelper();
-    const res = await this.runWithPass(agentId, wid, { file, cwd, args: args ?? {}, dir, maxOut: LIMITS.refreshOut });
+    const before = await this.layout(dir, wid);
+    const input = await this.serviceArgs(before.service, args);
+    const res = input.ok
+      ? await this.runWithPass(agentId, wid, { file, cwd, args: input.value, dir, maxOut: LIMITS.refreshOut })
+      : input;
+    return this.writeRefresh(agentId, wid, res);
+  }
+
+  // A widget with a service and no refresh script: the snapshot is its data.json (and a history entry).
+  async refreshService(agentId: string, wid: string, args: unknown): Promise<ScriptRefresh> {
+    if (!isAgentId(agentId) || !isWidgetId(wid)) throw new WidgetError(404, "not found");
+    const { service } = await this.layout(this.dir(agentId, wid), wid);
+    if (service === null) throw new WidgetError(400, "this widget names no service");
+    const own = serviceArgsProblem(args);
+    if (own) throw new WidgetError(400, own);
+    return this.writeRefresh(agentId, wid, await this.snapshot(service));
+  }
+
+  // The writes of a refresh, under the widget's lock: data.json, history and status. The mode is
+  // "script" also for a service's snapshot with no script: the console made the data at once.
+  private async writeRefresh(agentId: string, wid: string, res: RunResult): Promise<ScriptRefresh> {
+    const mode = "script";
+    const dir = this.dir(agentId, wid);
     const layout = await this.layout(dir, wid);
     return this.locks.run(this.key(agentId, wid), async () => {
       // Deleted while the script ran: write nothing, so no folder comes back.
@@ -252,7 +316,7 @@ export class WidgetStore {
       const prev = await readStatus(dir);
       const at = Date.now();
       if (!res.ok) {
-        const status: WidgetStatus = { at, ok: false, mode: "script", error: res.error };
+        const status: WidgetStatus = { at, ok: false, mode, error: res.error };
         await writeStatus(dir, { ...prev, last: status });
         return { data: await readData(dir).catch(() => null), status };
       }
@@ -260,7 +324,7 @@ export class WidgetStore {
       // see this file as already in history.
       const mtime = await writeData(dir, res.value);
       await appendHistory(dir, { at, data: res.value }, layout.historyMax);
-      const status: WidgetStatus = { at, ok: true, mode: "script" };
+      const status: WidgetStatus = { at, ok: true, mode };
       await writeStatus(dir, { last: status, ingestedMtime: mtime });
       return { data: res.value, status };
     });

@@ -34,6 +34,9 @@ describe("detailActions", () => {
     expect(ids(item({}))).toEqual(["reply", "snooze", "withdraw"]);
     expect(ids(item({ recommend: rec }))).toEqual(["accept", "reply", "snooze", "withdraw"]);
   });
+  it("a Slack to-do's ticket: no Withdraw (its option Close does the same)", () => {
+    expect(ids(item({ agentId: "fleet-master", slack: { ref: "sk_abcdef", text: "Fix the report" } }))).toEqual(["reply", "snooze"]);
+  });
   it("a rule suggestion's reply is labelled Edit", () => {
     expect(detailActions(item({ agentId: "console", rule: { id: "r_aaaaa" } }), false)[0]).toMatchObject({ id: "reply", label: "Edit" });
     expect(detailActions(item({}), false)[0]).toMatchObject({ id: "reply", label: "Reply" });
@@ -197,5 +200,16 @@ describe("branchOf: the branch of a ticket with no PR url", () => {
     // The facts and the wait of a branch ticket stay as they are.
     expect(prFacts(local)).toEqual({ branch: "agent/x" });
     expect(prWait(local)).toEqual({ what: "branch agent/x", hint: "This item closes when the branch is merged.", open: "Open Reconcile", href: "/#agent=w1&reconcile" });
+  });
+});
+
+describe("a secret ticket's actions", () => {
+  const sec = item({ kind: "question", choice: undefined, secret: { name: "WEATHER_API_KEY" }, recommend: rec });
+  it("Save secret [s] · No [n], Snooze with no key, Withdraw; no reply, no accept; nothing read-only but Snooze", () => {
+    expect(detailActions(sec, false)).toEqual([
+      { id: "save", label: "Save secret", key: "s" }, { id: "no", label: "No", key: "n" }, { id: "snooze", label: "Snooze 1 h" }, { id: "withdraw", label: "Withdraw" },
+    ]);
+    expect(ids(sec, true)).not.toContain("save");
+    expect(ids(sec, true)).not.toContain("reply");
   });
 });

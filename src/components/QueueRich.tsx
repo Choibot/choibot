@@ -8,8 +8,10 @@
 import { useEffect, useMemo, useState } from "react";
 import type { QueueItem } from "../../server/chief/queue/types"; // type-only
 import { consoleFontFace } from "../lib/consoleFont";
-import { fetchRichPage, RICH_SANDBOX, RICH_TOKENS, richDoc, richHeight, type RichPageData } from "../lib/richTicket";
+import { startNewTab, TAB_BLOCKED } from "../lib/newTab";
+import { fetchRichPage, pageTabUrl, RICH_SANDBOX, RICH_TOKENS, richDoc, richFolded, richHeight, type RichPageData } from "../lib/richTicket";
 import { useTheme } from "../lib/theme";
+import { ExternalIcon } from "./SideIcons";
 import s from "./QueueRich.module.css";
 
 // The copy of a ticket's page never changes: one fetch for each ticket in a session.
@@ -24,12 +26,14 @@ function readTokens(): Record<string, string> {
   return Object.fromEntries(RICH_TOKENS.map((t) => [t, cs.getPropertyValue(t).trim()]));
 }
 
-/** Give it `key={item.id}`: one mount for one ticket. */
-export function RichPart({ item, className }: { item: QueueItem; className?: string }) {
+/** Give it `key={item.id}`: one mount for one ticket. `onFailed`: the page cannot be shown (the
+ * pane then shows the ticket's text). */
+export function RichPart({ item, className, onFailed }: { item: QueueItem; className?: string; onFailed?: () => void }) {
   const { theme } = useTheme();
   const [page, setPage] = useState<RichPageData | "failed" | null>(() => pages.get(item.id) ?? null);
   const [fonts, setFonts] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<"idle" | "busy" | "failed" | "blocked">("idle");
   useEffect(() => {
     let live = true;
     void consoleFontCss().then((css) => { if (live) setFonts(css); });
@@ -40,6 +44,7 @@ export function RichPart({ item, className }: { item: QueueItem; className?: str
     }
     return () => { live = false; };
   }, [item.id]);
+  useEffect(() => { if (page === "failed") onFailed?.(); }, [page, onFailed]);
   // A new theme makes a new page text (the colours are in it): the frame follows the theme switch.
   const doc = useMemo(
     () => (page && page !== "failed" && fonts !== null ? richDoc(page, { theme, tokens: readTokens(), fontCss: fonts }) : null),
@@ -47,18 +52,36 @@ export function RichPart({ item, className }: { item: QueueItem; className?: str
   );
   if (!item.html) return null;
   if (page === "failed") return <p className={`${s.failed} ${className ?? ""}`}>This ticket has a page, but it cannot be shown. The text above is the ticket.</p>;
-  const height = richHeight(page ? page.height : item.html.height, open);
+  const wish = page ? page.height : item.html.height;
+  const height = richHeight(wish, open);
+  // The tab opens in the press (lib/newTab.ts); it goes to the page when the key comes.
+  const openTab = () => {
+    if (tab === "busy") return;
+    const t = startNewTab();
+    if (!t) { setTab("blocked"); return; }
+    setTab("busy");
+    void pageTabUrl(item.id, theme).then((url) => {
+      if (url === null) t.close();
+      setTab(url !== null && t.go(url) ? "idle" : "failed");
+    });
+  };
   return (
     <div className={`${s.rich} ${className ?? ""}`} data-queue-rich="">
       <div className={s.head}>
         <span className={s.from} title="The agent wrote this page. Nothing in it can answer, merge or open a link: the buttons of the ticket are outside this frame.">
           From the agent <span className={s.sep} aria-hidden>·</span> view only
         </span>
+        <button type="button" className={s.expand} title="Opens the page in a new tab, with the same limits as here" aria-busy={tab === "busy"} onClick={openTab}>Open in a new tab<ExternalIcon size={10} /></button>
         <button type="button" className={s.expand} aria-expanded={open} onClick={() => setOpen((v) => !v)}>{open ? "Collapse" : "Expand"}</button>
       </div>
-      {doc === null
-        ? <div className={s.frame} style={{ height }} aria-busy="true" />
-        : <iframe className={s.frame} style={{ height }} sandbox={RICH_SANDBOX} srcDoc={doc} title="Page from the agent" referrerPolicy="no-referrer" />}
+      {tab !== "idle" && tab !== "busy" && <p className={s.tabFailed} role="status">{tab === "blocked" ? TAB_BLOCKED : "The page did not open in a new tab. Try again."}</p>}
+      <div className={s.body}>
+        {doc === null
+          ? <div className={s.frame} style={{ height }} aria-busy="true" />
+          : <iframe className={s.frame} style={{ height }} sandbox={RICH_SANDBOX} srcDoc={doc} title="Page from the agent" referrerPolicy="no-referrer" />}
+        {/* The fold cuts a tall page: a fade to the pane says that the page goes on. */}
+        {richFolded(wish, open) && <div className={s.fade} aria-hidden />}
+      </div>
     </div>
   );
 }

@@ -4,6 +4,7 @@ import type { QueueResult } from "./queue";
 import type { TabEvent, TabState } from "./queueState";
 import type { UseQueue } from "./useQueue";
 import { makeQueueRun, pinAnswerState, prCheckSource } from "./useQueueRun";
+import type { SecretSave } from "./secretAsk";
 
 const NOW = 5_000_000;
 const item = (o: Partial<QueueItem> = {}): QueueItem => ({
@@ -238,5 +239,41 @@ describe("pin: the person's answer to a pin ticket", () => {
     expect(events).toEqual([]);
     expect(reloads).toBe(0);
     expect(pinAnswerState("p7")).toEqual({ busy: false, error: "offline" });
+  });
+});
+
+describe("secret: Save secret on a secret ticket", () => {
+  const VALUE = "example-value";
+  const secItem = (id: string): QueueItem => item({ id, kind: "question", title: "Weather key", pr: undefined, secret: { name: "WEATHER_API_KEY" } });
+  const saved = (i: QueueItem): QueueItem => ({ ...i, status: "answered", answer: { value: "saved", text: "Saved WEATHER_API_KEY", by: "user", via: "tab", at: NOW }, updatedAt: NOW });
+  function make(results: SecretSave[]) {
+    const events: TabEvent[] = [];
+    const posts: unknown[][] = [];
+    const live = { current: { dispatch: (e: TabEvent) => { events.push(e); }, now: () => NOW, refresh: () => {} } };
+    const run = makeQueueRun(live, {
+      answer: async () => { throw new Error("no answer route for a save"); }, stamp: () => {},
+      postSecret: async (...a) => { posts.push(a); return results.shift()!; },
+    });
+    return { run, events, posts };
+  }
+  it("one POST to its own route, not optimistic; the answered item; no event holds the value", async () => {
+    const i = secItem("v1");
+    const f = make([{ ok: true, item: saved(i) }]);
+    expect(await f.run.secret(i, VALUE, false)).toEqual({ ok: true, item: saved(i) });
+    expect(f.posts).toEqual([["v1", VALUE, false]]);
+    expect(f.events).toEqual([{ t: "confirmed", item: saved(i), now: NOW }]);
+    expect(JSON.stringify(f.events)).not.toContain(VALUE);
+    expect(pinAnswerState("v1")).toEqual({ busy: false, error: null });
+  });
+  it("a refusal: the text at the buttons, the ticket stays open; answered elsewhere: the list takes the item", async () => {
+    const i = secItem("v2");
+    const f = make([{ ok: false, status: 409, error: "nameInUse" }, { ok: false, status: 409, error: "already answered", item: saved(i) }]);
+    expect(await f.run.secret(i, VALUE, false)).toMatchObject({ ok: false, error: "nameInUse" });
+    expect(f.events).toEqual([]);
+    expect(pinAnswerState("v2")).toEqual({ busy: false, error: "nameInUse" });
+    expect(await f.run.secret(i, VALUE, true)).toMatchObject({ ok: false, item: saved(i) });
+    expect(f.posts).toEqual([["v2", VALUE, false], ["v2", VALUE, true]]);
+    expect(f.events).toEqual([{ t: "confirmed", item: saved(i), now: NOW }]);
+    expect(JSON.stringify(pinAnswerState("v2"))).not.toContain(VALUE);
   });
 });

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { AccountInfo, ClaudeLoginView } from "./accounts";
 import {
   NOT_MY_ACCOUNT, ONE_OFFER, ONE_TOP, SIGN_IN_ONCE, cardView, confirmNote, doneCard, failedPress, hasOneSignIn, loginRowParts, loginSteps, oneDate,
-  oneDoneLine, oneMode, otherLogins, rowMeta, rowName, signOutTitle, signOutWords, waitCardLine,
+  oneDoneLine, oneMode, otherLogins, rowMeta, rowName, rowState, signOutWords, waitCardLine,
 } from "./oneSignIn";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -47,9 +47,9 @@ describe("the done card", () => {
 
   it("no one sign-in: today's done card", () => {
     expect(doneCard({ email: "ada@example.com", plan: "Max" })).toEqual({
-      line: "Logged in as ada@example.com. Plan: Max.",
-      quiet: "Not the right account? Press Log in again, and sign in with the other account on the page of Claude.",
-      press: "Log in again",
+      line: "Signed in as ada@example.com. Plan: Max.",
+      quiet: "Not the right account? Press Sign in again, and sign in with the other account on the page of Claude.",
+      press: "Sign in again",
     });
   });
 });
@@ -87,32 +87,45 @@ describe("the mode of the page", () => {
   });
 });
 
-describe("the row of the one sign-in in Settings, Claude accounts", () => {
+describe("the row of the one sign-in in Settings, AI accounts", () => {
   it("its name is the label, never the e-mail; the e-mail is in its quiet line", () => {
     expect(rowName(ONE())).toBe("Your lead and your helpers");
     expect(rowMeta(ONE({ agents: 2 }), NOW)).toBe("ada@example.com · 2 agents");
     expect(rowMeta(ONE({ email: null }), NOW)).toBe("");
-    expect(signOutTitle(ONE())).toBe("Sign out");
   });
 
-  it("another row: today's name, quiet line and sign-out title", () => {
+  it("the one state badge of a row", () => {
+    expect(rowState({ loggedIn: true, signedOut: false })).toBe("Signed in");
+    expect(rowState({ loggedIn: false, signedOut: true })).toBe("Signed out");
+    expect(rowState({ loggedIn: false, signedOut: false })).toBe("Not signed in");
+    expect(rowState({ loggedIn: true, use: { session: 100, week: 20, atLimit: true, until: null } })).toBe("At its limit");
+  });
+
+  it("a row at its limit: the badge says so, the quiet line keeps the time and the agents", () => {
+    const until = new Date(2026, 11, 9, 19, 38).getTime();
+    const a = acct("login-2", { agents: 1, use: { session: 100, week: 17, atLimit: true, until } });
+    expect(rowState(a)).toBe("At its limit");
+    expect(rowMeta(a, new Date(2026, 11, 9, 15, 0).getTime())).toBe("until 19:38 · 1 agent");
+    expect(rowMeta({ ...a, use: { ...a.use!, until: null } }, until)).toBe("1 agent");
+  });
+
+  it("another row: today's name and quiet line", () => {
     const a = acct("login-2", { agents: 1, use: { session: 40, week: 10, atLimit: false, until: null } });
     expect(rowName(a)).toBe("login-2@example.com");
     expect(rowMeta(a, NOW)).toBe("5-hour window 40% · week 10% · 1 agent");
-    expect(signOutTitle(a)).toBe("Sign out of login-2@example.com");
   });
 
   it("the one row: no default tag, no Make default, no Log in again, no Remove; Log in when signed out; Sign out", () => {
     expect(loginRowParts(ONE(), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: null, remove: false, signOut: true });
-    expect(loginRowParts(ONE({ loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Log in", remove: false, signOut: false });
+    expect(loginRowParts(ONE({ loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Sign in", remove: false, signOut: false });
   });
 
   it("the other rows: today's parts", () => {
-    expect(loginRowParts(acct("default"), "default")).toEqual({ defaultTag: true, makeDefault: false, logIn: "Log in again", remove: false, signOut: true });
-    expect(loginRowParts(acct("login-2"), "default")).toEqual({ defaultTag: false, makeDefault: true, logIn: "Log in again", remove: false, signOut: true });
-    expect(loginRowParts(acct("login-2", { loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Log in", remove: true, signOut: false });
-    expect(loginRowParts(acct("persistent", { persistent: true }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Log in again", remove: false, signOut: true });
-    expect(loginRowParts(acct("persistent", { persistent: true, loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Log in", remove: false, signOut: false });
+    expect(loginRowParts(acct("default"), "default")).toEqual({ defaultTag: true, makeDefault: false, logIn: "Sign in again", remove: false, signOut: true });
+    expect(loginRowParts(acct("login-2"), "default")).toEqual({ defaultTag: false, makeDefault: true, logIn: "Sign in again", remove: false, signOut: true });
+    expect(loginRowParts(acct("login-2", { loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Sign in", remove: true, signOut: false });
+    expect(loginRowParts(acct("persistent", { persistent: true }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Sign in again", remove: false, signOut: true });
+    expect(loginRowParts(acct("persistent", { persistent: true, loggedIn: false }), "default")).toEqual({ defaultTag: false, makeDefault: false, logIn: "Sign in", remove: false, signOut: false });
   });
 });
 
@@ -166,6 +179,6 @@ describe("the text of the sign-out confirm", () => {
   });
 
   it("another row: today's text", () => {
-    expect(confirmNote(acct("login-2"), { n: 0, mode: "none" }, undefined, ENDS)).toBe("Your server forgets this login. To use it again, log in again on this page.");
+    expect(confirmNote(acct("login-2"), { n: 0, mode: "none" }, undefined, ENDS)).toBe("Your server forgets this account until you sign in again.");
   });
 });

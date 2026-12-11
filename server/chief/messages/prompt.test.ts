@@ -17,7 +17,7 @@ const C = "CLI";
 const chief = { cli: C, brain: "" };
 const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://x", CHIEF_AGENT_UID: "1500", AGENT_HOME_ROOT: "/h" };
 const TWO = { ...HARD, CHIEF_PERSISTENT_UID: "1600" };
-const MASTER = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
+const MASTER = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC", fileExists: () => true };
 const COORD = { dataDir: "/data/coordinator", chief };
 const LEAD = { area: "app-shop", charter: "Own the app.", repos: ["app-shop"], cli: C, brain: "", chiefDir: "/chief", env: {} };
 const role = roleById("research")!;

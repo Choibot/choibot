@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fetchRichPage, RICH_BASE_CSS, RICH_CSP, RICH_SANDBOX, RICH_TOKENS, richDoc, richHeight } from "./richTicket";
+import { fetchRichPage, pageTabUrl, RICH_BASE_CSS, RICH_CSP, RICH_SANDBOX, RICH_TOKENS, richDoc, richFolded, richFullHeight, richHeight } from "./richTicket";
 
 const TOKENS = Object.fromEntries(RICH_TOKENS.map((t) => [t, "#111112"]));
 // The agent's page: the srcdoc of the frame inside the console's outer page, as a browser reads it.
@@ -49,6 +49,28 @@ describe("richDoc", () => {
   });
 });
 
+describe("richDoc for a tab of its own", () => {
+  const page = { css: ".a{}", html: "<p>x</p>", height: 900 };
+  it("the same two pages and walls; the title is text after the policy; the page is a centred column", () => {
+    const doc = richDoc(page, { theme: "dark", tokens: TOKENS, tab: { title: "  Plan <script>x</script> &\n  more " } });
+    expect(doc.startsWith(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${RICH_CSP}"><title>Plan &lt;script&gt;x&lt;/script&gt; &amp; more</title><style>`)).toBe(true);
+    expect(doc).toContain(`<iframe sandbox="${RICH_SANDBOX}" srcdoc="`);
+    expect(doc).not.toContain("<script");
+    expect(inner(doc)).toContain("body{max-width:840px;margin:0 auto;");
+    // The tab scrolls the page in the frame: the frame is the tab's full height, with no fold.
+    expect(doc).toContain("iframe{display:block;width:100%;height:100%;border:0}");
+  });
+  it("an empty title gives a plain name", () => {
+    expect(richDoc(page, { theme: "light", tokens: TOKENS, tab: { title: " \n " } })).toContain("<title>Page from the agent</title>");
+  });
+  it("in the Queue: no title, no column, and the inner frame is the page's full height (the fold cuts it, with no scroll bar)", () => {
+    const doc = richDoc(page, { theme: "dark", tokens: TOKENS });
+    expect(doc).not.toContain("<title>");
+    expect(inner(doc)).not.toContain("max-width:840px");
+    expect(doc).toContain("iframe{display:block;width:100%;height:100%;min-height:900px;border:0}");
+  });
+});
+
 describe("richHeight", () => {
   it("the agent's wish or the default, capped until the user expands it", () => {
     expect(richHeight(undefined, false)).toBe("360px");
@@ -58,6 +80,34 @@ describe("richHeight", () => {
     expect(richHeight(10, false)).toBe("80px");
     expect(richHeight(99999, true)).toBe("max(2000px, 80vh)");
     expect(richHeight(Number.NaN, false)).toBe("360px");
+  });
+  it("richFullHeight and richFolded: the fade shows only on a folded page taller than the cap", () => {
+    expect(richFullHeight(undefined)).toBe(360);
+    expect(richFullHeight(5000)).toBe(2000);
+    expect(richFolded(900, false)).toBe(true);
+    expect(richFolded(900, true)).toBe(false);
+    expect(richFolded(480, false)).toBe(false);
+    expect(richFolded(undefined, false)).toBe(false);
+  });
+});
+
+describe("pageTabUrl", () => {
+  const res = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const KEY = "a".repeat(64);
+  it("posts the theme only, with the user token, and gives the one-use address", async () => {
+    const fetch = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => res(200, { url: `/page-tab/${KEY}` }));
+    expect(await pageTabUrl("qabcdefgh", "light", { fetch, storage: { getItem: () => "tok" } })).toBe(`/page-tab/${KEY}`);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe("/api/queue/qabcdefgh/page/tab");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({ theme: "light" });
+  });
+  it("null for a refusal, a network error and an address of another form", async () => {
+    const at = (url: unknown) => pageTabUrl("qabcdefgh", "dark", { fetch: async () => res(200, { url }), storage: null });
+    expect(await pageTabUrl("qabcdefgh", "dark", { fetch: async () => res(403, {}), storage: null })).toBeNull();
+    expect(await pageTabUrl("qabcdefgh", "dark", { fetch: async () => { throw new Error("x"); }, storage: null })).toBeNull();
+    for (const bad of ["https://example.com/page-tab/" + KEY, "//example.com/" + KEY, `/page-tab/${KEY}?x`, `/page-tab/${KEY.toUpperCase()}`, "javascript:alert(1)", 1, null])
+      expect(await at(bad)).toBeNull();
   });
 });
 

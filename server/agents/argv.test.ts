@@ -13,14 +13,13 @@ import { chiefCli } from "../chief/paths.js";
 import { coordinatorSystemPrompt } from "../coordinator/prompt.js";
 import { FLEET_MASTER_ID } from "../master/paths.js";
 import { fleetMasterSystemPrompt } from "../master/prompt.js";
-import { buildClaudeArgs, SHARED_DOCS_PROMPT, ISSUE_AGENT_PROMPT, TOKEN_RULES, issuesPrompt, repoAgentPrompt, agentPrompt, clonePushPrompt, cloneLocalPrompt, localRepoPrompt, widgetsPrompt } from "./argv.js";
+import { buildClaudeArgs, ISSUE_AGENT_PROMPT, TOKEN_RULES, issuesPrompt, agentPrompt, clonePushPrompt, cloneLocalPrompt, localRepoPrompt, widgetsPrompt } from "./argv.js";
 import { buildMethodWorker } from "./method.js";
 
-describe("SHARED_DOCS_PROMPT", () => {
-  it("names the manifest and the self-contained artifact rule", () => {
-    expect(SHARED_DOCS_PROMPT).toContain(".choibot/docs.json");
-    expect(SHARED_DOCS_PROMPT).toContain("self-contained");
-    expect(buildClaudeArgs({ systemPrompt: SHARED_DOCS_PROMPT }, {})).toContain(`--append-system-prompt=${SHARED_DOCS_PROMPT}`);
+describe("ISSUE_AGENT_PROMPT", () => {
+  it("forbids the menu tool and goes in as the system prompt", () => {
+    expect(ISSUE_AGENT_PROMPT).toContain("Never use the AskUserQuestion tool");
+    expect(buildClaudeArgs({ systemPrompt: ISSUE_AGENT_PROMPT }, {})).toContain(`--append-system-prompt=${ISSUE_AGENT_PROMPT}`);
   });
 });
 
@@ -89,15 +88,6 @@ describe("buildClaudeArgs", () => {
   });
 });
 
-describe("repoAgentPrompt", () => {
-  it("is the shared-docs prompt for a normal agent", () => {
-    expect(repoAgentPrompt(undefined)).toBe(SHARED_DOCS_PROMPT);
-  });
-  it("appends the issue prompt after the shared-docs prompt for an issue agent", () => {
-    expect(repoAgentPrompt("issue")).toBe(`${SHARED_DOCS_PROMPT}\n\n${ISSUE_AGENT_PROMPT}`);
-    expect(ISSUE_AGENT_PROMPT).toContain("Never use the AskUserQuestion tool");
-  });
-});
 
 describe("widgetsPrompt", () => {
   const PARTS = "Use parts for a state, a form or a button: write parts.json (the layout) and data.json (the values) in the widget folder, with no widget.html. Run `CLI widget parts` one time for the list, and `CLI widget check <id>` after each change.";
@@ -184,23 +174,24 @@ describe("agentPrompt", () => {
   const tail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: chiefCli(process.cwd()) });
   // With the chief the widgets text has the secret key sentence and ends with the pin ticket sentence.
   const chiefTail = (id: string) => widgetsPrompt(`/data/widgets/${id}`, { cli: "C", pin: true, secrets: true });
-  it("repo agent: docs prompt, then the widgets prompt for its own folder", () => {
-    expect(agentPrompt({ id: "a1", repo: "/r" }, root)).toBe(`${SHARED_DOCS_PROMPT}\n\n${tail("a1")}`);
+  it("repo agent: the widgets prompt for its own folder, and no text of a Docs view", () => {
+    const p = agentPrompt({ id: "a1", repo: "/r" }, root);
+    expect(p).toBe(tail("a1"));
+    expect(p).not.toContain("docs.json");
   });
-  it("issue agent: docs, issue, then widgets", () => {
+  it("issue agent: issue, then widgets", () => {
     expect(agentPrompt({ id: "i1", repo: "/r", kind: "issue" }, root))
-      .toBe(`${SHARED_DOCS_PROMPT}\n\n${ISSUE_AGENT_PROMPT}\n\n${tail("i1")}`);
+      .toBe(`${ISSUE_AGENT_PROMPT}\n\n${tail("i1")}`);
   });
   it("workspace agent: widgets only", () => {
     expect(agentPrompt({ id: "w1", repo: "" }, root)).toBe(tail("w1"));
   });
-  it("with chief: widgets (no Docs text), the token rules, NO_MERGE_RULE, the queue paragraph, the reminders, the messages, then the secrets block, for worker, issue and workspace", () => {
+  it("with chief: widgets, the token rules, NO_MERGE_RULE, the queue paragraph, the reminders, the messages, then the secrets block, for worker, issue and workspace", () => {
     for (const rec of [{ id: "a1", repo: "/r" }, { id: "i1", repo: "/r", kind: "issue" }, { id: "w1", repo: "" }]) {
       const withChief = agentPrompt(rec, root, { brain: "", cli: "C" });
       const iss = rec.repo ? `${issuesPrompt("C")}\n\n` : "";
       expect(withChief).toBe(`${chiefTail(rec.id)}\n\n${iss}${TOKEN_RULES}\n\n${NO_MERGE_RULE}\n\n${queueAgentPrompt("C")}\n\n${remindAgentPrompt("C")}\n\n## Messages\n${msgPrompt("C")}\n\n${secretsBrief("C")}`);
       expect(withChief).not.toContain(ISSUE_AGENT_PROMPT);
-      expect(withChief).not.toContain(SHARED_DOCS_PROMPT);
       expect(withChief.indexOf("queue withdraw")).toBeGreaterThan(withChief.indexOf(NO_MERGE_RULE));
       expect(withChief).toContain('{"pr": {"branch": "<your branch>"}}');
       expect(withChief).toContain(".choibot/previews/<topic>-<n>.png");
@@ -420,7 +411,7 @@ describe("the secrets block of the brief", () => {
   const BLOCK = secretsBrief(C);
   const HARD = { CHIEF_ENABLED: "1", CHIEF_USER_AUTH: "log", CHIEF_CONSOLE_URL: "http://x", CHIEF_AGENT_UID: "1500", AGENT_HOME_ROOT: "/h" };
   const TWO = { ...HARD, CHIEF_PERSISTENT_UID: "1600" };
-  const MASTER = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC" };
+  const MASTER = { repoDir: "/repo", masterDataDir: "/data/master", claudeBin: "/bin/claude", cronDataDir: "/data/cron", timeZone: "UTC", fileExists: () => true };
   const LEAD = { area: "app-shop", charter: "Own the app.", repos: ["app-shop"], cli: C, brain: "", chiefDir: "/chief" };
   const research = roleById("research")!;
   const WORKER = { id: "w1", repo: "/ws/app" };
@@ -466,7 +457,10 @@ describe("the secrets block of the brief", () => {
   it.each(Object.entries(chiefOn()))("chief on, %s: the block one time, right after the Messages part", (_name, p) => {
     expect(p.split(BLOCK)).toHaveLength(2);
     expect(p.split("secret run NAME [NAME…]")).toHaveLength(2);
-    expect(p.split("Settings › Secrets.")).toHaveLength(3);
+    expect(p.split("Settings › Secrets.")).toHaveLength(2);
+    // A missing secret: the agent asks for it with a secret ticket (the user types the value there).
+    expect(p.split('question ticket with `"secret":{"name":"NAME"}`')).toHaveLength(2);
+    expect(p).not.toContain("to add it in Settings › Secrets");
     // Between the Messages part and the block: the messages text, at most one line of its own
     // (a worker's report line, the master's terminal line), and one blank line. No heading.
     const head = `## Messages\n${msgPrompt(C)}`;

@@ -256,6 +256,16 @@ describe("deriveView", () => {
   });
 });
 
+describe("added kinds in the view", () => {
+  it("a row keeps a built-in kind and an added kind that is in the facts; a gone added kind is dropped", () => {
+    let f = withItem({ kind: "marketing" });
+    f = ok(addItem(f, { title: "Two", origin: "lead", kind: "k1", now: NOW }));
+    f = ok(addItem(f, { title: "Three", origin: "lead", kind: "k2", now: NOW }));
+    const kinds = (v: WorkView) => v.next.map((r) => [r.id, r.kind ?? "-"]);
+    expect(kinds(deriveView("console", f, facts({ kinds: ["k1"] })))).toEqual([["w1", "marketing"], ["w2", "k1"], ["w3", "-"]]);
+    expect(kinds(deriveView("console", f, facts()))).toEqual([["w1", "marketing"], ["w2", "-"], ["w3", "-"]]);
+  });
+});
 describe("nest", () => {
   const PR2 = "https://github.com/o/r/pull/202";
   const answer = (at: number, value = "approve"): QueueItem["answer"] => ({ value, by: "user", via: "tab", at });
@@ -329,7 +339,7 @@ describe("nest", () => {
     expect(s).not.toContain("login-secret");
     expect(s).not.toContain("login-other-secret");
     expect(Object.keys(n.workers[0]!).sort()).toEqual(["dot", "held", "id", "label", "open", "tickets", "word"]);
-    expect(n.workers[0]).toMatchObject({ dot: "err", word: "its Claude login is signed out", held: true });
+    expect(n.workers[0]).toMatchObject({ dot: "err", word: "its Claude account is signed out", held: true });
   });
 
   it("a strip has at (createdAt); only a pr ticket has prNumber", () => {

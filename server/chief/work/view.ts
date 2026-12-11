@@ -7,9 +7,10 @@ import { closedText } from "../../../src/lib/threadTickets.js";
 import type { AgentRecord } from "../../agents/store.js";
 import { onHold, snoozeDue } from "../queue/backlog.js";
 import type { QueueItem } from "../queue/types.js";
+import { isKind } from "./ops.js";
 import { DAY_MS } from "./text.js";
 import type {
-  Facts, Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkFile, WorkGroup, WorkItem, WorkRow, WorkStage, WorkView,
+  Facts, KindRef, Nest, NestWorker, NotWorkRow, PrMark, SortRow, Strip, WorkFile, WorkGroup, WorkItem, WorkRow, WorkStage, WorkView,
 } from "./types.js";
 
 const DONE_SHOW_MS = 7 * DAY_MS;
@@ -159,6 +160,9 @@ export function stageOf(item: WorkItem, facts: Facts): WorkStage {
 // The goal of an item, only when it is a goal that exists.
 const goalOf = (item: WorkItem, facts: Facts): string | undefined =>
   item.goal !== undefined && facts.goals?.includes(item.goal) ? item.goal : undefined;
+// The kind of an item: a built-in kind, or an own kind only when it exists.
+const kindOf = (item: WorkItem, facts: Facts): KindRef | undefined =>
+  item.kind !== undefined && (isKind(item.kind) || facts.kinds?.includes(item.kind)) ? item.kind : undefined;
 
 export function unsorted(f: WorkFile, facts: Facts): QueueItem[] {
   const covered = new Set<string>();
@@ -197,6 +201,7 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
   // (the test of nestOf).
   const held = itemOpen(item) && openAgents.length > 0 && openAgents.every((a) => limitWord(a) !== null);
   const goal = goalOf(item, facts);
+  const kind = kindOf(item, facts);
   const prNo = prs.find((p) => p.number !== null)?.number ?? null;
   let line = "";
   const facts_: string[] = [];
@@ -228,7 +233,7 @@ function row(item: WorkItem, group: WorkGroup, f: WorkFile, facts: Facts, nest: 
 
   return {
     id: item.id, title: item.title, ...(item.note ? { note: item.note } : {}), origin: item.origin, group,
-    ...(item.kind ? { kind: item.kind } : {}), ...(goal ? { goal } : {}),
+    ...(kind ? { kind } : {}), ...(goal ? { goal } : {}),
     stage: stageOf(item, facts), stepAt: item.stepAt,
     ...(held ? { held: true as const } : {}),
     ...(openTicket ? { ticket: { id: openTicket.id, title: openTicket.title } } : {}),

@@ -224,7 +224,7 @@ describe("the Work list section", () => {
   ];
   const sort = 'An answered ticket with no item comes to "To sort". Link it (`C work link`), keep it (`C work add` with "from"), or dismiss it with one line for the user (`C work dismiss`).';
   const done = "`C work done` when it is done. `C work drop` with a reason when it is not wanted. A note (`C work set`) says what blocks an item.";
-  const labels = 'Give each item a kind ("kind": feature, bug, infra or chore) and, when it serves one, a goal of the user ("goal": "g2"; `C work goals` lists them; only the user makes a goal), in `C work add` or `C work set`.';
+  const labels = 'Give each item a kind ("kind": feature, bug, infra, chore, marketing, research, design or admin; `C work kinds` lists the rest, and `C work kinds add` adds one only when no kind fits) and, when it serves one, a goal of the user ("goal": "g2"; `C work goals` lists them; only the user makes a goal), in `C work add` or `C work set`.';
   const want = (add: string) => ["## Work list", ...tail, add, sort, done, labels].join("\n");
   const role = roleById("research")!;
   const rbase = { ...base, repos: [], charter: "CH", role, env: {} };

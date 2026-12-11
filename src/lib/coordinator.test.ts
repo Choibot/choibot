@@ -27,7 +27,7 @@ describe("the Coordinator that waits for the second sign-in", () => {
     expect(coordinatorTone("waits-sign-in")).toBe("off");
   });
   it("a wait for a login that was signed out in Settings says so, not the second sign-in", () => {
-    expect(coordinatorLine(v({ waitsLogin: true }))).toBe("Waits for its sign-in · it starts again when you log in again in Settings, Claude accounts");
+    expect(coordinatorLine(v({ waitsLogin: true }))).toBe("Waits for its sign-in · it starts again when you sign in again in Settings, AI accounts");
   });
   it("the one sign-in: it starts by itself after your Claude sign-in, for both waits", () => {
     expect(coordinatorLine(v({}), undefined, true)).toBe("Waits for your Claude sign-in · it starts by itself after your Claude sign-in");

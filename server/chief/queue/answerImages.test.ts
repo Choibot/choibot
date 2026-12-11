@@ -5,8 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_UPLOAD_BYTES } from "../../agents/upload.js";
-import { ANSWER_IMAGE_RE, ANSWER_IMAGES_MAX, DRAFT_MAX_AGE_MS, DRAFT_RE, DRAFTS_MAX, answerKeeps, checkNames, pruneDrafts, saveDraft, takeDrafts } from "./answerImages.js";
+import { MAX_FILE_BYTES, MAX_UPLOAD_BYTES } from "../../agents/upload.js";
+import { ANSWER_IMAGE_RE, ANSWER_IMAGES_MAX, ANSWER_TYPE_REFUSED, DRAFT_MAX_AGE_MS, DRAFT_RE, DRAFTS_MAX, answerFileType, answerKeeps, checkNames, pruneDrafts, saveDraft, takeDrafts } from "./answerImages.js";
 import { formatAnswerLine } from "./lines.js";
 import type { Answer, QueueItem } from "./types.js";
 import { ANSWER_IMAGES_MAX as CLIENT_MAX } from "../../../src/lib/answerImages.js";
@@ -14,6 +14,11 @@ import { ANSWER_IMAGES_MAX as CLIENT_MAX } from "../../../src/lib/answerImages.j
 export const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png-body")]);
 export const GIF = Buffer.from("GIF89a gif-body");
 const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("jpg-body")]);
+const PDF = Buffer.from("%PDF-1.7\n%body\n%%EOF\n");
+const iso = (brand: string): Buffer => Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from(`ftyp${brand}`), Buffer.from("mdat-body")]);
+const MP4 = iso("isom"), MOV = iso("qt  ");
+const ebml = (doc: string): Buffer => Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84]), Buffer.from(doc), Buffer.from("segment-body")]);
+const WEBM = ebml("webm");
 // The real clock: a draft's age is its file time.
 const NOW = Date.now();
 
@@ -75,16 +80,61 @@ describe("saveDraft: one image of an answer, kept as a draft of its ticket", () 
   });
 });
 
+describe("answer files: a PDF and a short video too", () => {
+  it("answerFileType: the type from the bytes only", () => {
+    expect([PNG, JPG, GIF, PDF, MP4, iso("mp42"), MOV, WEBM].map(answerFileType)).toEqual(["png", "jpg", "gif", "pdf", "mp4", "mp4", "mov", "webm"]);
+    // An ISO file that is a picture (HEIC, AVIF), a Matroska file that is not WebM, a page, text: none.
+    for (const bad of [iso("heic"), iso("avif"), ebml("matroska"), Buffer.from("<!doctype html><script>x</script>"), Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"), Buffer.from("hello"), PDF.subarray(0, 4)]) {
+      expect(answerFileType(bad)).toBeNull();
+    }
+  });
+  it("saveDraft takes a PDF, an MP4, a MOV and a WebM; the server makes the name from the bytes", async () => {
+    for (const [buf, ext] of [[PDF, "pdf"], [MP4, "mp4"], [MOV, "mov"], [WEBM, "webm"]] as const) {
+      const name = await draft(buf);
+      expect(name).toMatch(DRAFT_RE);
+      expect(name.endsWith(`.${ext}`)).toBe(true);
+    }
+    expect(await saveDraft(dir, iso("heic"), NOW)).toEqual({ ok: false, code: 415, error: ANSWER_TYPE_REFUSED });
+  });
+  it("the limits: a picture up to 10 MB, a PDF or a video up to 25 MB; the line names the limit", async () => {
+    expect(await saveDraft(dir, Buffer.concat([PNG, Buffer.alloc(MAX_UPLOAD_BYTES)]), NOW)).toEqual({ ok: false, code: 413, error: "too large (max 10 MB)" });
+    const video = Buffer.concat([MP4, Buffer.alloc(MAX_FILE_BYTES - MP4.length)]);
+    expect((await saveDraft(dir, video, NOW)).ok).toBe(true);
+    expect(await saveDraft(dir, Buffer.concat([video, Buffer.alloc(1)]), NOW)).toEqual({ ok: false, code: 413, error: "too large (max 25 MB)" });
+  });
+  it("takeDrafts gives the agent a file path (file-….pdf, file-….mov); the kept names are never served", async () => {
+    const pdf = await draft(PDF), mov = await draft(MOV);
+    const r = await takeDrafts(dir, [pdf, mov], 2, { id: "a1", worktree: wt, repo: wt });
+    if (!r.ok) throw new Error(r.error);
+    expect(r.images.map((x) => x.name)).toEqual(["a2-1.pdf", "a2-2.mov"]);
+    expect(r.images[0]!.path).toMatch(/^\.choibot\/uploads\/file-\d+-\d+\.pdf$/);
+    expect(r.images[1]!.path).toMatch(/^\.choibot\/uploads\/file-\d+-\d+\.mov$/);
+    expect(readFileSync(join(wt, r.images[1]!.path))).toEqual(MOV);
+    // The media route serves the pictures that an answer keeps, and nothing else.
+    const item = { answer: { images: r.images }, history: [] };
+    expect(answerKeeps(item, "a2-1.pdf")).toBe(false);
+    expect(answerKeeps(item, "a2-2.mov")).toBe(false);
+  });
+  it("a draft whose bytes are not of its name's type any more is refused before any copy", async () => {
+    const pdf = await draft(PDF);
+    writeFileSync(join(dir, "d-eeeeeeeeeeeeeeee.mp4"), Buffer.from("<html>"));
+    const save = vi.fn(async () => "x");
+    expect(await takeDrafts(dir, [pdf, "d-eeeeeeeeeeeeeeee.mp4"], 1, { id: "a1", worktree: wt, repo: wt }, { save })).toMatchObject({ ok: false, code: 409 });
+    expect(save).not.toHaveBeenCalled();
+  });
+});
+
 describe("checkNames: what an answer may name", () => {
   it("draft names only (the server's pattern), at most four, each once", () => {
     expect(checkNames(undefined)).toEqual({ ok: true, names: [] });
     expect(checkNames(["d-0123456789abcdef.png"])).toEqual({ ok: true, names: ["d-0123456789abcdef.png"] });
     expect(checkNames("d-0123456789abcdef.png")).toEqual({ ok: false, error: "images must be a list" });
     const five = [0, 1, 2, 3, 4].map((n) => `d-${String(n).repeat(16)}.png`);
-    expect(checkNames(five)).toMatchObject({ ok: false, error: `at most ${ANSWER_IMAGES_MAX} images in one answer` });
-    expect(checkNames(["d-0123456789abcdef.png", "d-0123456789abcdef.png"])).toMatchObject({ ok: false, error: "an image is named twice" });
-    for (const bad of ["../d-0123456789abcdef.png", "/tmp/x.png", ".choibot/uploads/screenshot-1-0.png", "a1-1.png", "d-0123456789ABCDEF.png", "d-0123456789abcdef.svg", "d-0123456789abcdef.png/", 7]) {
-      expect(checkNames([bad])).toMatchObject({ ok: false, error: "images must be the names of uploaded images" });
+    expect(checkNames(five)).toMatchObject({ ok: false, error: `at most ${ANSWER_IMAGES_MAX} files in one answer` });
+    expect(checkNames(["d-0123456789abcdef.png", "d-0123456789abcdef.png"])).toMatchObject({ ok: false, error: "a file is named twice" });
+    expect(checkNames(["d-0123456789abcdef.pdf", "d-0123456789abcdef.webm"]).ok).toBe(true);
+    for (const bad of ["../d-0123456789abcdef.png", "/tmp/x.png", ".choibot/uploads/screenshot-1-0.png", "a1-1.png", "d-0123456789ABCDEF.png", "d-0123456789abcdef.svg", "d-0123456789abcdef.html", "d-0123456789abcdef.png/", 7]) {
+      expect(checkNames([bad])).toMatchObject({ ok: false, error: "images must be the names of uploaded files" });
     }
   });
   it("the client's limit is the server's", () => {
@@ -178,9 +228,9 @@ describe("the lines that the agent gets", () => {
   });
   it("no text: the header says how many; the same for other on a choice and a change request", () => {
     expect(formatAnswerLine(mk(), ans({ images: BASIC }))).toBe(
-      "[queue q7k2m9x1a] question: (2 images)\n  .choibot/uploads/screenshot-1764100000000-0.png\n  .choibot/uploads/screenshot-1764100000000-1.jpg");
+      "[queue q7k2m9x1a] question: (2 files)\n  .choibot/uploads/screenshot-1764100000000-0.png\n  .choibot/uploads/screenshot-1764100000000-1.jpg");
     const choice = mk({ kind: "choice", choice: { options: [{ key: "A", label: "x" }] } });
-    expect(formatAnswerLine(choice, ans({ images: STRONG }))).toBe("[queue q7k2m9x1a] choice: other: (1 image)\n  /srv/choibot/agent-homes/uploads/a1/screenshot-1764100000000-0.png");
+    expect(formatAnswerLine(choice, ans({ images: STRONG }))).toBe("[queue q7k2m9x1a] choice: other: (1 file)\n  /srv/choibot/agent-homes/uploads/a1/screenshot-1764100000000-0.png");
     const pr = mk({ kind: "pr", pr: { url: "https://github.com/o/r/pull/3", number: 3 } });
     expect(formatAnswerLine(pr, ans({ value: "changes", text: "the button", images: STRONG }))).toBe(
       "[queue q7k2m9x1a] pr: changes requested: the button\n  /srv/choibot/agent-homes/uploads/a1/screenshot-1764100000000-0.png");

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../chief/queue/types.js";
-import { openSiteIds, siteDropReason, watchSiteTickets } from "./ticket.js";
+import { liveDropReason, openSiteIds, siteDropReason, watchSiteTickets } from "./ticket.js";
 import { SiteStore } from "./store.js";
 
 let dir: string, store: SiteStore;
@@ -62,5 +62,52 @@ describe("the end of a site ticket", () => {
     expect(await store.sweep(ids)).toBe(1);
     expect(existsSync(join(store.root, open.id))).toBe(true);
     expect(existsSync(join(store.root, orphan.id))).toBe(false);
+  });
+});
+
+// A live example on a ticket of another kind: its copy is never kept, so every end deletes it.
+describe("the end of a ticket with a live example", () => {
+  const withLive = (liveId: string, o: Partial<QueueItem> = {}): QueueItem =>
+    ({ ...ticket("s00000009"), kind: "question", site: undefined, live: { id: liveId, files: 1 }, ...o } as QueueItem);
+
+  it("why the copy goes: any end of the ticket once it is closed; never while open or snoozed", () => {
+    expect(liveDropReason(withLive("s00000001"))).toBeNull();
+    expect(liveDropReason(withLive("s00000001", { status: "snoozed" }))).toBeNull();
+    expect(liveDropReason(withLive("s00000001", { ...answered("A"), closedAt: 9 }))).toBe("answered");
+    expect(liveDropReason(withLive("s00000001", { status: "withdrawn", closedAt: 9 }))).toBe("withdrawn");
+    expect(liveDropReason(withLive("s00000001", { status: "withdrawn", lastError: "agent-gone", closedAt: 9 }))).toBe("withdrawn: agent-gone");
+    expect(liveDropReason({ ...withLive("s00000001", { ...answered("A"), closedAt: 9 }), live: undefined } as QueueItem)).toBeNull();
+  });
+
+  it("an answer that can still be undone keeps the copy: an undo finds it again", () => {
+    expect(liveDropReason(withLive("s00000001", answered("A")))).toBeNull();
+    expect(liveDropReason(withLive("s00000001", { status: "auto", answer: { value: "A", by: "master", via: "tab", at: 2 } }))).toBeNull();
+    expect([...openSiteIds([withLive("s00000001", answered("A"))])]).toEqual(["s00000001"]);
+    expect([...openSiteIds([withLive("s00000001", { ...answered("A"), closedAt: 9 })])]).toEqual([]);
+  });
+
+  it("the hub listener keeps the copy while the ticket is open and deletes it at the end", async () => {
+    const a = await offer();
+    const on = watchSiteTickets(store);
+    on({ type: "queue", item: withLive(a.id) });
+    on({ type: "queue", item: withLive(a.id, { status: "snoozed" }) });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(join(store.root, a.id))).toBe(true);
+    on({ type: "queue", item: withLive(a.id, answered("A")) });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(join(store.root, a.id))).toBe(true);
+    on({ type: "queue", item: withLive(a.id, { ...answered("A"), closedAt: 9 }) });
+    await vi.waitFor(() => expect(existsSync(join(store.root, a.id))).toBe(false));
+  });
+
+  it("the open tickets name their live copies too, so the sweep at start keeps them", async () => {
+    const site = await offer();
+    const live = await offer();
+    const ended = await offer();
+    const ids = openSiteIds([ticket(site.id), withLive(live.id), withLive(ended.id, { status: "withdrawn", closedAt: 9 })]);
+    expect([...ids].sort()).toEqual([site.id, live.id].sort());
+    expect(await store.sweep(ids)).toBe(1);
+    expect(existsSync(join(store.root, live.id))).toBe(true);
+    expect(existsSync(join(store.root, ended.id))).toBe(false);
   });
 });

@@ -24,6 +24,9 @@ export type SiteTicket = {
   files: number; bytes: number; names: string[]; pictures: number; fonts: number;
   warnings: SiteWarning[]; checks: number; topLinks: number;
 };
+/** A live example on a ticket of another kind: `id` names its offered copy in the sites store
+ *  (copied as a site's, server/sites/copy.ts), `files` is its file count. */
+export type LiveExample = { id: string; files: number };
 export type Answer = {
   value: string; text?: string; by: "user" | "master"; via: "tab" | "telegram" | "cli";
   at: number; ruleIds?: string[]; confidence?: number; images?: AnswerImage[];
@@ -75,10 +78,24 @@ export type QueueItem = {
   /** A pin ticket only (a question): the agent asks the person to keep this widget of its own as a
    *  page in the sidebar (server/pages). Only the person answers it, with pin or no. */
   pin?: { widget: string };
+  /** A secret ticket only (a question): the agent asks the person for the value of the secret NAME
+   *  (server/secrets). The part never holds a value: the person types it in the console, and it goes
+   *  from there to the secrets store only (server/secrets/api.ts POST /api/queue/:id/secret). Only
+   *  the person answers it, with Save secret ("saved") or No. */
+  secret?: { name: string; note?: string };
   /** A site ticket only (server/sites): the frozen copy of a folder of web files that the agent
    *  offers. The files are in the console's sites store (SitesStore), never in the item. Only the
    *  person answers it, from the console tab: keep (or replace, with `replaces`) or no. */
   site?: SiteTicket;
+  /** A live example (any kind but site, never a pin or a Slack ticket): a frozen copy of a folder
+   *  of web files that the person opens in a new tab. It never answers the ticket; the copy goes
+   *  at the end of the ticket (server/sites/ticket.ts). */
+  live?: LiveExample;
+  /** A Slack to-do only (server/slack): the fleet master's ticket for one to-do that the user added
+   *  in Slack. `text` is the to-do's own text (other people's text), put here by the console, never
+   *  by the agent; the last option is the console's "Close" (the to-do stays in Slack). Only the person
+   *  answers it; after the yes the console marks the to-do done in Slack. */
+  slack?: { ref: string; text: string; permalink?: string; due?: number; /** The area of option A's lead. */ lead?: string };
   recommend?: { value: string; why: string; ruleIds: string[]; by: string; at: number };
   answer?: Answer; history: Answer[];
   delivery?: Delivery;
@@ -105,6 +122,9 @@ export type QueueItem = {
 // audit lines and digest lines exist only for these (spec §5.7).
 export type AgentItem = QueueItem & { kind: QueueKind };
 export const isAgentItem = (i: QueueItem): i is AgentItem => isAgentKind(i.kind) && i.agentId !== CONSOLE_AGENT_ID;
+// A ticket that only the person answers, and only in the console: a pin, a site and a secret
+// ticket. No Telegram answer, no auto answer, no recommend, no answer of the fleet master.
+export const inConsoleOnly = (i: Pick<QueueItem, "kind" | "pin" | "secret">): boolean => !!i.pin || !!i.secret || i.kind === "site";
 // A "Make this a rule?" item of the console (brain/suggest.ts). Only the user answers it.
 export const isRuleSuggestion = (i: QueueItem): boolean => i.agentId === CONSOLE_AGENT_ID && i.kind === "choice" && typeof i.rule?.id === "string";
 // True for an item that shows images: a preview item, or a pr item that carries the screenshots

@@ -12,6 +12,7 @@ import { makeGate } from "../gate.js";
 import type { QueueItem } from "../queue/types.js";
 import { LEAD_GONE, registerWorkApi } from "./api.js";
 import { GOALS_FILE, GOAL_ERR, GOALS_MAX, GoalStore } from "./goals.js";
+import { KINDS_FILE, KindStore } from "./kinds.js";
 import { WorkStore } from "./store.js";
 import { contextText } from "./text.js";
 import type { AllWork, Goal, WorkFile, WorkRow, WorkView } from "./types.js";
@@ -53,6 +54,7 @@ let app: FastifyInstance;
 let user: Record<string, string>;
 let notify: ReturnType<typeof vi.fn>;
 let goals: GoalStore;
+let kinds: KindStore;
 let logs: string[];
 // The removal of a lead (chief/leads/remove.ts): removedAt on its record, and its area out of the live list.
 let live: string[];
@@ -73,12 +75,13 @@ beforeEach(async () => {
   notify = vi.fn();
   logs = [];
   goals = new GoalStore({ file: join(dir, GOALS_FILE), now: () => NOW, log: () => {} });
+  kinds = new KindStore({ file: join(dir, KINDS_FILE), now: () => NOW, log: () => {} });
   app = Fastify();
   registerWorkApi(app, {
     gate: makeGate({ misconfigured: null, userAuth: "log", deps: { devices, agents } }),
     store: new WorkStore({ leadsDir: join(dir, "leads"), now: () => NOW }),
     agents, queue: { list: async () => TICKETS, get: async (id) => TICKETS.find((t) => t.id === id) ?? null },
-    areas: async () => live, notify, cli: "tool", now: () => NOW, log: (s) => { logs.push(s); }, goals,
+    areas: async () => live, notify, cli: "tool", now: () => NOW, log: (s) => { logs.push(s); }, goals, kinds,
   });
 });
 afterEach(async () => { await app.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -165,6 +168,8 @@ const USER_ROUTES: [string, unknown][] = [
   ["/api/work-goals", { name: "New goal" }],
   ["/api/work-goals/g1", { name: "Other name" }],
   ["/api/work-goals/g1/remove", {}],
+  ["/api/work-kinds", { name: "Sales" }],
+  ["/api/work-kinds/k1/remove", {}],
   ["/api/work/app/items/w1/top", {}],
   ["/api/work/app/order", { ids: ["w1"] }],
   ["/api/work/app/items/w1/drop", {}],
@@ -175,9 +180,11 @@ const USER_ROUTES: [string, unknown][] = [
 describe("the user's routes", () => {
   it("a lead token, a worker token, the master and no caller get 403 on each; the files do not change", async () => {
     await post("/api/work-goals", user, { name: "Sign-up in one minute" });
-    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", goal: "g1" });
+    await post("/api/work-kinds", user, { name: "Legal" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", goal: "g1", kind: "k1" });
     const before = readFileSync(join(dir, "leads", "app", "work.json"), "utf8");
     const goalsBefore = readFileSync(join(dir, GOALS_FILE), "utf8");
+    const kindsBefore = readFileSync(join(dir, KINDS_FILE), "utf8");
     for (const [url, body] of USER_ROUTES) {
       for (const h of [hdr("lead-app"), hdr("lead-other"), hdr("agent-1"), hdr("fleet-master"), {}]) {
         expect((await post(url, h, body)).statusCode, url).toBe(403);
@@ -185,6 +192,8 @@ describe("the user's routes", () => {
     }
     expect(readFileSync(join(dir, "leads", "app", "work.json"), "utf8")).toBe(before);
     expect(readFileSync(join(dir, GOALS_FILE), "utf8")).toBe(goalsBefore);
+    expect(readFileSync(join(dir, KINDS_FILE), "utf8")).toBe(kindsBefore);
+    expect(JSON.parse(before).items[0].kind).toBe("k1");
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -461,13 +470,18 @@ describe("labels by a lead", () => {
     await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
     const before = file();
     for (const r of [await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: "epic" }),
-      await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: "Bug" }),
+      await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: "k1" }), // the form of an added kind, but no such kind
       await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: 7 }), // not a string: the same line
       await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: ["bug"] })]) {
       expect(r.statusCode).toBe(400);
-      expect(r.json().error).toBe("kind must be one of: feature, bug, infra, chore");
+      expect(r.json().error).toBe("kind must be one of: feature, bug, infra, chore, marketing, research, design, admin, or an added kind (`tool work kinds` lists them)");
     }
     expect(file()).toEqual(before);
+  });
+  it("a built-in kind by its name in any case is stored as its id", async () => {
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
+    const r = await post("/api/lead-work/items/w1", hdr("lead-app"), { kind: "Marketing" });
+    expect([r.statusCode, r.json().item.kind]).toEqual([200, "marketing"]);
   });
   it("a goal not in the list: the line names the goals, or says that only the user makes one", async () => {
     await post("/api/lead-work/items", hdr("lead-app"), { title: "A" });
@@ -570,14 +584,14 @@ describe("labels by the user", () => {
     const before = file();
     expect((await post("/api/work/app/items/w1", user, {})).statusCode).toBe(400);
     const k = await post("/api/work/app/items/w1", user, { kind: "epic" });
-    expect([k.statusCode, k.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore"]);
+    expect([k.statusCode, k.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore, marketing, research, design, admin, or an added kind (`tool work kinds` lists them)"]);
     const g = await post("/api/work/app/items", user, { title: "B", goal: "g5" });
     expect([g.statusCode, g.json().error]).toEqual([400, 'goal must be one of: g1 "Fewer bugs"']);
     // Not a string: the same lines. Two faults, or a fault of another key: the general line.
     const g7 = await post("/api/work/app/items/w1", user, { goal: 7 });
     expect([g7.statusCode, g7.json().error]).toEqual([400, 'goal must be one of: g1 "Fewer bugs"']);
     const k7 = await post("/api/work/app/items", user, { title: "B", kind: 7 });
-    expect([k7.statusCode, k7.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore"]);
+    expect([k7.statusCode, k7.json().error]).toEqual([400, "kind must be one of: feature, bug, infra, chore, marketing, research, design, admin, or an added kind (`tool work kinds` lists them)"]);
     expect((await post("/api/work/app/items/w1", user, { kind: 7, goal: 7 })).json().error).toBe("the body is not valid");
     expect((await post("/api/work/app/items", user, { title: 7, kind: 7 })).json().error).toBe("the body is not valid");
     expect(notify).not.toHaveBeenCalled();
@@ -681,7 +695,7 @@ describe("GET /api/work with labels", () => {
     const r = await get("/api/work", user);
     expect(r.statusCode).toBe(200);
     const all = r.json() as AllWork;
-    expect(Object.keys(all)).toEqual(["areas", "goals", "leads"]);
+    expect(Object.keys(all)).toEqual(["areas", "goals", "kinds", "leads"]);
     expect(all.leads).toContain("app");
     expect(all.goals).toEqual([{ id: "g1", name: "Sign-up in one minute", madeAt: NOW }]);
     const v = all.areas.find((a) => a.area === "app")!;
@@ -699,15 +713,87 @@ describe("GET /api/work with labels", () => {
 describe("the access lists", () => {
   const keys = (r: readonly { route: string }[]) => r.map((x) => x.route);
   it("each new route is on the right list, with no target", () => {
-    const leadRoutes = ["GET /api/lead-work", "GET /api/lead-work/goals", "POST /api/lead-work/items", "POST /api/lead-work/items/:id", "POST /api/lead-work/items/:id/link",
+    const leadRoutes = ["GET /api/lead-work", "GET /api/lead-work/goals", "GET /api/lead-work/kinds", "POST /api/lead-work/kinds", "POST /api/lead-work/items", "POST /api/lead-work/items/:id", "POST /api/lead-work/items/:id/link",
       "POST /api/lead-work/items/:id/done", "POST /api/lead-work/items/:id/drop", "POST /api/lead-work/dismiss/:ticket"];
     for (const k of leadRoutes) expect(LEAD_RULES.find((r) => r.route === k), k).toEqual({ route: k });
     for (const k of ["GET /api/work", "GET /api/work/:area"]) expect(keys(MASTER_RULES)).toContain(k);
   });
   it("no USER route is on the lead, master or worker list", () => {
-    const user = USER_ROUTES.map(([u]) => u.replace("/app/", "/:area/").replace("/w1", "/:id").replace("/g1", "/:id").replace("/q1a2b3c4d", "/:ticket"));
+    const user = USER_ROUTES.map(([u]) => u.replace("/app/", "/:area/").replace("/w1", "/:id").replace("/g1", "/:id").replace("/k1", "/:id").replace("/q1a2b3c4d", "/:ticket"));
     const all = new Set([...keys(LEAD_RULES), ...keys(MASTER_RULES), ...keys(WORKER_RULES)]);
     for (const u of user) expect(all.has(`POST ${u}`), u).toBe(false);
-    expect([...all].filter((k) => k.startsWith("POST /api/work/") || k.startsWith("POST /api/work-goals"))).toEqual([]);
+    expect([...all].filter((k) => k.startsWith("POST /api/work/") || k.startsWith("POST /api/work-goals") || k.startsWith("POST /api/work-kinds"))).toEqual([]);
+  });
+});
+
+describe("added kinds", () => {
+  const kindsOf = async () => (await get("/api/lead-work/kinds", hdr("lead-app"))).json() as { builtIn: string[]; kinds: { id: string; name: string; color: number }[] };
+  it("a lead lists all kinds and adds one; a worker cannot", async () => {
+    expect(await kindsOf()).toEqual({ builtIn: ["feature", "bug", "infra", "chore", "marketing", "research", "design", "admin"], kinds: [] });
+    const a = await post("/api/lead-work/kinds", hdr("lead-app"), { name: "Sales" });
+    expect([a.statusCode, a.json().kind]).toEqual([200, { id: "k1", name: "Sales", color: 1, madeAt: NOW }]);
+    expect((await kindsOf()).kinds.map((k) => [k.id, k.name, k.color])).toEqual([["k1", "Sales", 1]]);
+    const w = await post("/api/lead-work/kinds", hdr("agent-1"), { name: "Ops" });
+    expect([w.statusCode, w.json().error]).toEqual([403, "leads only"]);
+    expect((await get("/api/lead-work/kinds", hdr("agent-1"))).statusCode).toBe(403);
+    expect((await kinds.list()).map((k) => k.name)).toEqual(["Sales"]);
+    expect(notify).not.toHaveBeenCalled();
+  });
+  it("the limits: plain lines, and no change", async () => {
+    await post("/api/lead-work/kinds", hdr("lead-app"), { name: "Sales" });
+    const said = async (name: unknown, by: Record<string, string> = hdr("lead-app")) => {
+      const r = await post(by === user ? "/api/work-kinds" : "/api/lead-work/kinds", by, { name });
+      return [r.statusCode, r.json().error];
+    };
+    expect(await said("")).toEqual([400, "a kind name is 1 to 20 characters"]);
+    expect(await said("x".repeat(21))).toEqual([400, "a kind name is 1 to 20 characters"]);
+    expect(await said("Two\nlines")).toEqual([400, "a kind name is one line"]);
+    expect(await said("SALES")).toEqual([400, "there is a kind with this name"]);
+    expect(await said("design", user)).toEqual([400, "there is a kind with this name"]);
+    expect(await said("K7")).toEqual([400, "a kind name cannot be a kind id (k1, k2, ...)"]);
+    expect(await said(7)).toEqual([400, "a kind name is 1 to 20 characters"]);
+    for (let i = 2; i <= 24; i++) await kinds.add(`Kind ${i}`);
+    expect(await said("One more", user)).toEqual([400, "there are 24 added kinds: remove one first"]);
+    expect((await kinds.list()).length).toBe(24);
+  });
+  it("a lead labels an item with an added kind by its id or its name; the row and the text show the id", async () => {
+    await post("/api/work-kinds", user, { name: "Sales" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "sales" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: "k1" });
+    expect(file().items.map((i) => i.kind)).toEqual(["k1", "k1"]);
+    const all = (await get("/api/work", user)).json() as AllWork;
+    expect(all.kinds?.map((k) => k.name)).toEqual(["Sales"]);
+    const v = all.areas.find((a) => a.area === "app")!;
+    expect([...v.work, ...v.next].map((r) => r.kind)).toEqual(["k1", "k1"]);
+    const one = (await get("/api/work/app", user)).json() as WorkView;
+    expect(one.kinds?.map((k) => k.id)).toEqual(["k1"]);
+    const text = (await get("/api/lead-work", hdr("lead-app"))).json().text as string;
+    expect(text).toContain("k1");
+    expect(text).not.toContain("Sales");
+  });
+  it("the user removes an added kind: its items have no kind, the rest stays; a second remove is 404", async () => {
+    await post("/api/work-kinds", user, { name: "Sales" });
+    await post("/api/work-kinds", user, { name: "Legal" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "k1", goal: undefined });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "B", kind: "k2" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "C", kind: "bug" });
+    await post("/api/lead-work/items", hdr("lead-other"), { title: "D", kind: "k1" });
+    const r = await post("/api/work-kinds/k1/remove", user);
+    expect([r.statusCode, r.json()]).toEqual([200, { ok: true }]);
+    expect(file().items.map((i) => [i.title, i.kind])).toEqual([["A", undefined], ["B", "k2"], ["C", "bug"]]);
+    expect(file("other").items.map((i) => i.kind)).toEqual([undefined]);
+    expect((await kinds.list()).map((k) => k.id)).toEqual(["k2"]);
+    expect((await post("/api/work-kinds/k1/remove", user)).statusCode).toBe(404);
+    // A lead cannot remove a kind; the next kind gets a new id.
+    expect((await post("/api/work-kinds/k2/remove", hdr("lead-app"))).statusCode).toBe(403);
+    expect((await post("/api/work-kinds", user, { name: "Sales" })).json().kind.id).toBe("k3");
+  });
+  it("a kind id that is gone and still on an item (as when its file could not be cleared): the view hides it", async () => {
+    await post("/api/work-kinds", user, { name: "Sales" });
+    await post("/api/lead-work/items", hdr("lead-app"), { title: "A", kind: "k1" });
+    await kinds.remove("k1");
+    expect(file().items[0]!.kind).toBe("k1");
+    const v = ((await get("/api/work", user)).json() as AllWork).areas.find((a) => a.area === "app")!;
+    expect([...v.work, ...v.next].map((r) => "kind" in r)).toEqual([false]);
   });
 });

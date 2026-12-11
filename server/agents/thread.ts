@@ -354,6 +354,10 @@ export function parseSessionLine(line: string, opts: ParseOpts = {}): ThreadItem
   if (o.type === "system" && o.subtype === "compact_boundary") {
     return [{ kind: "note", id: uuid, ts, text: "Context compacted" }];
   }
+  // A note of a Codex worker's turn (its tokens, an end that is not ok): codexthread.ts.
+  if (o.type === "system" && o.subtype === "turn_note" && typeof o.text === "string" && o.text.trim()) {
+    return [{ kind: "note", id: uuid, ts, text: oneLine(o.text, 300) }];
+  }
   return [];
 }
 

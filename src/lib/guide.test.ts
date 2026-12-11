@@ -80,7 +80,7 @@ describe("the words of a guide that cannot answer", () => {
     expect(offLine({ why: "limit", text: "" }, now)).toBe("Your Claude plan is at its limit. Try again later.");
     expect(offLine({ why: "limit", text: "", until: now - 1 }, now)).toBe("Your Claude plan is at its limit. Try again later.");
     expect(offLine({ why: "down", text: "" }, now)).toBe("The guide did not answer. Try again later.");
-    expect(offLine({ why: "login", text: "" }, now)).toBe("Claude is not logged in on your server.");
+    expect(offLine({ why: "login", text: "" }, now)).toBe("Claude is not signed in on your server.");
     expect(clockTime(at(19, 23, 59), now, "en-GB")).toBe("23:59");
   });
 

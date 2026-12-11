@@ -1,5 +1,6 @@
-/* Images in the answer of a ticket (AnswerImages.tsx): the composer's attach button, 48 px
-   previews with a remove control, and small thumbs under a closed ticket's answer. */
+/* Files in the answer of a ticket (AnswerImages.tsx): the composer's attach button, 48 px
+   previews with a remove control (a PDF or a video: a chip with its name), and small thumbs
+   under a closed ticket's answer. */
 .attach {
   flex: none; width: 32px; height: 32px; padding: 0; display: grid; place-items: center;
   color: var(--ink-2); background: none; border: none; border-radius: var(--radius-sm); cursor: pointer;
@@ -16,11 +17,16 @@
 .item[data-state="up"] img { opacity: 0.45; }
 .item[data-state="err"] { border-color: var(--err); }
 .item[data-state="err"] img { opacity: 0.35; }
+/* A PDF or a video: its name, with room at the right for the remove control. */
+.file { width: auto; max-width: 200px; display: flex; align-items: center; gap: 6px; padding: 0 26px 0 10px; }
+.name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-1); font: var(--weight-regular) var(--text-xs)/16px var(--font-sans); }
+.file[data-state="up"] .name { color: var(--ink-2); }
 .wait {
   position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
   border: 1.5px solid var(--ink-2); border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+.file .wait { position: static; flex: none; margin: 0; }
 @media (prefers-reduced-motion: reduce) { .wait { animation: none; } }
 .remove {
   position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; display: grid; place-items: center;
@@ -35,10 +41,15 @@
 @media (hover: hover) { .thumb:hover { border-color: var(--line-2); } }
 .thumb:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
 .thumb img { display: block; width: auto; height: 56px; max-width: 120px; object-fit: cover; }
+.kind {
+  display: inline-flex; align-items: center; height: 56px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg-2); color: var(--ink-1); font: var(--weight-regular) var(--text-xs)/16px var(--font-sans);
+}
 
 /* A phone: a larger target for the thumb. */
 @media (pointer: coarse) {
   .attach { width: 44px; height: 44px; }
   .item { width: 56px; height: 56px; }
+  .file { width: auto; padding-right: 30px; }
   .remove { width: 24px; height: 24px; }
 }

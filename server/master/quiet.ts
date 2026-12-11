@@ -20,6 +20,7 @@
 // The user's own lines, `[queue <id>]` answers and `[reminder <id>]` lines do
 // not go through the EventQueue: nothing here can filter them.
 // A lead's queue has its own version of this policy: chief/leads/quiet.ts.
+import type { AgentRecord } from "../agents/store.js";
 import { isPersistentAgentId, type ItemKind } from "../chief/kinds.js";
 import type { Rule } from "../chief/brain/store.js";
 import type { QueueItem } from "../chief/queue/types.js";
@@ -57,7 +58,9 @@ export type QuietPolicy = {
   now?: () => number;
   // A lead's queue only (chief/leads/quiet.ts): a `finished` is held as a `waiting` is, a due
   // held line goes out only when explained() is false, and no service line enters.
-  lead?: { explained(agentId: string): Promise<boolean> };
+  // turnPr: at the end of a turn with no PR that the console recorded, the record with a PR that
+  // the worker opened itself in that turn, or null (gh/turnpr.ts).
+  lead?: { explained(agentId: string): Promise<boolean>; turnPr?(rec: AgentRecord): Promise<AgentRecord | null> };
 };
 
 // When the user last typed to each agent from the browser. In memory only: a

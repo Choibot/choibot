@@ -22,7 +22,7 @@ import { gateRefusal, type MergeState } from "./prgate.js";
 import { parseRecommend, validateUserAnswer } from "./schema.js";
 import { isAgentGone, isPinKept } from "./sections.js";
 import type { QueueStore } from "./store.js";
-import { isAgentItem, isRuleSuggestion, type AgentItem, type Answer, type AnswerImage, type Delivery, type QueueItem } from "./types.js";
+import { inConsoleOnly, isAgentItem, isRuleSuggestion, type AgentItem, type Answer, type AnswerImage, type Delivery, type QueueItem } from "./types.js";
 import { pruneDrafts, saveDraft, takeDrafts, type TakeDeps } from "./answerImages.js";
 import { goneHeld, holdable, onHold, withoutBacklog } from "./backlog.js";
 import type { HoldLines, HoldMove } from "./holdline.js";
@@ -85,6 +85,12 @@ export const SITE_NO_UNDO = "A site answer cannot be undone. Remove a kept site 
 // and only the same press closes it.
 export const SITE_ALREADY_KEPT = "This site is already kept. Press Keep to close the ticket.";
 export const siteAlreadyReplaced = (title: string): string => `This site already replaced ${title}. Press Replace to close the ticket.`;
+// A secret ticket (server/secrets): Save secret puts the value in the store at once, so a save is
+// never taken back here. The person deletes or replaces the secret in Settings > Secrets.
+export const SECRET_NO_UNDO = "A saved secret cannot be undone. Delete it in Settings > Secrets.";
+export const NOT_SECRET = "this ticket does not ask for a secret";
+// The answer text of a save: the server's own words, with the name of the ticket.
+export const secretSavedText = (name: string): string => `Saved ${name}`;
 const pinCode = (c: number): 404 | 409 | 503 | 400 => (c === 404 || c === 409 || c === 503 ? c : 400);
 // The pr an item points at, as one string: the gate's read and its close must name the same one.
 const prKeyOf = (item: QueueItem): string => JSON.stringify(item.pr && ("url" in item.pr ? [item.pr.url] : [item.pr.local.repo, item.pr.local.branch]));
@@ -147,8 +153,11 @@ export function withAnswer(item: QueueItem, a: Answer, slot: Omit<Delivery, "msg
 export async function userAnswersOnly(item: QueueItem, agents: Pick<SessionStore, "load">): Promise<boolean> {
   // The console's own deploy ticket (spec §5.7): never a recommendation, never an auto answer.
   if (!isAgentItem(item)) return true;
-  // A pin ticket: only the person pins. A site ticket: only the person keeps a site.
-  if (item.pin || item.kind === "site") return true;
+  // A pin ticket: only the person pins. A site ticket: only the person keeps a site. A secret
+  // ticket: only the person gives a value.
+  if (inConsoleOnly(item)) return true;
+  // A Slack to-do: the person's own yes marks it done in Slack.
+  if (item.slack) return true;
   if (isPersistentAgentId(item.agentId)) return true;
   const by = item.createdBy;
   if ((by.kind === "lead" || by.kind === "fleet-master" || by.kind === "coordinator") && by.agentId === item.agentId) return true;
@@ -197,8 +206,8 @@ export class QueueActions {
       if (auto && item.delivery?.state !== "held") return refuse(409, "undo first", item);
       if (!auto && !isOpen(item)) return alreadyAnswered(item);
       // A pin ticket: only the console shows the live widget, so only an answer there counts. A
-      // site ticket: the same, and only the person's press keeps a site.
-      if ((item.pin || item.kind === "site") && via !== "tab") return refuse(400, PIN_IN_CONSOLE);
+      // site ticket: the same, and only the person's press keeps a site. A secret ticket: the same.
+      if (inConsoleOnly(item) && via !== "tab") return refuse(400, PIN_IN_CONSOLE);
       const v = validateUserAnswer(item, body);
       if (!v.ok) return refuse(400, v.error);
       // Fail closed: the gate above takes every approve of a pr item. One that still gets here
@@ -260,14 +269,44 @@ export class QueueActions {
     return r;
   }
 
-  // One image for the user's answer (answerImages.ts), kept as a draft of the ticket until the
+  // Save secret on a secret ticket (server/secrets/api.ts POST /api/queue/:id/secret, the paired
+  // device only), as one step under the item lock: `save` puts the person's value in the secrets
+  // store, and only then is the answer committed, with the server's own words ("Saved NAME"). A
+  // refusal of the store throws out of `save`: nothing is written and the ticket stays open. The
+  // value stays in the caller's `save`: this method never has it, so no item, answer, line or
+  // log line can hold it. `save` gives the step that takes a new name out again (none for a
+  // replace): when the ticket's write fails after the store took the value, the new name goes out,
+  // so the ticket and the store are as before the press; a replace cannot go back, and a log line
+  // says so.
+  async saveSecret(id: string, save: (secret: { name: string; note?: string }) => Promise<(() => Promise<unknown>) | undefined>): Promise<ActionResult> {
+    const r = await this.locked(id, async (item) => {
+      if (!isAgentItem(item) || !item.secret) return refuse(400, NOT_SECRET);
+      if (!isOpen(item)) return alreadyAnswered(item);
+      const takeBack = await save(item.secret);
+      const a: Answer = { value: "saved", text: secretSavedText(item.secret.name), by: "user", via: "tab", at: this.now() };
+      const next = withAnswer(item, a, { state: "pending", attempts: 0 });
+      try {
+        await this.d.store.write(next);
+      } catch (e) {
+        if (takeBack) await this.attempt(id, "secret take-back", takeBack);
+        else this.log(`[queue] ${id}: the secret is replaced, the ticket did not close`);
+        throw e;
+      }
+      await this.learn(item, a);
+      return done(next);
+    });
+    if (r.code === 200) this.d.deliverer.kick(id);
+    return r;
+  }
+
+  // One file for the user's answer (answerImages.ts), kept as a draft of the ticket until the
   // answer names it. Only a ticket that a reply can answer: an agent's open ticket (or one whose
   // held auto answer the user may still replace), never a rule suggestion or the deploy ticket.
   async answerImage(id: string, buf: Buffer): Promise<{ code: 200; name: string } | { code: 400 | 404 | 409 | 413 | 415; error: string }> {
     return this.d.store.withItem(id, async () => {
       const item = await this.d.store.get(id);
       if (!item) return { code: 404 as const, error: "not found" };
-      if (!isAgentItem(item) || isRuleSuggestion(item)) return { code: 400 as const, error: "this ticket takes no images" };
+      if (!isAgentItem(item) || isRuleSuggestion(item)) return { code: 400 as const, error: "this ticket takes no files" };
       const heldAuto = item.status === "auto" && item.answer?.by === "master" && item.delivery?.state === "held";
       if (!isOpen(item) && !heldAuto) return { code: 409 as const, error: "already answered" };
       const r = await saveDraft(this.mediaDir(id), buf, this.now());
@@ -397,6 +436,7 @@ export class QueueActions {
       // A Pin kept the page: an undo would reopen the ticket while the page stays (sections.ts).
       if (isPinKept(item)) return refuse(409, PIN_NO_UNDO, item);
       if (item.kind === "site") return refuse(409, SITE_NO_UNDO, item);
+      if (item.secret && a.value === "saved") return refuse(409, SECRET_NO_UNDO, item);
       if (opts.expectSeq !== undefined && opts.expectSeq !== item.answerSeq) return refuse(409, "stale undo", item);
       // The scanner closes an answer only once its window passed (§5.1).
       if (this.now() - a.at > this.d.undoMs || item.closedAt !== undefined) return refuse(409, "undo window passed", item);

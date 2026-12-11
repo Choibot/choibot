@@ -101,6 +101,8 @@ describe("sideRow", () => {
   it("selects the Server row while the Server page is open, whatever the Agents center holds", () => {
     expect(sideRow("server", "empty")).toBe("server");
     expect(sideRow("server", "agent")).toBe("server");
+    expect(sideRow("usage", "empty")).toBe("usage");
+    expect(sideRow("usage", "agent")).toBe("usage");
   });
   it("selects the Recurring row while the Recurring section is open, whatever the Agents center holds", () => {
     expect(sideRow("recurring", "empty")).toBe("recurring");
@@ -145,6 +147,8 @@ describe("phoneScreen", () => {
   it("shows the Server page on its own screen, whatever the agents center is", () => {
     expect(phoneScreen("server", "empty")).toBe("server");
     expect(phoneScreen("server", "agent")).toBe("server");
+    expect(phoneScreen("usage", "empty")).toBe("usage");
+    expect(phoneScreen("usage", "agent")).toBe("usage");
   });
 
   it("shows Settings on its own screen (the home list's last row, a Manage link), whatever the agents center is", () => {

@@ -67,8 +67,8 @@ describe("answerUser on a notice", () => {
     const f = await setup();
     const before = raw(f, f.id);
     expect(await f.actions.answerUser(f.id, { value: "changes", text: "x" }, "tab")).toEqual({ code: 400, body: { error: "value must be approve or reply" } });
-    expect(await f.actions.answerUser(f.id, { value: "reply", text: "x", images: ["d-0123456789abcdef.png"] }, "tab")).toEqual({ code: 400, body: { error: "a notice takes no images" } });
-    expect(await f.actions.answerImage(f.id, Buffer.from("x"))).toEqual({ code: 400, error: "this ticket takes no images" });
+    expect(await f.actions.answerUser(f.id, { value: "reply", text: "x", images: ["d-0123456789abcdef.png"] }, "tab")).toEqual({ code: 400, body: { error: "a notice takes no files" } });
+    expect(await f.actions.answerImage(f.id, Buffer.from("x"))).toEqual({ code: 400, error: "this ticket takes no files" });
     expect(raw(f, f.id)).toBe(before);
     ok(await f.actions.answerUser(f.id, { value: "approve" }, "tab"));
   });

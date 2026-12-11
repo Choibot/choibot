@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchRepos, fetchBranches, spawnAgent, type RepoInfo } from "../lib/agents";
 import { RUNTIMES, type RuntimeId } from "../lib/runtimes";
-import { fetchAccountsState, accountShort, DEFAULT_ACCOUNT, type AccountInfo } from "../lib/accounts";
+import { fetchAccountsState, fetchCodexLogin, accountShort, DEFAULT_ACCOUNT, type AccountInfo, type CodexState } from "../lib/accounts";
 import { Dropdown } from "./Dropdown";
 import { CloseIcon, PlusIcon } from "./SideIcons";
 import s from "./AgentSidebar.module.css";
@@ -29,6 +29,9 @@ export function AgentLauncher({ onSpawned, heading = true, onManage, reloadSigna
   // console with one login launches exactly as before and never sees the row.
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
+  // Codex on this console (GET /api/accounts/login?tool=codex): its choice shows only when a Codex
+  // worker can run here. Null: not read, or off.
+  const [codex, setCodex] = useState<CodexState | null>(null);
   const [spawnErr, setSpawnErr] = useState("");
   // "+ New branch" form
   const [newOpen, setNewOpen] = useState(false);
@@ -36,6 +39,13 @@ export function AgentLauncher({ onSpawned, heading = true, onManage, reloadSigna
   const [newFrom, setNewFrom] = useState("");
 
   useEffect(() => { void fetchRepos().then((r) => setRepos(r.repos)).catch(() => {}); }, [reloadSignal]);
+  useEffect(() => {
+    void fetchCodexLogin().then((v) => {
+      setCodex(v.on ? v : null);
+      if (!v.on) setRuntime("claude");
+    }, () => setCodex(null));
+  }, [reloadSignal]);
+  const shown = RUNTIMES.filter((r) => r.id === "claude" || (r.id === "codex" && codex !== null));
   // The first read picks the preferred login; a later one (the dialog opened again) keeps the pick
   // while that login still exists.
   const acctRead = useRef(false);
@@ -119,53 +129,59 @@ export function AgentLauncher({ onSpawned, heading = true, onManage, reloadSigna
       {heading && <h3 className={s.h}>New agent</h3>}
       {/* Plain segmented control — deliberately NOT the ARIA tab pattern (that
           contract wants tabpanel wiring + arrow-key focus); toggle buttons with
-          aria-pressed describe exactly what these are. The group carries the
-          label, since the buttons only read as runtime names on their own. */}
-      <div className={s.runtimes} role="group" aria-label="Runtime">
-        {/* Visible name for the field; hidden from AT because the group's
-            aria-label already says it, and a second "runtime" is just noise. */}
-        <span className={s.runtimesLabel} aria-hidden="true">runtime</span>
-        {RUNTIMES.map((r) => (
-          <button
-            key={r.id}
-            type="button"
-            aria-pressed={runtime === r.id}
-            className={`${s.runtime} ${runtime === r.id ? s.runtimeActive : ""}`}
-            onClick={() => setRuntime(r.id)}
-          >
-            {r.label}
-          </button>
-        ))}
-      </div>
-      {/* Which Claude login the agent runs under. Only shown once the box has a
-          second login (or while adding one): a one-login console keeps the
-          launcher exactly as dense as it was. */}
+          aria-pressed describe exactly what these are. The name of the field
+          stands above the switch, so it never reads as a third choice. */}
+      {/* Only Claude on this console: no choice to show. */}
+      {shown.length > 1 && <div className={s.field}>
+        <span className={s.fieldLabel} id="launcher-runs-on">Runs on</span>
+        <div className={s.runtimes} role="group" aria-labelledby="launcher-runs-on">
+          {shown.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              aria-pressed={runtime === r.id}
+              className={`${s.runtime} ${runtime === r.id ? s.runtimeActive : ""}`}
+              onClick={() => setRuntime(r.id)}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
+      </div>}
+      {/* A Codex worker: the hold that refuses it now, or the sign-in that it needs. */}
+      {runtime === "codex" && codex && (codex.why || codex.signedIn === false) && (
+        <p className={s.hint}>{codex.why ?? "Codex is not signed in."}</p>
+      )}
+      {/* Which Claude account the agent runs under. Only shown once the box has a
+          second account: a one-account console keeps the launcher exactly as
+          dense as it was. The field's name stands above it, as "Runs on" does. */}
       {runtime === "claude" && accounts.length > 1 && (
-        <div className={s.acctRow}>
-          <span className={s.acctLabel}>account</span>
+        <div className={s.field}>
+          <span className={s.fieldLabel}>Account</span>
           <Dropdown
             value={account}
-            placeholder="account…"
+            placeholder="Pick an account…"
             options={accounts.map((a) => ({ value: a.id, label: accountShort(a) }))}
             onChange={setAccount}
           />
         </div>
       )}
-      {runtime === "claude" && account !== DEFAULT_ACCOUNT && !accounts.find((a) => a.id === account)?.loggedIn && (
-        <p className={s.hint}>This login is not logged in yet. Log in to it first: Settings, Claude accounts.</p>
-      )}
-      <Dropdown
-        value={repoPath}
-        placeholder="no repo — workspace root (default)"
-        // Just the repo name — the base-branch picker below shows the branch
-        // (defaulted to the repo's current one), so repeating it here is noise.
-        // The workspace entry spawns an agent at the root with no repo selected.
-        options={[
-          { value: WORKSPACE, label: "Workspace (no repo)" },
-          ...repos.map((r) => ({ value: r.path, label: r.name })),
-        ]}
-        onChange={setRepoPath}
-      />
+      {/* An account that is not signed in says so in its row of the pick ("Account 2 · Not signed in"). */}
+      <div className={s.field}>
+        <span className={s.fieldLabel}>Repo</span>
+        <Dropdown
+          value={repoPath}
+          placeholder="no repo — workspace root (default)"
+          // Just the repo name — the base-branch picker below shows the branch
+          // (defaulted to the repo's current one), so repeating it here is noise.
+          // The workspace entry spawns an agent at the root with no repo selected.
+          options={[
+            { value: WORKSPACE, label: "Workspace (no repo)" },
+            ...repos.map((r) => ({ value: r.path, label: r.name })),
+          ]}
+          onChange={setRepoPath}
+        />
+      </div>
       {isWorkspace && (
         <p className={s.hint}>Runs at the workspace root across all repos — no branch or worktree.</p>
       )}
@@ -210,11 +226,11 @@ export function AgentLauncher({ onSpawned, heading = true, onManage, reloadSigna
         </button>
       ))}
       {spawnErr ? <p className={s.addErr}>{spawnErr}</p> : null}
-      {/* Adding a repo or a Claude login is in Settings (its Repos and Claude accounts sections). */}
+      {/* Adding a repo or an account, or a sign-in, is in Settings (its Repos and AI accounts sections): this link is the one way there. */}
       {onManage && (
         <div className={s.manage}>
           <button type="button" className={s.manageLink} onClick={() => onManage("repos")}>Manage repos</button>
-          {runtime === "claude" && <button type="button" className={s.manageLink} onClick={() => onManage("accounts")}>Manage accounts</button>}
+          <button type="button" className={s.manageLink} onClick={() => onManage("accounts")}>Manage accounts</button>
         </div>
       )}
       <button type="submit" className={s.start}>

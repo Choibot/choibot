@@ -56,7 +56,7 @@ describe("the Clean-up tab's data", () => {
   it("says why the AI part did not run, and words the age and the confidence", () => {
     expect(aiLine("ok")).toBeNull();
     expect(aiLine("limit")).toBe("The AI part did not run: your Claude plan is at its limit. The list is complete; its words are the fixed ones.");
-    expect(aiLine("login")).toContain("not logged in");
+    expect(aiLine("login")).toContain("not signed in");
     expect(aiLine("down")).toContain("gave no answer");
     expect([ageWord(null), ageWord(0), ageWord(1), ageWord(40)]).toEqual(["", "changed today", "changed 1 day ago", "changed 40 days ago"]);
     expect([sureWord("high"), sureWord("medium"), sureWord("low")]).toEqual(["Sure", "Quite sure", "Not sure"]);

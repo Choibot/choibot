@@ -96,7 +96,7 @@ function workListPrompt(cli: string, o: { role?: Role; workDir?: string }): stri
     `Each order is an item: \`${cli} work add\` when you take it.${code ? " A feature with more than one pull request gets one item for each pull request." : ""} Name the item in ${naming} ("item": "w3").`,
     `An answered ticket with no item comes to "To sort". Link it (\`${cli} work link\`), keep it (\`${cli} work add\` with "from"), or dismiss it with one line for the user (\`${cli} work dismiss\`).`,
     `\`${cli} work done\` when it is done. \`${cli} work drop\` with a reason when it is not wanted. A note (\`${cli} work set\`) says what blocks an item.`,
-    `Give each item a kind ("kind": feature, bug, infra or chore) and, when it serves one, a goal of the user ("goal": "g2"; \`${cli} work goals\` lists them; only the user makes a goal), in \`${cli} work add\` or \`${cli} work set\`.`,
+    `Give each item a kind ("kind": feature, bug, infra, chore, marketing, research, design or admin; \`${cli} work kinds\` lists the rest, and \`${cli} work kinds add\` adds one only when no kind fits) and, when it serves one, a goal of the user ("goal": "g2"; \`${cli} work goals\` lists them; only the user makes a goal), in \`${cli} work add\` or \`${cli} work set\`.`,
   ].join("\n");
 }
 

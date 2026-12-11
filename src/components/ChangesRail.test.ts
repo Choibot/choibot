@@ -1,4 +1,4 @@
-// src/components/ChangesRail.test.ts — the rail has two toggles (Changes, Docs) and no Plan view:
+// src/components/ChangesRail.test.ts — the rail has the Changes label, no Docs button and no Plan view:
 // an old stored rail.view = "plan" is never read, so the rail shows Changes.
 import * as React from "react";
 import { createElement } from "react";
@@ -7,17 +7,17 @@ import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { changedFilesMemory } from "../lib/agents";
 import { ChangesRail } from "./ChangesRail";
-import { WorkFile, WorkFileText } from "./WorkFile";
+import { MARKDOWN, WorkFile, WorkFileText } from "./WorkFile";
 
 const renderToStaticMarkup = toMarkup as (el: React.ReactElement) => string;
 (globalThis as { React?: unknown }).React = React;
 
-// The tabs group only (the Review button has its own aria-pressed).
+// The tabs group only.
 const tabs = (html: string) => html.slice(html.indexOf('aria-label="Inspector"'), html.indexOf("</div>", html.indexOf('aria-label="Inspector"')));
 const rail = (o: Partial<React.ComponentProps<typeof ChangesRail>> = {}) =>
   renderToStaticMarkup(createElement(ChangesRail, {
     agentId: "a1", status: "idle", onSelectFile: () => {}, reviewing: false, onToggleReview: () => {},
-    docs: false, onToggleDocs: () => {}, worktree: "/w", usage: false, ...o,
+    worktree: "/w", usage: false, ...o,
   }));
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -27,21 +27,20 @@ describe("ChangesRail tabs", () => {
     const html = rail();
     expect(html).not.toMatch(/>\s*Plan\b/);
     expect(html).not.toContain("No plan yet");
-    expect(tabs(html).match(/<button/g)).toHaveLength(2);
-    expect(html).toMatch(/aria-pressed="true"[^>]*>Changes/);
+  });
+  it("a repo agent: Changes is a plain label, and there is no Docs button", () => {
+    const html = rail();
+    expect(tabs(html)).toContain("Changes");
+    expect(tabs(html)).not.toContain("<button");
+    expect(html).not.toContain(">Docs<");
   });
   it("a stored rail.view = plan is not read: the rail shows Changes", () => {
     const getItem = vi.fn((k: string) => (k === "rail.view" ? "plan" : null));
     vi.stubGlobal("window", { localStorage: { getItem, setItem: vi.fn() } });
     const html = rail();
     expect(getItem).not.toHaveBeenCalledWith("rail.view");
-    expect(html).toMatch(/aria-pressed="true"[^>]*>Changes/);
+    expect(tabs(html)).toContain("Changes");
     expect(html).toContain("No changes yet.");
-  });
-  it("Docs open: Docs is pressed, Changes is not", () => {
-    const html = rail({ docs: true });
-    expect(html).toMatch(/aria-pressed="false"[^>]*>Changes/);
-    expect(html).toMatch(/aria-pressed="true"[^>]*>Docs/);
   });
   it("a workspace agent (no worktree): Changes is a plain label, no button", () => {
     const html = rail({ worktree: undefined, workspace: true });
@@ -91,5 +90,9 @@ describe("WorkFile: one file of a work folder", () => {
     expect(text({ doc: { binary: true, size: 9 } })).toContain("This file has no text to show.");
     expect(text({ doc: { tooLarge: true, size: 9 } })).toContain("This file is too large to show here.");
     expect(text({ failed: true })).toContain("This file could not be read.");
+  });
+  it("renders .md, .mdx and .markdown files (any case) as Markdown, and no other file", () => {
+    for (const f of ["a.md", "b.MD", "c.mdx", "d.markdown"]) expect(MARKDOWN.test(f)).toBe(true);
+    for (const f of ["notes.md.bak", "a.txt", "md"]) expect(MARKDOWN.test(f)).toBe(false);
   });
 });

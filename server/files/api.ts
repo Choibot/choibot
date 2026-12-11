@@ -13,10 +13,8 @@ import { join, relative, resolve, sep } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { gitArgs, gitEnv, gitHardened, mainRepoOf, runGit } from "../agents/git.js";
-import { parseDocsManifest, sharedDocKind } from "./shared.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { isRefused, refusalFor, REFUSED_TEXT } from "./refused.js";
-import { repoFoldersToRead } from "../names.mjs";
 
 const run = promisify(execFile);
 
@@ -300,51 +298,6 @@ export function registerFilesApi(
     } finally {
       await fh.close().catch(() => {});
     }
-  });
-
-  // Agent-shared docs: the manifest at <root>/<repo folder>/docs.json lists markdown
-  // docs and self-contained HTML artifacts the agent wants surfaced in the
-  // console. Entries are re-validated here — extension allowlist in the
-  // parser, realpath containment per file — so a hostile manifest can name
-  // nothing outside the root. Missing/broken manifest or entries fail soft.
-  app.get("/api/files/docs", async (req: FastifyRequest, reply: FastifyReply) => {
-    const rootQ = (req.query as { root?: string } | undefined)?.root ?? "";
-    const root = await realOr(reply, rootQ);
-    if (!root) return reply;
-    // The folder of this install first; a new install also reads the old folder name.
-    let raw: string | null = null;
-    for (const folder of repoFoldersToRead()) {
-      try {
-        raw = await readFile(join(root, folder, "docs.json"), "utf8");
-        break;
-      } catch {
-        // no manifest in this folder
-      }
-    }
-    if (raw === null) return { docs: [] };
-    const docs: { path: string; title: string; kind: "md" | "html"; mtime: number; size: number }[] = [];
-    for (const entry of parseDocsManifest(raw)) {
-      // safe() only proves "inside the workspace" — a symlink could still point
-      // at a sibling repo, so re-check containment against this root itself.
-      const real = await safe(join(root, entry.path));
-      if (!real || (real !== root && !real.startsWith(root + sep))) continue;
-      let st;
-      try {
-        st = await stat(real);
-      } catch {
-        continue;
-      }
-      if (!st.isFile()) continue;
-      const base = entry.path.slice(entry.path.lastIndexOf("/") + 1);
-      docs.push({
-        path: entry.path,
-        title: entry.title ?? base,
-        kind: sharedDocKind(entry.path)!,
-        mtime: Math.round(st.mtimeMs),
-        size: st.size,
-      });
-    }
-    return { docs };
   });
 
   // ---- Navigation API ------------------------------------------------------

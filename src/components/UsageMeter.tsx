@@ -52,7 +52,7 @@ function Meter({ w }: { w: UsageWindow }) {
 }
 
 // One footer line: the name, one thin bar, the percent (or when the login comes back). The colour
-// says the state. Each window is in the title. A press opens Settings, Claude accounts.
+// says the state. Each window is in the title. A press opens the Usage page.
 function FootLine({ line, now, onOpen }: { line: UsageLine; now: number; onOpen?: () => void }) {
   return (
     <button type="button" className={`${s.fRow} ${s[line.state] ?? ""}`} title={lineTitle(line, now)} onClick={onOpen}>
@@ -65,7 +65,7 @@ function FootLine({ line, now, onOpen }: { line: UsageLine; now: number; onOpen?
 
 // `foot`: the footer form (the sidebar, and the home list of the phone): one line per login, at
 // most 3, then "+N more"; the header above it (AccountLine) folds the lines. `onOpen`: a press on
-// a line opens Settings, Claude accounts. Without `foot`: the rail section.
+// a line opens the Usage page. Without `foot`: the rail section.
 // The last result: the meter is there on the first frame when it mounts again (the phone's home
 // list and Changes sheet mount it on each open).
 const usageSeen = viewMemory<UsageResult | null>(1);
@@ -96,7 +96,7 @@ export function UsageMeter({ foot = false, onOpen }: { foot?: boolean; onOpen?: 
 
   // The lines of the footer. The header (AccountLine) shows the state of the worst one.
   const lines = foot && data?.ok ? usageLines(data.windows, preferred) : null;
-  const all = lines ? [...lines.logins, ...(lines.codex ? [lines.codex] : [])] : [];
+  const all = lines ? lines.logins : [];
   const worst = all.length ? worstState(all) : null;
   useEffect(() => {
     if (!foot) return;
@@ -113,12 +113,11 @@ export function UsageMeter({ foot = false, onOpen }: { foot?: boolean; onOpen?: 
     const { shown, more } = pickLines(lines.logins);
     const now = Date.now();
     return (
-      <div className={s.foot} id="usage-lines" role="group" aria-label="Usage of each login">
+      <div className={s.foot} id="usage-lines" role="group" aria-label="Usage of each account">
         {shown.map((l) => <FootLine key={l.id} line={l} now={now} onOpen={onOpen} />)}
         {more.length > 0 && (
           <button type="button" className={s.fMore} title={moreTitle(more, now)} onClick={onOpen}>+{more.length} more</button>
         )}
-        {lines.codex && <FootLine line={lines.codex} now={now} onOpen={onOpen} />}
       </div>
     );
   }
@@ -144,7 +143,7 @@ export function UsageMeter({ foot = false, onOpen }: { foot?: boolean; onOpen?: 
         const shown = folded ? [primaryWindow(g.windows)].filter((w): w is UsageWindow => !!w) : g.windows;
         return (
           <div key={g.account ?? "_"} className={s.group}>
-            {titled && g.account && <div className={s.account} title={`Claude login ${g.account}`}>{g.account}</div>}
+            {titled && g.account && <div className={s.account} title={`Claude account ${g.account}`}>{g.account}</div>}
             {shown.map((w) => <Meter key={w.key} w={w} />)}
           </div>
         );

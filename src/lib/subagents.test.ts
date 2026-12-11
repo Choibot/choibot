@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  applyPage, liveStep, newerSub, newerSubs, runningSubIds, subSteps, subView, subsChip, subsLive, toBlocks, MAX_POLLED_SUBS,
+  applyPage, liveStep, newerSub, newerSubs, runningSubIds, subSteps, subView, subsChip, subsLive, subsOffPage, toBlocks, MAX_POLLED_SUBS,
   type Shown, type Step, type SubagentState, type ThreadItem, type ThreadPageRes,
 } from "./thread";
 
@@ -226,5 +226,27 @@ describe("subsLive", () => {
   it("leaves the agent's own live line as it was: a background launch is not an open step", () => {
     expect(liveStep(items, "idle")).toBeNull();
     expect(liveStep([user("u1", T0), bg("t1", T0 + 1, A1)], "running")).toEqual({ label: null, since: T0 + 1 + 30 });
+  });
+});
+
+describe("subsOffPage", () => {
+  const items: Shown[] = [user("u1", T0), bg("t2", T0 + 2 * MIN, A2)];
+  it("a running one of the server's list whose launch is not loaded: a launch step, oldest first", () => {
+    const listed = [sub("late", { start: T0 + 5 * MIN, description: "Check the links" }), sub("early", { start: T0 - 9 * MIN, description: "Read the logs" }), sub(A2)];
+    const out = subsOffPage(items, listed);
+    expect(out.map((s) => s.agent)).toEqual(["early", "late"]);
+    expect(out[0]).toEqual({ kind: "step", id: "sub:early", ts: T0 - 9 * MIN, tool: "Agent", label: "Read the logs", agent: "early" });
+    expect(subView(out[0]!, listed[1], "idle")).toMatchObject({ title: "Read the logs", state: "running", since: T0 - 9 * MIN });
+  });
+  it("an ended one, one whose launch is loaded, and no list: nothing", () => {
+    expect(subsOffPage(items, [sub("x", { state: "done" }), sub("y", { state: "stopped" }), sub(A2)])).toEqual([]);
+    expect(subsOffPage(items, undefined)).toEqual([]);
+    expect(subsOffPage(undefined, [sub("z", { start: T0 })]).map((s) => s.agent)).toEqual(["z"]);
+  });
+  it("a loaded launch with no id yet: matched by its title, so one sub-agent has one line", () => {
+    const noId: Step = { kind: "step", id: "t7", ts: T0, tool: "Agent", label: "Read the logs (sub-agent)" };
+    expect(subsOffPage([noId], [sub("q", { description: "Read the logs" }), sub("r", { description: "Count the pages" })]).map((s) => s.agent)).toEqual(["r"]);
+    // A background launch with no id is not a running line: the listed row shows.
+    expect(subsOffPage([{ ...noId, end: T0 + 30, bg: true }], [sub("q", { description: "Read the logs" })]).map((s) => s.agent)).toEqual(["q"]);
   });
 });

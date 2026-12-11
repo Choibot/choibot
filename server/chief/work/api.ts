@@ -1,8 +1,10 @@
 // server/chief/work/api.ts — the work list routes: a lead's own (LEAD level), the page's reads
 // (user, master) and writes (USER only), and the hook's read of the lead's own list (its own token).
 // The goals of the user: the user makes, renames and removes them; a lead reads them and labels its
-// own items. Every text that reaches a lead from here is contextText, a [work] line or a refusal:
-// only words of the lead and of the user (a goal name is the user's), ids, counts and dates.
+// own items. The added kinds (kinds.ts): the user adds and removes them, a lead adds them; a worker
+// does not. Every text that reaches a lead from here is contextText, a [work] line or a refusal:
+// only words of the lead and of the user (a goal name is the user's), ids, counts and dates. An
+// added kind's name reaches a lead only as the data of `work kinds`, never in its text.
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -14,13 +16,14 @@ import { AREA_RE, leadId } from "../leads/areas.js";
 import type { QueueStore } from "../queue/store.js";
 import { ITEM_ID_RE } from "../queue/store.js";
 import { GOAL_ERR, goalRefusal, type GoalStore } from "./goals.js";
+import { KIND_ERRS, kindRefusal, resolveKind, type KindStore } from "./kinds.js";
 import {
-  KIND_ERR, REF_ERR, addItem, backItem, clearGoal, dismissTicket, doneItem, dropItem, isKind, linkRef, moveToTop, orderIds, setItem,
+  REF_ERR, addItem, backItem, clearGoal, clearKind, dismissTicket, doneItem, dropItem, linkRef, moveToTop, orderIds, setItem,
   type Res,
 } from "./ops.js";
 import type { WorkStore } from "./store.js";
 import { contextText, lines, type LabelChange } from "./text.js";
-import type { AllWork, Facts, Goal, WorkFile, WorkItem, WorkView } from "./types.js";
+import { WORK_KINDS, type AllWork, type Facts, type Goal, type KindRef, type OwnKind, type WorkFile, type WorkItem, type WorkView } from "./types.js";
 import { deriveView, ownTickets } from "./view.js";
 
 export type WorkApiDeps = {
@@ -28,15 +31,20 @@ export type WorkApiDeps = {
   queue: Pick<QueueStore, "list" | "get">; areas: () => Promise<string[]>; // live lead areas (no removed one)
   notify: (area: string, line: string) => void; // one line to that lead (dropped if it does not run)
   goals: Pick<GoalStore, "list" | "add" | "rename" | "remove">; // the goals of the user (goals.ts)
+  kinds: Pick<KindStore, "list" | "add" | "remove">; // the added kinds of the console (kinds.ts)
   cli: string; now?: () => number; log?: (s: string) => void;
 };
 
-// goals: with none (the watch), the facts carry no goal ids and no row shows a goal.
+// goals, kinds: with none (the watch), the facts carry no goal ids and no own kind ids, and no row
+// shows a goal or an added kind.
 export async function factsFor(
-  area: string, d: Pick<WorkApiDeps, "agents" | "queue" | "now"> & { goals?: Pick<GoalStore, "list"> },
+  area: string, d: Pick<WorkApiDeps, "agents" | "queue" | "now"> & { goals?: Pick<GoalStore, "list">; kinds?: Pick<KindStore, "list"> },
 ): Promise<Facts> {
-  const [tickets, agents, goals] = await Promise.all([d.queue.list(), d.agents.list(), d.goals?.list()]);
-  return { leadId: leadId(area), now: (d.now ?? Date.now)(), tickets, agents, ...(goals ? { goals: goals.map((g) => g.id) } : {}) };
+  const [tickets, agents, goals, kinds] = await Promise.all([d.queue.list(), d.agents.list(), d.goals?.list(), d.kinds?.list()]);
+  return {
+    leadId: leadId(area), now: (d.now ?? Date.now)(), tickets, agents,
+    ...(goals ? { goals: goals.map((g) => g.id) } : {}), ...(kinds ? { kinds: kinds.map((k) => k.id) } : {}),
+  };
 }
 
 // A lead area in use: in the live list (areas.ts read() hides a removed lead) and with no removedAt on
@@ -77,9 +85,9 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
   const notify = (area: string, line: string): void => {
     try { d.notify(area, line); } catch (err) { log(`[work] no line to ${area}: ${(err as Error).message}`); }
   };
-  const view = async (area: string, file?: WorkFile, o?: { nest?: boolean; goals?: Goal[] }): Promise<WorkView> => {
-    const goals = o?.goals;
-    const facts = await factsFor(area, goals ? { ...d, goals: { list: async () => goals } } : d);
+  const view = async (area: string, file?: WorkFile, o?: { nest?: boolean; goals?: Goal[]; kinds?: OwnKind[] }): Promise<WorkView> => {
+    const goals = o?.goals, kinds = o?.kinds;
+    const facts = await factsFor(area, { ...d, ...(goals ? { goals: { list: async () => goals } } : {}), ...(kinds ? { kinds: { list: async () => kinds } } : {}) });
     return deriveView(area, file ?? (await store.read(area)), facts, o?.nest !== undefined ? { nest: o.nest } : undefined);
   };
   // The text of a lead's session: its list and the goals of the user (one read of the goals).
@@ -139,21 +147,30 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     return { ...(item ? { item } : {}), file: out };
   }
 
-  // The labels of a body, before the change: a kind of the list, and a goal of the user (null
-  // clears). The 400 names the goals there are, or says that only the user makes one.
-  async function labelsOf(b: { kind?: string | null; goal?: string | null }): Promise<{ error: string } | { goal?: Goal | null }> {
-    if (b.kind !== undefined && b.kind !== null && !isKind(b.kind)) return { error: KIND_ERR };
-    if (b.goal === undefined || b.goal === null) return b.goal === null ? { goal: null } : {};
+  // The labels of a body, before the change: a kind (a built-in one, or an added one by its id or
+  // its name: the id is stored), and a goal of the user (null clears). The 400 of a kind names the
+  // built-in kinds; the 400 of a goal names the goals there are, or says that only the user makes one.
+  async function labelsOf(b: { kind?: string | null; goal?: string | null }): Promise<{ error: string } | { kind?: KindRef | null; goal?: Goal | null }> {
+    const out: { kind?: KindRef | null; goal?: Goal | null } = {};
+    if (b.kind === null) out.kind = null;
+    else if (b.kind !== undefined) {
+      const kind = resolveKind(b.kind, await d.kinds.list());
+      if (!kind) return { error: kindRefusal(d.cli) };
+      out.kind = kind;
+    }
+    if (b.goal === undefined || b.goal === null) return b.goal === null ? { ...out, goal: null } : out;
     const goals = await d.goals.list();
     const goal = goals.find((g) => g.id === b.goal);
-    return goal ? { goal } : { error: goalRefusal(goals) };
+    return goal ? { ...out, goal } : { error: goalRefusal(goals) };
   }
+  // The kind of a body as the change stores it.
+  const kindPart = (l: { kind?: KindRef | null }): { kind?: KindRef | null } => (l.kind !== undefined ? { kind: l.kind } : {});
 
   // A body whose only fault is the form of its kind or of its goal (a number, a list) gets the
   // line that names the list, as a kind or a goal that is not in the list does.
   async function bodyError(err: z.ZodError): Promise<string> {
     const keys = new Set(err.issues.map((i) => i.path[0]));
-    if (keys.size === 1 && keys.has("kind")) return KIND_ERR;
+    if (keys.size === 1 && keys.has("kind")) return kindRefusal(d.cli);
     if (keys.size === 1 && keys.has("goal")) return goalRefusal(await d.goals.list());
     return BAD_BODY;
   }
@@ -171,6 +188,24 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const area = await leadArea(req, reply);
     if (!area) return reply;
     return { goals: await d.goals.list() };
+  }));
+
+  // `work kinds`: the built-in kinds and the added kinds, for the labels of the lead's own items.
+  app.get("/api/lead-work/kinds", guard(async (req, reply) => {
+    const area = await leadArea(req, reply);
+    if (!area) return reply;
+    return { builtIn: WORK_KINDS, kinds: await d.kinds.list() };
+  }));
+
+  // `work kinds add`: a lead adds a kind when no kind fits. A worker is no lead: 403.
+  app.post("/api/lead-work/kinds", guard(async (req, reply) => {
+    const area = await leadArea(req, reply);
+    if (!area) return reply;
+    const b = nameBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: KIND_ERRS.name });
+    const kind = await d.kinds.add(b.data.name);
+    if ("error" in kind) return fail(reply, kind);
+    return { kind };
   }));
 
   app.post("/api/lead-work/items", guard(async (req, reply) => {
@@ -191,7 +226,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
       title: b.data.title, ...(b.data.note !== undefined ? { note: b.data.note } : {}),
       origin: b.data.from ? "ticket" : "lead", ...(b.data.from ? { from: b.data.from } : {}),
       ...(decidedAt !== undefined ? { decidedAt } : {}), ...(b.data.after !== undefined ? { after: b.data.after } : {}),
-      ...(b.data.kind !== undefined ? { kind: b.data.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: now(),
+      ...(labels.kind ? { kind: labels.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: now(),
     }));
     if (!r) return reply;
     return { item: r.item };
@@ -205,7 +240,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const labels = await labelsOf(b.data);
     if ("error" in labels) return reply.code(400).send({ error: labels.error });
     const id = (req.params as { id: string }).id;
-    const r = await change(area, reply, (f) => setItem(f, id, { ...b.data, by: "lead", now: now() }));
+    const r = await change(area, reply, (f) => setItem(f, id, { ...b.data, ...kindPart(labels), by: "lead", now: now() }));
     if (!r) return reply;
     return { item: r.item };
   }));
@@ -294,17 +329,17 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     // One bad file costs only its own area: it is logged and left out. A removed lead and an area
     // with no file are left out too; this read writes no file. The goals are read once.
     // "leads" names each live area, also one with no file: the page can give it its first task.
-    const goals = await d.goals.list();
+    const [goals, kinds] = await Promise.all([d.goals.list(), d.kinds.list()]);
     const leads: string[] = [];
     for (const area of await d.areas()) {
       try {
         if (!(await liveArea(area, d))) continue;
         leads.push(area);
         const f = await store.peek(area);
-        if (f) out.push(await view(area, f, { nest, goals }));
+        if (f) out.push(await view(area, f, { nest, goals, kinds }));
       } catch (err) { log(`[work] the list of ${area} could not be read: ${(err as Error).message}`); }
     }
-    return { areas: out, goals, leads } satisfies AllWork;
+    return { areas: out, goals, kinds, leads } satisfies AllWork;
   }));
 
   app.get("/api/work/:area", guard(async (req, reply) => {
@@ -312,7 +347,8 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     if (!level) return reply;
     const area = await knownArea(req);
     if (!area) return reply.code(404).send({ error: "no lead with this name" });
-    return view(area, undefined, { nest: wantsNest(req, level) });
+    const kinds = await d.kinds.list();
+    return { ...(await view(area, undefined, { nest: wantsNest(req, level), kinds })), kinds } satisfies WorkView;
   }));
 
   // ------------------------------------------------------------------ the page's writes (USER only)
@@ -327,7 +363,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     const t = now();
     const r = await change(area, reply, (f) => addItem(f, {
       title: b.data.title, ...(b.data.note !== undefined ? { note: b.data.note } : {}), origin: "user", decidedAt: t,
-      ...(b.data.kind !== undefined ? { kind: b.data.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: t,
+      ...(labels.kind ? { kind: labels.kind } : {}), ...(b.data.goal !== undefined ? { goal: b.data.goal } : {}), now: t,
     }));
     if (!r) return reply;
     notify(area, lines.userAdded(r.item!.id, r.item!.title));
@@ -346,7 +382,7 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
     let before: WorkItem | undefined;
     const r = await change(area, reply, (f) => {
       before = f.items.find((x) => x.id === id);
-      return setItem(f, id, { ...b.data, by: "user", now: now() });
+      return setItem(f, id, { ...b.data, ...kindPart(labels), by: "user", now: now() });
     });
     if (!r) return reply;
     const item = r.item!;
@@ -458,6 +494,33 @@ export function registerWorkApi(app: FastifyInstance, d: WorkApiDeps): void {
       } catch (err) { log(`[work] the goal ${id} could not leave the list of ${area}: ${(err as Error).message}`); }
     }
     if (!(await d.goals.remove(id))) return reply.code(404).send({ error: GOAL_ERR.none });
+    return { ok: true };
+  }));
+
+  // ------------------------------------------------------------------ the added kinds (USER: add, remove)
+
+  app.post("/api/work-kinds", guard(async (req, reply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const b = nameBody.safeParse(req.body ?? {});
+    if (!b.success) return reply.code(400).send({ error: KIND_ERRS.name });
+    const kind = await d.kinds.add(b.data.name);
+    if ("error" in kind) return fail(reply, kind);
+    return { kind };
+  }));
+
+  // First the kind leaves every live lead's file (its items then have no kind; one bad file costs
+  // only itself and is logged), then the kind goes. A file with no item of the kind is not written.
+  app.post("/api/work-kinds/:id/remove", guard(async (req, reply) => {
+    if (!(await userOnly(req, reply))) return reply;
+    const id = (req.params as { id: string }).id;
+    if (!(await d.kinds.list()).some((k) => k.id === id)) return reply.code(404).send({ error: KIND_ERRS.none });
+    for (const area of await d.areas()) {
+      try {
+        if (!(await liveArea(area, d))) continue;
+        await store.update(area, (f) => clearKind(f, id) ?? { error: "nothing of this kind" }, { existing: true });
+      } catch (err) { log(`[work] the kind ${id} could not leave the list of ${area}: ${(err as Error).message}`); }
+    }
+    if (!(await d.kinds.remove(id))) return reply.code(404).send({ error: KIND_ERRS.none });
     return { ok: true };
   }));
 

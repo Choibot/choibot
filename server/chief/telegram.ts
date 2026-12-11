@@ -34,7 +34,7 @@ import { onHold } from "./queue/backlog.js";
 import { isNotice } from "./queue/notice.js";
 import { sortOpen } from "./queue/priority.js";
 import type { QueueStore } from "./queue/store.js";
-import type { QueueItem } from "./queue/types.js";
+import { inConsoleOnly, type QueueItem } from "./queue/types.js";
 import { userCli } from "../usercli.mjs";
 
 export type ChiefRoute = "handled" | "pass";
@@ -404,8 +404,8 @@ export class ChiefTelegram {
       const item = await q.store.get(id);
       if (!item) return { code: 404, body: { error: "not found" } };
       if (!isOpen(item) && !isHeldAuto(item)) return { code: 409, body: { error: "already answered" } };
-      // A pin ticket or a site ticket: only the console answers it (queue/actions.ts answerUser).
-      if (item.pin || item.kind === "site") return { code: 400, body: { error: PIN_IN_CONSOLE } };
+      // A pin, site or secret ticket: only the console answers it (queue/actions.ts answerUser).
+      if (inConsoleOnly(item)) return { code: 400, body: { error: PIN_IN_CONSOLE } };
       const awaiting: Awaiting | null = cb.action === "c"
         ? (item.kind === "pr" || item.kind === "preview" || item.kind === "doc" ? "changes" : null)
         : (item.kind === "choice" ? "other" : item.kind === "question" ? "reply" : null);
@@ -442,8 +442,8 @@ export class ChiefTelegram {
     const value = awaiting === "changes" ? "changes" : awaiting === "other" || awaiting === "reply" ? "reply" : null;
     const auto = item?.status === "auto";
     if (!item || (!isOpen(item) && !auto)) return this.outcome({ code: item ? 409 : 404, body: {} }, m.message_id);
-    // A pin ticket or a site ticket: only the console answers it; no photo is kept either.
-    if (item.pin || item.kind === "site") return this.outcome({ code: 400, body: { error: PIN_IN_CONSOLE } }, m.message_id);
+    // A pin, site or secret ticket: only the console answers it; no photo is kept either.
+    if (inConsoleOnly(item)) return this.outcome({ code: 400, body: { error: PIN_IN_CONSOLE } }, m.message_id);
     if (!value) {
       if (auto) return this.outcome({ code: 409, body: {} }, m.message_id);
       this.run("tapFirst", () => this.reply(m, CHIEF_TG_TEXT.tapFirst));

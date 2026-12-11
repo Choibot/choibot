@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FILE_EXTS, IMAGE_TYPES, MAX_UPLOAD_BYTES, guardFileDrops, hasFiles, insertPaths, uploadFile, uploadPath, uploadSrc } from "./upload";
+import { FILE_EXTS, IMAGE_TYPES, MAX_FILE_BYTES, MAX_UPLOAD_BYTES, TYPE_REFUSED, UPLOAD_ACCEPT, VIDEO_EXTS, fileExt, guardFileDrops, hasFiles, insertPaths, pastedFile, reasonLine, uploadFile, uploadPath, uploadProblem, uploadSrc } from "./upload";
 import * as server from "../../server/agents/upload";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -8,8 +8,45 @@ const file = (name: string, type: string, size = 3) => new File([new Uint8Array(
 describe("upload limits", () => {
   it("mirror the server's", () => {
     expect(MAX_UPLOAD_BYTES).toBe(server.MAX_UPLOAD_BYTES);
+    expect(MAX_FILE_BYTES).toBe(server.MAX_FILE_BYTES);
     expect(IMAGE_TYPES).toEqual(Object.keys(server.EXT_BY_TYPE));
     expect(FILE_EXTS).toEqual([...server.FILE_EXTS]);
+    expect(VIDEO_EXTS).toEqual([...server.VIDEO_EXTS]);
+  });
+
+  it("the picker offers pictures, PDFs and videos, and no page or drawing", () => {
+    const accept = UPLOAD_ACCEPT.split(",");
+    for (const a of ["image/*", ".pdf", "video/mp4", "video/quicktime", "video/webm", ".mp4", ".mov", ".webm"]) expect(accept).toContain(a);
+    expect(UPLOAD_ACCEPT).not.toMatch(/html|svg/);
+  });
+});
+
+describe("uploadProblem", () => {
+  const f = (name: string, type: string, size = 3) => ({ name, type, size });
+  it("takes a picture up to 10 MB, and a PDF or a video up to 25 MB", () => {
+    expect(uploadProblem(f("a.png", "image/png", MAX_UPLOAD_BYTES))).toBeNull();
+    expect(uploadProblem(f("a.png", "image/png", MAX_UPLOAD_BYTES + 1))).toBe("too large (max 10 MB)");
+    expect(uploadProblem(f("a.pdf", "application/pdf", MAX_FILE_BYTES))).toBeNull();
+    expect(uploadProblem(f("clip.MOV", "video/quicktime", MAX_FILE_BYTES))).toBeNull();
+    expect(uploadProblem(f("clip.webm", "video/webm", MAX_FILE_BYTES + 1))).toBe("too large (max 25 MB)");
+  });
+  it("refuses a type that is not in the list, with the list", () => {
+    for (const [name, type] of [["a.html", "text/html"], ["a.svg", "image/svg+xml"], ["a.heic", "image/heic"], ["a.mkv", "video/x-matroska"], ["a", ""]]) {
+      expect(uploadProblem(f(name!, type!)), name).toBe(TYPE_REFUSED);
+    }
+  });
+  it("names each reason one time, after the files that have it", () => {
+    expect(reasonLine([{ name: "a.zip", why: TYPE_REFUSED }, { name: "b.png", why: "too large (max 10 MB)" }, { name: "c.exe", why: TYPE_REFUSED }]))
+      .toBe(`a.zip, c.exe: ${TYPE_REFUSED}; b.png: too large (max 10 MB)`);
+    expect(TYPE_REFUSED).toContain("PDF");
+    expect(TYPE_REFUSED).toContain("MP4, MOV or WebM");
+  });
+  it("finds the extension by the name, else by the type", () => {
+    expect(fileExt(f("Report v2.PDF", ""))).toBe("pdf");
+    expect(fileExt(f("blob", "video/mp4"))).toBe("mp4");
+    expect(fileExt(f("", "video/quicktime"))).toBe("mov");
+    expect(fileExt(f("x.exe", "video/mp4"))).toBe("mp4");
+    expect(fileExt(f("x.exe", ""))).toBe("exe");
   });
 });
 
@@ -29,13 +66,33 @@ describe("uploadFile", () => {
   it("sends another file as bytes with the extension of its name", async () => {
     vi.stubGlobal("fetch", fetchMock.mockResolvedValue(json(200, { path: ".choibot/uploads/file-1-0.pdf" })));
     await uploadFile("/api/agents/a/upload", file("Report v2.PDF", "application/pdf"));
-    expect(call()[0]).toBe("/api/agents/a/upload?ext=PDF");
+    expect(call()[0]).toBe("/api/agents/a/upload?ext=pdf");
     expect(type()).toBe("application/octet-stream");
+  });
+
+  it("sends a video the same way", async () => {
+    vi.stubGlobal("fetch", fetchMock.mockResolvedValue(json(200, { path: ".choibot/uploads/file-1-0.mov" })));
+    expect(await uploadFile("/u", file("IMG_0001.MOV", "video/quicktime"))).toEqual({ path: ".choibot/uploads/file-1-0.mov" });
+    expect(call()[0]).toBe("/u?ext=mov");
+    expect(type()).toBe("application/octet-stream");
+  });
+
+  it("sends at most two files at one time", async () => {
+    const ends: (() => void)[] = [];
+    vi.stubGlobal("fetch", fetchMock.mockImplementation(() => new Promise((go) => { ends.push(() => go(json(200, { path: "p" }))); })));
+    const all = Promise.all([1, 2, 3].map((i) => uploadFile("/u", file(`${i}.pdf`, "application/pdf"))));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    ends.shift()!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const end of ends.splice(0)) end();
+    expect(await all).toEqual([{ path: "p" }, { path: "p" }, { path: "p" }]);
   });
 
   it("returns the server's reason for a refused file", async () => {
     vi.stubGlobal("fetch", fetchMock.mockResolvedValue(json(415, { error: "file type not allowed (allowed: png)" })));
-    expect(await uploadFile("/u", file("a.exe", ""))).toEqual({ error: "file type not allowed (allowed: png)" });
+    expect(await uploadFile("/u", file("a.txt", "text/plain"))).toEqual({ error: "file type not allowed (allowed: png)" });
     fetchMock.mockResolvedValue(json(413, { error: "Payload Too Large", message: "Request body is too large" }));
     expect(await uploadFile("/u", file("a.png", "image/png"))).toEqual({ error: "Request body is too large" });
     fetchMock.mockResolvedValue(new Response("oops", { status: 502 }));
@@ -47,6 +104,7 @@ describe("uploadFile", () => {
   it("refuses a file over the cap with no request", async () => {
     vi.stubGlobal("fetch", fetchMock);
     expect(await uploadFile("/u", file("big.png", "image/png", MAX_UPLOAD_BYTES + 1))).toEqual({ error: "too large (max 10 MB)" });
+    expect(await uploadFile("/u", file("page.html", "text/html"))).toEqual({ error: TYPE_REFUSED });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -106,5 +164,20 @@ describe("guardFileDrops", () => {
     expect(hasFiles({ types: ["Files"] } as unknown as DataTransfer)).toBe(true);
     expect(hasFiles({ types: ["text/uri-list"] } as unknown as DataTransfer)).toBe(false);
     expect(hasFiles(null)).toBe(false);
+  });
+});
+
+describe("pastedFile", () => {
+  const item = (kind: string, f: File | null) => ({ kind, getAsFile: () => f });
+  it("takes the file of a paste, a PDF or a video as well as a picture", () => {
+    const pdf = new File(["%PDF"], "brief.pdf", { type: "application/pdf" });
+    const mov = new File(["x"], "clip.mov", { type: "video/quicktime" });
+    expect(pastedFile([item("string", null), item("file", pdf)])).toBe(pdf);
+    expect(pastedFile([item("file", mov)])).toBe(mov);
+  });
+  it("a paste of text has no file", () => {
+    expect(pastedFile([item("string", null)])).toBeNull();
+    expect(pastedFile([item("file", null)])).toBeNull();
+    expect(pastedFile(null)).toBeNull();
   });
 });

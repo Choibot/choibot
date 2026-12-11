@@ -349,7 +349,7 @@
 .sub[data-state="failed"] .subState { color: var(--err); }
 .subStep { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
 .subStep::before { content: "· "; }
-.subIcon .liveDot { width: 7px; height: 7px; }
+.subIcon .runDot { margin: 0; }
 /* The subagent's own thread, under its chip. */
 .subBody {
   align-self: stretch;
@@ -411,8 +411,8 @@
   height: 7px;
   margin: 0 2.5px;
   border-radius: 50%;
-  background: var(--run);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 28%, transparent);
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 28%, transparent);
   animation: livePulse 1.6s ease-in-out infinite;
 }
 .liveWord { flex: none; white-space: nowrap; }
@@ -474,4 +474,51 @@
   .subBrief { padding-left: 8px; }
   .subMsg { font-size: var(--text-base); }
   .subEarlier { padding: 6px 0; }
+}
+
+/* Running sub-agents: one line each, in the live place of the chat (form b: the end of the
+   chat; form a: a strip above the message box). A press opens its steps under the line. */
+.runs { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.run { min-width: 0; display: flex; flex-direction: column; }
+.runHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% + 16px);
+  min-width: 0;
+  margin: 0 -8px;
+  padding: 5px 8px;
+  background: none;
+  border: none;
+  border-radius: 8px;
+  font: var(--weight-regular) var(--text-sm)/1.45 var(--font-sans);
+  color: var(--ink-0);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.runHead[aria-expanded="true"] { background: var(--bg-2); }
+@media (hover: hover) { .runHead:hover:not(:disabled) { background: var(--bg-2); } }
+.runHead:disabled { cursor: default; }
+.runHead:focus-visible { outline: 2px solid var(--ink-1); outline-offset: 1px; }
+/* Green: it works now (not the grey of a thing that waits). */
+.runDot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin: 0 3px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 26%, transparent);
+  animation: livePulse 1.6s ease-in-out infinite;
+}
+.runTitle { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); }
+.runStep { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-1); }
+.runTime { flex: none; margin-left: auto; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.run .subBody { margin-left: 3px; }
+@media (prefers-reduced-motion: reduce) { .runDot { animation: none; } .runHead { transition: none; } }
+@media (max-width: 768px) {
+  .runHead { padding: 7px 8px; font-size: var(--text-phone-body); }
+  /* One line on a phone: the title and the time; the step shows when the line opens. */
+  .runStep { display: none; }
 }

@@ -7,10 +7,8 @@ import s from "./WorkQuick.module.css";
 
 export type QuickClose = "escape" | "button" | "dim";
 
-// `title`, `label` (the region's name) and `closeLabel` default to the Work panel's words; the
-// sub-agents panel uses the same frame with its own.
-export function WorkQuick({ open, mode, animate, onClose, panelRef, children, title = "Work", label = "Quick view of the work list", closeLabel = "Close the quick view" }: {
-  open: boolean; mode: "side" | "sheet"; animate: boolean; title?: string; label?: string; closeLabel?: string;
+export function WorkQuick({ open, mode, animate, onClose, panelRef, children }: {
+  open: boolean; mode: "side" | "sheet"; animate: boolean;
   onClose: (how: QuickClose) => void; panelRef: RefObject<HTMLElement | null>; children: ReactNode;
 }) {
   // Escape closes the panel only when it comes from inside it and no inner field took it first.
@@ -21,12 +19,12 @@ export function WorkQuick({ open, mode, animate, onClose, panelRef, children, ti
     <div className={s.quick} data-mode={mode} data-open={open ? "" : undefined} data-animate={animate ? "" : undefined}>
       {mode === "sheet" && <div className={s.dim} aria-hidden="true" onClick={() => onClose("dim")} />}
       <aside
-        className={s.panel} role="complementary" aria-label={label} tabIndex={-1}
+        className={s.panel} role="complementary" aria-label="Quick view of the work list" tabIndex={-1}
         inert={!open || undefined} ref={panelRef} onKeyDown={onKeyDown}
       >
         <div className={s.head}>
-          <span className={s.title}>{title}</span>
-          <button type="button" className={s.close} aria-label={closeLabel} onClick={() => onClose("button")}>
+          <span className={s.title}>Work</span>
+          <button type="button" className={s.close} aria-label="Close the quick view" onClick={() => onClose("button")}>
             <CloseIcon />
           </button>
         </div>

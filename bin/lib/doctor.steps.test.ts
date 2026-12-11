@@ -175,7 +175,7 @@ describe("formatSteps", () => {
     expect(text.split("\n")).toEqual([
       `Set-up of ${DISPLAY_NAME}: 1 of 3 steps done`,
       "",
-      "✔ Log in to Claude      Logged in",
+      "✔ Sign in to Claude     Logged in",
       "✖ Connect GitHub        GitHub is not connected.",
       "                        Last error: GitHub answered: not logged in.",
       "– Pick a repo           First: Connect GitHub.",

@@ -93,7 +93,7 @@ describe("spawn with design B", () => {
     expect(existsSync(join(homes, "uploads", r.id))).toBe(false);
   });
 
-  it("strong protection: a Codex agent of a repo is refused before any clone", async () => {
+  it("strong protection with no wiring of agents with no terminal: a Codex agent of a repo is refused before any clone", async () => {
     vi.stubEnv("AGENT_HOME_ROOT", homes);
     vi.stubEnv("CHIEF_ENABLED", "1");
     vi.stubEnv("CHIEF_USER_AUTH", "log");
@@ -104,7 +104,7 @@ describe("spawn with design B", () => {
     vi.stubEnv("AGENT_CLAUDE_CONFIG_DIR", join(homes, "agent", ".claude"));
     const t = deps();
     const r = await spawnAgent(t.d, { repo, prompt: "hi there", runtime: "codex" });
-    expect(r).toEqual({ ok: false, code: 400, error: "With strong protection, only a Claude agent can work on a repo in this version." });
+    expect(r).toEqual({ ok: false, code: 400, error: "Codex workers run with no terminal, and the switch of headless workers is off." });
     expect(cloned).toEqual([]);
   });
 

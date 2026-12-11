@@ -96,7 +96,7 @@ describe("login", () => {
     box.logins = [false, false, false, true];
     expect(await login()).toBe(1);
     expect(box.calls).toEqual(["claude auth login", "claude auth login", "claude auth login"]);
-    expect(text()).toContain("Claude is not logged in on your server. 3 tries did not work.");
+    expect(text()).toContain("Claude is not signed in on your server. 3 tries did not work.");
   });
 
   it("asks for no new login when one is there", async () => {

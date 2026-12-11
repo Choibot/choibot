@@ -6,6 +6,13 @@
 // buttons and confirm bar send. An action of a parts widget runs only when parts.json declares it, the
 // call is confirmed and its args check out (partsAction.ts); an html widget's action route is as before.
 //
+// A widget with "service" in its meta.json (server/svc): its refresh gives the service's snapshot to
+// the script on stdin, or makes it the data.json when the widget has no script (store.ts). Its
+// choibot.service("restart") reaches the service route: with no `confirmed` the answer is 428 with the
+// text "Restart <name>?" and the name from the console's record of the service, never from the widget;
+// only the console's confirm bar sends `confirmed: true` with that name. The restart itself is the
+// manager's one check (restartNotByPerson): a try-restart of a running service only.
+//
 // A widget pinned as a page (server/pages) outlives its agent: with no agent record file its routes
 // still answer ("kept"), a script runs in the workspace folder, and nothing is typed (409). A record
 // file that is there but cannot be read is not a deleted agent: its widgets are not kept, and their
@@ -21,7 +28,10 @@ import { cleanFaults } from "./faults.js";
 import { uiFromObject } from "./meta.js";
 import { checkPartsAction, WIDGET_CHANGED } from "./partsAction.js";
 import { isAgentId, isWidgetId } from "./paths.js";
-import type { WidgetInfo, WidgetStore } from "./store.js";
+import { NO_SERVICES, type WidgetInfo, type WidgetServices, type WidgetStore } from "./store.js";
+import { SvcError } from "../svc/store.js";
+import { gateUser, type ChiefGate } from "../chief/gate.js";
+import { RESTART_ERR, restartReply, type SvcView } from "../svc/manager.js";
 
 export type WidgetsApiDeps = {
   agents: Pick<SessionStore, "load" | "exists">;
@@ -32,12 +42,22 @@ export type WidgetsApiDeps = {
   // The pages are on (the console has the chief). Off: the widgets of a deleted agent answer 404
   // and run no script, as for any widget of a deleted agent; the pin list still keeps their folders.
   pagesOn?: boolean;
+  // The services of the console (a getter: the console makes them after the widgets). undefined: none.
+  services?: () => WidgetServices | undefined;
+  // The gate of the person's presses (chief/gate.ts). The confirmed restart is the person's press;
+  // undefined: no chief, so no services either.
+  gate?: ChiefGate;
 };
 
 const NOT_FOUND = { error: "not found" };
 const FAULT_BODY = 16 * 1024;
 export const AGENT_GONE = "The agent of this page is deleted.";
 export const UNPIN_FIRST = "Unpin this page first.";
+export const SERVICE_ERR = {
+  verb: "a widget asks only for a restart",
+  none: "this widget names no service",
+  read: "the state of the service could not be read",
+} as const;
 type Params = { id: string; wid?: string };
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 
@@ -138,6 +158,11 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     const body = asObj(req.body);
     // A parts widget's refresh takes no args (spec widget-parts §4): its script gets {}.
     const args = w.info.kind === "parts" ? undefined : body.args;
+    // A service with no script: the console's snapshot is the data, and no agent is asked.
+    if (w.info.service !== null && !w.info.hasRefresh) {
+      const r = await widgets.refreshService(w.id, w.wid, args);
+      return { mode: "script", data: r.data, status: r.status };
+    }
     if (w.info.hasRefresh) {
       const r = await widgets.refreshScript(w.id, w.wid, cwdOf(w.rec), args);
       return { mode: "script", data: r.data, status: r.status };
@@ -181,6 +206,38 @@ export function registerWidgetsApi(app: FastifyInstance, deps: WidgetsApiDeps): 
     if (body.confirmed !== true) return reply.code(428).send({ needsConfirm: true, text });
     await typer.type(w.rec, w.wid, text);
     return { ok: true };
+  }));
+
+  app.post("/api/agents/:id/widgets/:wid/service", json, guard(async (req, reply) => {
+    const w = await widgetOf(req);
+    if (!w) return reply.code(404).send(NOT_FOUND);
+    const body = asObj(req.body);
+    if (body.verb !== "restart") return reply.code(400).send({ error: SERVICE_ERR.verb });
+    const name = w.info.service;
+    if (name === null) return reply.code(400).send({ error: SERVICE_ERR.none });
+    const services = deps.services?.();
+    if (!services) return reply.code(409).send({ error: NO_SERVICES });
+    if (body.confirmed !== true) {
+      let v: SvcView;
+      try {
+        v = await services.view(name);
+      } catch (e) {
+        if (e instanceof SvcError && e.status === 404) return reply.code(404).send({ error: RESTART_ERR["no-service"] });
+        req.log.warn(`[widgets] ${w.id}/${w.wid}: ${SERVICE_ERR.read}: ${e instanceof Error ? e.message : String(e)}`);
+        return reply.code(500).send({ error: SERVICE_ERR.read });
+      }
+      if (v.state !== "running") return reply.code(409).send({ error: RESTART_ERR["not-running"] });
+      if (v.unfinished) return reply.code(409).send({ error: RESTART_ERR.unfinished });
+      return reply.code(428).send({ needsConfirm: true, text: `Restart ${v.name}?`, name: v.name });
+    }
+    // The press is the person's, as on the Server page: an agent that writes "service" in its own
+    // meta.json and sends the confirmed call itself gets the refusal of those presses (gateUser).
+    if (!deps.gate) return reply.code(409).send({ error: NO_SERVICES });
+    if (!(await gateUser(deps.gate, req, reply))) return reply;
+    // The press names the service that the bar showed; a widget that names another one since is refused.
+    if (body.name !== name) return reply.code(409).send({ error: WIDGET_CHANGED });
+    const a = restartReply(await services.restartNotByPerson(name, "widget"));
+    return reply.code(a.status).send(a.body);
   }));
 
   app.put("/api/agents/:id/widgets/:wid/state", json, guard(async (req, reply) => {

@@ -1,4 +1,4 @@
-// server/agents/claudelogout.ts — "Sign out" of a Claude login, from the page (Settings, Claude
+// server/agents/claudelogout.ts — "Sign out" of a Claude login, from the page (Settings, AI
 // accounts; the route is in agents/api.ts). Claude Code itself removes its login: the console
 // runs `claude auth logout` for the config folder of that login. Basic protection: the Claude
 // program of the agents, with the login's folder (accounts.ts claudeAccountEnv). Strong

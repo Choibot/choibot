@@ -7,7 +7,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup as toMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem, SiteTicket } from "../../server/chief/queue/types";
-import { LOOK_AT_IT, previewBarWords, previewSite, type SiteRow } from "../lib/sites";
+import { LOOK_AT_IT, previewBarWords, previewSite, tabSite, type SiteRow } from "../lib/sites";
 import { Detail } from "./QueueView";
 import { SiteAsk } from "./SiteAsk";
 import { SitePreviewView } from "./SitePreview";
@@ -60,7 +60,19 @@ describe("the press", () => {
   it("a bad id is not sent", async () => {
     const f = stub(json(200, { url: URL_OK }));
     expect(await previewSite("../x")).toEqual({ ok: false, error: "This site is not known" });
+    expect(await tabSite("../x")).toEqual({ ok: false, error: "This site is not known" });
     expect(f).not.toHaveBeenCalled();
+  });
+
+  it("Open in a new tab asks for a tab key (its own route), with the same checks of the answer", async () => {
+    const f = stub(json(200, { url: URL_OK }));
+    expect(await tabSite("s00000001")).toEqual({ ok: true, url: URL_OK });
+    expect(f.mock.calls[0]![0]).toBe("/api/sites/s00000001/tab");
+    expect(f.mock.calls[0]![1]?.method).toBe("POST");
+    stub(json(200, { url: `https://x.example/site-preview/${KEY}/` }));
+    expect(await tabSite("s00000001")).toEqual({ ok: false, error: "The console did not answer" });
+    stub(json(403, { error: "Only the person can do this." }));
+    expect(await tabSite("s00000001")).toEqual({ ok: false, error: "Only the person can do this." });
   });
 });
 
@@ -103,7 +115,7 @@ describe("the button", () => {
 
   it("on a site ticket: above the answer, for a paired device only", () => {
     const answer = { readOnly: false, cls, onAnswer: () => {} };
-    expect(buttons(render(createElement(SiteAsk, { item, phone: false, agentTitle: "Shop front", answer })))).toEqual([LOOK_AT_IT, "Keep", "No"]);
+    expect(buttons(render(createElement(SiteAsk, { item, phone: false, agentTitle: "Shop front", answer })))).toEqual([LOOK_AT_IT, "Open in a new tab", "Keep", "No"]);
     expect(buttons(render(createElement(SiteAsk, { item, phone: false, agentTitle: "Shop front" })))).toEqual([]);
     expect(LOOK_AT_IT).toBe("Look at it");
   });

@@ -175,7 +175,7 @@ describe("sign out: who may press it", () => {
     const { a, signOut, claude } = await basicApp({ chief: false });
     try {
       const r = await signOut("default");
-      expect([r.statusCode, r.json().error]).toEqual([403, "Pair a device first. Only a paired device can sign out a Claude login."]);
+      expect([r.statusCode, r.json().error]).toEqual([403, "Pair a device first. Only a paired device can sign out a Claude account."]);
       expect(claude.calls()).toEqual([]);
     } finally { await a.close(); }
   });
@@ -208,7 +208,7 @@ describe("sign out: basic protection", () => {
       expect(refreshed).toEqual(["work"]);
       // Not signed in any more: a second press is refused, and Claude does not run again.
       const again = await signOut("work");
-      expect([again.statusCode, again.json().error]).toEqual([409, "This login is not signed in on your server."]);
+      expect([again.statusCode, again.json().error]).toEqual([409, "This account is not signed in on your server."]);
       expect(claude.calls()).toHaveLength(1);
     } finally { await a.close(); }
   });
@@ -221,7 +221,7 @@ describe("sign out: basic protection", () => {
       terminals.spawned.length = 0;
       // No login named for the agents: refused, nothing moves.
       const none = await signOut("default");
-      expect([none.statusCode, none.json().error]).toEqual([400, "Pick the login that its agents move to."]);
+      expect([none.statusCode, none.json().error]).toEqual([400, "Pick the account that its agents move to."]);
       expect(terminals.killed).toEqual([]);
       const r = await signOut("default", { to: "work" });
       expect(r.json()).toMatchObject({ signedOut: true, moved: 1, working: 0, stopped: 0 });

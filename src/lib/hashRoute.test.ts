@@ -94,8 +94,11 @@ describe("parseHashRoute", () => {
     expect(parseHashRoute("#settings=devices")).toEqual({ kind: "settings", section: "devices" });
     expect(parseHashRoute("settings=devices")).toEqual({ kind: "settings", section: "devices" });
   });
+  it("#settings=slack opens Slack", () => {
+    expect(parseHashRoute("#settings=slack")).toEqual({ kind: "settings", section: "slack" });
+  });
   it("#settings=other is no route", () => {
-    for (const bad of ["#settings=other", "#settings=", "#settings=rules", "#settings=accounts", "#settings=devices&x=1", "#settings=Devices", "#settings=devices/x", "#settings"]) {
+    for (const bad of ["#settings=other", "#settings=", "#settings=rules", "#settings=accounts", "#settings=devices&x=1", "#settings=Devices", "#settings=slack&x=1", "#settings=devices/x", "#settings"]) {
       expect(parseHashRoute(bad), bad).toBeNull();
     }
   });

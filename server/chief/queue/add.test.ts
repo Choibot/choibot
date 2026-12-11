@@ -8,7 +8,7 @@ import type { Caller } from "../auth.js";
 import { QueueStore } from "./store.js";
 import { ALREADY_PAGE } from "../../pages/store.js";
 import { SiteStore } from "../../sites/store.js";
-import { addItem, createdByOf, LOCAL_PR_OWN_BRANCH, QueueAddError, type AddDeps } from "./add.js";
+import { addItem, createdByOf, LIVE_EXAMPLE_OFF, LOCAL_PR_OWN_BRANCH, QueueAddError, type AddDeps } from "./add.js";
 import { FILE_HELPER_MAX_BYTES, FILE_MAX_BYTES, withFileLock } from "./files.js";
 import { setCloneExec, type Run } from "../../agents/agentclone.js";
 import { createHash } from "node:crypto";
@@ -52,6 +52,16 @@ describe("addItem", () => {
     expect(got.repo).toBe("app-shop");
     expect(got.area).toBe("app-shop");
     expect(got.blocking).toBe(false);
+  });
+  it("a pr add for a PR with an open ticket skips the TypeSafe check: the dedup answers with that ticket", async () => {
+    const ticketCheck = vi.fn(async (): Promise<string | null> => null);
+    const { d } = mk({ ticketCheck });
+    const first = await addItem(d, "a1", { kind: "pr", ...base, pr: { url: URL1 } }, { agentId: "a1", kind: "worker" });
+    expect(ticketCheck).toHaveBeenCalledTimes(1);
+    ticketCheck.mockResolvedValue("Not added (TypeSafe check): x");
+    const again = await addItem(d, "a1", { kind: "pr", ...base, pr: { url: URL1 } }, { agentId: "a1", kind: "worker" });
+    expect(again).toMatchObject({ id: first.id, created: false });
+    expect(ticketCheck).toHaveBeenCalledTimes(1);
   });
   it("unknown slug gives url and number only", async () => {
     const { d, store, prStatus } = mk({ listRepos: async () => [] });
@@ -395,6 +405,17 @@ describe("addItem with a rich part (html)", () => {
     // The ticket keeps its copy when the agent's file changes or goes.
     write(".choibot/tickets/plan.html", "<p>changed</p>");
     expect(readFileSync(pageOf(c.id), "utf8")).toBe(PAGE);
+  });
+  it("the TypeSafe ticket check gets the page text; a refusal writes no file and keeps no item", async () => {
+    write(".choibot/tickets/plan.html", PAGE);
+    const ticketCheck = vi.fn(async () => "Not added (TypeSafe check): x");
+    const { d, store } = (mkdirSync(wt(), { recursive: true }), mk)({ rec: rec({ cwd: wt() }), ticketCheck });
+    const e = await addItem(d, "a1", { kind: "choice", ...base, options: opts, html: { file: ".choibot/tickets/plan.html" } }, cb).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e).toMatchObject({ status: 409, message: "Not added (TypeSafe check): x" });
+    expect(ticketCheck).toHaveBeenCalledWith({ kind: "choice", title: "t", body: "b", by: cb, page: PAGE });
+    expect(await store.list()).toEqual([]);
+    expect(noFolders()).toBe(true);
   });
   it("a pr item with screenshots and a page: both in the one folder", async () => {
     write(".choibot/previews/a-1.png", PNG);
@@ -861,5 +882,93 @@ describe("addItem: a site ticket", () => {
     } finally {
       setCloneExec(null);
     }
+  });
+});
+
+// A live example (server/sites): a folder on a ticket of another kind, copied as a site's into an
+// offered copy. The item carries its id and file count; the copy goes with a ticket that is not made.
+describe("addItem: a live example", () => {
+  const cb = { agentId: "a1", kind: "worker" as const };
+  const wt = () => join(root, "wt");
+  const put = (rel: string, data: string | Buffer) => {
+    mkdirSync(join(wt(), rel, ".."), { recursive: true });
+    writeFileSync(join(wt(), rel), data);
+  };
+  const sites = () => new SiteStore(join(root, "sites"));
+  const copies = () => existsSync(join(root, "sites")) ? readdirSync(join(root, "sites")).filter((n) => n !== "log.jsonl") : [];
+  const noFolders = () => !existsSync(join(root, "queue", "media")) || readdirSync(join(root, "queue", "media")).length === 0;
+  const live = (files: string[]) => ({ dir: "demo", files });
+  const q = (files: string[]) => ({ kind: "question" as const, title: "Which motion?", body: "Open the example, then answer.", live: live(files) });
+
+  it("copies the folder into an offered copy with the ticket's title; the item carries its id and file count", async () => {
+    put("demo/index.html", "<p>x</p>");
+    put("demo/app.js", "1");
+    const store = sites();
+    const { d, store: queue } = mk({ rec: rec({ cwd: wt(), label: "Motion" }), sites: store });
+    const r = await addItem(d, "a1", q(["index.html", "app.js"]), cb);
+    expect(r).toEqual({ id: r.id, created: true });
+    const item = (await queue.get(r.id))!;
+    expect(item).toMatchObject({ kind: "question", status: "open", live: { id: expect.stringMatching(/^s[0-9a-z]{8}$/), files: 2 } });
+    expect(item.site).toBeUndefined();
+    const copy = (await store.get(item.live!.id))!;
+    expect(copy).toMatchObject({ state: "offered", title: "Which motion?", agentId: "a1", agentName: "Motion" });
+    expect(readFileSync(join(store.filesDir(copy), "app.js"), "utf8")).toBe("1");
+  });
+
+  it("a refused copy: 400 with the live prefix, no ticket, no part copy, no media folder", async () => {
+    put("demo/about.html", "x");
+    put("clip.mp4", "mp4");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    const e = await addItem(d, "a1", { ...q(["about.html"]), files: [{ file: "clip.mp4" }] }, cb).catch((x) => x);
+    expect(e).toBeInstanceOf(QueueAddError);
+    expect(e).toMatchObject({ status: 400, message: "live: The site has no index.html at the top of its folder." });
+    expect(await store.list()).toEqual([]);
+    expect(copies()).toEqual([]);
+    expect(noFolders()).toBe(true);
+  });
+
+  it("no sites store: 503 before any read, as a site ticket", async () => {
+    put("demo/index.html", "x");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }) });
+    expect(await addItem(d, "a1", q(["index.html"]), cb).catch((x) => x)).toMatchObject({ status: 503, message: LIVE_EXAMPLE_OFF });
+    expect(LIVE_EXAMPLE_OFF).toBe("live examples are not available on this console");
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("the queue store fails: the copy and the media folder are deleted", async () => {
+    put("demo/index.html", "x");
+    put("clip.mp4", "mp4");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    vi.spyOn(store, "add").mockRejectedValueOnce(new Error("disk full"));
+    await expect(addItem(d, "a1", q(["index.html"]), cb)).rejects.toThrow("disk full");
+    await expect(addItem(d, "a1", { ...q(["index.html"]), files: [{ file: "clip.mp4" }] }, cb)).resolves.toMatchObject({ created: true });
+    vi.spyOn(store, "add").mockRejectedValueOnce(new Error("disk full"));
+    await expect(addItem(d, "a1", { ...q(["index.html"]), files: [{ file: "clip.mp4" }] }, cb)).rejects.toThrow("disk full");
+    const items = await store.list();
+    expect(copies()).toEqual([items[0]!.live!.id]);
+    expect(readdirSync(join(root, "queue", "media"))).toEqual([items[0]!.id]);
+  });
+
+  it("a pr add on an open PR ticket makes no copy; the note names the live example", async () => {
+    put("demo/index.html", "x");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    const pr = { kind: "pr" as const, title: "t", body: "b", pr: { url: URL1 } };
+    const first = await addItem(d, "a1", pr, cb);
+    const r = await addItem(d, "a1", { ...pr, live: live(["index.html"]) }, cb);
+    expect(r).toEqual({ id: first.id, created: false,
+      note: `An open ticket for this PR exists (${first.id}): this add made no ticket, and its live example was not taken. To give it, withdraw ${first.id} (queue withdraw ${first.id}), then add the pr item again.` });
+    expect(copies()).toEqual([]);
+    expect((await store.list()).map((i) => i.id)).toEqual([first.id]);
+  });
+
+  it("the store's own dedup after the copy: the copy goes", async () => {
+    put("demo/index.html", "x");
+    const { d, store } = mk({ rec: rec({ cwd: wt() }), sites: sites() });
+    const pr = { kind: "pr" as const, title: "t", body: "b", pr: { url: URL1 } };
+    vi.spyOn(store, "openPrId").mockResolvedValueOnce(null);
+    vi.spyOn(store, "add").mockResolvedValueOnce({ id: "q00000001", created: false });
+    const r = await addItem(d, "a1", { ...pr, live: live(["index.html"]) }, cb);
+    expect(r).toMatchObject({ id: "q00000001", created: false });
+    expect(copies()).toEqual([]);
   });
 });

@@ -16,7 +16,7 @@ import type { PersonValue } from "../lib/queueActions";
 import { fetchSites, isSharedIn } from "../lib/sites";
 import { PinButtons, shortId, useAgentTitle, type PinCls } from "./PinPreview";
 import s from "./SiteAsk.module.css";
-import { LookAtIt } from "./SitePreview";
+import { LookAtIt, OpenSiteTab } from "./SitePreview";
 
 // The lines of the card, in order (pure: the tests read them). Null for a ticket with no site part.
 // targetShared: the site that this new version replaces is shared now.
@@ -48,28 +48,34 @@ function useTargetShared(target: string | undefined, enabled: boolean): boolean 
 }
 
 // The pane's part for a site ticket. The buttons show only with `answer` (a paired device).
-export function SiteAsk({ item, phone, agentTitle, answer }: {
+export function SiteAsk({ item, phone, agentTitle, answer, buttons = true }: {
   item: QueueItem; phone: boolean; agentTitle?: string;
   answer?: { readOnly: boolean; cls: PinCls; onAnswer: (v: PersonValue) => void };
+  /** false: the pane shows Keep · No in its own foot, as for any other ticket. */
+  buttons?: boolean;
 }) {
   const fetched = useAgentTitle(item.agentId, agentTitle !== undefined);
   const name = agentTitle ?? fetched ?? shortId(item.agentId);
   const targetShared = useTargetShared(item.site?.replaces, answer !== undefined && !answer.readOnly);
   const lines = siteAskLines(item, name, targetShared);
   if (!lines) return null;
+  // No repeat: a first version shows the ticket's own title and text (the head line above names
+  // the agent). A new version keeps "New version of site …".
+  const fresh = !item.site!.replaces;
   return (
     <div className={`${s.site} ${phone ? s.phone : ""}`} data-site-ask="">
-      <h2 className={s.head}>{lines.head}</h2>
-      <p className={s.ask}>{lines.ask}</p>
+      <h2 className={s.head}>{fresh ? item.title : lines.head}</h2>
+      {(!fresh || item.body.trim()) && <p className={s.ask}>{fresh ? item.body : lines.ask}</p>}
       <p className={s.files}>{lines.files}</p>
       {lines.checks && <p className={s.check} data-site-check="">{lines.checks}</p>}
       {lines.topLinks && <p className={s.check} data-site-check="">{lines.topLinks}</p>}
       {answer && !answer.readOnly && (
         <div className={s.look}>
           <LookAtIt siteId={item.site!.id} facts={{ title: item.title, agentName: name, files: item.site!.files }} className={answer.cls.b} errClass={answer.cls.err} />
+          <OpenSiteTab siteId={item.site!.id} className={`${answer.cls.b} ${s.newTab}`} errClass={answer.cls.err} />
         </div>
       )}
-      {answer && <PinButtons item={item} readOnly={answer.readOnly} phone={phone} cls={answer.cls} onAnswer={answer.onAnswer} />}
+      {answer && buttons && <PinButtons item={item} readOnly={answer.readOnly} phone={phone} cls={answer.cls} onAnswer={answer.onAnswer} />}
     </div>
   );
 }

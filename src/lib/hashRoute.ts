@@ -20,7 +20,9 @@ export type HashRoute =
   // The way back from the account page of "Add your phone": the set-up step of the phone, or
   // Settings > Devices. The account site makes these two addresses as fixed texts.
   | { kind: "setup-phone" }
-  | { kind: "settings"; section: "devices" };
+  | { kind: "settings"; section: "devices" }
+  // The way back from Slack's page (the /slack/return page): Settings > Slack.
+  | { kind: "settings"; section: "slack" };
 
 const CODE_RE = /^[\w-]{1,200}$/;
 // The code of a new device, as the server makes it (server/chief/firstrun.ts ALPHABET, 4 + 4),
@@ -55,6 +57,7 @@ export function parseHashRoute(hash: string): HashRoute | null {
   if (h === "brain=diff") return { kind: "brain-diff" };
   if (h === "setup=phone") return { kind: "setup-phone" };
   if (h === "settings=devices") return { kind: "settings", section: "devices" };
+  if (h === "settings=slack") return { kind: "settings", section: "slack" };
   const pair = /^pair=(.*)$/.exec(h);
   if (pair) return CODE_RE.test(pair[1]) ? { kind: "pair", code: pair[1] } : null;
   const device = DEVICE_CODE_RE.exec(h);
@@ -107,7 +110,7 @@ export function applyHashRoute(hash: string, acts: HashActs): HashRoute | null {
     case "service": acts.service(route.name); break;
     case "page": acts.page(route.id); break;
     case "setup-phone": acts.setupPhone(); break;
-    case "settings": markPhoneBack("settings"); acts.settings(route.section); break;
+    case "settings": if (route.section === "devices") markPhoneBack("settings"); acts.settings(route.section); break;
     // #brain=diff (an old Telegram card): the rules are in Settings now.
     case "brain-diff": acts.settings("rules"); break;
   }

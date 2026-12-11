@@ -1,6 +1,7 @@
 // server/chief/queue/add.ts — the queue add service (spec §5.1-§5.3).
 // All gh and git calls run here, outside any queue lock, through injected deps; only
 // then does store.add take its lock.
+import type { TicketDraft } from "../../jev/ticketcheck.js";
 import type { AgentRecord, SessionStore } from "../../agents/store.js";
 import { ALREADY_PAGE } from "../../pages/store.js";
 import type { PrStatus } from "../../gh/status.js";
@@ -22,6 +23,9 @@ import { CLONE_NO_HELPER, agentClones, isClone, readAsAgent } from "../../agents
 import type { AsAgent } from "./media.js";
 import { copySite, siteTicketOf } from "../../sites/copy.js";
 import type { SiteRecord, SiteStore } from "../../sites/store.js";
+import { SLACK_CLOSE, TITLE_PREFIX } from "../../slack/lines.js";
+import type { SlackTodo } from "../../slack/store.js";
+import { looksLikeClose, SLACK_ONE_OPTION, SLACK_OWN_LAST, TITLE_MAX } from "./schema.js";
 
 export type AddDeps = {
   store: QueueStore; agents: Pick<SessionStore, "load">; workspaceDir: string;
@@ -48,12 +52,25 @@ export type AddDeps = {
   sites?: SiteStore;
   // Tests only: the time limit of a site's copy and its clock (server/sites/copy.ts).
   siteCopyMs?: number; siteNow?: () => number;
+  // The Slack to-dos (server/slack/runner.ts): one ticket per to-do, reserved before the write and
+  // bound to the item after it. Absent: no Slack ticket is made.
+  slack?: {
+    reserve(ref: string): Promise<{ ok: true; todo: SlackTodo } | { ok: false; code: 404 | 409; error: string }>;
+    bind(ref: string, itemId: string): Promise<void>;
+    release(ref: string): Promise<void>;
+  };
+  // The TypeSafe ticket check of an agent's add (jev/ticketcheck.ts): the refusal text, or null. It
+  // never throws. Skipped for "asIs" and for a Slack ticket. Absent (the relay's pr item): no check.
+  ticketCheck?: (t: TicketDraft) => Promise<string | null>;
 };
 export class QueueAddError extends Error {
   constructor(readonly status: 400 | 404 | 409 | 503 | 507, message: string) { super(message); this.name = "QueueAddError"; }
 }
 export const PIN_TICKET_OFF = "pin tickets are not available on this console";
 export const SITE_TICKET_OFF = "site tickets are not available on this console";
+export const LIVE_EXAMPLE_OFF = "live examples are not available on this console";
+export const SLACK_TICKET_OFF = "Slack tickets are not available on this console";
+export const SLACK_MASTER_ONLY = "only the fleet master makes the ticket of a Slack to-do";
 // A branch ticket names the branch of the filer's own record only (the merge binds to that record).
 export const LOCAL_PR_OWN_BRANCH = "a local pr names your own branch only";
 export type CreatedBy = QueueItem["createdBy"];
@@ -99,6 +116,8 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
       replacesTitle = target.title;
     }
   }
+  // A live example: the same store, checked before any copy.
+  if (input.live && !d.sites) throw new QueueAddError(503, LIVE_EXAMPLE_OFF);
   // A pin ticket names a widget of the agent's own that is not a page yet. Fail closed: with no
   // check, or a check that throws, no ticket is made.
   if (input.pin) {
@@ -146,6 +165,14 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
     const c = await (d.docCheck ?? docRenderCheck)(doc.text);
     if (!c.ok) throw new QueueAddError(c.status, `doc: ${c.error}`);
   }
+  // The TypeSafe check (jev/ticketcheck.ts), on the masked page, before any file is written. A flag
+  // refuses the add with its sentence; "asIs" adds it with no check. The store masks the title and the
+  // body; jevBatch masks what it sends. A pr add for a PR with an open ticket is not checked: the dedup
+  // below answers it with that ticket's id.
+  if (d.ticketCheck && !input.asIs && !input.slack && !(pr && await d.store.openPrId(pr) !== null)) {
+    const why = await d.ticketCheck({ kind: input.kind, title: input.title, body: input.body, by: createdBy, ...(page !== undefined ? { page } : {}) });
+    if (why !== null) throw new QueueAddError(409, why);
+  }
   // The images of a preview item, or of a pr item that carries screenshots
   // (overview decision 65), are copied before the item exists, into a folder
   // named by the item's id; the copy is undone if the add does not complete.
@@ -186,17 +213,17 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
   // The answer of a pr add that made no ticket (the store's dedup: an open pr item for the same PR
   // exists): it names the parts that were not taken.
   const notTaken = (r: { id: string; created: boolean }): { id: string; created: boolean; note?: string } => {
-    const parts = [input.files && "files", images?.length && "screenshots", page !== undefined && "page", doc && "document"].filter((s): s is string => typeof s === "string");
+    const parts = [input.files && "files", images?.length && "screenshots", page !== undefined && "page", doc && "document", input.live && "live example"].filter((s): s is string => typeof s === "string");
     if (r.created || parts.length === 0) return r;
     const what = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0];
-    const one = parts.length === 1 && !parts[0].endsWith("s"); // "page" or "document"
+    const one = parts.length === 1 && !parts[0].endsWith("s"); // "page", "document" or "live example"
     return { ...r, note: `An open ticket for this PR exists (${r.id}): this add made no ticket, and its ${what} ${one ? "was" : "were"} not taken. To give ${one ? "it" : "them"}, withdraw ${r.id} (queue withdraw ${r.id}), then add the pr item again.` };
   };
   // The files for the user to save (files.ts): each is copied in chunks, one copy at a time for the
   // whole console, and only while the files of all tickets stay within the cap. A refused file: no
-  // ticket, and no copy stays. A pr add for a PR with an open ticket copies none (the dedup below
-  // would drop them).
-  if (input.files && pr) {
+  // ticket, and no copy stays. A pr add for a PR with an open ticket copies none, and no live
+  // example (the dedup below would drop them).
+  if ((input.files || input.live) && pr) {
     const open = await d.store.openPrId(pr);
     if (open !== null) {
       if (id !== undefined) await dropFolder(id);
@@ -238,34 +265,70 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
       files.push({ name: r.name, bytes: r.bytes });
     }
   }
-  // The site (server/sites/copy.ts): checked and copied into a new offered copy, inside this
-  // request. A refusal leaves no part copy; a copy with no ticket is deleted below.
-  let site: SiteRecord | undefined;
-  if (input.site && d.sites) {
+  // The site (server/sites/copy.ts), or the live example of another kind: checked and copied into
+  // a new offered copy, inside this request. A refusal leaves no part copy; a copy with no ticket is
+  // deleted below.
+  const copyFolder = async (name: "site" | "live", part: { dir: string; files: string[]; replaces?: string }, store: SiteStore): Promise<SiteRecord> => {
     const r = await copySite({
-      store: d.sites, roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, dir: input.site.dir, files: input.site.files, ...asAgentOpt(rec),
-      meta: { title: input.title, agentId, agentName: rec.label, ...(input.site.replaces !== undefined ? { replaces: input.site.replaces } : {}) },
+      store, roots: d.agentRoots, cwd: rec.cwd ?? rec.worktree, dir: part.dir, files: part.files, ...asAgentOpt(rec),
+      meta: { title: input.title, agentId, agentName: rec.label, ...(part.replaces !== undefined ? { replaces: part.replaces } : {}) },
       ...(d.siteCopyMs !== undefined ? { maxMs: d.siteCopyMs } : {}), ...(d.siteNow ? { now: d.siteNow } : {}),
     });
-    if (!r.ok) throw new QueueAddError(400, `site: ${r.error}`);
-    site = r.site;
+    if (!r.ok) throw new QueueAddError(400, `${name}: ${r.error}`);
+    return r.site;
+  };
+  let site: SiteRecord | undefined;
+  if (input.site && d.sites) site = await copyFolder("site", input.site, d.sites);
+  // A live example comes after the media of this add: a refusal also drops the item's folder.
+  let live: SiteRecord | undefined;
+  if (input.live && d.sites) {
+    try {
+      live = await copyFolder("live", input.live, d.sites);
+    } catch (e) {
+      if (id !== undefined) await dropFolder(id);
+      throw e;
+    }
   }
   const dropSite = async (): Promise<void> => {
-    if (site) await d.sites!.drop(site.id, "no ticket").catch((err: unknown) => {
-      console.warn(`[chief] queue add: site copy ${site!.id} not removed: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    for (const c of [site, live]) {
+      if (c) await d.sites!.drop(c.id, "no ticket").catch((err: unknown) => {
+        console.warn(`[chief] queue add: site copy ${c.id} not removed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
   };
+  // A Slack to-do's ticket: the fleet master's own, one per to-do (reserved here, as the last check).
+  // The console, not the agent, puts in the to-do's text and the last option.
+  let slack: { todo: SlackTodo; options: NonNullable<AddInputValue["options"]>; title: string } | undefined;
+  if (input.slack) {
+    if (!d.slack) throw new QueueAddError(503, SLACK_TICKET_OFF);
+    if (createdBy.kind !== "fleet-master" || createdBy.agentId !== agentId) throw new QueueAddError(400, SLACK_MASTER_ONLY);
+    // ONE option of the agent (A, the yes), then the console's own (B: the runner reads only the last
+    // option as "keep"). An agent's option like it is refused before the reserve.
+    const own = input.options ?? [];
+    if (own.length !== 1 || own[0]!.key !== "A") throw new QueueAddError(400, `options: ${SLACK_ONE_OPTION}`);
+    if (own.some((o) => looksLikeClose(o.label))) throw new QueueAddError(400, `options: ${SLACK_OWN_LAST}`);
+    const r = await d.slack.reserve(input.slack.todo);
+    if (!r.ok) throw new QueueAddError(r.code, r.error);
+    slack = {
+      todo: r.todo,
+      options: [own[0]!, { key: "B", label: SLACK_CLOSE.label, detail: SLACK_CLOSE.detail }],
+      title: slackTitle(input.title),
+    };
+  }
   const item: NewItem = {
-    kind: input.kind, agentId, createdBy, repo, area, title: input.title, body: input.body,
+    kind: input.kind, agentId, createdBy, repo, area, title: slack ? slack.title : input.title, body: input.body,
     blocking: input.blocking ?? (input.kind === "question" || input.kind === "choice"),
     ...(pr ? { pr } : {}),
-    ...(input.options ? { choice: { options: input.options } } : {}),
+    ...(slack ? { choice: { options: slack.options } } : input.options ? { choice: { options: input.options } } : {}),
+    ...(slack ? { slack: { ref: slack.todo.ref, text: slack.todo.title, ...(slack.todo.permalink ? { permalink: slack.todo.permalink } : {}), ...(slack.todo.due !== undefined ? { due: slack.todo.due } : {}), ...(input.slack?.lead !== undefined ? { lead: input.slack.lead } : {}) } } : {}),
     ...(input.pin ? { pin: { widget: input.pin.widget } } : {}),
+    ...(input.secret ? { secret: { name: input.secret.name, ...(input.secret.note !== undefined ? { note: input.secret.note } : {}) } } : {}),
     ...(input.preview ? { preview: images ? { ...input.preview, images } : input.preview } : {}),
     ...(doc ? { doc: { name: doc.name, bytes: Buffer.byteLength(doc.text, "utf8") } } : {}),
     ...(files ? { files } : {}),
     ...(page !== undefined ? { html: { bytes: Buffer.byteLength(page, "utf8"), ...(input.html?.height !== undefined ? { height: input.html.height } : {}) } } : {}),
     ...(site ? { site: siteTicketOf(site, replacesTitle) } : {}),
+    ...(live ? { live: { id: live.id, files: live.files.length } } : {}),
   };
   if (site) {
     try {
@@ -277,15 +340,31 @@ export async function addItem(d: AddDeps, agentId: string, input: AddInputValue,
       throw e;
     }
   }
-  if (id === undefined) return d.store.add(item);
+  if (slack) {
+    const ref = slack.todo.ref;
+    let r: { id: string; created: boolean };
+    try { r = await d.store.add(item); } catch (e) {
+      await d.slack!.release(ref).catch(() => { /* the boot of the runner frees it */ });
+      throw e;
+    }
+    // A failed bind leaves the reserve: the runner's boot binds it to this item (slack.ref).
+    await d.slack!.bind(ref, r.id).catch((err: unknown) => console.warn(`[chief] queue add: Slack to-do ${ref} not bound: ${err instanceof Error ? err.name : "error"}`));
+    return r;
+  }
+  if (id === undefined && !live) return d.store.add(item);
+  // The item's folder and the copy of its live example, when the add made no item.
+  const dropParts = async (): Promise<void> => {
+    await dropSite();
+    if (id !== undefined) await dropFolder(id);
+  };
   try {
-    const r = await d.store.add(item, { id });
+    const r = await d.store.add(item, id !== undefined ? { id } : {});
     // An open pr item for the same PR exists (the store's dedup): this add made no item, so its
-    // folder has no owner.
-    if (!r.created) await dropFolder(id);
+    // folder and its copy have no owner.
+    if (!r.created) await dropParts();
     return notTaken(r);
   } catch (e) {
-    await dropFolder(id);
+    await dropParts();
     throw e;
   }
 }
@@ -298,4 +377,11 @@ function asAgentOpt(rec: { clone?: boolean }): { asAgent?: AsAgent } {
   if (x) return { asAgent: (abs, max) => readAsAgent(x, abs, max) };
   if (isClone(rec)) throw new QueueAddError(400, CLONE_NO_HELPER);
   return {};
+}
+
+// "From Slack: <short task>": the agent's title with the prefix once, cut to the title limit.
+export function slackTitle(title: string): string {
+  const own = title.startsWith(TITLE_PREFIX) ? title.slice(TITLE_PREFIX.length) : title;
+  const t = `${TITLE_PREFIX}${own.trim()}`;
+  return t.length <= TITLE_MAX ? t : `${t.slice(0, TITLE_MAX - 1).trimEnd()}…`;
 }

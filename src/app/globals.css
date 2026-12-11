@@ -52,6 +52,24 @@
   --k-bug: #fb7388;
   --k-infra: #2cc4d6;
   --k-chore: #d2a35c;
+  --k-marketing: #c4c52b;
+  --k-research: #0adfc1;
+  --k-design: #fe99dd;
+  --k-admin: #b2a9c6;
+  /* The colours of the added kinds: slot 1 to 4 (server/chief/work/kinds.ts KIND_COLORS). */
+  --k-c1: #d7aaf6;
+  --k-c2: #e8a3b2;
+  --k-c3: #b4bf7a;
+  --k-c4: #88afbe;
+  /* The colour of a Queue ticket's kind: its tag in the pane's head, its mark in the list
+     (QueueView). The word of the kind is always next to it. */
+  --q-choice: #c08cff;
+  --q-question: #45c6d0;
+  --q-pr: #52c47e;
+  --q-preview: #f08bc4;
+  --q-site: #f2a35e;
+  --q-doc: #d6bf5a;
+  --q-console: #a3a3a3;
 
   /* Terminal chrome (xterm canvas bg + attach/search controls). The xterm ANSI
      palette itself lives in XtermTerminal.tsx and switches in JS; keep its
@@ -131,6 +149,21 @@
   --k-bug: #d2325a;
   --k-infra: #0a8091;
   --k-chore: #93661a;
+  --k-marketing: #5f5f00;
+  --k-research: #036b5b;
+  --k-design: #93487c;
+  --k-admin: #5e586b;
+  --k-c1: #764296;
+  --k-c2: #9a3d5a;
+  --k-c3: #5c6641;
+  --k-c4: #3b6979;
+  --q-choice: #7f3fd0;
+  --q-question: #0b7a82;
+  --q-pr: #1b7f42;
+  --q-preview: #ad3a7f;
+  --q-site: #b0560f;
+  --q-doc: #7d6a00;
+  --q-console: #5c5c5c;
 
   --term-bg: var(--bg-1);
   --term-chrome: var(--bg-2);

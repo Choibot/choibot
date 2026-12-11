@@ -8,7 +8,7 @@ import type { AgentRecord } from "../../agents/store.js";
 import { FLEET_MASTER_ID } from "../../master/paths.js";
 import type { Caller } from "../auth.js";
 import { harness, patch, raw, reset } from "./actions.fixture.js";
-import { AuditLog, AutoAnswer, PIN_NEVER_AUTO, SITE_NEVER_AUTO } from "./auto.js";
+import { AuditLog, AutoAnswer, PIN_NEVER_AUTO, SECRET_NEVER_AUTO, SITE_NEVER_AUTO } from "./auto.js";
 import type { AuthMode } from "./eligibility.js";
 import type { NewItem } from "./store.js";
 
@@ -69,6 +69,34 @@ describe("a site ticket is never auto-answered", () => {
     for (const value of ["keep", "no"]) {
       const r = await auto.apply(id, { value, auto: true, ruleIds: [rule.id], confidence: 0.99 }, MASTER);
       expect(r).toMatchObject({ code: 200, downgraded: SITE_NEVER_AUTO });
+    }
+    expect(raw(h, id)).toBe(before);
+    expect(h.kicks).toEqual([]);
+  });
+});
+
+// A secret ticket (server/secrets): only the person gives a value. The kind check refuses it on its own.
+describe("a secret ticket is never auto-answered", () => {
+  it.each(["weak", "hardened"] as const)("firstFailure refuses it in %s mode, with a matching rule", async (mode: AuthMode) => {
+    const h = harness(root, () => NOW);
+    const audit = new AuditLog(join(root, "audit", "auto.jsonl"));
+    const auto = new AutoAnswer({
+      store: h.store, rules: h.rules, agents: { load: async (id) => (id === "a1" ? worker : null) }, audit, deliverer: h.kicker,
+      mode: () => mode, threshold: 0.5, undoMs: 600_000, onAuto: () => {}, now: () => NOW, log: h.log,
+    });
+    const { rule } = await h.rules.add({ text: "say no to every key", state: "active", kind: "decision", source: { origin: "panel" },
+      scope: { area: "app-shop", repo: "app-shop", audience: "all" } });
+    await h.rules.confirm(rule.id, { via: "telegram" });
+    const { id } = await h.store.add({ ...pinQ, pin: undefined, title: "Weather key", secret: { name: "WEATHER_API_KEY" } });
+    const before = raw(h, id);
+    reset(h);
+    const r = await auto.apply(id, { value: "no", auto: true, ruleIds: [rule.id], confidence: 0.99 }, MASTER);
+    expect(r).toMatchObject({ code: 200, downgraded: SECRET_NEVER_AUTO });
+    // Any other value is not an answer of this ticket at all.
+    for (const value of ["saved", "example-value"]) {
+      const bad = await auto.apply(id, { value, auto: true, ruleIds: [rule.id], confidence: 0.99 }, MASTER);
+      expect(bad.code).toBe(400);
+      expect(JSON.stringify(bad)).not.toContain("example-value");
     }
     expect(raw(h, id)).toBe(before);
     expect(h.kicks).toEqual([]);

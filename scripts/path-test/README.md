@@ -306,7 +306,7 @@ CHOIBOT_TEST_PLAYWRIGHT=<folder of playwright-core> node scripts/path-test/onesi
   are refused.
 - `--shots` takes the pictures `one-sign-in-1.png` (the set-up card that waits for the code),
   `one-sign-in-1-390.png` (the same at phone width), `one-sign-in-2.png` (the done card with
-  "Not my account"), `one-sign-in-3.png` (Claude accounts with the one row) and
+  "Not my account"), `one-sign-in-3.png` (AI accounts with the one row) and
   `one-sign-in-4.png` (a lead that waits for the sign-in).
 - Exit code 0: each step passed. 1: a step failed (the output folder stays, with a `<step>.log`
   and the boot logs). 2: no browser, or a bad `FAKE_ARGV`. Run time: about 1 minute 30 seconds.

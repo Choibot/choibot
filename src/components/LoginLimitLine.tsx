@@ -105,9 +105,9 @@ export function LoginLimitLine({ agentId }: { agentId: string }) {
           <span className={s.quiet}>{verb} {verb === "Start" ? "on" : "to"}</span>
           <span className={s.pick}>
             <Dropdown
-              value={to?.id ?? ""} placeholder="Pick a login…" disabled={busy}
+              value={to?.id ?? ""} placeholder="Pick an account…" disabled={busy}
               options={choices.map((c) => ({ value: c.id, label: c.label }))}
-              onChange={setPicked} title={verb === "Start" ? "The login that this agent starts on." : "The login that this agent moves to. The agent keeps its conversation."}
+              onChange={setPicked} title={verb === "Start" ? "The account that this agent starts on." : "The account that this agent moves to. The agent keeps its conversation."}
             />
           </span>
           <button type="button" className={s.btn} disabled={busy || !to} onClick={() => void move()}>{busy ? `${verb === "Start" ? "Starting" : "Moving"}…` : verb}</button>

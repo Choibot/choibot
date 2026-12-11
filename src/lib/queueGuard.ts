@@ -11,7 +11,7 @@ import { isTypingTarget, type QueueAction } from "./useQueueKeys";
 export const HOLD_QUIET_MS = 1500;
 export type Hold = { lastKey: number; away?: true } | null;
 
-const HELD = new Set<QueueAction["t"]>(["approve", "pick", "accept", "snooze", "undo", "changes", "reply", "send", "open", "merge"]);
+const HELD = new Set<QueueAction["t"]>(["approve", "pick", "accept", "snooze", "save", "undo", "changes", "reply", "send", "open", "merge"]);
 
 export const startHold = (now: number, away = false): Hold => (away ? { lastKey: now, away: true } : { lastKey: now });
 

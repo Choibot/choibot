@@ -105,7 +105,7 @@ describe("a notice takes no image and has nothing to send again", () => {
     const f = await setup();
     if (to) await patch(f, f.id, to);
     const before = raw(f, f.id);
-    expect(await f.actions.answerImage(f.id, Buffer.from("x"))).toEqual({ code: 400, error: "this ticket takes no images" });
+    expect(await f.actions.answerImage(f.id, Buffer.from("x"))).toEqual({ code: 400, error: "this ticket takes no files" });
     for (const action of ["resend", "mark-delivered"]) {
       for (const slot of ["answer", "withdrawal"]) {
         expect([action, slot, await f.actions.deliveryAction(f.id, action, slot)]).toMatchObject([action, slot, { code: 409, body: { error: "only an unknown or failed slot" } }]);

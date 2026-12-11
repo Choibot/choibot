@@ -1,7 +1,7 @@
 // src/components/AgentList.tsx
 "use client";
 import { Fragment, useEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { fetchAgents, resumeAgent, stopAgent, deleteAgent, closeAgent, reopenAgent, reorderAgents, CLOSED_TTL_MS, agentModel, loginOf, modelTag, modelWord, type AgentSession } from "../lib/agents";
+import { fetchAgents, resumeAgent, stopAgent, deleteAgent, closeAgent, reopenAgent, reorderAgents, CLOSED_TTL_MS, rowModel, loginOf, modelTag, modelWord, type AgentSession } from "../lib/agents";
 import { getChiefState, pairSentence } from "../lib/chief";
 import { limitTag, limitWord } from "../lib/accounts";
 import { agentsWord, browserStore, closedDot, groupAgents, leadCount, leadsOf, leadSummary, markClosed, moveWithinSection, readLeadOpen, sectionOf, agentDot, statusDot, ticketsWord, writeLeadOpen, type Lead } from "../lib/agentGroups";
@@ -16,7 +16,7 @@ import { useEvents } from "../lib/useEvents";
 import { useBgClock } from "../lib/useBgClock";
 import { bgOfEvent, type BgTask } from "../lib/bgWork";
 import type { RoomId, TourView } from "../lib/tour";
-import { AlarmIcon, CheckIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon, WorkIcon } from "./SideIcons";
+import { AlarmIcon, CheckIcon, ChartIcon, ChevronIcon, CloseIcon, DiamondIcon, GitHubIcon, GripIcon, InboxIcon, PageIcon, PagesIcon, RepeatIcon, ServerIcon, WorkIcon } from "./SideIcons";
 import { LeadAvatar } from "./LeadAvatar";
 import { StatusDot } from "./StatusDot";
 import s from "./AgentSidebar.module.css";
@@ -81,7 +81,7 @@ function NewMark({ on }: { on: boolean }) {
   return on ? <span className={s.srOnly}>, {NEW_WORD}</span> : null;
 }
 
-// The name of a row and its model tag ("opus"), then the row's other words (`children`), on one
+// The name of a row and its model tag ("Opus"), then the row's other words (`children`), on one
 // line. A long name is cut with "…" (the full name is in the row's hover text and the pane's
 // header). In a narrow row the name keeps its first 8 characters, and the tag gets shorter or goes
 // away (.line in the CSS). The tag's title says the model in full and the login.
@@ -142,7 +142,7 @@ function RemindBadge({ r, id, armed, onCancel }: { r: RemindersProp | undefined;
 // Resume, Close, Reopen, Delete, the drag grip) behind the Agents heading's Edit button.
 // `fresh`: the id of the tour's new helper: its row grows in with a quiet "New" until it is opened.
 // `settled` false: the page does not know yet whether the chief queue is on (its row may come).
-export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, work, github, recurring, server, pages, leads, reminders, setup, rooms, phone = false, settled = true, fresh = null }: { fresh?: string | null; setup?: SetupRowProps; pages?: PagesRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; work?: WorkRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
+export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master, queue, work, github, recurring, server, usage, pages, leads, reminders, setup, rooms, phone = false, settled = true, fresh = null }: { fresh?: string | null; setup?: SetupRowProps; pages?: PagesRowProps; rooms?: RoomsProp; selected: string | null; onSelect: (id: string) => void; onDeleted?: (id: string) => void; reloadSignal?: number; master?: { selected: boolean; onSelect: () => void }; queue?: QueueRowProps; work?: WorkRowProps; github?: { selected: boolean; onSelect: () => void }; recurring?: { selected: boolean; onSelect: () => void; needs: { level: "warn" | "error"; why: string } | null }; server?: { selected: boolean; onSelect: () => void; level: "ok" | "warn" | "error" | null }; usage?: { selected: boolean; onSelect: () => void }; leads?: { selected: string | null; onSelect: (lead: Lead) => void }; reminders?: RemindersProp; phone?: boolean; settled?: boolean }) {
   const [sessions, setSessions] = useRemembered(sessionsSeen, LIST, NO_SESSIONS);
   const [unread, setUnread] = useRemembered(unreadSeen, LIST, NO_UNREAD);
   // Inline double-confirm for delete: first click arms (id), second deletes.
@@ -399,8 +399,8 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
         <button onClick={() => select(a.id)} className={s.pick} aria-current={a.id === selected || undefined}
           {...intent(a.id)} title={`${where ? `${a.label} · ${where}${a.baseBranch ? ` → ${a.baseBranch}` : ""}` : a.label}${login ? ` · @${login}` : ""}${isNew ? ` · ${NEW_WORD}` : ""}`}>
           <StatusDot status={agentDot(a)} />
-          {/* The model only ("opus"); the login is in the hover text and the pane's header. */}
-          <NameTag name={a.label} isNew={isNew} model={agentModel(a)} account={a.account}>
+          {/* The model only ("Opus"); the login is in the hover text and the pane's header. */}
+          <NameTag name={a.label} isNew={isNew} model={rowModel(a)} account={a.account}>
             {a.id === fresh && <span className={s.tag} data-helper-new="">New</span>}
             {/* Only non-Claude agents are badged with their runtime. */}
             {a.runtime && a.runtime !== "claude" && <span className={s.tag} title={`runtime: ${runtimeLabel(a.runtime)}`}>{runtimeLabel(a.runtime)}</span>}
@@ -488,6 +488,14 @@ export function AgentList({ selected, onSelect, onDeleted, reloadSignal, master,
             <span className={s.dotw}><WorkIcon /></span>
             <span className={s.nm}>Work</span>
             {work.waits > 0 && <span className={s.pill} title={waitsWord(work.waits)} aria-label={waitsWord(work.waits)}>{work.waits}</span>}
+          </button>
+        </div>
+      )}
+      {usage && isOpen("usage") && (
+        <div className={`${s.row} ${usage.selected ? s.rowSel : ""} ${grow("usage")}`} data-usage-row="">
+          <button onClick={usage.onSelect} className={s.pick} aria-current={usage.selected || undefined} title="The tokens your agents used">
+            <span className={s.dotw}><ChartIcon /></span>
+            <span className={s.nm}>Usage</span>
           </button>
         </div>
       )}

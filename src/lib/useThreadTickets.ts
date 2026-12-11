@@ -15,6 +15,7 @@ import { agentTickets } from "./threadTickets";
 import type { UseQueue } from "./useQueue";
 import type { QueueAction } from "./useQueueKeys";
 import { useQueueRun } from "./useQueueRun";
+import { pressSecretSave, type SecretSave } from "./secretAsk";
 
 const CLOCK_TICK_MS = 30_000;
 const DEFAULT_UNDO_MS = 10 * 60_000;
@@ -42,12 +43,14 @@ export type ThreadTickets = {
   // `movedAt`: when the card last moved on the screen by itself (the thread view measures it).
   act(item: QueueItem, a: QueueAction, movedAt: number | undefined): TicketActResult;
   undo(item: QueueItem): void;
+  // A secret ticket's Save: the value from the card's field, in one POST (lib/useQueueRun secret).
+  saveSecret(item: QueueItem, value: string, replace: boolean): Promise<SecretSave>;
 };
 
 export function useThreadTickets(q: UseQueue, agentId: string | undefined): ThreadTickets {
   const live = useRef(q);
   live.current = q;
-  const { run, respond, checkPr, pin } = useQueueRun(q);
+  const { run, respond, checkPr, pin, secret } = useQueueRun(q);
   const on = q.view === "on";
   const items = on ? q.state.items : NO_ITEMS;
   const tickets = useMemo(() => (agentId ? agentTickets(items, agentId) : NO_ITEMS), [items, agentId]);
@@ -89,6 +92,11 @@ export function useThreadTickets(q: UseQueue, agentId: string | undefined): Thre
         if (shiftGuardBlocks(movedAt, Date.now())) return "blocked";
         void checkPr(plan.item);
         return "done";
+      // Save secret: the card's field holds the value and saves it (lib/secretAsk pressSecretSave).
+      case "saveSecret":
+        if (shiftGuardBlocks(movedAt, Date.now())) return "blocked";
+        pressSecretSave(plan.item.id);
+        return "done";
       case "focusReply": return "focusReply";
       default: return "none"; // a snooze is the Queue view's action; a card opens its links itself
     }
@@ -110,6 +118,6 @@ export function useThreadTickets(q: UseQueue, agentId: string | undefined): Thre
 
   return {
     tickets, clock, now, readOnly: q.state.readOnly, undoMs: q.data?.undoMs ?? DEFAULT_UNDO_MS,
-    error, dismissError, draft, setDraft, act, undo: undoItem,
+    error, dismissError, draft, setDraft, act, undo: undoItem, saveSecret: secret,
   };
 }

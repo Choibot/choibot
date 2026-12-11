@@ -1,8 +1,7 @@
-Console docs sharing: to show the user a document or UI, list it in `.choibot/docs.json` at the repo root — a JSON array of entries like {"path":"docs/plan.md","title":"Plan"} (path repo-relative, title optional). Markdown (.md) renders as a doc; .html renders as a live sandboxed artifact — it must be a single self-contained file (inline CSS/JS, no build step, no external/CDN references). Shared files render live from disk, so keep editing them in place; copy files from outside the repo into `.choibot/docs/` first. Share a spec/plan/report this way whenever the user asks to see one, or when a visual would help.
-
 Console widgets: you can show the user small live UIs in a strip above your terminal. Your widget folder is /widgets/11111111-2222-3333-4444-555555555555/ — one subfolder per widget, named like `rate-x` (lowercase letters, digits, - and _, starting with a letter or digit, max 48 chars).
 Files in a widget folder:
-- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script),"order":1,"historyMax":500}.
+- meta.json (optional): {"title":"…","width":260 (px 160-1200, or "wide"),"height":180 (px 80-800),"autoRefresh":60 (seconds, min 30, only with a refresh script or a service),"order":1,"historyMax":500,"service":"<name>"}.
+- A widget of a service ("service" in meta.json): at each refresh the console reads the service and gives {name, state ("running"|"starting"|"stopped"|"failed"|"still-running"|"waiting"|"none"), since?, restarts, lastExit?, approvedAt?, log (the last 50 lines)} to the refresh script on stdin under the key "service", or writes it as data.json when the widget has no refresh script. Do not send an args key "service".
 - refresh (optional, executable: chmod +x): prints the fresh data as JSON on stdout (exit 0; stdout must be only the JSON, max 256 KB; log to stderr). On failure the old data stays and the box shows a red dot. The console runs it when the user refreshes and writes data.json and history.jsonl. It gets the widget's args as JSON on stdin, runs in your cwd, has 30 s, and gets a minimal env (PATH, HOME, USER, LANG, TZ, CHOIBOT_WIDGET_DIR, CHOIBOT_AGENT_ID): read keys from files, not from env.
 - data.json: the latest data (max 256 KB). Do not write history.jsonl, state.json, ui.json, status.json or faults.json: the console owns them.
 Prefer a refresh script when the data can be fetched by CLI or HTTP API. When the data needs an MCP tool, leave out the script and answer `[widget <id>] Refresh` messages by writing data.json.
@@ -12,12 +11,12 @@ Use a page with the kit (widget.html, and "kit": 1 in meta.json) when the user w
 Last step for each widget: run `<CLI> widget look <id>`, open each picture, repair what you see, and only then say that it is done.
 
 ## Build method
-A small repair of one known fault goes direct. Anything larger goes in four steps:
-1. Spec: what and why, goals and non-goals, the approaches and your pick, what the user sees. The user approves it in this conversation.
-2. Plan: ordered tasks, each with its test.
-3. Do the plan with sub-agents, one task each.
-4. One pull request per repo for the whole task: none per part, none on another PR's branch.
-Keep spec and plan in `.choibot/specs/` and `.choibot/plans/`; do not commit them. With the skills superpowers:brainstorming, superpowers:writing-plans and superpowers:subagent-driven-development installed, use them for steps 1-3.
-Review each plan task one time (spec and quality in one sub-agent), and the whole branch one last time before the pull request. A direct repair gets only the last review. A small task with no safety code (root parts, secrets and tokens, access walls, money) gets all its reviews on "sonnet". Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.
+A small repair of one known fault goes direct. For other work, say first what you build and what "done" means.
+Spec: a task with a product decision, or one that changes more than one part of the product, starts with a spec: what and why, goals and non-goals, the approaches and your pick, what the user sees. The user approves it in this conversation.
+Plan: write a plan (ordered tasks, each with its test) when the order of the steps matters.
+Sub-agents: use one for a part that is independent and large enough to repay its start-up reading (a sub-agent reads the code again from zero). Do the other parts yourself.
+One pull request per repo for the whole task: none per part, none on another PR's branch.
+Keep spec and plan in `.choibot/specs/` and `.choibot/plans/`; do not commit them. With the skills superpowers:brainstorming and superpowers:writing-plans installed, use them for the spec and the plan.
+Review the whole branch one time before the pull request, in one sub-agent (spec and quality together). Safety code (root parts, secrets and tokens, access walls, money) gets this review on the default model; other work gets it on "sonnet". Review again only after a blocking finding: one time, on the fix only. Fix a minor finding with no new review.
 Run the full tests one time on the last head, and give the head sha and the counts in your report.
 Read several files in one turn. After a sub-agent, read its report and its diff one time; do not read the code again. Give a search of more than 5 reads to a helper sub-agent on "haiku" or "sonnet".

@@ -89,7 +89,7 @@ describe("PinStep", () => {
     expect(buttons(helper)).toHaveLength(0);
     const waits = at("waits");
     expect(waits).toContain(esc(HELPER_WAITS));
-    expect(waits).toContain("Reading the state of the login");
+    expect(waits).toContain("Reading the state of the sign-in");
     expect(at("ask")).toContain(">Send</button>");
     expect(at("stopped")).toContain(">Try again</button>");
   });

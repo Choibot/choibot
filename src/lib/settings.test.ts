@@ -62,22 +62,22 @@ describe("leadWord with background work", () => {
 
 describe("accountsStatus", () => {
   it("is connected with the logins counted", () => {
-    expect(accountsStatus({ rows: [acct("default")] }, "default")).toEqual({ tone: "ok", text: "Connected · 1 login" });
+    expect(accountsStatus({ rows: [acct("default")] }, "default")).toEqual({ tone: "ok", text: "Claude is signed in" });
   });
   it("warns on a login that is not logged in yet", () => {
-    expect(accountsStatus({ rows: [acct("default"), acct("work", { loggedIn: false })] }, "default").text).toContain("1 not logged in yet");
-    expect(accountsStatus({ rows: [acct("default", { loggedIn: false }), acct("work")] }, "default").text).toContain("1 not logged in yet");
+    expect(accountsStatus({ rows: [acct("default"), acct("work", { loggedIn: false })] }, "default").text).toContain("1 not signed in");
+    expect(accountsStatus({ rows: [acct("default", { loggedIn: false }), acct("work")] }, "default").text).toContain("1 not signed in");
   });
-  it("a login that Claude signed out is “signed out”, not “not logged in yet”", () => {
+  it("a login that Claude signed out is “signed out”, not “not signed in”", () => {
     const rows = [acct("default", { loggedIn: false, signedOut: true }), acct("work"), acct("new", { loggedIn: false })];
-    expect(accountsStatus({ rows }, "work")).toEqual({ tone: "warn", text: "Connected · 3 logins · 1 signed out · 1 not logged in yet" });
-    expect(accountsStatus({ rows: rows.slice(0, 2) }, "work")).toEqual({ tone: "warn", text: "Connected · 2 logins · 1 signed out" });
+    expect(accountsStatus({ rows }, "work")).toEqual({ tone: "warn", text: "Claude · 3 accounts · 1 signed out · 1 not signed in" });
+    expect(accountsStatus({ rows: rows.slice(0, 2) }, "work")).toEqual({ tone: "warn", text: "Claude · 2 accounts · 1 signed out" });
   });
   it("says so when no login is logged in: the login is on this page", () => {
-    expect(accountsStatus({ rows: [acct("default", { loggedIn: false })] }, "default")).toEqual({ tone: "warn", text: "Not logged in to Claude. Press Log in." });
+    expect(accountsStatus({ rows: [acct("default", { loggedIn: false })] }, "default")).toEqual({ tone: "warn", text: "Claude is not signed in" });
   });
   it("warns when the default login does not exist", () => {
-    expect(accountsStatus({ rows: [acct("default")] }, "gone")).toEqual({ tone: "warn", text: 'The default login "gone" does not exist' });
+    expect(accountsStatus({ rows: [acct("default")] }, "gone")).toEqual({ tone: "warn", text: 'The default account "gone" does not exist' });
   });
 });
 
@@ -246,13 +246,13 @@ describe("githubStatusLine", () => {
   });
 });
 
-describe("the Claude accounts status with the second sign-in", () => {
+describe("the AI accounts status with the second sign-in", () => {
   it("does not ask for the second sign-in until an agent waits for it", async () => {
     const { accountsStatus } = await import("./settings");
     const first = { id: "default", label: "a", email: "a@example.invalid", loggedIn: true, isDefault: true };
     const second = { id: "persistent", label: "persistent", email: null, loggedIn: false, isDefault: false, persistent: true as const };
-    expect(accountsStatus({ rows: [first, { ...second, waits: [] }] }, "default")).toEqual({ tone: "ok", text: "Connected · 2 logins" });
-    expect(accountsStatus({ rows: [first, { ...second, waits: ["fleet-master"] }] }, "default")).toEqual({ tone: "warn", text: "Connected · 2 logins · 1 not logged in yet" });
+    expect(accountsStatus({ rows: [first, { ...second, waits: [] }] }, "default")).toEqual({ tone: "ok", text: "Claude is signed in · 2 accounts" });
+    expect(accountsStatus({ rows: [first, { ...second, waits: ["fleet-master"] }] }, "default")).toEqual({ tone: "warn", text: "Claude · 2 accounts · 1 not signed in" });
   });
 });
 

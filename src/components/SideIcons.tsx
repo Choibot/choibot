@@ -55,6 +55,10 @@ export const CheckIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}
 export const RulesIcon = () => <Icon><path d="M6.5 4h7M6.5 8h7M6.5 12h7M2.5 4l.75.75L4.5 3.25M2.5 8l.75.75L4.5 7.25M2.5 12l.75.75 1.25-1.5" /></Icon>;
 export const DeviceIcon = () => <Icon><rect x="4.5" y="1.75" width="7" height="12.5" rx="1.5" /><path d="M7.25 11.75h1.5" /></Icon>;
 // A link that opens a new tab (GitHub, a preview, a CI run).
+// A speech bubble (a Slack to-do's ticket: "Slack to-do").
+export const ChatIcon = ({ size = 16 }: { size?: number }) => <Icon size={size}><path d="M2.5 3.5h11v7.5H7.5L4.5 13.5V11h-2z" /></Icon>;
+// Slack (Settings › Add-ons): a "#", the mark of a channel.
+export const HashIcon = () => <Icon><path d="M6.5 2.5 5 13.5M11 2.5 9.5 13.5M3 6h10.5M2.5 10H13" /></Icon>;
 export const ExternalIcon = ({ size = 12 }: { size?: number }) => <Icon size={size}><path d="M6 3h7v7M13 3 5 11" /></Icon>;
 export const RefreshIcon = ({ size = 14 }: { size?: number }) => (
   <Icon size={size}><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3" /></Icon>
@@ -89,6 +93,10 @@ export const GearIcon = ({ size = 16 }: { size?: number }) => (
   </Icon>
 );
 export const FlagIcon = () => <Icon><path d="M3.5 14V2.5M3.5 3h8.5l-2 3 2 3H3.5" /></Icon>;
+// The Usage page: three bars of a chart.
+export const ChartIcon = () => <Icon><path d="M3 13.5V9M8 13.5V3M13 13.5V6.5" /></Icon>;
+// The coordinator: a hub with four spokes.
+export const HubIcon = () => <Icon><circle cx="8" cy="8" r="2" /><path d="M8 2.5V6M8 10v3.5M2.5 8H6M10 8h3.5" /></Icon>;
 export const PersonIcon = () => <Icon><circle cx="8" cy="5.5" r="2.5" /><path d="M3 13.5c.8-2.6 2.8-4 5-4s4.2 1.4 5 4" /></Icon>;
 export const FolderIcon = () => <Icon><path d="M2 3.5h4l1.5 1.5H14v8H2z" /></Icon>;
 // A key: the bow at the bottom left, the shaft up to the right with two teeth (Settings, Secrets).

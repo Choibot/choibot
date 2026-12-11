@@ -12,7 +12,7 @@ import type { ChiefWait } from "../chief/chiefwait.js";
 import type { TerminalManager } from "./terminal.js";
 import type { EventHub } from "../events.js";
 import { baseCommit, worktreeChangedFiles, worktreeGitState, discardFileInWorktree, worktreeHeadBranch, worktreeHeadLabel } from "./worktree.js";
-import { pick } from "./runtimes/index.js";
+import { pick, runtimesOn } from "./runtimes/index.js";
 import type { HookPayload } from "./runtimes/types.js";
 import { bgAfterHook } from "./bghook.js";
 import { subRowsOf, type SubList } from "./sublist.js";
@@ -24,7 +24,7 @@ import { ADD_CLONE_MS, addRepoProblem, cloneGithub, githubSlug } from "./addrepo
 import { githubAppConfig } from "../gh/appconfig.js";
 import { githubEnv } from "../gh/handoff.js";
 import { workspaceChangedFiles, workspaceDiff, workspaceDiscardFile } from "./workspace.js";
-import { readUploadPicture, saveAgentUpload, uploadExt, uploadFolderMissing, ALLOWED_TEXT, EXT_BY_TYPE, FILE_EXTS, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER, TYPE_BY_EXT, type UploadPicture } from "./upload.js";
+import { readUploadPicture, saveAgentUpload, uploadExt, uploadFolderMissing, uploadLimit, ALLOWED_TEXT, EXT_BY_TYPE, FILE_EXTS, MAX_FILE_BYTES, MAX_UPLOAD_BYTES, NO_UPLOAD_FOLDER, TYPE_BY_EXT, type UploadPicture } from "./upload.js";
 import { sniffImage } from "../chief/queue/media.js";
 import { answerGone, turns } from "./turns.js";
 import { moveLeadHost, restartKey, resumeAgent, switchAccount, switchModel, waitUntilGone, type RecoveryCtx } from "./recovery.js";
@@ -37,6 +37,7 @@ import { loginUse, type LoginUse } from "./loginuse.js";
 import type { UsageResult } from "../usage.js";
 import { resolveAppDataDir } from "../defaults.js";
 import { ClaudeLogin, type ClaudeLoginDeps, type ClaudeLoginReason, type ClaudeLoginState } from "./claudelogin.js";
+import { CodexLogin, type CodexLoginDeps, type CodexLoginState } from "./codexlogin.js";
 import type { ClaudeMint, MintReason, MintState } from "./claudemint.js";
 import { oneSignInMode } from "./onesignin.js";
 import { oneSignIn, ONE_BUSY, ONE_CHECK_FAILED, ONE_NOT_CHECKED, ONE_REFUSAL, ONE_SIGNING_OUT, type OneSignInDeps } from "./onesignin-api.js";
@@ -64,7 +65,8 @@ import { bgLive } from "../../src/lib/bgWork.js";
 import { MAX_SUBAGENTS, hasLaterSubagents, newestWrite, openSubagentDir, subagentIdsOf, subagentStates } from "./subagents.js";
 import { resolveWorkspaceDir } from "../defaults.js";
 import { hostOf, type SetModelResult } from "./host.js";
-import { isAgentModel, MODEL_REFUSAL, type AgentModel } from "./model.js";
+import { removeCodexThread } from "./codexthread.js";
+import { CODEX_DEFAULT_MODEL, CODEX_MODEL_REFUSAL, isAgentModel, isCodexModel, MODEL_REFUSAL, type AgentModel } from "./model.js";
 import { onChain } from "../chief/files.js";
 import { HEADLESS_HELD, HEADLESS_NOT_STOPPED, TURN_ENDED, headless, headlessLog, headlessRemover, removeHeadless, stopHeadlessOff } from "./headless/wiring.js";
 import { promptKeySeq } from "./prompt.js";
@@ -140,6 +142,8 @@ export function registerAgentApi(
     accounts?: AccountPaths;
     // The Claude login that the page starts (claudelogin.ts): tests give a fake program here.
     claudeLogin?: Partial<Omit<ClaudeLoginDeps, "paths" | "onDone">>;
+    // The Codex sign-in (codexlogin.ts): tests give a made-up run and program here.
+    codexLogin?: Partial<CodexLoginDeps>;
     // A Claude login ended well: what depends on it is read again (the step list, the usage).
     onClaudeLogin?: (account: string) => void;
     // Strong protection with its helper ready (agentlogin.ts): the one Claude login is the
@@ -309,6 +313,7 @@ export function registerAgentApi(
   // Raw-buffer parser for uploads — one file per request. An image comes as
   // its own content-type, another file as application/octet-stream (the route
   // checks its ?ext= against a fixed list). parseAs:"buffer" hands the route a Buffer.
+  // The upload route sets its own limit (the largest file) and checks the limit of its type.
   app.addContentTypeParser(
     [...Object.keys(EXT_BY_TYPE), "application/octet-stream"],
     { parseAs: "buffer", bodyLimit: MAX_UPLOAD_BYTES },
@@ -482,7 +487,7 @@ export function registerAgentApi(
     try {
       await setDefaultLogin(id, defaultLoginFile);
     } catch {
-      return reply.code(500).send({ error: "Your server did not save the default login." });
+      return reply.code(500).send({ error: "Your server did not save the default account." });
     }
     return { preferred: preferredAccount() ?? DEFAULT_ACCOUNT };
   });
@@ -490,7 +495,7 @@ export function registerAgentApi(
   app.post("/api/accounts", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!(await userOnly(req, reply))) return reply;
     if (one().active) return reply.code(409).send({ error: ONE_REFUSAL });
-    if (agentAuth) return reply.code(409).send({ error: "On this console the agents have one Claude login: the default one." });
+    if (agentAuth) return reply.code(409).send({ error: "On this console the agents have one Claude account: the default one." });
     const want = (req.body as { id?: unknown } | null)?.id;
     const id = typeof want === "string" ? want.trim().toLowerCase() : want;
     if (!isAccountId(id)) {
@@ -567,10 +572,45 @@ export function registerAgentApi(
   const flowOf = (account: unknown): ClaudeLogin | ClaudeMint | null =>
     mint && one().available ? mint : account === PERSISTENT_LOGIN ? chiefLogin : claudeLogin;
   const accountOf = (req: FastifyRequest): unknown => (req.body as { account?: unknown } | null)?.account ?? (req.query as { account?: unknown } | null)?.account;
+
+  // The Codex sign-in (codexlogin.ts): the same routes with `tool: "codex"` (in the body, or in the
+  // query of the GET). The paired user only: userOnly, not loginGate (its refusal is for the Claude
+  // mint of the one sign-in). The answer of a sign-in that waits holds the link and the code for
+  // the page; nothing else holds the code.
+  const codexLogin = new CodexLogin({
+    run: () => {
+      const w = headless();
+      return w ? { start: (args, sink) => w.codexRun(args, sink), end: () => w.codexRunEnd() } : null;
+    },
+    ...deps.codexLogin,
+  });
+  app.addHook("onClose", async () => { await codexLogin.stop(); });
+  const toolOf = (req: FastifyRequest): unknown => (req.body as { tool?: unknown } | null)?.tool ?? (req.query as { tool?: unknown } | null)?.tool;
+  // "codex", "claude" (the routes as before), or null: a tool that the routes do not know.
+  const loginTool = (req: FastifyRequest): "codex" | "claude" | null => {
+    const t = toolOf(req);
+    return t === undefined || t === null || t === "" || t === "claude" ? "claude" : t === "codex" ? "codex" : null;
+  };
+  const UNKNOWN_TOOL = "unknown tool";
+  const codexView = (st: CodexLoginState) =>
+    st.state === "waiting" ? { tool: "codex" as const, state: "waiting" as const, url: st.url, code: st.code, leftMs: Math.max(0, st.expiresAt - Date.now()) } : { tool: "codex" as const, ...st };
   const loginView = (st: ClaudeLoginState | MintState): ClaudeLoginView =>
     st.state === "waiting" ? { state: "waiting", account: st.account, url: st.url, leftMs: Math.max(0, st.expiresAt - Date.now()), ...("one" in st ? { one: true } : {}) } : st;
 
   app.get("/api/accounts/login", async (req: FastifyRequest, reply: FastifyReply) => {
+    const tool = loginTool(req);
+    if (!tool) return reply.code(400).send({ error: UNKNOWN_TOOL });
+    if (tool === "codex") {
+      if (!(await userOnly(req, reply))) return reply;
+      // `on`: Codex is in AGENT_RUNTIMES and the console runs agents with no terminal. `why`: the
+      // sentence of a hold that refuses a Codex worker now (null: it can start).
+      const w = headless();
+      const on = runtimesOn().includes("codex") && w !== null;
+      const why = w ? w.whyTerminal({ runtime: "codex" }) : null;
+      const signedIn = on ? await codexLogin.status() : null;
+      // `models`: the menu of a Codex worker (the ids that the account lists, after "default").
+      return { ...codexView(codexLogin.state()), on, why, signedIn, models: on ? codexLogin.models() : [CODEX_DEFAULT_MODEL] };
+    }
     if (!(await loginGate(req, reply))) return reply;
     const flow = flowOf(accountOf(req));
     if (!flow) return reply.code(409).send({ error: NOT_READY });
@@ -579,6 +619,14 @@ export function registerAgentApi(
 
   // Start the login of one account (or get the link of the one that waits). `fresh`: a new link.
   app.post("/api/accounts/:id/login", async (req: FastifyRequest, reply: FastifyReply) => {
+    const tool = loginTool(req);
+    if (!tool) return reply.code(400).send({ error: UNKNOWN_TOOL });
+    if (tool === "codex") {
+      if (!(await userOnly(req, reply))) return reply;
+      // One Codex sign-in on a console: the one of the agents' account.
+      if (!isDefaultAccount((req.params as { id: string }).id)) return reply.code(400).send({ error: "Codex has one sign-in: the default one." });
+      return codexView(await codexLogin.start({ fresh: (req.body as { fresh?: unknown } | null)?.fresh === true }));
+    }
     if (!(await loginGate(req, reply))) return reply;
     const { id } = req.params as { id: string };
     if (!isAccountId(id)) return reply.code(400).send({ error: "invalid account" });
@@ -606,14 +654,18 @@ export function registerAgentApi(
     // There the agents run as their own user with their own login: a login of the console's user is
     // not theirs. With the helper ready, the page makes that one login (the default one).
     if (hardenedDeployment()) {
-      if (!agentAuth) return reply.code(409).send({ error: "On this console the agents have their own Claude login. It is set up on the server, not from this page." });
-      if (!isDefaultAccount(id)) return reply.code(409).send({ error: "On this console the agents have one Claude login: the default one." });
+      if (!agentAuth) return reply.code(409).send({ error: "On this console the agents have their own Claude account. It is set up on the server, not from this page." });
+      if (!isDefaultAccount(id)) return reply.code(409).send({ error: "On this console the agents have one Claude account: the default one." });
     }
     const fresh = (req.body as { fresh?: unknown } | null)?.fresh === true;
     return loginView(await claudeLogin.start(id, { fresh }));
   });
 
   app.post("/api/accounts/login/code", async (req: FastifyRequest, reply: FastifyReply) => {
+    const tool = loginTool(req);
+    if (!tool) return reply.code(400).send({ error: UNKNOWN_TOOL });
+    // Codex: the user types the code on the vendor's page, never here.
+    if (tool === "codex") return reply.code(400).send({ error: "Type the Codex code on the sign-in page, not here." });
     if (!(await loginGate(req, reply))) return reply;
     const code = (req.body as { code?: unknown } | null)?.code;
     // The code goes to the flow of ITS login only (the body names it; none: the first login).
@@ -630,6 +682,14 @@ export function registerAgentApi(
 
   // The user closed the form, or read the result.
   app.post("/api/accounts/login/cancel", async (req: FastifyRequest, reply: FastifyReply) => {
+    const tool = loginTool(req);
+    if (!tool) return reply.code(400).send({ error: UNKNOWN_TOOL });
+    if (tool === "codex") {
+      if (!(await userOnly(req, reply))) return reply;
+      void codexLogin.stop();
+      codexLogin.clear();
+      return codexView(codexLogin.state());
+    }
     if (!(await loginGate(req, reply))) return reply;
     const flow = flowOf(accountOf(req));
     if (!flow) return reply.code(409).send({ error: NOT_READY });
@@ -1034,12 +1094,37 @@ export function registerAgentApi(
     const rec = await store.load(id);
     if (!rec) return reply.code(404).send({ error: "not found" });
     const model = (req.body as { model?: unknown } | null)?.model;
+    // A Codex worker: a Codex model name, or "default" (the tool's own one).
+    if (rec.runtime === "codex") {
+      if (!isCodexModel(model)) return reply.code(400).send({ error: CODEX_MODEL_REFUSAL });
+      const no = await onChain(restartKey(id), () => changeCodexModel(id, model));
+      return no ? reply.code(no.code).send({ error: no.error }) : reply.send({ id, model });
+    }
     if (!isAgentModel(model)) return reply.code(400).send({ error: MODEL_REFUSAL });
     if ((rec.runtime ?? "claude") !== "claude") return reply.code(400).send({ error: "This agent has no Claude model." });
     if (rec.kind === "coordinator") return reply.code(400).send({ error: "The Coordinator has a fixed model." });
     const no = await onChain(restartKey(id), () => changeModel(id, model));
     return no ? reply.code(no.code).send({ error: no.error }) : reply.send({ id, model });
   });
+
+  // A Codex worker (always with no terminal): a live runner takes the model for its next turn (its
+  // set_model); else the record has it for the next start. The record only after the runner's answer.
+  async function changeCodexModel(id: string, model: string): Promise<{ code: 404 | 409; error: string } | null> {
+    const rec = await store.load(id);
+    if (!rec) return { code: 404, error: "not found" };
+    if (rec.closedAt !== undefined || rec.removedAt !== undefined) return { code: 409, error: "This agent is closed. Reopen it first." };
+    const host = hostOf(id);
+    if (host && host.has(id)) {
+      const r: SetModelResult = (await host.setModel?.(id, model)) ?? { ok: false, why: "no-answer" };
+      if (!r.ok) {
+        return { code: 409, error: r.why !== "refused" ? "The agent did not answer. Try again."
+          : r.text ? `Codex refused the model: ${r.text}` : "Codex refused the model." };
+      }
+    }
+    await store.patch(id, { runModel: model === CODEX_DEFAULT_MODEL ? undefined : model });
+    hub.emitEvent({ type: "agent-model", agentId: id, model });
+    return null;
+  }
 
   // The agents with no terminal that gave no answer to the last change: the program can have taken it
   // late, so the record is not sure, and the next press asks the program also for the same model.
@@ -1139,7 +1224,7 @@ export function registerAgentApi(
     }
     // A login that Claude reported as signed out: an agent moved there would stop at once.
     const target = (await listAccounts(accounts)).find((x) => x.id === (resolved.account ?? DEFAULT_ACCOUNT));
-    if (target?.signedOut) return reply.code(409).send({ error: "That login is signed out. Log in to it again first." });
+    if (target?.signedOut) return reply.code(409).send({ error: "That account is signed out. Sign in to it again first." });
     try {
       return reply.code(202).send({ id, outcome: await moveAgent(rec, resolved.account) });
     } catch (e) {
@@ -1182,12 +1267,12 @@ export function registerAgentApi(
     const { id } = req.params as { id: string };
     const to = (req.body as { to?: unknown } | null)?.to;
     if (!isAccountId(id) || !isAccountId(to)) return reply.code(400).send({ error: "invalid account" });
-    if (id === to) return reply.code(400).send({ error: "Pick another login." });
+    if (id === to) return reply.code(400).send({ error: "Pick another account." });
     const list = await listAccounts(accounts);
     const source = list.find((a) => a.id === id);
     const target = list.find((a) => a.id === to);
     if (!source || !target) return reply.code(404).send({ error: "not found" });
-    if (!target.loggedIn) return reply.code(409).send({ error: "That login is not logged in. Log in to it first." });
+    if (!target.loggedIn) return reply.code(409).send({ error: "That account is not signed in. Sign in to it first." });
     return moveAllOf(id, to, list);
   });
 
@@ -1208,7 +1293,7 @@ export function registerAgentApi(
   //    login is marked as signed out first, so a run that starts meanwhile takes another login.
   // Then Claude signs out. If the login is there again (a Claude wrote it back meanwhile): one
   // more sign-out, and if it is still there, the answer says so and the mark goes.
-  const SIGN_OUT_NO_PAIRING = "Pair a device first. Only a paired device can sign out a Claude login.";
+  const SIGN_OUT_NO_PAIRING = "Pair a device first. Only a paired device can sign out a Claude account.";
   // The login routes of the one sign-in on a console with no pairing (loginGate above).
   const SIGN_IN_NO_PAIRING = "Pair a device first. Only a paired device can sign in to Claude.";
   type SignOutWhy = "busy" | "moves" | "recurring" | "still-there" | LogoutWhy;
@@ -1218,6 +1303,15 @@ export function registerAgentApi(
   const signingOut = new Set<string>();
   const quietExits = deps.quietExits ?? new Set<string>();
   app.post("/api/accounts/:id/logout", async (req: FastifyRequest, reply: FastifyReply) => {
+    const tool = loginTool(req);
+    if (!tool) return reply.code(400).send({ error: UNKNOWN_TOOL });
+    // Codex: `codex logout` of the agents' account. Its workers stop at their next turn with a line
+    // that asks for the sign-in (turn-runner.cjs end class "login").
+    if (tool === "codex") {
+      if (!(await userOnly(req, reply))) return reply;
+      if (!isDefaultAccount((req.params as { id: string }).id)) return reply.code(400).send({ error: "Codex has one sign-in: the default one." });
+      return { tool: "codex", signedOut: await codexLogin.signOut() };
+    }
     if (!deps.chief) return reply.code(403).send({ error: SIGN_OUT_NO_PAIRING });
     if (!(await gateUser(deps.chief, req, reply))) return reply;
     const { id } = req.params as { id: string };
@@ -1235,16 +1329,16 @@ export function registerAgentApi(
       if (!chiefAuth) return reply.code(409).send({ error: NOT_READY });
       auth = chiefAuth; status = deps.chiefStatus;
     } else if (strong && !oneOut) {
-      if (!agentAuth) return reply.code(409).send({ error: "On this console the agents have their own Claude login. It is set up on the server, not from this page." });
-      if (!isDefaultAccount(id)) return reply.code(409).send({ error: "On this console the agents have one Claude login: the default one." });
+      if (!agentAuth) return reply.code(409).send({ error: "On this console the agents have their own Claude account. It is set up on the server, not from this page." });
+      if (!isDefaultAccount(id)) return reply.code(409).send({ error: "On this console the agents have one Claude account: the default one." });
       auth = agentAuth; status = agentStatus;
     } else if (!isDefaultAccount(id) && !(await accountExists(id, accounts))) return reply.code(404).send({ error: "not found" });
     const key = second ? PERSISTENT_LOGIN : id;
-    if (signingOut.has(key)) return reply.code(409).send({ error: "This login signs out now." });
+    if (signingOut.has(key)) return reply.code(409).send({ error: "This account signs out now." });
     // The mint is one for every login: any open mint is a sign-in of this one.
     const flow = flowOf(key);
     const busyId = flow?.busyWith() ?? null;
-    if (busyId !== null && (flow === mint || busyId === key)) return reply.code(409).send({ error: "A sign-in of this login is open. Close it first." });
+    if (busyId !== null && (flow === mint || busyId === key)) return reply.code(409).send({ error: "A sign-in of this account is open. Close it first." });
     signingOut.add(key);
     try {
       const paths = accounts ?? accountPaths();
@@ -1257,7 +1351,7 @@ export function registerAgentApi(
         }
         return (await accessTokenFor(id, paths)) !== null;
       };
-      if (!(await loggedIn())) return reply.code(409).send({ error: "This login is not signed in on your server." });
+      if (!(await loggedIn())) return reply.code(409).send({ error: "This account is not signed in on your server." });
       const out: SignOut = { signedOut: false, moved: 0, waits: 0, working: 0, failed: 0, stopped: 0, notEnded: 0, waiting: [], restarted: [], recurring: [] };
       const stop = (why: SignOutWhy, code = 409) => reply.code(code).send({ ...out, why });
       // The Recurring runs that can be on this login: its own, and a run that does not know its
@@ -1280,8 +1374,8 @@ export function registerAgentApi(
       const works = (r: AgentRecord) => r.status === "running" || subsWork(r) || busy(r);
       const live: AgentRecord[] = [];
       if (onIt.length && others.length) {
-        if (to === undefined || to === null) return reply.code(400).send({ error: "Pick the login that its agents move to." });
-        if (!others.some((a) => a.id === to)) return reply.code(409).send({ error: "That login is not logged in. Log in to it first." });
+        if (to === undefined || to === null) return reply.code(400).send({ error: "Pick the account that its agents move to." });
+        if (!others.some((a) => a.id === to)) return reply.code(409).send({ error: "That account is not signed in. Sign in to it first." });
         Object.assign(out, await moveAllOf(id, to as string, list));
         if (out.working || out.waits || out.failed) return stop("moves");
       } else {
@@ -1448,7 +1542,7 @@ export function registerAgentApi(
     }
     reply.header("cache-control", "no-store");
     // `bg`: what still runs after the turn, for the head chip (the page reads src/lib/bgWork.ts).
-    // `subsTotal`: how many sub-agents the hooks named in this session (the panel's full list).
+    // `subsTotal`: how many sub-agents the hooks named in this session (GET /api/agents/:id/subagents lists them).
     const subsTotal = deps.subs && typeof rec.sessionId === "string" ? (await deps.subs.read(rec.id, rec.sessionId)).length : 0;
     const base = { status: rec.status, now: Date.now(), ...(rec.bg ? { bg: rec.bg } : {}), ...(subsTotal ? { subsTotal } : {}) };
     const file = await sessionFileFor(rec, { workspaceDir, projectsRoot: deps.projectsRoot });
@@ -1523,7 +1617,7 @@ export function registerAgentApi(
   // types that path into the terminal, or puts it in the composer, so the
   // agent can read the file. A persistent agent (a lead, a master) has its
   // home as worktree: the same route.
-  app.post("/api/agents/:id/upload", { bodyLimit: MAX_UPLOAD_BYTES }, async (req: FastifyRequest, reply: FastifyReply) => {
+  app.post("/api/agents/:id/upload", { bodyLimit: MAX_FILE_BYTES }, async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
     const rec = await store.load(id);
     if (!rec) return reply.code(404).send({ error: "not found" });
@@ -1531,6 +1625,7 @@ export function registerAgentApi(
     if (!ext) return reply.code(415).send({ error: `file type not allowed (allowed: ${ALLOWED_TEXT})` });
     const buf = req.body as Buffer;
     if (!Buffer.isBuffer(buf) || buf.length === 0) return reply.code(400).send({ error: "the file is empty" });
+    if (buf.length > uploadLimit(ext)) return reply.code(413).send({ error: `too large (max ${uploadLimit(ext) / 1024 / 1024} MB)` });
     if (uploadFolderMissing(rec)) return reply.code(409).send({ error: NO_UPLOAD_FOLDER });
     // The read below gives a picture by its bytes only: take no other bytes under a picture's name.
     if (!FILE_EXTS.has(ext) && !sniffImage(buf)) return reply.code(415).send({ error: "this is not a PNG, JPG, GIF or WEBP picture" });
@@ -1690,6 +1785,12 @@ export function registerAgentApi(
       }
     }
     await store.delete(id);
+    // A Codex worker: the console's file of its thread goes too (wiring.ts dropThread; with no
+    // wiring, the file by its path).
+    if (rec?.runtime === "codex") {
+      const w = headless();
+      if (w) w.dropThread(id); else removeCodexThread(id);
+    }
     await deps.subs?.drop(id).catch(() => { /* already gone */ });
     moveWaits.delete(id);
     // The usage-limit ticket drops its row now, not at its next minute.
@@ -1802,29 +1903,12 @@ export function registerAgentApi(
       const hw = headless();
       if (hw && (hw.inTurn(id) || hw.hostFor(id).pending(id).length > 0)) return reply.code(200).send({});
     }
-    const { status, sessionId, transcriptPath } = pick(rec).hookToStatus(body);
+    const { status, sessionId } = pick(rec).hookToStatus(body);
     const patch: Partial<AgentRecord> = {};
     // Track the LIVE session id, not just the first one: /clear (or any relaunch
     // inside the terminal) starts a new session, and resuming a stale id after a
     // server restart restores a days-old conversation.
-    if (sessionId && sessionId !== rec.sessionId) {
-      patch.sessionId = sessionId;
-      // A new session means a new rollout, so the old path is stale the moment
-      // the id changes. Drop it up front and let the line below reinstate it
-      // from the same payload. Without this, a /clear whose payload carries no
-      // usable path (absent, or rejected by the .jsonl guard) leaves the record
-      // pointing at the PREVIOUS session's file: canResume then says yes against
-      // it and the Plan rail keeps rendering the old plan.
-      patch.transcriptPath = undefined;
-    }
-    // Codex hands us its rollout path in every payload; Claude's mapping never
-    // returns one, so this stays a no-op there. Two clauses because this line
-    // has two jobs: skip a redundant write when nothing moved, AND reinstate the
-    // path the block above just cleared. A new id with the SAME rollout (Codex
-    // appends to one file across a resume) satisfies only the second, and
-    // without it the record keeps a session with no path — canResume says no and
-    // the next restart cold-starts instead of resuming.
-    if (transcriptPath && (transcriptPath !== rec.transcriptPath || patch.sessionId)) patch.transcriptPath = transcriptPath;
+    if (sessionId && sessionId !== rec.sessionId) patch.sessionId = sessionId;
     if (status) patch.status = status;
     // The agent stopped: was its last turn cut by a limit or by a model that does not work?
     // The list and the thread then say so in plain words (not "waiting"), and the events of
@@ -1929,7 +2013,7 @@ export function registerAgentApi(
     const now = Date.now();
     return list.map((a) => ({
       // The name as the console shows it (src/lib/loginPick.ts loginShort): no e-mail address.
-      id: a.id, name: a.email ? a.email.split("@")[0] : a.isDefault ? "Main login" : a.id, loggedIn: a.loggedIn, signedOut: a.signedOut === true,
+      id: a.id, name: a.email ? a.email.split("@")[0] : a.isDefault ? "Main account" : a.id.replace(/^login-(\d+)$/, "Account $1"), loggedIn: a.loggedIn, signedOut: a.signedOut === true,
       use: a.loggedIn ? loginUse(usage, a.id, list.length, now) : null,
     }));
   };

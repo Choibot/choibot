@@ -62,7 +62,7 @@ type Opts = {
   strong?: boolean;
   misconfigured?: string | null; userAuth?: "telegram" | "log"; hardened?: boolean;
   autoAnswer?: QueueApiDeps["autoAnswer"]; work?: QueueApiDeps["work"]; add?: QueueApiDeps["add"]; weekMetrics?: QueueApiDeps["weekMetrics"];
-  pin?: QueueActionsDeps["pin"]; pinCheck?: AddDeps["pinCheck"];
+  pin?: QueueActionsDeps["pin"]; pinCheck?: AddDeps["pinCheck"]; ticketCheck?: AddDeps["ticketCheck"];
 };
 
 async function build(o: Opts = {}) {
@@ -95,6 +95,7 @@ async function build(o: Opts = {}) {
     store, agents, workspaceDir: "/ws", agentRoots: [tmpdir()], listRepos: async () => [],
     prStatus: async () => { throw new Error("no gh in tests"); }, isAncestor: async () => false,
     ...(o.pinCheck ? { pinCheck: o.pinCheck } : {}),
+    ...(o.ticketCheck ? { ticketCheck: o.ticketCheck } : {}),
   };
   addQueue = vi.fn(async () => {});
   refreshSoon = vi.fn();
@@ -1043,6 +1044,31 @@ describe("images in the user's answer: POST /api/queue/:id/answer-image and the 
     expect((await get(`/api/queue/${id}/media/a1-3.png`, userHdr)).statusCode).toBe(404);
   });
 
+  it("a PDF and a short video: the agent gets their paths, the ticket keeps them, and the media route never serves them", async () => {
+    const id = await addMine();
+    const PDF = Buffer.from("%PDF-1.7\n1 0 obj\n");
+    const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(12)]);
+    const p = await draftOf(id, PDF), v = await draftOf(id, MP4);
+    expect([p, v]).toEqual([expect.stringMatching(/^d-[0-9a-f]{16}\.pdf$/), expect.stringMatching(/^d-[0-9a-f]{16}\.mp4$/)]);
+    const res = await post(`/api/queue/${id}/answer`, userHdr, { value: "reply", text: "see the files", images: [p, v] });
+    expect(res.statusCode).toBe(200);
+    const ans = (await item(id)).answer!;
+    expect(ans.images!.map((x) => x.name)).toEqual(["a1-1.pdf", "a1-2.mp4"]);
+    for (const [n, x] of ans.images!.entries()) {
+      expect(x.path).toMatch(/^\.choibot\/uploads\/file-\d+-\d+\.(pdf|mp4)$/);
+      expect(readFileSync(join(wt, x.path))).toEqual(n === 0 ? PDF : MP4);
+    }
+    expect(ls(media(id))).toEqual(["a1-1.pdf", "a1-2.mp4"]);
+    for (const name of ["a1-1.pdf", "a1-2.mp4"]) expect((await get(`/api/queue/${id}/media/${name}`, userHdr)).statusCode).toBe(404);
+    // A video of 11 MB: over the 10 MB of the shared parser, under the 25 MB of this route.
+    const other = await addMine();
+    expect((await upload(other, Buffer.concat([MP4, Buffer.alloc(11 * 1024 * 1024)]))).statusCode).toBe(200);
+    // A video over 25 MB: refused, with the limit.
+    const big = await upload(other, Buffer.concat([MP4, Buffer.alloc(25 * 1024 * 1024)]));
+    expect(big.statusCode).toBe(413);
+    expect(ls(media(other))).toEqual([expect.stringMatching(/^d-[0-9a-f]{16}\.mp4$/)]); // the 11 MB draft only
+  });
+
   it("text and images on a change request of a preview; images with an option key or an approve are refused", async () => {
     const pv = await addMine({ kind: "preview", title: "UI", preview: { images: [] } });
     const d = await draftOf(pv);
@@ -1052,7 +1078,7 @@ describe("images in the user's answer: POST /api/queue/:id/answer-image and the 
     expect((await item(pv)).answer).toMatchObject({ value: "changes", text: "the gap", images: [{ name: "a1-1.png" }] });
     const ch = await addMine({ ...choice, agentId: "im" });
     const c = await draftOf(ch);
-    expect((await post(`/api/queue/${ch}/answer`, userHdr, { value: "A", images: [c] })).json()).toEqual({ error: "images go only with a reply or a change request" });
+    expect((await post(`/api/queue/${ch}/answer`, userHdr, { value: "A", images: [c] })).json()).toEqual({ error: "files go only with a reply or a change request" });
     expect(ls(media(ch))).toEqual([c]);
     expect((await post(`/api/queue/${ch}/answer`, userHdr, { value: "reply", images: [c] })).statusCode).toBe(200);
   });
@@ -1289,5 +1315,39 @@ describe("files of a ticket: POST /api/queue with files and GET /api/queue/:id/f
     expect(existsSync(store.mediaDir) ? readdirSync(store.mediaDir) : []).toEqual([]);
     expect(addQueue).not.toHaveBeenCalled();
     expect((await post("/api/queue", FL, { ...Q, files: [1, 2, 3, 4, 5].map(() => ({ file: "My post.mp4" })) })).statusCode).toBe(400);
+  });
+});
+
+describe("POST /api/queue with the TypeSafe ticket check (server/jev/ticketcheck.ts)", () => {
+  const WHY = "Not added (TypeSafe check): The first sentence of the body does not say in plain words what this ticket is about. Fix the ticket, or send the same JSON with \"asIs\": true to add it as it is.";
+  it("a worker, a lead and the fleet master get the refusal as a 409 with its one sentence; nothing is kept, no wake", async () => {
+    const ticketCheck = vi.fn(async () => WHY);
+    await rebuild({ ticketCheck });
+    for (const h of [A1, agentHdr("lead-app"), MASTER]) {
+      const res = await post("/api/queue", h, Q);
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({ error: WHY });
+    }
+    expect(ticketCheck).toHaveBeenCalledTimes(3);
+    expect(ticketCheck).toHaveBeenCalledWith(expect.objectContaining({ kind: "question", title: "How?", body: "b" }));
+    // The check knows who adds: it compares only the tickets that caller may list.
+    expect(ticketCheck.mock.calls.map((c) => (c as unknown as [{ by: { kind: string } }])[0].by.kind)).toEqual(["worker", "lead", "fleet-master"]);
+    expect(await store.list()).toEqual([]);
+    expect(addQueue).not.toHaveBeenCalled();
+  });
+  it("\"asIs\": true adds it with no check, and the item does not keep the word", async () => {
+    const ticketCheck = vi.fn(async () => WHY);
+    await rebuild({ ticketCheck });
+    const res = await post("/api/queue", A1, { ...Q, asIs: true });
+    expect(res.statusCode).toBe(200);
+    expect(ticketCheck).not.toHaveBeenCalled();
+    const got = await item((res.json() as { id: string }).id);
+    expect(got).toMatchObject({ kind: "question", title: "How?" });
+    expect("asIs" in got).toBe(false);
+    expect((await post("/api/queue", A1, { ...Q, asIs: "yes" })).statusCode).toBe(400);
+  });
+  it("no flag (null): the add goes as before", async () => {
+    await rebuild({ ticketCheck: async () => null });
+    expect((await post("/api/queue", A1, Q)).statusCode).toBe(200);
   });
 });

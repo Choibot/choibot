@@ -1,18 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { bgLive, bgWorks, bgHasSub, subsWork, bgWord, bgNext, bgOfEvent, CMD_MAX_MS, SUB_MAX_MS, type BgTask } from "./bgWork";
+import { bgLive, bgWorks, subsWork, bgWord, bgNext, bgOfEvent, CMD_MAX_MS, SUB_MAX_MS, type BgTask } from "./bgWork";
 
 const T0 = 1_000_000;
 const t = (kind: BgTask["kind"], id: string = kind, at = T0): BgTask => ({ id, kind, at });
 const idle = (...bg: BgTask[]) => ({ status: "idle", bg });
-
-describe("bgHasSub", () => {
-  it("is true only for a live sub-agent entry (not a workflow or a command)", () => {
-    expect(bgHasSub(idle(t("sub")), T0)).toBe(true);
-    expect(bgHasSub(idle(t("flow")), T0)).toBe(false);
-    expect(bgHasSub(idle(t("cmd")), T0)).toBe(false);
-    expect(bgHasSub(idle(t("sub", "s", T0 - SUB_MAX_MS - 1)), T0)).toBe(false);
-  });
-});
 
 describe("bgWord", () => {
   it("1 sub, 2 subs", () => {

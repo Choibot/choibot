@@ -173,8 +173,36 @@ describe("choibot service read verbs", () => {
   });
 });
 
+describe("choibot service restart (D2)", () => {
+  const R = "POST /api/svc/services/web/agent-restart";
+  it("asks the console's agent route and prints one line", async () => {
+    const w = world({ [R]: () => ({ body: { ok: true } }) });
+    expect(await runService(["restart", "web"], [], w.deps)).toBe(0);
+    expect(w.calls.map((c) => `${c.method} ${c.path}`)).toEqual([R]);
+    expect(w.out).toEqual(["restarted web"]);
+  });
+  it("a refusal of the console is one stderr line and exit 1", async () => {
+    for (const [status, error] of [[409, "the service does not run; only the person starts it, on the Server page"], [429, "an agent restarts a service at most once in 10 minutes"]] as const) {
+      const w = world({ [R]: () => ({ status, body: { error } }) });
+      expect(await runService(["restart", "web"], [], w.deps)).toBe(1);
+      expect([w.out, w.err]).toEqual([[], [error]]);
+    }
+  });
+  it("needs one name, and encodes it", async () => {
+    for (const raw of [["restart"], ["restart", "a", "b"], ["restart", "--all"]]) {
+      const w = world({});
+      expect(await runService(raw, [], w.deps)).toBe(1);
+      expect(w.calls).toEqual([]);
+      expect(w.err[0]).toContain("usage");
+    }
+    const w = world({});
+    await runService(["restart", "../x"], [], w.deps);
+    expect(w.calls[0].rawUrl).toContain("/api/svc/services/" + encodeURIComponent("../x") + "/agent-restart");
+  });
+});
+
 describe("choibot service refused verbs (R1)", () => {
-  it.each(["start", "stop", "remove", "restart", "start-again", "not-now", "delete", "anything"])("%s is an unknown verb", async (verb) => {
+  it.each(["start", "stop", "remove", "start-again", "not-now", "delete", "anything"])("%s is an unknown verb", async (verb) => {
     const w = world({});
     expect(await runService([verb, "web"], [], w.deps)).toBe(1);
     expect(w.calls).toEqual([]);

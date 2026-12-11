@@ -13,6 +13,7 @@ import type { AgentRecord } from "./store.js";
 import { accountPaths } from "./accounts.js";
 import { isSessionId } from "./hooks.js";
 import { agentClaudeConfigDir, claudeTranscriptPath } from "./runtimes/claude.js";
+import { codexThreadPath } from "./codexthread.js";
 import { pick } from "./runtimes/index.js";
 import { helperSpawn } from "../chief/hardened.js";
 import { openTranscript, TranscriptChanged, type Transcript } from "./sessionread.js";
@@ -269,6 +270,11 @@ async function exists(path: string): Promise<boolean> {
 export async function sessionFileFor(
   rec: AgentRecord, ctx: { workspaceDir: string; projectsRoot?: string },
 ): Promise<SessionFile> {
+  // A Codex worker: the console's own thread file (codexthread.ts). Its session is the agent: one
+  // file for all of its Codex threads.
+  if (pick(rec).id === "codex") {
+    try { return { ok: true, path: codexThreadPath(rec.id), sessionId: rec.id }; } catch { return { ok: false, reason: "no-file" }; }
+  }
   if (pick(rec).id !== "claude") return { ok: false, reason: "runtime" };
   // The id becomes a path segment: the same check as at the write site (hooks.ts).
   const sessionId = rec.sessionId;

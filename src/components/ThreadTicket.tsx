@@ -15,12 +15,12 @@ import { linkParts } from "../lib/linkify";
 import { openLink, previewSrc } from "../lib/queue";
 import { undeliveredText } from "../lib/queueActions";
 import { measureCard, type CardPlace } from "../lib/queueGuard";
-import { detailActions, isPin, isReview, isSite, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
+import { detailActions, isPin, isReview, isSecret, isSite, localPrHref, openLinkAttrs, PR_CHECK_TEXT, PR_CHECK_TITLE, PR_CHECKING_TEXT, PR_WAIT_TEXT, prFacts, prWait, recommendLine } from "../lib/queueDetail";
 import { prAutoCheck } from "../lib/prAutoCheck";
 import { useOnScreen, usePrCi } from "../lib/prCi";
 import { usePinAnswer, usePrChecking } from "../lib/useQueueRun";
 import { fmtClock, fmtDay } from "../lib/thread";
-import { canUndo, closedAt, closedMark, closedText, kindWord, type TicketRow } from "../lib/threadTickets";
+import { canUndo, closedAt, closedMark, closedText, kindWord, replyShows, type TicketRow } from "../lib/threadTickets";
 import { spoken, waits } from "../lib/ticketLine";
 import type { ThreadTickets } from "../lib/useThreadTickets";
 import type { QueueAction } from "../lib/useQueueKeys";
@@ -31,10 +31,11 @@ import { shiftGuardBlocks } from "../lib/queueGuard";
 import { getChiefState } from "../lib/chief";
 import { mergeableWord } from "../lib/queueInbox";
 import { DiamondIcon, ExternalIcon } from "./SideIcons";
+import { SecretAsk } from "./SecretAsk";
 import s from "./ThreadTicket.module.css";
 import { AuthedImg } from "./AuthedImg";
 import { AnswerThumbs, AttachedRow, AttachImages } from "./AnswerImages";
-import { answerImages, filesOf, useAnswerImages } from "../lib/answerImages";
+import { answerImages, filesOf, useAnswerImages, useAnswerNote } from "../lib/answerImages";
 
 // The merge state in words ("Mergeable", "Conflicts"), as the Queue shows it.
 const mergeText = (v?: string) => { const t = mergeableWord(v).text; return t.charAt(0).toUpperCase() + t.slice(1); };
@@ -94,6 +95,8 @@ function Thumbs({ item: i, onZoom }: { item: QueueItem; onZoom: (item: QueueItem
 type CardProps = {
   item: QueueItem; nowTs: number; readOnly: boolean; draft: string; error: string | null;
   act: ThreadTickets["act"]; setDraft: ThreadTickets["setDraft"]; dismissError: () => void;
+  // A secret ticket's Save (absent: the card shows the ask, with no field).
+  saveSecret?: ThreadTickets["saveSecret"];
   // When this card last moved on the screen by itself (the shift guard's input).
   movedAt: (id: string) => number | undefined;
   onZoom: (item: QueueItem, name: string, n: number) => void;
@@ -105,7 +108,7 @@ type CardProps = {
   sticks?: boolean;
 };
 
-export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, draft, error, act, setDraft, dismissError, movedAt, onZoom, onToggle, bare = false, sticks = false }: CardProps) {
+export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, draft, error, act, setDraft, dismissError, saveSecret, movedAt, onZoom, onToggle, bare = false, sticks = false }: CardProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [note, setNote] = useState(false);
   const replyRef = useRef<HTMLTextAreaElement>(null);
@@ -117,9 +120,11 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
   // The reply's images (lib/answerImages; the Queue view shows the same list): with them the reply
   // is ready to send without text too.
   const imgs = useAnswerImages(i.id);
+  // Why a file was left out (a drop on the card from the chat's cover): the reply opens to show it.
+  const answerNote = useAnswerNote(i.id);
   const takesImages = canReply && !readOnly;
   const addImages = (files: File[]) => { if (files.length > 0) { answerImages.add(i.id, files); setReplyOpen(true); } };
-  const showReply = canReply && (replyOpen || i.kind === "question" || draft !== "" || imgs.length > 0);
+  const showReply = replyShows({ canReply, open: replyOpen, question: i.kind === "question", draft, files: imgs.length, note: answerNote });
   const ready = (draft.trim() !== "" || imgs.length > 0) && !imgs.some((a) => a.state !== "ok");
   const facts = prFacts(i);
   // The PR's CI (the checks list, the preview links): one read while the card is on screen.
@@ -136,8 +141,9 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
   const checking = usePrChecking(i.id);
   // A pin ticket's answer is not optimistic: its buttons wait, and a refusal shows at them.
   const pinAnswer = usePinAnswer(i.id);
-  // A site ticket the same (Keep, Replace or No).
-  const pinAsk = isPin(i) || isSite(i);
+  // A site ticket the same (Keep, Replace or No), and a secret ticket (Save secret or No).
+  const secretAsk = isSecret(i);
+  const pinAsk = isPin(i) || isSite(i) || secretAsk;
   const previewUrl = i.preview?.url;
 
   useLayoutEffect(() => {
@@ -178,8 +184,9 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
   return (
     <section
       ref={cardRef} className={bare ? s.bare : s.card} tabIndex={bare ? -1 : undefined} data-ticket-card={i.id} aria-label={`${kindWord(i)} ticket: ${i.title}`}
-      // An image dropped on this card goes with its reply: the pane's drop cover reads this mark
-      // (AgentPane, lib/answerImages ticketAt), and the reply shows with the image.
+      // A file dropped on this card goes with its reply: the pane's drop cover reads this mark
+      // (AgentPane, lib/answerImages ticketAt), and the reply shows with the file. Over a card without
+      // the mark, the file goes to the message box.
       data-answer-images={takesImages ? "" : undefined}
     >
       {!bare && (
@@ -223,6 +230,18 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
         )}
         {rec && <div className={s.rec}><DiamondIcon size={12} />{rec}{i.recommend?.why ? <span className={s.why}> <Linked text={i.recommend.why} /></span> : null}</div>}
         {wait && <div className={s.wait} role="status"><b>{PR_WAIT_TEXT}</b><span>{wait.hint.replace("This item", "This ticket")}</span></div>}
+        {/* A secret ticket: the name, the note, the value field, then Save secret · No (SecretAsk). */}
+        {secretAsk && (
+          <SecretAsk
+            item={i} phone={false} card
+            {...(!readOnly && saveSecret ? { answer: {
+              readOnly, cls: { b: s.b, pri: s.pri, key: "", err: s.error, acts: s.acts },
+              onNo: (byPointer: boolean) => go({ t: "no" }, byPointer),
+              onPress: (byPointer: boolean) => go({ t: "save" }, byPointer),
+              onSave: (value: string, replace: boolean) => saveSecret(i, value, replace),
+            } } : {})}
+          />
+        )}
         {i.kind === "deploy" && (
           <DeployPanel
             item={i} readOnly={readOnly} userAuth={getChiefState().userAuth}
@@ -239,6 +258,7 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
             </button>
           )}
           {bar.map((a) => {
+            if (secretAsk) return null; // its buttons are under its field (SecretAsk)
             if (a.id === "approve" || a.id === "accept") {
               return <button key={a.id} type="button" className={`${s.b} ${s.pri}`} onClick={click({ t: a.id })}>{a.label}</button>;
             }
@@ -263,7 +283,7 @@ export const TicketCard = memo(function TicketCard({ item: i, nowTs, readOnly, d
                 ref={replyRef} className={s.reply} rows={2} value={draft} maxLength={REPLY_MAX} aria-label="Reply"
                 placeholder={isReview(i) ? "What should change?" : "Your answer"}
                 onChange={(e) => setDraft(i.id, e.target.value)} onKeyDown={onReplyKey}
-                // A pasted image (a screenshot, a copied picture) goes with the reply; text stays a normal paste.
+                // A pasted file (a screenshot, a copied picture or PDF) goes with the reply; text stays a normal paste.
                 onPaste={(e) => { const files = filesOf(e.clipboardData); if (files.length > 0 && !readOnly) { e.preventDefault(); addImages(files); } }}
               />
             </div>

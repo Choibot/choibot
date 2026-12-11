@@ -2,6 +2,9 @@
 //
 //   POST /api/sites/:id/preview   the person only (gateUser): a preview key for an offered site (its
 //                                 ticket is open) or a kept one. The answer: {url: "/site-preview/<key>/"}.
+//   POST /api/sites/:id/tab       the person only (gateUser): a tab key (preview.ts) for "Open in a
+//                                 new tab". The same answer; the address is short-lived, its pages
+//                                 open one time, and its files carry serve.ts SITE_TAB_CSP.
 //   GET|HEAD /site-preview/:key/* a file of the copy, with no cookie and no device token: the key
 //                                 is the check (preview.ts). Only an exact entry of the site's file
 //                                 list is served (serve.ts resolveSitePath); never a folder list.
@@ -32,10 +35,11 @@ import { headerHosts } from "./domain.js";
 import { siteContentType } from "./check.js";
 import { isSiteId } from "./id.js";
 import { isSitePreviewRequest, previewKeys, SITE_PREVIEW_PREFIX, SITE_PREVIEW_ROUTE, type PreviewKeys } from "./preview.js";
-import { RateCap, resolveSitePath, SITE_RATE, siteHeaders } from "./serve.js";
+import { RateCap, resolveSitePath, SITE_RATE, siteHeaders, siteTabHeaders } from "./serve.js";
 import { NO_SITE, type SiteStore } from "./store.js";
 
 export const SITE_PREVIEW_KEY_ROUTE = "/api/sites/:id/preview";
+export const SITE_TAB_KEY_ROUTE = "/api/sites/:id/tab";
 // Every other method and address under the prefix: the empty 404.
 const SITE_PREVIEW_ANY_ROUTE = "/site-preview/*";
 export const DOOR_SESSION_HEADER = "x-console-door-session";
@@ -46,7 +50,8 @@ const PREVIEW_URL = /^\/site-preview\/([0-9a-f]{64})\/(.*)$/s;
 
 // What the files route decided for a request: the onSend hook reads it. A request with no entry
 // gets the empty 404.
-type Outcome = { kind: "file"; type: string; size: number } | { kind: "capped" };
+// `tab`: the file of a tab key (its headers are serve.ts siteTabHeaders).
+type Outcome = { kind: "file"; type: string; size: number; tab: boolean } | { kind: "capped" };
 const outcomes = new WeakMap<IncomingMessage, Outcome>();
 
 // "none" in the door's header (also once among several values).
@@ -114,7 +119,7 @@ export function registerSitePreviewGuards(app: FastifyInstance, ownNames?: OwnNa
     const out = outcomes.get(req.raw);
     for (const name of Object.keys(reply.getHeaders())) reply.removeHeader(name);
     if (out?.kind === "file" && reply.statusCode === 200) {
-      reply.headers({ ...siteHeaders(out.type), "content-length": String(out.size) });
+      reply.headers({ ...(out.tab ? siteTabHeaders(out.type) : siteHeaders(out.type)), "content-length": String(out.size) });
       return payload;
     }
     reply.headers(siteHeaders());
@@ -153,15 +158,19 @@ export function registerSitePreview(app: FastifyInstance, d: SitePreviewDeps): v
   const keys = d.keys ?? previewKeys;
   const cap = d.cap ?? new RateCap(SITE_RATE);
 
-  app.post<{ Params: { id: string } }>(SITE_PREVIEW_KEY_ROUTE, async (req, reply) => {
+  // Each route has its own app.post line with its constant: the route walk of server/chief/access.test.ts
+  // reads them from this file.
+  const makeKey = (tab: boolean) => async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     if (!d.gate) return reply.code(403).send(NEEDS_CHIEF);
     if (!(await gateUser(d.gate, req, reply))) return reply;
     if (!d.sites) return reply.code(503).send(SITES_OFF);
     if (!isSiteId(req.params.id)) return reply.code(400).send(NOT_UNDERSTOOD);
     const site = await d.sites.get(req.params.id);
     if (!site) return reply.code(404).send({ error: NO_SITE });
-    return { url: `${SITE_PREVIEW_PREFIX}${keys.mint(site.id)}/` };
-  });
+    return { url: `${SITE_PREVIEW_PREFIX}${keys.mint(site.id, { tab })}/` };
+  };
+  app.post<{ Params: { id: string } }>(SITE_PREVIEW_KEY_ROUTE, makeKey(false));
+  app.post<{ Params: { id: string } }>(SITE_TAB_KEY_ROUTE, makeKey(true));
 
   // Any error on these routes (a hook's too): the empty 404 (the onSend hook sets its headers).
   const errorHandler = (_err: FastifyError, _req: FastifyRequest, reply: FastifyReply) => { void miss(reply); };
@@ -182,6 +191,15 @@ export function registerSitePreview(app: FastifyInstance, d: SitePreviewDeps): v
     const listed = path === null ? undefined : site.files.find((f) => f.path === path);
     const type = path === null ? null : siteContentType(path);
     if (path === null || !listed || type === null) return miss(reply);
+    // A tab key's page opens one time (a GET; a HEAD leaves it). A page: an HTML file, or any file
+    // the browser opens as the page of a tab (an SVG can run script there). The check and the mark
+    // are one step with no await between them: two requests at once never both get the page.
+    const dest = req.headers["sec-fetch-dest"];
+    const page = type.startsWith("text/html") || req.headers["sec-fetch-mode"] === "navigate" || dest === "document";
+    if (entry.tab && page) {
+      if (entry.tab.opened) return miss(reply);
+      if (req.method === "GET") entry.tab.opened = true;
+    }
     let fh: FileHandle;
     try {
       fh = await open(join(d.sites!.filesDir(site), path), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -193,7 +211,7 @@ export function registerSitePreview(app: FastifyInstance, d: SitePreviewDeps): v
       const st = await fh.stat();
       // The copy never changes after its ticket: a file of another size is not the listed one.
       if (!st.isFile() || st.size !== listed.size) return miss(reply);
-      outcomes.set(req.raw, { kind: "file", type, size: st.size });
+      outcomes.set(req.raw, { kind: "file", type, size: st.size, tab: entry.tab !== undefined });
       reply.code(200);
       if (req.method === "HEAD" || st.size === 0) return reply.send(Readable.from([]));
       streaming = true;

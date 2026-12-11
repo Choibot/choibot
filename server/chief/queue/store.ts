@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, onChain } from "../files.js";
 import { newItemId, type QueueItem } from "./types.js";
-import { maskDeep } from "../../secrets/mask.js";
+import { maskDeep, maskSecrets } from "../../secrets/mask.js";
+import { SECRET_LIMITS } from "../../secrets/rules.js";
 
 export type NewItem = Omit<QueueItem, "id" | "createdAt" | "updatedAt" | "status" | "history" | "answerSeq">;
 
@@ -68,6 +69,8 @@ const storedItem = obj({
   service: obj({ what: z.enum(["start", "failed"]), name: z.string() }).optional(),
   rule: obj({ id: z.string() }).optional(),
   pin: obj({ widget: z.string() }).optional(),
+  secret: obj({ name: z.string(), note: z.string().optional() }).optional(),
+  slack: obj({ ref: z.string(), text: z.string(), permalink: z.string().optional(), due: z.number().optional(), lead: z.string().optional() }).optional(),
   site: obj({ id: z.string(), replaces: z.string().optional(), replacesTitle: z.string().optional(),
     files: z.number(), bytes: z.number(), names: z.array(z.string()), pictures: z.number(), fonts: z.number(),
     warnings: z.array(obj({ file: z.string(), kind: z.string() })), checks: z.number(), topLinks: z.number() }).optional(),
@@ -107,8 +110,18 @@ const blocksDedup = (i: QueueItem): boolean => i.status === "open" || i.status =
 // the secrets file. At add: the title, the body, the option texts and the preview address. At a
 // write: a recommendation and the master's answer. The user's own answer stays as typed. Ids,
 // keys, paths and the pr link are not masked. Off: the same parts.
-const agentTextAtAdd = (i: NewItem): Partial<NewItem> =>
-  maskDeep({ title: i.title, body: i.body, ...(i.choice ? { choice: i.choice } : {}), ...(i.preview ? { preview: i.preview } : {}) });
+// A secret ticket's note is agent text too (a save copies it to Settings): masked, and cut to the
+// note limit of the store, so that a mask token that makes it longer does not block the save.
+// The name is not masked: it names the secret that the save writes.
+const secretAtAdd = (i: NewItem): Partial<NewItem> => {
+  if (i.secret?.note === undefined) return {};
+  const note = maskSecrets(i.secret.note);
+  return { secret: { ...i.secret, note: [...note].slice(0, SECRET_LIMITS.noteMax).join("") } };
+};
+const agentTextAtAdd = (i: NewItem): Partial<NewItem> => ({
+  ...maskDeep({ title: i.title, body: i.body, ...(i.choice ? { choice: i.choice } : {}), ...(i.preview ? { preview: i.preview } : {}), ...(i.slack ? { slack: i.slack } : {}) }),
+  ...secretAtAdd(i),
+});
 const agentTextAtWrite = (i: QueueItem): Partial<QueueItem> =>
   maskDeep({ ...(i.recommend ? { recommend: i.recommend } : {}), ...(i.answer && i.answer.by !== "user" ? { answer: i.answer } : {}) });
 

@@ -67,7 +67,7 @@ export function AccountBar({ agentId, status }: { agentId: string; status: strin
 
   const title = running
     ? "Wait until the agent is idle: switching relaunches it and would drop the turn in flight"
-    : busy ? "Switching…" : "Switch this agent to another Claude login (the conversation resumes)";
+    : busy ? "Switching…" : "Switch this agent to another Claude account (the conversation resumes)";
 
   return (
     <div className={s.bar}>
@@ -134,7 +134,7 @@ export function AccountLine({ onSignIn }: { onSignIn?: () => void }) {
   }
   // No usage lines (no answer yet, or usage is not available): nothing to fold.
   if (worst === null) return <div className={s.line}>{who}</div>;
-  const state = worst === "limit" ? "A login is at its limit. " : worst === "close" ? "A login is close to its limit. " : "";
+  const state = worst === "limit" ? "An account is at its limit. " : worst === "close" ? "An account is close to its limit. " : "";
   return (
     <button type="button" className={`${s.line} ${s.lineBtn}`} onClick={toggleFold} aria-expanded={!folded} aria-controls="usage-lines"
       title={`${folded ? state : ""}${folded ? "Show" : "Hide"} the usage`}>

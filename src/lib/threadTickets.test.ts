@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../../server/chief/queue/types";
 import { SERVICE_CLOSED } from "../../server/svc/ticket";
 import type { Shown } from "./thread";
-import { agentTickets, canUndo, closedAt, closedMark, closedText, kindWord, threadRows, ticketPhase, type Row } from "./threadTickets";
+import { agentTickets, canUndo, closedAt, closedMark, closedText, kindWord, replyShows, threadRows, ticketPhase, type Row } from "./threadTickets";
 
 const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
 const min = (n: number): number => T0 + n * 60_000;
@@ -180,9 +180,9 @@ describe("closedText", () => {
     const img = (n: number) => Array.from({ length: n }, (_, k) => ({ name: `a1-${k + 1}.png`, path: `.choibot/uploads/screenshot-1-${k}.png` }));
     const a = (kind: QueueItem["kind"], value: string, n: number, text?: string): QueueItem =>
       ticket("q1", T0, { kind, status: "answered", answer: { value, ...(text !== undefined ? { text } : {}), by: "user", via: "tab", at: min(1), images: img(n) } });
-    expect(closedText(a("question", "reply", 2))).toBe("2 images");
-    expect(closedText(a("choice", "reply", 1))).toBe("1 image");
-    expect(closedText(a("preview", "changes", 1))).toBe("Changes requested: 1 image");
+    expect(closedText(a("question", "reply", 2))).toBe("2 files");
+    expect(closedText(a("choice", "reply", 1))).toBe("1 file");
+    expect(closedText(a("preview", "changes", 1))).toBe("Changes requested: 1 file");
     expect(closedText(a("question", "reply", 3, "see these"))).toBe("see these");
   });
   it("marks an auto answer with its rules", () => {
@@ -254,5 +254,30 @@ describe("closedAt and canUndo", () => {
       expect(canUndo(t, min(5), 10 * 60_000, false), value).toBe(false);
     }
     expect(kindWord(ticket("q1", T0, { kind: "site", site }))).toBe("Site");
+  });
+});
+
+describe("replyShows", () => {
+  const base = { canReply: true, open: false, question: false, draft: "", files: 0, note: null as string | null };
+  it("a closed reply of a card opens for the line on a file left out (a drop from the chat)", () => {
+    expect(replyShows(base)).toBe(false);
+    expect(replyShows({ ...base, note: "a.zip: type not allowed" })).toBe(true);
+    expect(replyShows({ ...base, files: 1 })).toBe(true);
+    expect(replyShows({ ...base, question: true })).toBe(true);
+    expect(replyShows({ ...base, canReply: false, note: "a.zip: type not allowed" })).toBe(false);
+  });
+});
+
+describe("a secret ticket in the chat", () => {
+  const sec = (p: Partial<QueueItem> = {}) => ticket("s1", min(0), { kind: "question", secret: { name: "WEATHER_API_KEY" }, ...p });
+  it("is a Secret; it closes as Saved NAME or No; a saved secret has no Undo", () => {
+    expect(kindWord(sec())).toBe("Secret");
+    const saved = sec({ status: "answered", answer: { value: "saved", text: "Saved WEATHER_API_KEY", by: "user", via: "tab", at: min(1) } });
+    const no = sec({ status: "answered", answer: { value: "no", by: "user", via: "tab", at: min(1) } });
+    expect(closedText(saved)).toContain("Saved WEATHER_API_KEY");
+    expect(closedText(no)).toContain("No");
+    expect(closedText(no)).not.toContain("Saved");
+    expect(canUndo(saved, min(2), 600_000, false)).toBe(false);
+    expect(canUndo(no, min(2), 600_000, false)).toBe(true);
   });
 });

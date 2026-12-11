@@ -1,19 +1,34 @@
 // src/lib/allWork.ts — the Work page: the tasks of all leads from GET /api/work (the paired user or
 // the master), the writes of the page (the paired user only) and pure helpers: the tasks, the
 // filters, the counts of the tiles, the order of a stage, the sums of a goal and the short words.
-// Titles, notes, ticket titles and goal names are written by agents or by the user: callers render
-// them as plain text.
+// Titles, notes, ticket titles, goal names and the names of added kinds are written by agents or by
+// the user: callers render them as plain text.
 import { chiefFetch, refusalSentence } from "./chief";
 import { NOT_SAVED, WorkRefused, type WriteResult } from "./work";
-import { WORK_KINDS, type AllWork, type Goal, type PrMark, type WorkKind, type WorkRow, type WorkStage } from "../../server/chief/work/types";
+import {
+  WORK_KINDS, type AllWork, type Goal, type KindRef, type OwnKind, type PrMark, type WorkKind, type WorkRow, type WorkStage,
+} from "../../server/chief/work/types";
 
 type FetchDeps = Parameters<typeof chiefFetch>[2];
 
 export { WORK_KINDS };
-export type { AllWork, Goal, WorkKind, WorkStage };
+export type { AllWork, Goal, KindRef, OwnKind, WorkKind, WorkStage };
 export type OpenStage = Exclude<WorkStage, "done">;
 export const OPEN_STAGES: readonly OpenStage[] = ["you", "review", "build", "next"];
-export const KIND_NAME: Record<WorkKind, string> = { feature: "Feature", bug: "Bug", infra: "Infra", chore: "Chore" };
+export const KIND_NAME: Record<WorkKind, string> = {
+  feature: "Feature", bug: "Bug", infra: "Infra", chore: "Chore", marketing: "Marketing", research: "Research", design: "Design", admin: "Admin",
+};
+export const isBuiltInKind = (k: string): k is WorkKind => (WORK_KINDS as readonly string[]).includes(k);
+// A kind as the page shows it: its name and its colour (a built-in kind: data-kind; an added kind:
+// its colour slot, data-kc). An added kind that is not in the list (removed): null.
+export type KindLook = { name: string; kind?: WorkKind; slot?: number };
+export function kindLook(k: KindRef, kinds: readonly OwnKind[]): KindLook | null {
+  if (isBuiltInKind(k)) return { name: KIND_NAME[k], kind: k };
+  const own = kinds.find((x) => x.id === k);
+  return own ? { name: own.name, slot: own.color } : null;
+}
+// Every kind of a menu: the built-in ones first, in their order, then the added ones, oldest first.
+export const allKinds = (kinds: readonly OwnKind[]): KindRef[] => [...WORK_KINDS, ...kinds.map((k) => k.id as KindRef)];
 export const STAGE_NAME: Record<WorkStage, string> = { you: "Waits for you", review: "Review", build: "Build", next: "Next", done: "Done this week" };
 
 // One task of one lead. `key` is its name on the page (an item id is unique only inside its lead).
@@ -43,7 +58,7 @@ export const isDone = (t: Task): boolean => t.row.stage === "done" && !t.row.dro
 
 // The filters of the page. area null: all leads. goal NO_GOAL: the tasks with no goal.
 export const NO_GOAL = "none";
-export type Filter = { area: string | null; kind: WorkKind | null; goal: string | null };
+export type Filter = { area: string | null; kind: KindRef | null; goal: string | null };
 export const NO_FILTER: Filter = { area: null, kind: null, goal: null };
 export function fits(t: Task, f: Filter, anyGoal = false): boolean {
   if (f.area !== null && t.area !== f.area) return false;
@@ -194,6 +209,25 @@ export const GOAL_NAME_MAX = 60;
 export const GOALS_MAX = 30;
 export const TITLE_MAX = 120;
 export const NOTE_MAX = 160;
+// The rules of a kind name, as the server has them (server/chief/work/kinds.ts): one line of 1 to 20
+// characters, not the form of a kind id, no name of a kind two times (the case does not count), 24
+// added kinds at most.
+export const KIND_NAME_MAX = 20;
+export const KINDS_MAX = 24;
+export function kindNameError(name: string, kinds: readonly OwnKind[]): string | null {
+  // As the server: the marks that do not show are dropped, a space run is one space.
+  const n = name.replace(/[\u00ad\u061c\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "").replace(/\s+/g, " ").trim();
+  if (!n) return "Write the kind first.";
+  if (n.length > KIND_NAME_MAX) return `A kind name has ${KIND_NAME_MAX} characters at most.`;
+  if (/^k[1-9][0-9]{0,8}$/i.test(n)) return "A kind name cannot be a kind id (k1, k2, ...).";
+  const low = n.toLowerCase();
+  if (WORK_KINDS.some((k) => k === low || KIND_NAME[k].toLowerCase() === low) || kinds.some((k) => k.name.trim().toLowerCase() === low)) {
+    return "There is a kind with this name.";
+  }
+  if (kinds.length >= KINDS_MAX) return `There are ${KINDS_MAX} added kinds. Remove one first.`;
+  return null;
+}
+
 export function goalNameError(name: string, goals: Goal[], self?: string): string | null {
   const n = name.trim();
   if (!n) return "Write the goal first.";
@@ -221,6 +255,7 @@ export async function fetchAllWork(deps?: FetchDeps): Promise<AllWork> {
   return {
     areas: (Array.isArray(b.areas) ? b.areas : []).map((v) => ({ ...v, goalDone: v.goalDone ?? {} })),
     goals: Array.isArray(b.goals) ? b.goals : [],
+    kinds: Array.isArray(b.kinds) ? b.kinds : [],
     ...(Array.isArray(b.leads) ? { leads: b.leads.filter((a): a is string => typeof a === "string") } : {}),
   };
 }
@@ -253,15 +288,16 @@ async function write(path: string, body: unknown, deps?: FetchDeps, plain = fals
 const areaPath = (a: string): string => `/api/work/${encodeURIComponent(a)}`;
 const itemPath = (a: string, id: string): string => `${areaPath(a)}/items/${encodeURIComponent(id)}`;
 const goalPath = (id?: string, more = ""): string => `/api/work-goals${id ? `/${encodeURIComponent(id)}` : ""}${more}`;
+const kindPath = (id?: string, more = ""): string => `/api/work-kinds${id ? `/${encodeURIComponent(id)}` : ""}${more}`;
 
 // A new task: an order to its lead. An empty note, no kind and no goal are left out.
-export type NewTask = { title: string; note?: string; kind?: WorkKind | null; goal?: string | null };
+export type NewTask = { title: string; note?: string; kind?: KindRef | null; goal?: string | null };
 export function addTask(area: string, t: NewTask, deps?: FetchDeps): Promise<WriteResult> {
   const note = t.note?.trim();
   return write(`${areaPath(area)}/items`, { title: t.title.trim(), ...(note ? { note } : {}), ...(t.kind ? { kind: t.kind } : {}), ...(t.goal ? { goal: t.goal } : {}) }, deps);
 }
 // The labels of a task: null clears one.
-export const labelTask = (area: string, id: string, labels: { kind?: WorkKind | null; goal?: string | null }, deps?: FetchDeps) =>
+export const labelTask = (area: string, id: string, labels: { kind?: KindRef | null; goal?: string | null }, deps?: FetchDeps) =>
   write(itemPath(area, id), labels, deps);
 export const dropTask = (area: string, id: string, deps?: FetchDeps) => write(`${itemPath(area, id)}/drop`, undefined, deps);
 export const backTask = (area: string, id: string, deps?: FetchDeps) => write(`${itemPath(area, id)}/back`, undefined, deps);
@@ -270,3 +306,5 @@ export const orderTasks = (area: string, ids: string[], deps?: FetchDeps) => wri
 export const addGoal = (name: string, deps?: FetchDeps) => write(goalPath(), { name: name.trim() }, deps, true);
 export const renameGoal = (id: string, name: string, deps?: FetchDeps) => write(goalPath(id), { name: name.trim() }, deps, true);
 export const removeGoal = (id: string, deps?: FetchDeps) => write(goalPath(id, "/remove"), undefined, deps);
+export const addKind = (name: string, deps?: FetchDeps) => write(kindPath(), { name: name.trim() }, deps, true);
+export const removeKind = (id: string, deps?: FetchDeps) => write(kindPath(id, "/remove"), undefined, deps);

@@ -8,11 +8,12 @@ import type { Row } from "./threadTickets";
 export type Speaker = { name: string; mine: boolean; agent?: true };
 export type SpeakerHead = Speaker & { ts: number };
 
-const AGENT: Speaker = { name: "Claude", mine: false, agent: true };
+const agentSpeaker = (name: string): Speaker => ({ name, mine: false, agent: true });
 
 // `mine`: what the user wrote (on the right), not a console event line or a reminder.
-export function speakerOf(m: Message): Speaker {
-  if (m.kind === "assistant") return AGENT;
+// `agent`: the name of the program that answers (lib/runtimes.ts runtimeLabel).
+export function speakerOf(m: Message, agent = "Claude"): Speaker {
+  if (m.kind === "assistant") return agentSpeaker(agent);
   if (m.kind === "peer") return { name: m.from ?? "Peer", mine: false };
   if (m.via === "events") return { name: "Console", mine: false };
   if (m.via === "reminder") return { name: "Reminder", mine: false };
@@ -28,13 +29,13 @@ function rowStart(r: Row): number {
 
 // The rows that start a group, by row key, with the speaker and the group's first time.
 // A folded quiet row (the master's quiet checks) ends the group before it.
-export function speakerHeads(rows: readonly Row[]): Map<string, SpeakerHead> {
+export function speakerHeads(rows: readonly Row[], agent = "Claude"): Map<string, SpeakerHead> {
   const heads = new Map<string, SpeakerHead>();
   let last: string | null = null;
   for (const r of rows) {
     if (r.type === "day") { last = null; continue; }
     if (r.type === "note") continue;
-    const who = r.type === "msg" ? speakerOf(r.item) : AGENT;
+    const who = r.type === "msg" ? speakerOf(r.item, agent) : agentSpeaker(agent);
     const id = `${who.mine ? "1" : "0"}:${who.name}`;
     if (id !== last) heads.set(r.key, { ...who, ts: rowStart(r) });
     last = id;

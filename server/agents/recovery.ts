@@ -278,7 +278,19 @@ async function resumeAgentNow(
   // in a terminal, on its session.
   const lead = isPersistentKind(rec.kind);
   const lw = headless();
-  const workerOut = !lead && rec.host === "headless" && lw !== null && (lw.hold !== null || lw.switchesOff);
+  // A Codex worker runs with no terminal only (headless/wiring.ts codexWhy): no start, with the
+  // reason, when the wiring does not take it. A record of the terminal Codex of an earlier console
+  // starts with no terminal too, on a new thread: its old one is not in the runner's folder.
+  const codex = pick(rec).id === "codex";
+  if (codex) {
+    const why = lw ? lw.whyTerminal(rec) : WHY_TERMINAL.codexWorkersOff;
+    if (why) throw new Error(why);
+    if (rec.host !== "headless") {
+      await ctx.store.patch(rec.id, { host: "headless", sessionId: null });
+      rec = { ...rec, host: "headless", sessionId: null };
+    }
+  }
+  const workerOut = !lead && !codex && rec.host === "headless" && lw !== null && (lw.hold !== null || lw.switchesOff);
   const to = lead ? wantedHost(rec) : rec.host === "headless" && !workerOut ? "headless" : "terminal";
   const hw = to === "headless" ? headless() : null;
   if (!lead && rec.host === "headless" && !hw && !workerOut) throw new Error(`${rec.id} is a headless worker, and headless workers are off (AGENT_HEADLESS)`);
@@ -360,7 +372,7 @@ async function resumeAgentNow(
 
   // Worktrees created before the exclusion moved to creation time only get
   // .choibot/ excluded on their first screenshot upload — ensure it here too so
-  // pre-existing agents that share docs never dirty their Changes rail.
+  // the files of pre-existing agents there never dirty their Changes rail.
   // Strong protection: an agent's own clone got its excludes when it was made (no git there).
   if (rec.repo && !isClone(rec)) {
     try {
@@ -404,9 +416,11 @@ async function resumeAgentNow(
   // A persistent agent with no terminal: the args of its terminal start, then LEAD_STREAM_FLAGS (no
   // question tool: nobody would see it), with LEAD_STREAM_ENV.
   if (hw) {
+    // A Codex worker: its pick (absent: the tool's default), and its id (the name of its profile).
+    const runPreset = model ? { ...preset, model } : codex && rec.runModel ? { ...preset, model: rec.runModel } : preset;
     const args = runtime.buildArgs(
-      model ? { ...preset, model } : preset,
-      { settingsPath, resume: canResume ? rec.sessionId! : undefined, cwd, promptSnapshotOff: chief, projectSourcesOff },
+      runPreset,
+      { settingsPath, resume: canResume ? rec.sessionId! : undefined, cwd, id: rec.id, promptSnapshotOff: chief, projectSourcesOff },
     );
     const leadArgs = lead ? [...args, ...LEAD_STREAM_FLAGS] : args;
     const leadEnv = lead ? { ...(env ?? {}), ...LEAD_STREAM_ENV } : env;

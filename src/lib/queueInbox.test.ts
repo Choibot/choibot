@@ -208,6 +208,11 @@ describe("kindChip / agentWord", () => {
     expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: started again" }, NOW).text).toBe("service · started again");
     expect(kindChip({ ...i, status: "withdrawn", lastError: "closed: not now" }, NOW).text).toBe("service · closed");
   });
+  it("a Slack to-do ticket is of no repo: its row names no repo", () => {
+    const i = item({ id: "q1", repo: "workspace", slack: { ref: "sk_abcdef", text: "Fix the report" } });
+    expect(rowMeta(i, NOW).map((p) => p.text)).toEqual(["choice", ageText(NOW - i.createdAt)]);
+  });
+
   it("the head of a service ticket names the agent that proposed it, as plain text", () => {
     const of = (agent?: string) => serviceFrom(item({ id: "q1", kind: "service", service: { what: "start", name: "web", ...(agent ? { agent } : {}) } }));
     expect(of("Price bot")).toEqual(["agent Price bot"]);

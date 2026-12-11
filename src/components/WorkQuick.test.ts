@@ -60,16 +60,6 @@ describe("WorkQuick", () => {
     expect(frame({ animate: true })).toContain("data-animate");
     expect(frame({ animate: false })).not.toContain("data-animate");
   });
-  it("own words for the title, the region and the close button", () => {
-    const html = renderToStaticMarkup(createElement(WorkQuick, {
-      open: true, mode: "side", animate: false, title: "Sub-agents", label: "Sub-agents", closeLabel: "Close the sub-agents",
-      onClose: () => {}, panelRef: { current: null }, children: null,
-    }));
-    expect(html).toContain(">Sub-agents<");
-    expect(html).toContain('aria-label="Sub-agents"');
-    expect(html).toContain('aria-label="Close the sub-agents"');
-    expect(html).not.toContain("Quick view");
-  });
   it("a ticket that waits: one blue dot, on the Work tab label only; the quick view button keeps its words", () => {
     const pane = readFileSync(new URL("./AgentPane.tsx", import.meta.url), "utf8");
     expect(pane.match(/data-wait-dot/g)).toHaveLength(1);

@@ -40,15 +40,6 @@ export async function searchFiles(root: string, q: string): Promise<{ results: S
   return r.json();
 }
 
-// ---- shared docs (agent-published via .choibot/docs.json) ----
-export type SharedDoc = { path: string; title: string; kind: "md" | "html"; mtime: number; size: number };
-
-export async function sharedDocs(root: string): Promise<{ docs: SharedDoc[] }> {
-  const r = await chiefFetch(`/api/files/docs?root=${encodeURIComponent(root)}`);
-  if (!r.ok) throw new Error("docs failed");
-  return r.json();
-}
-
 export async function findDefinition(
   root: string,
   symbol: string,

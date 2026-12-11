@@ -9,6 +9,10 @@
 //   POST   /api/secrets/use       the use guard: the values of the names that the caller sent.
 //   POST   /api/secrets/pass      the console's own account on true loopback (the runner of
 //                                 recurring tasks): a run pass for one run, or its end.
+//   POST   /api/queue/:id/secret  the paired device only: Save secret on a secret ticket (the
+//                                 queue item's `secret` part). The value goes to the store with the
+//                                 checks and the call of the writes above, and the ticket closes
+//                                 in the same step (QueueActions.saveSecret, under the item lock).
 //
 // The use guard, in this order: a TRUE loopback peer (access.ts trueLoopback: the front proxy's
 // listener and a forwarding header are not); then the caller (callerOf, as it is): an agent of a
@@ -26,6 +30,7 @@ import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from
 import { z } from "zod";
 import { NAME_RE as JOB_NAME_RE } from "../../bin/lib/cronspec.js";
 import type { SessionStore } from "../agents/store.js";
+import type { ActionResult } from "../chief/queue/actions.js";
 import { trueLoopback } from "../chief/access.js";
 import { AGENT_HEADER, AGENT_TOKEN_HEADER, callerOf, CONSOLE_HEADER, type CallerLevel, type DeviceStore } from "../chief/auth.js";
 import type { ConsoleToken } from "../chief/consoletoken.js";
@@ -68,6 +73,10 @@ export type SecretsApiDeps = {
   // hasJob: is there a recurring task with this name (its spec file)? With it, the pass route
   // makes no pass for a name that is not a task.
   runner: { devices: Pick<DeviceStore, "verify">; token: () => ConsoleToken | undefined; hasJob?: (name: string) => Promise<boolean> };
+  // A secret ticket (server/chief/queue/actions.ts saveSecret): `save` runs under the item lock,
+  // and the answer is committed only after it; it gives the step that takes a new name back if the
+  // ticket write fails. Absent: the ticket route does not exist.
+  ticket?: { saveSecret(id: string, save: (secret: { name: string; note?: string }) => Promise<(() => Promise<unknown>) | undefined>): Promise<ActionResult> };
   // The clock of the rate limits.
   now?: () => number;
   log?: (s: string) => void;
@@ -80,6 +89,8 @@ const AGENT_LEVELS: ReadonlySet<CallerLevel> = new Set(["agent", "lead", "master
 const AddBody = z.object({ name: z.string(), value: z.string(), note: z.string().optional() }).strict();
 const PutBody = z.object({ value: z.string().optional(), note: z.string().optional() }).strict()
   .refine((v) => v.value !== undefined || v.note !== undefined);
+// Save secret on a ticket: the value, and `replace` when the name is in use (the person saw it).
+const TicketBody = z.object({ value: z.string(), replace: z.literal(true).optional() }).strict();
 const UseBody = z.object({ names: z.array(z.string().regex(SECRET_NAME_RE)).min(1).max(SECRETS_API_LIMITS.namesPerUse) }).strict();
 const PassBody = z.union([
   z.object({ job: z.string().regex(JOB_NAME_RE), minutes: z.number().int().min(1).max(SECRETS_API_LIMITS.passMinutes) }).strict(),
@@ -177,6 +188,11 @@ export function registerSecretsApi(app: FastifyInstance, d: SecretsApiDeps): voi
     return null;
   };
 
+  // The one add and the one replace of a write by the person: Settings and a secret ticket. The
+  // store makes every check of the name, the value and the note (rules.ts).
+  const addAs = (device: string, i: { name: string; value: string; note?: string }) => store.add({ ...i, by: `device:${device}` });
+  const replaceAs = (device: string, name: string, i: { value?: string; note?: string }) => store.replace(name, { ...i, by: `device:${device}` });
+
   const nameOf = (req: FastifyRequest): string | null => {
     const name = (req.params as { name?: unknown }).name;
     return typeof name === "string" && SECRET_NAME_RE.test(name) ? name : null;
@@ -218,7 +234,7 @@ export function registerSecretsApi(app: FastifyInstance, d: SecretsApiDeps): voi
     if (device === null) return reply;
     const v = AddBody.safeParse(req.body);
     if (!v.success) return bad(reply);
-    const secret = await store.add({ ...v.data, by: `device:${device}` });
+    const secret = await addAs(device, v.data);
     log(maskSecrets(`[settings] secret added by device ${device}: ${secret.name}`));
     return reply.code(201).send({ secret });
   }));
@@ -231,7 +247,7 @@ export function registerSecretsApi(app: FastifyInstance, d: SecretsApiDeps): voi
     if (name === null) return reply.code(404).send({ error: SECRET_ERR.unknown });
     const v = PutBody.safeParse(req.body);
     if (!v.success) return bad(reply);
-    const secret = await store.replace(name, { ...v.data, by: `device:${device}` });
+    const secret = await replaceAs(device, name, v.data);
     log(maskSecrets(`[settings] secret ${v.data.value === undefined ? "note changed" : "replaced"} by device ${device}: ${name}`));
     return { secret };
   }));
@@ -288,4 +304,33 @@ export function registerSecretsApi(app: FastifyInstance, d: SecretsApiDeps): voi
     if (d.runner.hasJob && !(await d.runner.hasJob(v.data.job))) return reply.code(404).send({ error: SECRETS_API_ERR.passJob });
     return { pass: passes.make(`task:${v.data.job}`, (v.data.minutes + 1) * 60_000) };
   }));
+
+  // Save secret on a secret ticket: the gate, the rate, the body limit, the error texts and the
+  // store call of the writes above. The name and the note come from the ticket, never from the
+  // body. A new name is added with the ticket's note; with `replace` only the value changes (the
+  // note in Settings stays). A refusal of the store keeps the ticket open (its fixed text); a name
+  // that is in use with no `replace` is the store's 409. The log line names the ticket and the
+  // secret only, as Settings does.
+  const ticket = d.ticket;
+  if (ticket) {
+    app.post("/api/queue/:id/secret", { bodyLimit: SECRETS_API_LIMITS.writeBytes, errorHandler }, guard(async (req, reply) => {
+      if (!gateRoute(gate, reply)) return reply;
+      const device = await writer(req, reply);
+      if (device === null) return reply;
+      const id = (req.params as { id?: unknown }).id;
+      const v = TicketBody.safeParse(req.body);
+      if (typeof id !== "string" || !v.success) return bad(reply);
+      const { value, replace } = v.data;
+      let saved = "";
+      const r = await ticket.saveSecret(id, async ({ name, note }) => {
+        saved = name;
+        if (replace) { await replaceAs(device, name, { value }); return undefined; }
+        await addAs(device, { name, value, ...(note !== undefined ? { note } : {}) });
+        return () => store.remove(name, `device:${device}`);
+      });
+      if (r.code !== 200) return reply.code(r.code).send(r.body);
+      log(maskSecrets(`[settings] secret ${replace ? "replaced" : "added"} from ticket ${id}: ${saved}`));
+      return r.item;
+    }));
+  }
 }

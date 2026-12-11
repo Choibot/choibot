@@ -362,14 +362,12 @@ describe("an agent with a clone and no helper (fix 1) and the clean-up of its co
     await expect(removeCloneFiles("../x")).rejects.toThrow(/invalid agent id/);
   });
 
-  it("no launch, no Codex home and no ticket read falls back to the console: each refuses", async () => {
+  it("no launch and no ticket read falls back to the console: each refuses", async () => {
     stub();
     const rec = { id: "a7", label: "a7", repo: "/r", worktree: join(homes, "clones", "a7"), branch: "b", baseBranch: "main", sessionId: null, hookToken: "t", status: "idle", createdAt: 1, clone: true } as never;
     const { claudeRuntime } = await import("./runtimes/claude.js");
     await expect(claudeRuntime.prepare(rec, { port: 1, workspaceDir: dir } as never)).rejects.toThrow(CLONE_NO_HELPER);
     expect(existsSync(join(homes, "settings", "a7.json"))).toBe(false);
-    const { codexHomeFor } = await import("./runtimes/codex-home.js");
-    expect(() => codexHomeFor(rec, dir)).toThrow(/only a Claude agent/);
     // A ticket page of this agent: refused before any read (the console never reads it itself).
     const { addItem } = await import("../chief/queue/add.js");
     const d = { agents: { load: async () => rec }, agentRoots: [homes], areaOf: async () => "x" } as never;

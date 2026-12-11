@@ -78,7 +78,7 @@ export function clockTime(at: number, now: number, locale?: string): string {
 // Why the guide cannot answer, in one plain line. A plan limit says when it ends when the
 // console knows the time; else it says to try later. Never a line with no end.
 export function offLine(off: GuideOff, now: number, locale?: string): string {
-  if (off.why === "login") return "Claude is not logged in on your server.";
+  if (off.why === "login") return "Claude is not signed in on your server.";
   if (off.why === "limit") {
     return off.until && off.until > now
       ? `Your Claude plan is at its limit until ${clockTime(off.until, now, locale)}.`

@@ -220,7 +220,7 @@ describe("each check", () => {
     ["install", "service stopped", box({ service: "stopped" }), `The service of ${DISPLAY_NAME} does not run.`],
     ["install", "no answer", box({ answers: false }), `${DISPLAY_NAME} does not answer on this server.`],
     ["claude", "no program", { claude: async () => ({ installed: false, loggedIn: true }) }, "The Claude program is not on your server."],
-    ["claude", "no login", { claude: async () => ({ installed: true, loggedIn: false }) }, "Claude is not logged in on your server."],
+    ["claude", "no login", { claude: async () => ({ installed: true, loggedIn: false }) }, "Claude is not signed in on your server."],
     // No device is paired yet: only the private address can make the step done.
     ["access", "no Tailscale", { access: async () => ({ state: "none" }), devices: async () => ({ pairing: true, count: 0 }) }, "Tailscale is not on your server. It gives the console a private address."],
     ["access", "signed out", { access: async () => ({ state: "signed-out" }), devices: async () => ({ pairing: true, count: 0 }) }, "Tailscale is on your server, but it is not signed in."],

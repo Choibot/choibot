@@ -55,7 +55,7 @@ describe("parseUi", () => {
 describe("resolveLayout", () => {
   it("uses defaults and the id as title", () => {
     expect(resolveLayout("w1", {}, {})).toEqual({
-      title: "w1", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0, historyMax: 500, kit: null,
+      title: "w1", width: 260, height: 180, chrome: true, autoRefresh: null, order: 0, historyMax: 500, kit: null, service: null,
     });
   });
   it("kit: from meta.json only, else null", () => {

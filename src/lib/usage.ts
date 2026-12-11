@@ -1,10 +1,10 @@
+import { accountWord } from "./accounts";
 import { chiefFetch } from "./chief";
 // src/lib/usage.ts
-// Client for the account-wide subscription usage readout (see server/usage.ts),
-// which merges every runtime the box is logged into — Claude Code today, plus
-// ChatGPT when a Codex login is present. Which windows exist is entirely the
-// server's call; this side just renders the list it is given, so a new runtime
-// or a new window kind needs no change here.
+// Client for the account-wide subscription usage readout (see server/usage.ts)
+// of the Claude logins of the box. Which windows exist is entirely the server's
+// call; this side just renders the list it is given, so a new window kind needs
+// no change here.
 //
 // Always resolves — the server returns { ok:false } instead of erroring so the
 // widget can show "unavailable" without a try/catch at the call site.
@@ -60,11 +60,11 @@ export function primaryWindow(windows: UsageWindow[]): UsageWindow | undefined {
 // ---- the sidebar footer: one line per login ----
 // The footer answers two questions at a glance: is a login at its limit or close to it, and
 // which login has room. Each window, its percent and its reset time are in the tooltip of the
-// line and in Settings, Claude accounts.
+// line and in Settings, AI accounts.
 
 export type LineState = "normal" | "close" | "limit";
 export type UsageLine = {
-  id: string;             // the id of the login; "_" for a console with one login; "codex"
+  id: string;             // the id of the login; "_" for a console with one login
   name: string;           // the short name on the line
   full: string | null;    // the full name for the tooltip (the address); null: no name to tell
   window: UsageWindow;    // the window on the bar: the one that limits the login now
@@ -97,12 +97,16 @@ export function lineState(w: UsageWindow): LineState {
 export const SHORT_NAME_MAX = 12;
 const cut = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}\u2026` : text);
 
-// The name of a login in a tight spot: the part of the address before "@", cut with an
-// ellipsis. A login with no address keeps its id.
+// The name of an account in a tight spot: the part of the address before "@", cut with an
+// ellipsis. An account with no address has the name of the Settings page ("Main account",
+// "Account 2"), never its id.
 export function shortName(label: string, max = SHORT_NAME_MAX): string {
   const at = label.indexOf("@");
-  return cut((at > 0 ? label.slice(0, at) : label).trim(), max);
+  return cut((at > 0 ? label.slice(0, at) : personName(label)).trim(), max);
 }
+
+// The server names an account with no address by its id: "default" or "login-N".
+const personName = (label: string): string => (label.includes("@") ? label : label === "default" ? "Main account" : accountWord(label));
 
 // Two logins with the same short name (ada@example.com, ada@example.org) show the address,
 // so the user can tell them apart.
@@ -111,14 +115,11 @@ function lineNames(labels: string[]): string[] {
   return short.map((n, i) => (short.indexOf(n) !== short.lastIndexOf(n) ? cut(labels[i], 2 * SHORT_NAME_MAX) : n));
 }
 
-const isCodex = (w: UsageWindow): boolean => w.key.startsWith("codex:");
-
 // The lines of the footer, in the order of the server (the main login first). `preferred`:
 // the id of the login that new agents start on. One login: the server names no login, so the
-// line says which window it shows ("Session", "Week · Fable"). `codex`: the line of Codex,
-// only when Codex is in use (one of its windows is above 0%).
-export function usageLines(windows: UsageWindow[], preferred = "default"): { logins: UsageLine[]; codex: UsageLine | null } {
-  const claude = groupByAccount(windows.filter((w) => !isCodex(w)));
+// line says which window it shows ("Session", "Week · Fable").
+export function usageLines(windows: UsageWindow[], preferred = "default"): { logins: UsageLine[] } {
+  const claude = groupByAccount(windows);
   const labels = lineNames(claude.map((g) => g.account ?? ""));
   const logins: UsageLine[] = [];
   claude.forEach((g, i) => {
@@ -127,16 +128,11 @@ export function usageLines(windows: UsageWindow[], preferred = "default"): { log
     // A window of a named login has the key "<id of the login>/<key of the window>".
     const id = g.account === null ? "_" : w.key.slice(0, Math.max(0, w.key.indexOf("/"))) || g.account;
     logins.push({
-      id, name: g.account === null ? w.label : labels[i], full: g.account, window: w, windows: g.windows,
+      id, name: g.account === null ? w.label : labels[i], full: g.account === null ? null : personName(g.account), window: w, windows: g.windows,
       state: lineState(w), isDefault: g.account === null || id === preferred,
     });
   });
-  const cw = windows.filter(isCodex);
-  const top = cw.some((w) => w.percent > 0) ? limitingWindow(cw) : undefined;
-  const codex: UsageLine | null = top
-    ? { id: "codex", name: "Codex", full: null, window: top, windows: cw, state: lineState(top), isDefault: false }
-    : null;
-  return { logins, codex };
+  return { logins };
 }
 
 export const FOOT_LINES_MAX = 3;

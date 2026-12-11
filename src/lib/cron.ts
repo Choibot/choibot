@@ -129,7 +129,7 @@ export async function draftTask(text: string, deps: { fetch?: typeof fetch; now?
       const until = typeof body.until === "number" && body.until > (deps.now ?? Date.now)() ? ` It comes back ${nextWords(new Date(body.until).toISOString(), (deps.now ?? Date.now)())?.replace(/^T/, "t") ?? "later"}.` : "";
       return { ok: false, error: `Your Claude plan is at its limit.${until} ${fill}` };
     }
-    if (res.ok && body?.why === "login") return { ok: false, error: `Claude is not logged in on your server. ${fill}` };
+    if (res.ok && body?.why === "login") return { ok: false, error: `Claude is not signed in on your server. ${fill}` };
     if (res.ok && body?.why === "unclear") return { ok: false, error: `The answer was not clear. Write the sentence in another way, or fill in the form by hand.` };
     if (res.status === 400 || res.status === 429) return { ok: false, error: typeof body?.error === "string" ? body.error : fill };
     return { ok: false, error: `"Fill in" did not work this time. ${fill}` };

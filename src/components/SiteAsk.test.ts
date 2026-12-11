@@ -1,6 +1,6 @@
 // src/components/SiteAsk.test.ts — a site ticket in the Queue: the lines of the card in order, the
-// buttons ("Look at it", then Keep · No or Replace · No for a new version), none read-only, and the
-// agent's text as plain text.
+// buttons ("Look at it", "Open in a new tab", then Keep · No or Replace · No for a new version),
+// none read-only, and the agent's text as plain text.
 import * as React from "react";
 import { createElement } from "react";
 // @ts-expect-error The repo has no types for react-dom/server. The one function used is typed below.
@@ -28,13 +28,21 @@ const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([^<]+)/g)].ma
 const texts = (html: string) => [...html.matchAll(/<(?:h2|p)[^>]*>([^<]*)</g)].map((m) => m[1]!.replace(/&quot;/g, '"').replace(/&#x27;/g, "'"));
 
 describe("the card of a site ticket", () => {
-  it("the lines of the spec, in order, each one time", () => {
+  it("the lines of the card, in order, each one time: a first version has the ticket's own title and text", () => {
     const html = render(createElement(SiteAsk, { item: item(), phone: false, agentTitle: "Shop front" }));
     expect(texts(html)).toEqual([
-      'Site from agent "Shop front"',
-      "Landing page: the new landing page, ready to look at.",
+      "Landing page",
+      "The new landing page, ready to look at.",
       "12 files · 340 KB · index.html, style.css, app.js, 9 pictures",
       "1 thing to check before you share: an e-mail address in about.html",
+    ]);
+    // No empty line for a ticket with no text.
+    expect(texts(render(createElement(SiteAsk, { item: item({ body: " " }), phone: false, agentTitle: "Shop front" })))[1]).toBe("12 files · 340 KB · index.html, style.css, app.js, 9 pictures");
+    // A new version keeps the line that names the kept site, then the ask.
+    const next = item({ site: { ...facts, replaces: "s00000002", replacesTitle: "Shop" } });
+    expect(texts(render(createElement(SiteAsk, { item: next, phone: false, agentTitle: "Shop front" }))).slice(0, 2)).toEqual([
+      'New version of site "Shop"',
+      "Landing page: the new landing page, ready to look at.",
     ]);
   });
 
@@ -59,11 +67,11 @@ describe("the card of a site ticket", () => {
     expect(shown.filter((l) => l.includes("to check"))).toHaveLength(1);
   });
 
-  it("Look at it, Keep · No; Replace · No for a new version; no buttons read-only or with no answer part", () => {
+  it("Look at it, Open in a new tab, Keep · No; Replace · No for a new version; no buttons read-only or with no answer part", () => {
     const answer = { readOnly: false, cls, onAnswer: () => {} };
-    expect(buttons(render(createElement(SiteAsk, { item: item(), phone: false, agentTitle: "A", answer })))).toEqual(["Look at it", "Keep", "No"]);
+    expect(buttons(render(createElement(SiteAsk, { item: item(), phone: false, agentTitle: "A", answer })))).toEqual(["Look at it", "Open in a new tab", "Keep", "No"]);
     const next = item({ site: { ...facts, replaces: "s00000002" } });
-    expect(buttons(render(createElement(SiteAsk, { item: next, phone: false, agentTitle: "A", answer })))).toEqual(["Look at it", "Replace", "No"]);
+    expect(buttons(render(createElement(SiteAsk, { item: next, phone: false, agentTitle: "A", answer })))).toEqual(["Look at it", "Open in a new tab", "Replace", "No"]);
     expect(buttons(render(createElement(SiteAsk, { item: item(), phone: false, agentTitle: "A", answer: { ...answer, readOnly: true } })))).toEqual([]);
     expect(buttons(render(createElement(SiteAsk, { item: item(), phone: false, agentTitle: "A" })))).toEqual([]);
   });

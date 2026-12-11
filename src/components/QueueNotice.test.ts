@@ -47,8 +47,9 @@ describe("a notice in the reading pane", () => {
   });
 
   it("says what made it in one line, with no repo, no area and no agent to open", () => {
-    expect(open(notice())).toContain('title="Notice · from a script of this console · 5 min"');
-    expect(closed(ANSWERED)).toContain('title="Notice · Answered · from a script of this console · 5 min"');
+    // The kind is the tag before the line.
+    expect(open(notice())).toMatch(/data-q="console">Notice<\/span><span class="[^"]*" title="from a script of this console · 5 min">/);
+    expect(closed(ANSWERED)).toMatch(/data-q="console">Notice<\/span><span class="[^"]*" title="Answered · from a script of this console · 5 min">/);
     expect(open(notice())).not.toContain("the console itself");
     expect(buttons(open(notice()) + closed(ANSWERED))).not.toContain("Open agent");
   });

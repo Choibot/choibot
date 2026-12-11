@@ -55,6 +55,14 @@ describe("the menu", () => {
     expect(html).toMatch(/aria-checked="true"[^>]*><span[^>]*><svg[\s\S]*?<\/svg><\/span>Haiku</);
     expect(html.match(/<svg/g)).toHaveLength(1);
   });
+  it("a Codex worker: \"Default\" and the ids that its account lists, with the check at its model", () => {
+    const cx = agent({ codex: true });
+    const html = renderToStaticMarkup(createElement(ModelMenuBody, { agent: cx, word: "gpt-5.6-luna", phone: false, codexModels: ["default", "gpt-6-luna", "gpt-5.6-luna"], onPick: () => {} }));
+    expect(text(html)).toEqual(["Model", "Default", "gpt-6-luna", "gpt-5.6-luna"]);
+    expect(html).toMatch(/aria-checked="true"[^>]*><span[^>]*><svg[\s\S]*?<\/svg><\/span>gpt-5.6-luna</);
+    // No list read yet: "Default" only.
+    expect(text(draw(cx, "default"))).toEqual(["Model", "Default"]);
+  });
   it("the phone's menu is marked: its rows are 44 px", () => {
     expect(draw(agent(), "opus", true)).toContain("data-phone");
     expect(draw(agent())).not.toContain("data-phone");
@@ -92,13 +100,13 @@ describe("the pane", () => {
   it("the status line has the model and the login as one plain text; a browser that is not paired has no button", () => {
     for (const phone of [false, true]) {
       const p = pane({ phone });
-      expect(p.html).toBe('<span class="model" data-model-tag="" title="Model: opus · Claude account: choibot">opus · @choibot</span>');
+      expect(p.html).toBe('<span class="model" data-model-tag="" title="Model: opus · Claude account: choibot">Opus · choibot</span>');
       expect(p.button).toBeNull();
       expect(p.refused).toBeNull();
     }
   });
   it("a login and no model that the console knows: the login; nothing at all: no word", () => {
-    expect(text(pane({ model: undefined }).html)).toEqual(["@choibot"]);
+    expect(text(pane({ model: undefined }).html)).toEqual(["choibot"]);
     expect(pane({ model: undefined, account: undefined }).html).toBe("");
   });
   it("AgentPane has the word on both status lines, and the one control in the message box", () => {

@@ -199,7 +199,7 @@ describe("GET /api/setup/steps", () => {
     const { get, make } = app({ make: () => probes({ claude: async () => ({ installed: true, loggedIn: false, ...(unknown ? { unknown: true } : {}) }) }) });
     expect((await get()).json().steps[1]).toMatchObject({ id: "claude", text: CLAUDE_UNCHECKED });
     unknown = false;
-    expect((await get()).json().steps[1]).toMatchObject({ id: "claude", text: "Claude is not logged in on your server." });
+    expect((await get()).json().steps[1]).toMatchObject({ id: "claude", text: "Claude is not signed in on your server." });
     expect(make).toHaveBeenCalledTimes(2);
     // A known answer is kept again.
     await get();
@@ -565,7 +565,7 @@ describe("the probe of the one sign-in", () => {
       await vi.advanceTimersByTimeAsync(CLAUDE_STATUS_LIMIT);
       expect((await late)[0]).toMatchObject({ id: "claude", state: "todo", text: CLAUDE_UNCHECKED });
       hang = false;
-      expect((await claude())[0]).toMatchObject({ id: "claude", state: "done", text: "Logged in · your lead and your helpers" });
+      expect((await claude())[0]).toMatchObject({ id: "claude", state: "done", text: "Signed in · your lead and your helpers" });
     } finally {
       vi.useRealTimers();
     }

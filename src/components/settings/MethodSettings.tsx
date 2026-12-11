@@ -13,7 +13,7 @@ export function methodStatus(r: Read): SectionStatus {
   if (!r) return LOADING;
   if ("error" in r) return { tone: "err", text: `Cannot read the setting: ${r.error}` };
   return r.on
-    ? { tone: "ok", text: "On: spec and plan first, one pull request" }
+    ? { tone: "ok", text: "On: spec for a product decision, one pull request" }
     : { tone: "off", text: "Off: workers start on the code at once" };
 }
 
@@ -26,7 +26,7 @@ export function MethodSwitch({ on, disabled, onPress }: { on: boolean; disabled:
         <div className={s.stack}>
           <span id={`${id}-name`}>Spec first</span>
           <span id={`${id}-help`} className={s.help}>
-            Code workers write a spec and a plan before a feature, then make one pull request. Applies from an agent&apos;s next start.
+            Code workers write a spec for a product decision, then make one pull request. Applies from an agent&apos;s next start.
           </span>
         </div>
         <button type="button" role="switch" aria-checked={on} aria-labelledby={`${id}-name`} aria-describedby={`${id}-help`}
